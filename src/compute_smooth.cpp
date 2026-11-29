@@ -339,6 +339,11 @@ void ComputeState::dispatch_smooth(const SmoothAccumParams& p,
         gpu::submit(b);
         gpu::release_bind_group(grp);
     }
+    // Each pass goes to the GPU as its own job (see gpu::flush). A big dab on a dense
+    // mesh is ~0.8 s of work on a Vega 8 iGPU (6M tris, 458 px) and grows with the mesh,
+    // so one job per dab would cross the 2 s amdgpu watchdog around 24M; per pass it is
+    // ~1/4 of that.
+    gpu::flush(gpu_dev);
 
     // ---- Pass 2: apply (Laplacian, neighbours weighted by owned surface), looped ----
     // Each iteration runs smooth_owned first, so apply reads each neighbour's surface
@@ -405,10 +410,12 @@ void ComputeState::dispatch_smooth(const SmoothAccumParams& p,
         gpu::ComputeBatch ob = gpu::begin_compute(gpu_dev);
         dispatch_blocks_or_full(ob, smooth_owned_pipeline, owned_grp, vc);
         gpu::submit(ob);
+        gpu::flush(gpu_dev);
 
         gpu::ComputeBatch b = gpu::begin_compute(gpu_dev);
         dispatch_blocks_or_full(b, smooth_apply_pipeline, apply_grp, vc);
         gpu::submit(b);
+        gpu::flush(gpu_dev);
 
         if (do_mirror) {
             dispatch_smooth_mirror_apply(pos_vbo, vc, p.anchor_x);
