@@ -4,7 +4,7 @@
 // owned()). The mirror seam crease is handled by re-imposing the X
 // reflection after every iteration in dispatch_smooth (not by a normal projection in
 // here — that variant pinched ridges/bumps under prolonged smoothing). 16-byte std140
-// Params UBO at binding 63; tail slots are padding kept for shape parity.
+// Params UBO at binding 63 (owned_tag shared with smooth_owned); last slot is padding.
 #version 430
 layout(local_size_x = 64) in;
 
@@ -16,6 +16,7 @@ layout(std430, binding = 5)  readonly buffer AdjList  { uint adj_list[]; };
 layout(std430, binding = 12) readonly buffer MaskBuf  { float mask[]; };
 
 layout(std430, binding = 45) readonly buffer BlockListBuf { uint block_list[]; };
+layout(std430, binding = 53) readonly buffer OwnedBuf { uvec2 owned_buf[]; };   // smooth_owned pre-pass
 
 layout(std140, binding = 61) uniform DirtyRegion {
     uint base;
@@ -27,7 +28,7 @@ layout(std140, binding = 61) uniform DirtyRegion {
 layout(std140, binding = 63) uniform Params {
     uint  vertex_count;   // 0
     float strength;       // 4
-    uint  _pad0;          // 8
+    uint  owned_tag;      // 8   this dab's tag in owned_buf
     uint  _pad1;          // 12  (struct rounds to 16)
 } P;
 
@@ -56,6 +57,13 @@ float owned(uint u) {
     return s;
 }
 
+// owned(), from the smooth_owned pre-pass where this dab wrote it (every touched vertex,
+// refreshed each iteration), summed here only for the untouched rim.
+float owned_of(uint u) {
+    uvec2 o = owned_buf[u];
+    return (o.y == P.owned_tag) ? uintBitsToFloat(o.x) : owned(u);
+}
+
 void main() {
     // Dispatch culling: one workgroup per ACTIVE block; entry 0 is the count, hence +1.
     // Linear workgroup id: dispatch_1d and the 2D indirect args fold a long row into
@@ -78,7 +86,7 @@ void main() {
 
     // Own surface, only to bring the neighbours' into the range of 1 before squaring:
     // on a dense mesh a raw area squared is small enough to lose bits.
-    float own = owned(v);
+    float own = owned_of(v);
     if (own <= 0.0) return;
     float inv_own = 1.0 / own;
 
@@ -104,8 +112,8 @@ void main() {
             nb = i2;
         }
 
-        float ra = owned(na) * inv_own;
-        float rb = owned(nb) * inv_own;
+        float ra = owned_of(na) * inv_own;
+        float rb = owned_of(nb) * inv_own;
         float wa = ra * ra;
         float wb = rb * rb;
         sum += pos3(na) * wa + pos3(nb) * wb;

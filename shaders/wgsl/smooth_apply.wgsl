@@ -15,7 +15,7 @@
 struct Params {
     vertex_count : u32,   // 0
     strength     : f32,   // 4
-    _pad0        : u32,   // 8
+    owned_tag    : u32,   // 8   this dab's tag in owned_buf
     _pad1        : u32,   // 12
 };
 
@@ -33,6 +33,7 @@ struct DirtyRegion {
 @group(0) @binding(5)  var<storage, read>       adj_list   : array<u32>;
 @group(0) @binding(12) var<storage, read>       mask       : array<f32>;
 @group(0) @binding(45) var<storage, read>       block_list : array<u32>;
+@group(0) @binding(53) var<storage, read>       owned_buf  : array<vec2<u32>>;   // smooth_owned pre-pass
 @group(0) @binding(61) var<uniform>             DR         : DirtyRegion;
 @group(0) @binding(63) var<uniform>             P          : Params;
 
@@ -59,6 +60,16 @@ fn owned(u : u32) -> f32 {
         s = s + length(cross(p1 - p0, p2 - p0));
     }
     return s;
+}
+
+// owned(), from the smooth_owned pre-pass where this dab wrote it (every touched vertex,
+// refreshed each iteration), summed here only for the untouched rim.
+fn owned_of(u : u32) -> f32 {
+    let o = owned_buf[u];
+    if (o.y == P.owned_tag) {
+        return bitcast<f32>(o.x);
+    }
+    return owned(u);
 }
 
 @compute @workgroup_size(64)
@@ -97,7 +108,7 @@ fn main(@builtin(workgroup_id) wg : vec3<u32>,
 
     // Own surface, only to bring the neighbours' into the range of 1 before squaring:
     // on a dense mesh a raw area squared is small enough to lose bits.
-    let own = owned(v);
+    let own = owned_of(v);
     if (own <= 0.0) {
         return;
     }
@@ -125,8 +136,8 @@ fn main(@builtin(workgroup_id) wg : vec3<u32>,
             nb = i2;
         }
 
-        let ra = owned(na) * inv_own;
-        let rb = owned(nb) * inv_own;
+        let ra = owned_of(na) * inv_own;
+        let rb = owned_of(nb) * inv_own;
         let wa = ra * ra;
         let wb = rb * rb;
         sum = sum + pos3(na) * wa + pos3(nb) * wb;

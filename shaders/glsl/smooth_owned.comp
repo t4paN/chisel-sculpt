@@ -1,0 +1,66 @@
+// smooth_owned.comp — GLSL 430 sibling of shaders/wgsl/smooth_owned.wgsl.
+// Pre-pass of the smooth brush, run before each smooth_apply iteration: every touched
+// vertex writes the surface it owns (see smooth_apply's owned()) once, tagged with the
+// dab, so apply reads its neighbours' instead of re-summing their 1-rings. Without it
+// each vertex re-summed ~12 neighbour rings per iteration and every ring was summed by
+// ~6 neighbours over; a big Smooth dab on a 1.3M mesh cost ~50 ms on a Vega 8 iGPU.
+// Untouched neighbours (the rim) are never written, keep an older tag, and apply sums
+// those itself. Same Params UBO as smooth_apply (owned_tag in slot 8).
+#version 430
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0)  readonly buffer PosBuf    { float positions[]; };
+layout(std430, binding = 3)  readonly buffer AccumBuf  { uint accum[]; };
+layout(std430, binding = 2)  readonly buffer IdxBuf    { uint indices[]; };
+layout(std430, binding = 4)  readonly buffer AdjOffset { uint adj_offset[]; };
+layout(std430, binding = 5)  readonly buffer AdjList   { uint adj_list[]; };
+layout(std430, binding = 45) readonly buffer BlockListBuf { uint block_list[]; };
+layout(std430, binding = 53) buffer OwnedBuf { uvec2 owned_buf[]; };   // {floatBits(owned), tag}
+
+layout(std140, binding = 61) uniform DirtyRegion {
+    uint base;
+    uint cap;
+    uint block_mode;   // 1 = one workgroup per active block
+    uint _p1;
+} DR;
+
+layout(std140, binding = 63) uniform Params {
+    uint  vertex_count;   // 0
+    float strength;       // 4
+    uint  owned_tag;      // 8   this dab's tag (never 0; 0 = never written)
+    uint  _pad1;          // 12
+} P;
+
+vec3 pos3(uint i) {
+    return vec3(positions[i * 3u], positions[i * 3u + 1u], positions[i * 3u + 2u]);
+}
+
+float owned(uint u) {
+    float s = 0.0;
+    uint b = adj_offset[u];
+    uint e = adj_offset[u + 1u];
+    for (uint j = b; j < e; j++) {
+        uint t = adj_list[j];
+        vec3 p0 = pos3(indices[t * 3u]);
+        vec3 p1 = pos3(indices[t * 3u + 1u]);
+        vec3 p2 = pos3(indices[t * 3u + 2u]);
+        s += length(cross(p1 - p0, p2 - p0));
+    }
+    return s;
+}
+
+void main() {
+    uint wgi = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (DR.block_mode == 1u && wgi >= block_list[0]) return;
+    uint v = (DR.block_mode == 1u)
+           ? (block_list[1u + wgi] * 64u + gl_LocalInvocationID.x)
+           : wgi * 64u + gl_LocalInvocationID.x;
+    if (v >= P.vertex_count) return;
+
+    // Every vertex apply will treat as touched, masked or not: a masked vertex doesn't
+    // move but is still a neighbour whose surface counts.
+    float w = uintBitsToFloat(accum[v * 4u + 3u]);
+    if (w <= 0.0) return;
+
+    owned_buf[v] = uvec2(floatBitsToUint(owned(v)), P.owned_tag);
+}

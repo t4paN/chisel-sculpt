@@ -66,6 +66,7 @@ enum ComputeBinding : GLuint {
     BIND_NORM_LIST         = 50, // uint   [count, v0, v1, ...] verts whose normals need recomputing
     BIND_COLOR_DISPLAY     = 51, // uint   composited RGBA8 the renderer shows (paint layers; BIND_COLOR = active layer)
     BIND_PAINT_LAYER_POOL  = 52, // uint   inactive visible layers: packed ids+values / dense values, offsets in the table
+    BIND_SMOOTH_OWNED      = 53, // uint2  per-vertex {bits(owned surface), dab tag}: smooth_owned -> smooth_apply
     // Per-dab dirty-list region (base word + id capacity) for the arena below. Shared
     // by every kernel that appends to the dirty list, so their own Params blocks stay
     // untouched. Written once per dab by set_dirty_region().
@@ -320,6 +321,12 @@ struct ComputeState {
     gpu::Buffer          smooth_accum_ubo;        // 32-byte SmoothAccumParams block
     gpu::Buffer          smooth_apply_ubo;        // 16-byte {vcount, strength, mirror_x, seam_band}
     gpu::Buffer          smooth_mirror_ubo;       // 16-byte {vcount, anchor_x}
+    // smooth_owned pre-pass: each touched vertex's owned surface, written once per
+    // iteration so smooth_apply stops re-summing every neighbour's 1-ring.
+    gpu::ComputePipeline smooth_owned_pipeline;
+    gpu::Buffer          smooth_owned_ssbo;       // uint2 per vertex, zeroed at creation
+    uint32_t             smooth_owned_capacity = 0;
+    uint32_t             smooth_owned_tag = 0;    // per dab; 0 is never issued
 
     // Stroke autosmooth: one-pass Laplacian over a vert-ID list at fixed strength.
     // Runs at pen-up over snap_list verts on draw strokes when autosmooth is enabled.

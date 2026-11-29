@@ -215,6 +215,10 @@ void ComputeState::cleanup() {
     gpu::release_compute_pipeline(smooth_accum_pipeline);
     gpu::release_compute_pipeline(smooth_apply_pipeline);
     gpu::release_compute_pipeline(smooth_mirror_apply_pipeline);
+    gpu::release_compute_pipeline(smooth_owned_pipeline);
+    gpu::release_buffer(smooth_owned_ssbo);
+    smooth_owned_capacity = 0;
+    smooth_owned_tag = 0;
     gpu::release_buffer(smooth_accum_ubo);
     gpu::release_buffer(smooth_apply_ubo);
     gpu::release_buffer(smooth_mirror_ubo);

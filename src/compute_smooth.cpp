@@ -28,7 +28,7 @@ static_assert(sizeof(SmoothAccumParamsGPU) == 48, "smooth accum Params UBO must 
 
 // 16-byte std140 block, byte-identical to smooth_apply.{comp,wgsl}'s Params.
 struct SmoothApplyParamsGPU {
-    uint32_t vertex_count; float strength; uint32_t _pad0; uint32_t _pad1;
+    uint32_t vertex_count; float strength; uint32_t owned_tag; uint32_t _pad1;
 };
 static_assert(sizeof(SmoothApplyParamsGPU) == 16, "smooth apply Params UBO must be 16 bytes");
 
@@ -207,11 +207,12 @@ bool ComputeState::init_smooth() {
         { BIND_ADJACENCY_LIST,   gpu::Bind::StorageRead,      0 },
         { BIND_MASK,             gpu::Bind::StorageRead,      0 },
         { BIND_BLOCK_LIST,       gpu::Bind::StorageRead,      0 },
+        { BIND_SMOOTH_OWNED,     gpu::Bind::StorageRead,      0 },
         { BIND_DIRTY_REGION,     gpu::Bind::Uniform,          sizeof(DirtyRegionGPU) },
         { BIND_PARAMS,           gpu::Bind::Uniform,          sizeof(SmoothApplyParamsGPU) },
     };
     smooth_apply_pipeline = gpu::create_compute_pipeline(gpu_dev,
-                                gpu::embedded_shader("smooth_apply"), apply_layout, 9);
+                                gpu::embedded_shader("smooth_apply"), apply_layout, 10);
     if (!smooth_apply_pipeline.handle) {
         std::printf("[compute] smooth_apply pipeline failed to compile\n");
         gpu::release_compute_pipeline(smooth_accum_pipeline);
@@ -233,6 +234,27 @@ bool ComputeState::init_smooth() {
         std::printf("[compute] smooth_mirror_apply pipeline failed to compile\n");
         gpu::release_compute_pipeline(smooth_accum_pipeline);
         gpu::release_compute_pipeline(smooth_apply_pipeline);
+        return false;
+    }
+
+    const gpu::BindEntry owned_layout[] = {
+        { BIND_POSITIONS,        gpu::Bind::StorageRead,      0 },
+        { BIND_INDICES,          gpu::Bind::StorageRead,      0 },
+        { BIND_ACCUM,            gpu::Bind::StorageRead,      0 },
+        { BIND_ADJACENCY_OFFSET, gpu::Bind::StorageRead,      0 },
+        { BIND_ADJACENCY_LIST,   gpu::Bind::StorageRead,      0 },
+        { BIND_BLOCK_LIST,       gpu::Bind::StorageRead,      0 },
+        { BIND_SMOOTH_OWNED,     gpu::Bind::StorageReadWrite, 0 },
+        { BIND_DIRTY_REGION,     gpu::Bind::Uniform,          sizeof(DirtyRegionGPU) },
+        { BIND_PARAMS,           gpu::Bind::Uniform,          sizeof(SmoothApplyParamsGPU) },
+    };
+    smooth_owned_pipeline = gpu::create_compute_pipeline(gpu_dev,
+                                gpu::embedded_shader("smooth_owned"), owned_layout, 9);
+    if (!smooth_owned_pipeline.handle) {
+        std::printf("[compute] smooth_owned pipeline failed to compile\n");
+        gpu::release_compute_pipeline(smooth_accum_pipeline);
+        gpu::release_compute_pipeline(smooth_apply_pipeline);
+        gpu::release_compute_pipeline(smooth_mirror_apply_pipeline);
         return false;
     }
 
@@ -319,10 +341,41 @@ void ComputeState::dispatch_smooth(const SmoothAccumParams& p,
     }
 
     // ---- Pass 2: apply (Laplacian, neighbours weighted by owned surface), looped ----
+    // Each iteration runs smooth_owned first, so apply reads each neighbour's surface
+    // instead of re-summing its 1-ring. The tag is per DAB, not per iteration: every
+    // iteration's pre-pass rewrites all of this dab's touched vertices before its apply
+    // reads them, so one tag is enough, and it stays right if the backend batches this
+    // dab's submits into one command buffer (one UBO write per dab).
+    if (vc > smooth_owned_capacity || !smooth_owned_ssbo.handle) {
+        gpu::release_buffer(smooth_owned_ssbo);
+        smooth_owned_ssbo = gpu::create_buffer(gpu_dev, nullptr, (uint64_t)vc * 2u * sizeof(uint32_t),
+                                               gpu::Usage::Storage);
+        gpu::clear_buffer(gpu_dev, smooth_owned_ssbo, 0u);   // tag 0 = never written
+        smooth_owned_capacity = vc;
+    }
+    if (++smooth_owned_tag == 0) {   // wrapped: stale entries could alias tag 1 again
+        gpu::clear_buffer(gpu_dev, smooth_owned_ssbo, 0u);
+        smooth_owned_tag = 1;
+    }
+
     SmoothApplyParamsGPU up = {};
     up.vertex_count = vc;
     up.strength = p.strength;
+    up.owned_tag = smooth_owned_tag;
     gpu::write_buffer(gpu_dev, smooth_apply_ubo, 0, &up, sizeof(up));
+
+    const gpu::BindBufferEntry owned_bg[] = {
+        { BIND_POSITIONS,        &pos_vbo,    (uint64_t)vc * 3u * sizeof(float) },
+        { BIND_INDICES,          &index_ebo,  index_ebo.size },
+        { BIND_ACCUM,            &accum_ssbo, (uint64_t)vc * 4u * sizeof(uint32_t) },
+        { BIND_ADJACENCY_OFFSET, &adjacency_offset_ssbo, adjacency_offset_ssbo.size },
+        { BIND_ADJACENCY_LIST,   &adjacency_list_ssbo,   adjacency_list_ssbo.size },
+        { BIND_BLOCK_LIST,       &block_list_ssbo,  block_list_ssbo.size },
+        { BIND_SMOOTH_OWNED,     &smooth_owned_ssbo, (uint64_t)vc * 2u * sizeof(uint32_t) },
+        { BIND_DIRTY_REGION,     &dirty_region_ubo, sizeof(DirtyRegionGPU) },
+        { BIND_PARAMS,           &smooth_apply_ubo, sizeof(SmoothApplyParamsGPU) },
+    };
+    gpu::BindGroup owned_grp = gpu::create_bind_group(gpu_dev, smooth_owned_pipeline, owned_bg, 9);
 
     const gpu::BindBufferEntry apply_bg[] = {
         { BIND_POSITIONS,        &pos_vbo,    (uint64_t)vc * 3u * sizeof(float) },
@@ -332,10 +385,11 @@ void ComputeState::dispatch_smooth(const SmoothAccumParams& p,
         { BIND_ADJACENCY_LIST,   &adjacency_list_ssbo,   adjacency_list_ssbo.size },
         { BIND_MASK,             &mask_ssbo,  (uint64_t)vc * sizeof(float) },
         { BIND_BLOCK_LIST,       &block_list_ssbo,  block_list_ssbo.size },
+        { BIND_SMOOTH_OWNED,     &smooth_owned_ssbo, (uint64_t)vc * 2u * sizeof(uint32_t) },
         { BIND_DIRTY_REGION,     &dirty_region_ubo, sizeof(DirtyRegionGPU) },
         { BIND_PARAMS,           &smooth_apply_ubo, sizeof(SmoothApplyParamsGPU) },
     };
-    gpu::BindGroup apply_grp = gpu::create_bind_group(gpu_dev, smooth_apply_pipeline, apply_bg, 9);
+    gpu::BindGroup apply_grp = gpu::create_bind_group(gpu_dev, smooth_apply_pipeline, apply_bg, 10);
 
     // TOPOLOGICAL path only. It clips the accum gate to the anchor's own side, so
     // the reflection has to be re-imposed after *each* Laplacian iteration, not just
@@ -348,6 +402,10 @@ void ComputeState::dispatch_smooth(const SmoothAccumParams& p,
     bool do_mirror = p.mirror_pairs && smooth_mirror_apply_pipeline.handle
                      && mirror_map_vertex_count == vc;
     for (int iter = 0; iter < p.iterations; iter++) {
+        gpu::ComputeBatch ob = gpu::begin_compute(gpu_dev);
+        dispatch_blocks_or_full(ob, smooth_owned_pipeline, owned_grp, vc);
+        gpu::submit(ob);
+
         gpu::ComputeBatch b = gpu::begin_compute(gpu_dev);
         dispatch_blocks_or_full(b, smooth_apply_pipeline, apply_grp, vc);
         gpu::submit(b);
@@ -357,6 +415,7 @@ void ComputeState::dispatch_smooth(const SmoothAccumParams& p,
         }
     }
     gpu::release_bind_group(apply_grp);
+    gpu::release_bind_group(owned_grp);
 }
 
 // Arena budget. Peak live id volume across a full sculpting session (measured at
