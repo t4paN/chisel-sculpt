@@ -4,6 +4,7 @@ Short, chronological log of notable changes. Newest on top.
 
 ## 2026-11-29 — Smooth 3x cheaper; slow GPUs no longer reset on big strokes
 - Smooth caches each vertex's surface weight once per pass (new `smooth_owned` pre-pass) instead of re-summing every neighbour's ring, ~70 triangle areas per vertex: ~3x faster at 6M tris on an Arc B570, ~7x on a Vega 8 iGPU (big brush at 1.3M: 8 -> 57 fps). Results match the old kernel within its own run-to-run spread.
+- Stroke frames over 100 ms cut the next frame's dab count (the step stretches, as with the 64-dab cap), and GL flushes after every dab. A big Smooth on a slow GPU used to queue seconds of work in one job and trip the 2 s amdgpu watchdog (GPU reset, app abort). `CHISEL_DAB_TRACE=1` logs dabs per frame.
 - Dev hook: `CHISEL_AUTO_STROKE=brush:size:px_per_frame:frames:wait` plays a fixed scripted stroke through the real input callbacks (`_DUMP` writes the final positions, `_HOLD` keeps the window for a screenshot). `CHISEL_AUTO_LEVELS` no longer stalls on the idle frame skip.
 
 ## 2026-11-28 — WebGPU: one submit per dab

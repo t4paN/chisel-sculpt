@@ -127,6 +127,9 @@ static StrokeSpeed g_hover_speed;
 // full-vertex-array dispatch.
 static constexpr float DAB_SPACING_MIN_COS = 0.30f;
 static constexpr int   DAB_COUNT_MAX       = 64;
+// Frame time the dab budget steers toward once a stroke starts to drag (see the time
+// budget in the stroke loop). Well under any GPU job timeout, and still interactive.
+static constexpr double DAB_FRAME_TARGET_MS = 100.0;
 // Stipple Scatter: most stamps one frame may lay (dabs x copies). See the dab loop.
 static constexpr int   STIPPLE_STAMPS_MAX  = 256;
 
@@ -2594,6 +2597,59 @@ int main(int argc, char* argv[]) {
                     dab_count = DAB_COUNT_MAX;
                     spacing = dab_dist / (float)DAB_COUNT_MAX;
                 }
+                // Time budget on top of the count budget. DAB_COUNT_MAX counts dabs, not
+                // work, and a dab's GPU cost grows with the area it covers: a 300 px
+                // Smooth dab at 5.2M is ~100 ms on a Vega 8 iGPU, so a frame that queues
+                // 20 of them is 2 s of GPU work, and that frame lets the cursor run further
+                // so the next one wants even more. Steer the next frame's allowance by
+                // measured frame time, and stretch the step to fit as above so the stroke
+                // keeps up with the cursor (wifetop, 2026-11-29).
+                // GL doesn't wait on the GPU, so a frame's cost shows up a frame or two
+                // later: blame the last TWO frames' dabs. And a stroke starts from what
+                // the previous one learned, scaled by brush area, so the first frames of a
+                // big brush don't queue a full 64 before anything has been measured.
+                {
+                    static double budget_prev_t = 0.0;
+                    static int    budget_prev_dabs = 0, budget_prev2_dabs = 0;
+                    static float  dab_allow = (float)DAB_COUNT_MAX;
+                    static float  learned_allow = 0.0f, learned_size = 0.0f;
+                    const double now = glfwGetTime();
+                    if (first_dab) {
+                        if (learned_size > 0.0f && eff_brush_size > 0.0f) {
+                            const float r = learned_size / eff_brush_size;
+                            dab_allow = learned_allow * r * r;
+                        } else {
+                            dab_allow = 8.0f;   // nothing learned yet this session
+                        }
+                        dab_allow = std::max(2.0f, std::min((float)DAB_COUNT_MAX, dab_allow));
+                        budget_prev_dabs = budget_prev2_dabs = 0;
+                    } else {
+                        const int recent = budget_prev_dabs + budget_prev2_dabs;
+                        const double frame_ms = (now - budget_prev_t) * 1000.0;
+                        if (frame_ms > DAB_FRAME_TARGET_MS && recent > 0) {
+                            const float fit = (float)recent * (float)(DAB_FRAME_TARGET_MS / frame_ms);
+                            dab_allow = std::max(1.0f, std::min(dab_allow, fit));
+                        } else if (frame_ms <= DAB_FRAME_TARGET_MS) {
+                            dab_allow = std::min((float)DAB_COUNT_MAX, dab_allow * 1.25f + 1.0f);
+                        }
+                    }
+                    const int allow = std::max(1, (int)dab_allow);
+                    if (dab_count > allow) {
+                        dab_count = allow;
+                        spacing = dab_dist / (float)allow;
+                    }
+                    budget_prev_t = now;
+                    budget_prev2_dabs = budget_prev_dabs;
+                    budget_prev_dabs = dab_count;
+                    learned_allow = dab_allow;
+                    learned_size = eff_brush_size;
+                    static const bool dab_trace = std::getenv("CHISEL_DAB_TRACE") != nullptr;
+                    if (dab_trace) {
+                        std::printf("[dabtrace] t=%.3f dabs=%d allow=%d dist=%.0f spacing=%.1f size=%.0f\n",
+                                    now, dab_count, allow, dab_dist, spacing, eff_brush_size);
+                        std::fflush(stdout);
+                    }
+                }
                 // Stipple's Scatter makes every dab `copies` stamps, each a full Draw
                 // dab, so the budget is in stamps: stretch the step the same way rather
                 // than let a flick with 64 copies queue 4096 dabs in one frame.
@@ -2845,6 +2901,11 @@ int main(int argc, char* argv[]) {
                         bench::split_to(bench::Split::POSTDAB);
                         brush_stroke.post_dab(ctx);
                     }
+                    // One GPU job per dab. The frame-time budget above only learns
+                    // after the fact, so a single frame can still queue many heavy
+                    // dabs; flushing keeps each job to one dab's work, well inside the
+                    // kernel watchdog, however many dabs the frame holds.
+                    gpu::flush(compute.gpu_dev);
                     gpu::batch_end(compute.gpu_dev);
                 }
                 bench::split_to(bench::Split::POST);

@@ -579,6 +579,11 @@ constexpr uint32_t texformat_out_bpp(TexFormat f) {
     return f == TexFormat::RGB16F ? 12u : f == TexFormat::RG16F ? 8u : 4u;
 }
 void process_events(Device&);                        // pump map callbacks (once per frame)
+// Hand everything recorded so far to the GPU as its own job. GL batches a whole frame
+// into one submission otherwise, and the kernel's per-job watchdog (2 s on recent
+// amdgpu) then has to fit all of the frame's work. WebGPU submits are already separate
+// jobs, so it is a no-op there.
+void flush(Device&);
 bool ticket_ready(Device&, ReadTicket);              // data landed (or failed)?
 // Copy the result into out (out_size must equal the request size) and release the
 // ticket. Returns false if the read failed (out is zero-filled). Consumes the ticket.

@@ -948,6 +948,8 @@ ReadTicket read_target_region_async(Device& dev, OffscreenTarget& t, uint32_t at
 
 void process_events(Device&) {}
 
+void flush(Device&) { glFlush(); }
+
 bool ticket_ready(Device&, ReadTicket t) {
     if (t == 0) return true;                        // invalid tickets are "ready" (failed)
     auto it = g_gl_tickets.find(t);

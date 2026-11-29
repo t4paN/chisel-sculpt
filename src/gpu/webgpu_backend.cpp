@@ -1311,6 +1311,8 @@ ReadTicket read_target_region_async(Device& dev, OffscreenTarget& t, uint32_t at
     return ticket_register(r);
 }
 
+void flush(Device&) {}
+
 void process_events(Device& dev) {
     ScopedOp _op(OP_EVENTS);
 #ifdef __EMSCRIPTEN__
