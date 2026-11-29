@@ -2,6 +2,7 @@
 // auto-import hooks, save / save-as / incremental save, export, and their dialogs
 // (native: the ImGui file browser; web: name prompts, browser download, file picker).
 #include "debug_console.h"
+#include "bench.h"
 #include "scene.h"          // first: pulls in glad, which must precede any GL header
 #include <GLFW/glfw3.h>
 #include "app.h"
@@ -904,6 +905,9 @@ void app_files_frame(App& a) {
         }
         if (auto_seq) {
             auto_subd_left = 0;
+            // A scripted run sends no input, so the idle frame skip would park the loop
+            // on the first frame and the sequence would never play.
+            input.wake_requested = true;
             if (--auto_seq_wait <= 0) {
                 if (*auto_seq) {
                     input.level_switch_delta = (*auto_seq == '-') ? -1 : 1;
@@ -978,6 +982,23 @@ void app_files_frame(App& a) {
             std::fflush(stdout);
             debug_console::pump();
             std::_Exit(0);
+        }
+        // CHISEL_AUTO_STROKE_DUMP=<path>: when the scripted stroke is done, write the top
+        // level's positions (raw float32: all x, then y, then z), so two builds or two
+        // settings can be checked for making the same sculpt, not just the same speed.
+        static bool stroke_dumped = false;
+        if (!stroke_dumped && bench::auto_stroke_done() && multires) {
+            stroke_dumped = true;
+            if (const char* dp = std::getenv("CHISEL_AUTO_STROKE_DUMP")) {
+                scene.materialize_active_cpu();
+                std::vector<float> surf;
+                top_surface(surf);
+                FILE* f = std::fopen(dp, "wb");
+                const size_t wrote = f ? std::fwrite(surf.data(), sizeof(float), surf.size(), f) : 0;
+                if (f) std::fclose(f);
+                std::printf("[auto-stroke] dumped %zu verts to %s%s\n", surf.size() / 3, dp,
+                            wrote == surf.size() ? "" : " (WRITE FAILED)");
+            }
         }
     }
 

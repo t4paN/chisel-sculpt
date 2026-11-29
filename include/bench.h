@@ -12,6 +12,8 @@
 //   CHISEL_PERF_VSYNC=0      vsync off, to measure throughput instead of the 60 Hz cap
 
 namespace gpu { struct Device; struct Buffer; }
+struct InputState;
+struct GLFWwindow;
 
 namespace bench {
 
@@ -31,6 +33,18 @@ void frame_end(int level, Phase phase);
 // all sculpt frames, and over the slowest 5% of them. Off, each call is one bool test.
 enum class Split { PRE, APPLY, POSTDAB, POST, RENDER, ACQUIRE, PRESENT, COUNT };
 void split_to(Split s);
+
+// Scripted stroke, native only: CHISEL_AUTO_STROKE=brush[:size_px[:px_per_frame[:frames[:wait]]]]
+// e.g. "crease:20:40:300". After `wait` frames (default 120) it presses at the window
+// centre and walks a wobbling circle for `frames` frames at a FIXED step per frame, so
+// every frame asks for the same number of dabs whatever the frame rate: frame times
+// from two builds or two settings compare like for like. Then it releases, lets the
+// stroke settle and closes the window (pair with CHISEL_PERF=1 for the report). The
+// pointer goes through the real input callbacks. Brushes: draw clay inflate crease
+// pinch smooth. Keep the real mouse off the window while it runs.
+void auto_stroke_tick(InputState& in, GLFWwindow* w);   // after glfwPollEvents
+bool auto_stroke_running();
+bool auto_stroke_done();      // the stroke ran and settled; the window closes after this frame
 void shutdown();      // print the summary, close the CSV
 
 // Pen-down probe (CHISEL_PENDOWN=1). The stroke-stage timers open at the first dab,

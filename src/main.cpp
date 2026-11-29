@@ -1019,6 +1019,7 @@ int main(int argc, char* argv[]) {
         else
 #endif
         glfwPollEvents();
+        bench::auto_stroke_tick(input, window);   // CHISEL_AUTO_STROKE; inert unless set
         input_slider_capture_tick(window);
         input_slider_pen_lock_tick();
 #if defined(_WIN32) && !defined(__EMSCRIPTEN__)
@@ -1309,7 +1310,8 @@ int main(int argc, char* argv[]) {
             input.drop_open_requested = true;
         }
 
-        bool imgui_wants_mouse = ImGui::GetIO().WantCaptureMouse;
+        // ImGui hovers by the OS pointer, not the scripted one: don't let it eat the stroke.
+        bool imgui_wants_mouse = ImGui::GetIO().WantCaptureMouse && !bench::auto_stroke_running();
         bool dialog_open = input.export_dialog_active || input.import_dialog_active || input.save_dialog_active || input.voxel_merge_confirm_pending || input.drop_confirm_pending || input.remesh_in_progress || input.help_popup_open || input.keybind_menu_open || input.brush_props_open;
         if ((imgui_wants_mouse || dialog_open) && app_state != AppState::SCULPTING) {
             // TEMPORARY (first-click hunt): a press the UI swallowed, and why.

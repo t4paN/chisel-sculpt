@@ -2,6 +2,9 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-11-29 — Smooth 3x cheaper; slow GPUs no longer reset on big strokes
+- Dev hook: `CHISEL_AUTO_STROKE=brush:size:px_per_frame:frames:wait` plays a fixed scripted stroke through the real input callbacks (`_DUMP` writes the final positions, `_HOLD` keeps the window for a screenshot). `CHISEL_AUTO_LEVELS` no longer stalls on the idle frame skip.
+
 ## 2026-11-28 — WebGPU: one submit per dab
 - Each dab now records all its GPU steps (block select, clear, the brush kernel, apply, mirror, normals, touched fold, readback copy) into one command encoder and submits once. It used to be ~11 encoders and submits per dab.
 - Why: on wgpu-native/D3D12 (Intel Arc B570) each finish + submit cost ~65 µs of CPU, ~1 ms per crease dab, and a small crease brush runs up to 64 dabs a frame: ~20 fps at L8, whatever the mesh size. Browsers pay more per call. GL is unchanged (the batch calls are no-ops there).

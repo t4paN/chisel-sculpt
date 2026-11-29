@@ -1832,6 +1832,14 @@ static void mouse_button_callback(GLFWwindow* w, int button, int action, int mod
     std::fflush(stdout);
 }
 
+// Scripted pointer (bench::auto_stroke_tick, CHISEL_AUTO_STROKE). Goes through the same
+// callbacks the OS pointer does, so a scripted stroke takes the real input path: the
+// on-model gate at press, the per-frame pointer path, the release tail.
+void input_inject_cursor(GLFWwindow* w, double x, double y) { cursor_pos_callback(w, x, y); }
+void input_inject_left(GLFWwindow* w, bool down) {
+    mouse_button_callback(w, GLFW_MOUSE_BUTTON_LEFT, down ? GLFW_PRESS : GLFW_RELEASE, 0);
+}
+
 static void scroll_callback(GLFWwindow* w, double xoff, double yoff) {
     if (!g_input) return;
     // Scroll = zoom (stored externally, main loop reads it)

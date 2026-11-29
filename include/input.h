@@ -939,6 +939,9 @@ void setup_input_callbacks(GLFWwindow* window, InputState* state);
 // the far edge — the caller skips that frame's motion.
 bool wrap_cursor(GLFWwindow* window, InputState& input, int win_w, int win_h);
 void setup_char_callback(GLFWwindow* window);
+// Scripted pointer for CHISEL_AUTO_STROKE (bench.cpp): the real callbacks, fed by hand.
+void input_inject_cursor(GLFWwindow* w, double x, double y);
+void input_inject_left(GLFWwindow* w, bool down);
 #if defined(__EMSCRIPTEN__)
 // Re-take the GLFW cursor-pos callback from ImGui_ImplGlfw (call after ImGui init):
 // on web both consumers are fed the DOM CSS-pixel position via chisel_set_pointer

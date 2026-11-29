@@ -2,6 +2,9 @@
 #include "bench.h"
 #include "gpu/gpu.h"
 #include "debug_console.h"
+#include "input.h"
+#include <GLFW/glfw3.h>
+#include <cmath>
 
 #include <algorithm>
 #include <chrono>
@@ -333,6 +336,106 @@ void copy_test(gpu::Device& dev, const gpu::Buffer& src_in, uint64_t bytes, int 
     std::fflush(stdout);
     debug_console::pump();   // stdout is piped through the ~ console; _Exit skips its drain
     std::_Exit(0);
+}
+
+// ---- Scripted stroke (CHISEL_AUTO_STROKE, see bench.h) ---------------------------
+namespace {
+struct AutoStroke {
+    enum { UNREAD, OFF, WAIT, STROKE, SETTLE, DONE } st = UNREAD;
+    BrushType brush = BrushType::CREASE;
+    float size = 20.0f, speed = 40.0f;
+    int frames = 300, wait = 120, n = 0;
+    double walked = 0.0;   // arc length so far, px
+};
+AutoStroke AS;
+
+// A circle round the window centre whose radius wobbles, so the stroke keeps
+// crossing fresh surface instead of digging one ring.
+void auto_point(GLFWwindow* w, double s, double& x, double& y) {
+    int ww = 0, wh = 0;
+    glfwGetWindowSize(w, &ww, &wh);
+    const double R = 0.16 * std::min(ww, wh);
+    const double r = R * (0.75 + 0.25 * std::sin(s / (7.0 * R)));
+    x = 0.5 * ww + r * std::cos(s / R);
+    y = 0.5 * wh + r * std::sin(s / R);
+}
+}  // namespace
+
+bool auto_stroke_running() { return AS.st == AutoStroke::WAIT || AS.st == AutoStroke::STROKE
+                                    || AS.st == AutoStroke::SETTLE; }
+
+bool auto_stroke_done() { return AS.st == AutoStroke::DONE; }
+
+void auto_stroke_tick(InputState& in, GLFWwindow* w) {
+    if (AS.st == AutoStroke::UNREAD) {
+        AS.st = AutoStroke::OFF;
+        const char* e = std::getenv("CHISEL_AUTO_STROKE");
+        if (!e || !*e) return;
+        char name[16] = {};
+        float size = AS.size, speed = AS.speed;
+        int frames = AS.frames, wait = AS.wait;
+        std::sscanf(e, "%15[a-z]:%f:%f:%d:%d", name, &size, &speed, &frames, &wait);
+        static const struct { const char* n; BrushType b; } kNames[] = {
+            {"draw", BrushType::DRAW},   {"clay", BrushType::CLAY},   {"inflate", BrushType::INFLATE},
+            {"crease", BrushType::CREASE}, {"pinch", BrushType::PINCH}, {"smooth", BrushType::SMOOTH}};
+        bool found = false;
+        for (const auto& k : kNames) if (!std::strcmp(name, k.n)) { AS.brush = k.b; found = true; }
+        if (!found) { std::printf("[auto-stroke] unknown brush '%s'\n", name); return; }
+        AS.size = size; AS.speed = speed; AS.frames = frames; AS.wait = wait;
+        AS.st = AutoStroke::WAIT;
+        std::printf("[auto-stroke] %s, %.0f px, %.0f px/frame, %d frames after %d\n",
+                    name, size, speed, frames, wait);
+    }
+    if (!auto_stroke_running()) return;
+    in.wake_requested = true;   // the idle skip would otherwise park the loop between events
+    double x, y;
+    switch (AS.st) {
+    case AutoStroke::WAIT:
+        // Park the pointer on the start point first, so the press sees on_model.
+        auto_point(w, 0.0, x, y);
+        input_inject_cursor(w, x, y);
+        if (AS.wait == 20) {   // a beat before the press: scripts take their "before" shot here
+            std::printf("[auto-stroke] armed\n");
+            std::fflush(stdout);
+        }
+        if (--AS.wait > 0) break;
+        in.interaction_mode = InputState::InteractionMode::EDIT;
+        in.switch_brush(AS.brush);
+        in.brush_size = AS.size;
+        input_inject_left(w, true);
+        std::printf("[auto-stroke] down at %.0f,%.0f (on model: %d)\n", x, y, (int)in.on_model);
+        AS.st = AutoStroke::STROKE;
+        break;
+    case AutoStroke::STROKE: {
+        // Several reports per frame, as a real pointer gives, at a fixed step per frame.
+        const int sub = std::max(1, (int)std::ceil(AS.speed / 4.0f));
+        for (int i = 1; i <= sub; i++) {
+            auto_point(w, AS.walked + AS.speed * i / sub, x, y);
+            input_inject_cursor(w, x, y);
+        }
+        AS.walked += AS.speed;
+        if (++AS.n >= AS.frames) {
+            input_inject_left(w, false);
+            std::printf("[auto-stroke] up after %d frames, %.0f px\n", AS.n, AS.walked);
+            AS.st = AutoStroke::SETTLE;
+            AS.n = 0;
+        }
+        break;
+    }
+    case AutoStroke::SETTLE:
+        if (++AS.n >= 60) {   // pen-up reconcile and readbacks land
+            AS.st = AutoStroke::DONE;
+            // CHISEL_AUTO_STROKE_HOLD=1: stay open for an "after" screenshot; the
+            // script closes the window itself.
+            const bool hold = std::getenv("CHISEL_AUTO_STROKE_HOLD") != nullptr;
+            std::printf("[auto-stroke] done%s\n", hold ? ", holding the window open" : "");
+            std::fflush(stdout);
+            if (!hold) glfwSetWindowShouldClose(w, 1);
+            else input_inject_cursor(w, 4.0, 4.0);   // brush ring off the model for the shot
+        }
+        break;
+    default: break;
+    }
 }
 
 }  // namespace bench
