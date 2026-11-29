@@ -650,6 +650,7 @@ void ComputeState::expand_normals_from(const gpu::Buffer& list, uint32_t base, u
         norm_capacity = vertex_count;
         norm_stamp = 1;
         norm_expands = 0;
+        norm_pinned = norm_pin_held = false;
     }
 
     // The pair-map twin is only meaningful when the uploaded map is this mesh's.
@@ -696,9 +697,21 @@ void ComputeState::expand_normals_from(const gpu::Buffer& list, uint32_t base, u
     norm_vc = vertex_count;
 }
 
+void ComputeState::reset_normals_list() {
+    norm_pinned = norm_pin_held = false;
+    if (!norm_list_ssbo.handle) return;
+    uint32_t zero = 0;
+    gpu::write_buffer(gpu_dev, norm_list_ssbo, 0, &zero, sizeof(zero));
+    if (++norm_stamp == 0) {
+        gpu::clear_buffer(gpu_dev, norm_mark_ssbo, 0);
+        norm_stamp = 1;
+    }
+}
+
 bool ComputeState::flush_gpu_normals(uint32_t vertex_count, const gpu::Buffer& pos_vbo,
                                      const gpu::Buffer& norm_vbo, const gpu::Buffer& index_ebo) {
-    if (!has_gpu_normals() || norm_expands == 0 || !norm_list_ssbo.handle) return false;
+    if (!has_gpu_normals() || (norm_expands == 0 && !norm_pin_held) || !norm_list_ssbo.handle)
+        return false;
     norm_expands = 0;
 
     // Ids queued against a different mesh (an aborted stroke, then a level switch)
@@ -736,6 +749,12 @@ bool ComputeState::flush_gpu_normals(uint32_t vertex_count, const gpu::Buffer& p
         gpu::release_bind_group(grp);
     }
 
+    // A held list is kept as is for the next frame (see hold_normals_list).
+    if (norm_pin_held) {
+        norm_pin_held = false;
+        return true;
+    }
+    norm_pinned = false;
     // New frame: empty the list and move the stamp on, so every vertex is claimable
     // again without touching the mark buffer. Queue-ordered after the submit above.
     uint32_t zero = 0;

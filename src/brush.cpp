@@ -1914,6 +1914,10 @@ void BrushStroke::apply_draw(DabContext& ctx, float dab_x, float dab_y,
     gpu_positions_deferred = true;
 }
 
+// Move's pinned-normals key (see ComputeState::hold_normals_list): bumped per grab.
+static uint32_t g_move_pin_serial = 0;
+static uint32_t move_pin_key = 0;
+
 void BrushStroke::apply_move_gpu(DabContext& ctx, float cursor_dx, float cursor_dy,
                                   float strength, float hardness) {
     dirty_verts.clear();
@@ -1956,6 +1960,7 @@ void BrushStroke::apply_move_gpu(DabContext& ctx, float cursor_dx, float cursor_
 
         move.total_dx = move.total_dy = move.total_dz = 0.0f;
         move.captured = true;
+        move_pin_key = ++g_move_pin_serial;   // a new grab: its normals list is built afresh
     }
 
     if (move.capture_tk && gpu::ticket_ready(ctx.compute.gpu_dev, move.capture_tk)) {
@@ -2001,11 +2006,21 @@ void BrushStroke::apply_move_gpu(DabContext& ctx, float cursor_dx, float cursor_
                                                    ctx.compute.move_affected_ssbo);
     // The captured set moves every dab; its one-ring is expanded on the GPU from the
     // same list the apply used, so normals don't wait on the capture readback.
-    if (ctx.compute.has_gpu_normals())
-        ctx.compute.expand_normals_from(ctx.compute.move_affected_ssbo, 0,
-                                        ctx.compute.move_buffers_capacity,
-                                        ctx.mesh.vertex_count(), ctx.mirror_pairs,
-                                        ctx.renderer.ebo);
+    // The set is fixed for the stroke, so its one-ring is too: expand it once, then
+    // hold the list so every later frame recomputes the same ids without re-expanding
+    // (the expand was ~27 ms a frame for a 300 px grab at 1.5M tris on a Vega 8).
+    if (ctx.compute.has_gpu_normals()) {
+        if (!ctx.compute.normals_list_pinned(move_pin_key)) {
+            // A previous grab's pinned set may still be in the list (its last flush
+            // kept it): start this grab's list clean rather than recompute both.
+            if (ctx.compute.norm_pinned) ctx.compute.reset_normals_list();
+            ctx.compute.expand_normals_from(ctx.compute.move_affected_ssbo, 0,
+                                            ctx.compute.move_buffers_capacity,
+                                            ctx.mesh.vertex_count(), ctx.mirror_pairs,
+                                            ctx.renderer.ebo);
+        }
+        ctx.compute.hold_normals_list(move_pin_key);
+    }
 
     // GPU touched list: the captured set is fixed for the stroke, so fold it once.
     // Otherwise the bookkeeping needs the CPU list; while the capture readback is in
@@ -2343,7 +2358,6 @@ void BrushStroke::post_frame(DabContext& ctx) {
             gpu_normals_deferred = true;
         return;
     }
-
     if (gpu_dirty.empty()) return;
 
     {

@@ -456,6 +456,16 @@ struct ComputeState {
     uint32_t             norm_stamp    = 1;      // never 0: a zeroed mark means "unclaimed"
     uint32_t             norm_expands  = 0;      // expansions queued since the last flush
     uint32_t             norm_vc       = 0;      // vertex count the queued ids belong to
+    // Pinned normals list: a brush whose moving set is fixed for the stroke (Move) expands
+    // it once and then HOLDS the list every frame, so flush_gpu_normals recomputes the
+    // same ids without re-expanding. A flush with no hold since the previous one drops the
+    // pin and resets the list as usual, so the pin can't outlive the stroke that set it.
+    bool                 norm_pinned   = false;  // the list holds a kept set (norm_pin_key's)
+    bool                 norm_pin_held = false;  // held since the last flush
+    uint32_t             norm_pin_key  = 0;
+    bool normals_list_pinned(uint32_t key) const { return norm_pinned && norm_pin_key == key; }
+    void hold_normals_list(uint32_t key) { norm_pinned = true; norm_pin_held = true; norm_pin_key = key; }
+    void reset_normals_list();   // drop whatever the list holds (a pinned set included)
     bool                 gpu_normals_on = false;
 
     // GPU touched list — the stroke's deduped touched-vertex set, built on the GPU
