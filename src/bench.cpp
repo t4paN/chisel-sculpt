@@ -377,7 +377,8 @@ void auto_stroke_tick(InputState& in, GLFWwindow* w) {
         std::sscanf(e, "%15[a-z]:%f:%f:%d:%d", name, &size, &speed, &frames, &wait);
         static const struct { const char* n; BrushType b; } kNames[] = {
             {"draw", BrushType::DRAW},   {"clay", BrushType::CLAY},   {"inflate", BrushType::INFLATE},
-            {"crease", BrushType::CREASE}, {"pinch", BrushType::PINCH}, {"smooth", BrushType::SMOOTH}};
+            {"crease", BrushType::CREASE}, {"pinch", BrushType::PINCH}, {"smooth", BrushType::SMOOTH},
+            {"move", BrushType::MOVE}};
         bool found = false;
         for (const auto& k : kNames) if (!std::strcmp(name, k.n)) { AS.brush = k.b; found = true; }
         if (!found) { std::printf("[auto-stroke] unknown brush '%s'\n", name); return; }

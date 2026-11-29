@@ -41,7 +41,7 @@ void split_to(Split s);
 // from two builds or two settings compare like for like. Then it releases, lets the
 // stroke settle and closes the window (pair with CHISEL_PERF=1 for the report). The
 // pointer goes through the real input callbacks. Brushes: draw clay inflate crease
-// pinch smooth. Keep the real mouse off the window while it runs.
+// pinch smooth move. Keep the real mouse off the window while it runs.
 void auto_stroke_tick(InputState& in, GLFWwindow* w);   // after glfwPollEvents
 bool auto_stroke_running();
 bool auto_stroke_done();      // the stroke ran and settled; the window closes after this frame
