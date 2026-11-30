@@ -62,6 +62,7 @@ struct QuadFlowDev {
     float place_r0 = 0.35f;   // line size where the price flips from dear to cheap
     bool  pairs = false;      // pairs travel (measured no gain)
     bool  sym = false;        // symmetric solve: whole model, each pass averaged with its x-mirror
+    std::vector<uint8_t> line_hard;   // per line of the last dev lines file: "# hard" header = always hard
 };
 QuadFlowDev& quad_flow_dev();
 // Dev presets for the knobs: 0 = the env/defaults at startup, 1 = "Crease sym" (rings-tee

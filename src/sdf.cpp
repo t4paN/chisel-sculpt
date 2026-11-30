@@ -2676,6 +2676,9 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
     const float FSOFT_DEG = quad_flow_dev().crease_deg;
     FlowGuide hardg;
     const FlowGuide* pguide = guide;
+    // Dev: lines headed "# hard" in the lines file stay hard in every soft mode (landmark
+    // creases among soft layout lines). Only when the strokes still match the file 1:1.
+    const std::vector<uint8_t>& LHARD = quad_flow_dev().line_hard;
     if (guide && !guide->plane && FSOFT > 0) {
         Vec3 lo = L0f.V[0], hi = L0f.V[0];
         for (const Vec3& q : L0f.V) { lo = Vec3(std::min(lo.x, q.x), std::min(lo.y, q.y), std::min(lo.z, q.z));
@@ -2710,6 +2713,7 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
                 if (!turn.empty()) { std::nth_element(turn.begin(), turn.begin() + turn.size() / 2, turn.end()); med = turn[turn.size() / 2]; }
                 soft = med < FSOFT_DEG;
             }
+            if (LHARD.size() == guide->stroke_end.size() && LHARD[nsoft + nhard]) soft = false;
             if (soft) nsoft++;
             else { nhard++; hardg.pts.insert(hardg.pts.end(), guide->pts.begin() + s0, guide->pts.begin() + e);
                    hardg.stroke_end.push_back((uint32_t)hardg.pts.size()); }
@@ -3500,6 +3504,43 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
             return 0;
         };
         std::vector<Vec3> np(nv);
+        // Dev (CHISEL_QUAD_SPRING = rounds, after the plain rounds): every square edge a
+        // spring of one rest length, the median edge. A socket crowds the rim (short
+        // edges, pushing) and stretches the floor (long ones, pulling), so the points
+        // spread rim to floor and sizes even out without changing who joins whom: no
+        // new poles. Tangent-plane steps, re-snapped; seam and line points stay put.
+        static const int SPRING = (int)env_float("CHISEL_QUAD_SPRING", 0.0f);
+        float rest = 0.0f;
+        if (SPRING > 0) {
+            std::vector<float> L; L.reserve(E.size());
+            for (uint64_t k : E) L.push_back((P[(uint32_t)(k >> 32)] - P[(uint32_t)k]).length());
+            std::nth_element(L.begin(), L.begin() + L.size() / 2, L.end());
+            rest = L.empty() ? 0.0f : L[L.size() / 2];
+        }
+        for (int r = 0; r < SPRING && rest > 0.0f; r++) {
+            for (uint32_t v = 0; v < nv; v++) {
+                // A seam or line point springs only to its own row's neighbours, so it
+                // slides along the row (spacing evens out there too); a line end stays.
+                const int rv = row(v);
+                Vec3 f(0, 0, 0); int cnt = 0;
+                for (uint32_t j = off[v]; j < off[v + 1]; j++) {
+                    if (rv != 0 && row(adj[j]) != rv) continue;
+                    const Vec3 e = P[adj[j]] - P[v];
+                    const float l = e.length();
+                    if (l > 1e-12f) { f = f + e * ((l - rest) / l); cnt++; }
+                }
+                if (cnt == 0 || (rv != 0 && cnt < 2)) { np[v] = P[v]; continue; }
+                f = f * (1.0f / (float)cnt);
+                const Vec3 n = unit(grad(P[v]));
+                f = f - n * f.dot(n);
+                const float fl = f.length(), cap = 0.5f * rest;   // no step past half an edge
+                if (fl > cap) f = f * (cap / fl);
+                Vec3 p = P[v] + f * 0.5f;
+                if (rv == 2) p = pguide->onto(p, n);
+                np[v] = snap_pt(p, rv == 1);
+            }
+            P.swap(np);
+        }
         for (int r = 0; r < rounds; r++) {
             for (uint32_t v = 0; v < nv; v++) {
                 const int rv = row(v);
@@ -4269,16 +4310,222 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
             return true;
         }
         std::unordered_map<uint64_t, uint32_t> midv; midv.reserve(tri.size());
+        // Dev (CHISEL_FLOW_SPLIT_SNAP=1): each split puts its new points on the surface at
+        // once, cast along the edge's normal. Left as plain midpoints and snapped to the
+        // nearest surface at the end, a point hanging over a socket deeper than it is
+        // wide lands on the rim (nearer than the floor), and the floor gets a few long
+        // strips. The cast drops it into the socket instead (as the adaptive base does).
+        static const bool SPLIT_SNAP = env_float("CHISEL_FLOW_SPLIT_SNAP", 0.0f) > 0.0f;
+        auto cast_pt = [&](Vec3 p, Vec3 n, float reach, bool on) {
+            if (on) { p.x = 0.0f; n.x = 0.0f; }
+            if (n.length() >= 1.0f) {
+                n = unit(n);
+                const bool out0 = sample_field(field, grid, p) > 0.0f;
+                const Vec3 dir = out0 ? n * -1.0f : n;
+                const float step = 0.25f * grid.voxel;
+                float tp = 0.0f, hit = -1.0f;
+                for (float t = step; t <= reach; t += step) {
+                    if ((sample_field(field, grid, p + dir * t) > 0.0f) != out0) {
+                        float lo = tp, hi = t;
+                        for (int k = 0; k < 8; k++) {
+                            const float m = 0.5f * (lo + hi);
+                            if ((sample_field(field, grid, p + dir * m) > 0.0f) == out0) lo = m; else hi = m;
+                        }
+                        hit = 0.5f * (lo + hi);
+                        break;
+                    }
+                    tp = t;
+                }
+                if (hit >= 0.0f) p = p + dir * hit;
+            }
+            return snap_pt(p, on);
+        };
+        auto cast_mid = [&](uint32_t a, uint32_t b) {
+            return cast_pt((CP[a] + CP[b]) * 0.5f, CN[a] + CN[b], (CP[a] - CP[b]).length(), is_s(a) && is_s(b));
+        };
         auto mid = [&](uint32_t a, uint32_t b) {
             auto it = midv.find(ekey(a, b));
             if (it != midv.end()) return it->second;
             const uint32_t c = (uint32_t)CP.size();
-            CP.push_back((CP[a] + CP[b]) * 0.5f); CN.push_back(unit(CN[a] + CN[b]));
+            if (SPLIT_SNAP) {
+                const Vec3 p = cast_mid(a, b);
+                const Vec3 g = grad(p);
+                CP.push_back(p); CN.push_back(g.length() > 1e-12f ? unit(g) : unit(CN[a] + CN[b]));
+            } else { CP.push_back((CP[a] + CP[b]) * 0.5f); CN.push_back(unit(CN[a] + CN[b])); }
             if (seam) CS.push_back(CS[a] && CS[b]);   // only seam edges join two seam points
             if (guide) GP.push_back(GP[a] && GP[b]);
             midv.emplace(ekey(a, b), c);
             return c;
         };
+        // Dev (CHISEL_QUAD_REFINE = k, e.g. 2): one level before the last split, split
+        // every square bigger than k x the median 2 x 2 (a socket floor the wide grid
+        // could only bridge with a few big cells). The ring round it absorbs the new
+        // edge points: one on a side -> a square + a lone tri (one 3-edge point after the
+        // last split), two -> two squares; three or four -> that square splits too. Only
+        // squares whose 4 neighbours are squares, off the seam and Flow lines, take part.
+        // CHISEL_QUAD_REFINE_SAG = t instead picks squares whose middle, cast onto the
+        // surface, lies more than t x the square's size off the corners' mean: the ones
+        // bridging a socket or a ridge, whatever their area.
+        static const float REFINE = env_float("CHISEL_QUAD_REFINE", 0.0f);
+        static const float RSAG = env_float("CHISEL_QUAD_REFINE_SAG", 0.0f);
+        if (quad && (REFINE > 0.0f || RSAG > 0.0f) && sd == splits - 1 && sd > 0) {
+            const size_t ntri = tri.size() / 3;
+            // Faces: tris paired across a hidden diagonal. corners in winding order.
+            std::unordered_map<uint64_t, uint32_t> etri;   // directed edge -> tri
+            etri.reserve(tri.size());
+            for (size_t t = 0; t < ntri; t++)
+                for (int i = 0; i < 3; i++)
+                    etri[((uint64_t)tri[t*3+i] << 32) | tri[t*3+(i+1)%3]] = (uint32_t)t;
+            std::vector<int32_t> face_of(ntri, -1);
+            struct QF { uint32_t c[4]; };
+            std::vector<QF> Q;
+            std::vector<uint8_t> lone(ntri, 0);
+            for (size_t t = 0; t < ntri; t++) {
+                if (face_of[t] >= 0) continue;
+                int nq = 0, k = -1;
+                for (int i = 0; i < 3; i++) if (qd.count(ekey(tri[t*3+i], tri[t*3+(i+1)%3]))) { nq++; k = i; }
+                if (nq == 0) { lone[t] = 1; continue; }
+                if (nq > 1) continue;                       // part of a 5-8 corner face
+                // rotate so the diagonal is z -> x
+                const uint32_t x = tri[t*3+(k+1)%3], y = tri[t*3+(k+2)%3], z = tri[t*3+k];
+                auto it = etri.find(((uint64_t)x << 32) | z);
+                if (it == etri.end()) continue;
+                const uint32_t u = it->second;
+                int nq2 = 0;
+                for (int i = 0; i < 3; i++) if (qd.count(ekey(tri[u*3+i], tri[u*3+(i+1)%3]))) nq2++;
+                if (nq2 != 1 || face_of[u] >= 0) continue;
+                uint32_t w = 0;
+                for (int i = 0; i < 3; i++) if (tri[u*3+i] != x && tri[u*3+i] != z) w = tri[u*3+i];
+                face_of[t] = face_of[u] = (int32_t)Q.size();
+                Q.push_back(QF{ { x, y, z, w } });
+            }
+            const size_t nf = Q.size();
+            std::vector<float> area(nf);
+            for (size_t f = 0; f < nf; f++) {
+                const QF& q = Q[f];
+                area[f] = 0.5f * (CP[q.c[2]] - CP[q.c[0]]).cross(CP[q.c[3]] - CP[q.c[1]]).length();
+            }
+            std::vector<float> sorted(area);
+            std::nth_element(sorted.begin(), sorted.begin() + sorted.size() / 2, sorted.end());
+            const float med = sorted.empty() ? 0.0f : sorted[sorted.size() / 2];
+            // Neighbour face across each side (-1 = not a square).
+            std::vector<int32_t> nb(nf * 4, -1);
+            std::vector<uint8_t> ok(nf, 1);
+            for (size_t f = 0; f < nf; f++) {
+                for (int i = 0; i < 4; i++) {
+                    const uint32_t a = Q[f].c[i], b = Q[f].c[(i+1)%4];
+                    if ((seam && (CS[a] || CS[b])) || (guide && (GP[a] || GP[b]))) ok[f] = 0;
+                    auto it = etri.find(((uint64_t)b << 32) | a);
+                    if (it == etri.end() || face_of[it->second] < 0) { ok[f] = 0; continue; }
+                    nb[f*4+i] = face_of[it->second];
+                }
+            }
+            std::vector<uint8_t> mk(nf, 0), banned(nf, 0);
+            uint32_t picked = 0;
+            for (size_t f = 0; f < nf; f++) {
+                if (!ok[f]) continue;
+                bool pick = REFINE > 0.0f && area[f] > REFINE * med;
+                if (!pick && RSAG > 0.0f) {
+                    const uint32_t* c = Q[f].c;
+                    const Vec3 c4 = (CP[c[0]] + CP[c[1]] + CP[c[2]] + CP[c[3]]) * 0.25f;
+                    const Vec3 n4 = CN[c[0]] + CN[c[1]] + CN[c[2]] + CN[c[3]];
+                    const float size = std::sqrt(std::max(area[f], 1e-20f));
+                    pick = (cast_pt(c4, n4, 2.0f * size, false) - c4).length() > RSAG * size;
+                }
+                if (pick) { mk[f] = 1; picked++; }
+            }
+            // A side is split when the face on either side of it is marked.
+            auto side_split = [&](size_t f, int i) { return mk[f] || (nb[f*4+i] >= 0 && mk[nb[f*4+i]]); };
+            for (bool changed = true; changed; ) {
+                changed = false;
+                for (size_t f = 0; f < nf; f++) {
+                    if (mk[f]) {
+                        bool bad = false;   // every side must face a square
+                        for (int i = 0; i < 4; i++) if (nb[f*4+i] < 0) bad = true;
+                        if (bad) { mk[f] = 0; banned[f] = 1; changed = true; }
+                        continue;
+                    }
+                    int ns = 0;
+                    for (int i = 0; i < 4; i++) if (side_split(f, i)) ns++;
+                    if (ns < 3) continue;
+                    if (ok[f] && !banned[f]) { mk[f] = 1; changed = true; continue; }
+                    for (int i = 0; i < 4; i++) {   // can't absorb 3+: drop its marked neighbours
+                        const int32_t g = nb[f*4+i];
+                        if (g >= 0 && mk[g]) { mk[g] = 0; banned[g] = 1; changed = true; }
+                    }
+                }
+            }
+            // Place new points: edge midpoints and square middles, cast onto the surface.
+            std::unordered_map<uint64_t, uint32_t> rmid;
+            auto push_pt = [&](Vec3 p, Vec3 nfall) {
+                const Vec3 g = grad(p);
+                CP.push_back(p); CN.push_back(g.length() > 1e-12f ? unit(g) : unit(nfall));
+                if (seam) CS.push_back(0);
+                if (guide) GP.push_back(0);
+                return (uint32_t)CP.size() - 1;
+            };
+            auto rm = [&](uint32_t a, uint32_t b) {
+                auto it = rmid.find(ekey(a, b));
+                if (it != rmid.end()) return it->second;
+                const uint32_t c = push_pt(cast_mid(a, b), CN[a] + CN[b]);
+                rmid.emplace(ekey(a, b), c);
+                return c;
+            };
+            std::vector<uint32_t> nt; nt.reserve(tri.size() + 24 * (size_t)picked);
+            std::vector<uint8_t> touched(nf, 0);
+            auto put_quad = [&](uint32_t p0, uint32_t p1, uint32_t p2, uint32_t p3) {
+                nt.push_back(p0); nt.push_back(p1); nt.push_back(p2);
+                nt.push_back(p0); nt.push_back(p2); nt.push_back(p3);
+                qd.insert(ekey(p0, p2));
+            };
+            uint32_t nsplit = 0, ntris = 0, nhex = 0;
+            for (size_t f = 0; f < nf; f++) {
+                const uint32_t* c = Q[f].c;
+                int ns = 0; bool sp[4];
+                for (int i = 0; i < 4; i++) { sp[i] = side_split(f, i); if (sp[i]) ns++; }
+                if (ns == 0) continue;
+                qd.erase(ekey(c[0], c[2]));   // its old diagonal
+                if (mk[f]) {
+                    const uint32_t m0 = rm(c[0], c[1]), m1 = rm(c[1], c[2]), m2 = rm(c[2], c[3]), m3 = rm(c[3], c[0]);
+                    // the middle: cast from the corners' mean along their mean normal
+                    const Vec3 n4 = CN[c[0]] + CN[c[1]] + CN[c[2]] + CN[c[3]];
+                    const Vec3 c4 = (CP[c[0]] + CP[c[1]] + CP[c[2]] + CP[c[3]]) * 0.25f;
+                    const float reach = std::max((CP[c[2]] - CP[c[0]]).length(), (CP[c[3]] - CP[c[1]]).length());
+                    const uint32_t o = push_pt(cast_pt(c4, n4, reach, false), n4);
+                    put_quad(c[0], m0, o, m3); put_quad(m0, c[1], m1, o);
+                    put_quad(o, m1, c[2], m2); put_quad(m3, o, m2, c[3]);
+                    nsplit++;
+                } else if (ns == 1) {
+                    int i = 0; while (!sp[i]) i++;
+                    const uint32_t a = c[i], b = c[(i+1)%4], cc = c[(i+2)%4], d = c[(i+3)%4], m = rm(a, b);
+                    nt.push_back(a); nt.push_back(m); nt.push_back(d);   // lone tri
+                    put_quad(m, b, cc, d);
+                    ntris++;
+                } else {   // two
+                    int i = 0; while (!sp[i]) i++;
+                    if (sp[(i+1)%4]) {          // adjacent: sides i, i+1
+                        const uint32_t a = c[i], b = c[(i+1)%4], cc = c[(i+2)%4], d = c[(i+3)%4];
+                        const uint32_t m1 = rm(a, b), m2 = rm(b, cc);
+                        put_quad(a, m1, b, m2); put_quad(a, m2, cc, d);
+                    } else if (sp[(i+3)%4]) {   // adjacent: sides i-1, i
+                        const uint32_t a = c[(i+3)%4], b = c[i], cc = c[(i+1)%4], d = c[(i+2)%4];
+                        const uint32_t m1 = rm(a, b), m2 = rm(b, cc);
+                        put_quad(a, m1, b, m2); put_quad(a, m2, cc, d);
+                    } else {                    // opposite: sides i, i+2
+                        const uint32_t a = c[i], b = c[(i+1)%4], cc = c[(i+2)%4], d = c[(i+3)%4];
+                        const uint32_t m1 = rm(a, b), m2 = rm(cc, d);
+                        put_quad(a, m1, m2, d); put_quad(m1, b, cc, m2);
+                    }
+                    nhex++;
+                }
+                touched[f] = 1;
+            }
+            for (size_t t = 0; t < ntri; t++)
+                if (face_of[t] < 0 || !touched[face_of[t]]) { nt.push_back(tri[t*3]); nt.push_back(tri[t*3+1]); nt.push_back(tri[t*3+2]); }
+            tri.swap(nt);
+            std::printf("[sdf-flow] refine: %u of %zu squares picked (area > %.1fx median, sag > %.2f) -> %u split, %u ring squares + lone tri, %u ring squares in two\n",
+                        picked, nf, REFINE, RSAG, nsplit, ntris, nhex);
+        }
         std::vector<uint32_t> nt2; nt2.reserve(tri.size() * 4);
         // Quads: a square's two tris split into 8, which pair into its 2 x 2 squares: the
         // halves of the old diagonal, plus in each tri the middle edge facing the diagonal.
@@ -4318,17 +4565,6 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
             qd.swap(q2);
         }
         tri.swap(nt2);
-        // Dev (CHISEL_FLOW_SPLIT_SNAP=1): put each split's new points on the surface
-        // before the next split. Snapped only at the end, a point hanging over a socket
-        // deeper than it is wide lands on the rim (nearer than the floor), and the floor
-        // is left to a few long strips; split by split, each point starts a cell away.
-        static const bool SPLIT_SNAP = env_float("CHISEL_FLOW_SPLIT_SNAP", 0.0f) > 0.0f;
-        if (SPLIT_SNAP && sd + 1 < splits)
-            for (size_t v = 0; v < CP.size(); v++) {
-                CP[v] = snap_pt(CP[v], is_s((uint32_t)v));
-                const Vec3 g = grad(CP[v]);
-                if (g.length() > 1e-12f) CN[v] = unit(g);
-            }
     }
 
     // Snap onto the SDF surface, untangle what the splits folded, compact, write back.
@@ -5461,12 +5697,20 @@ VoxelMergeJob* voxel_merge_begin(Scene& scene, ComputeState& cs,
         if (const char* fl = qd.lines > 0 && qd.lines <= (int)qd.line_files.size() ? qd.line_files[qd.lines - 1].c_str() : nullptr) {
             if (FILE* f = std::fopen(fl, "r")) {
                 job->flow_lines.clear();
-                FlowLine L; char buf[256];
-                auto push = [&]() { if (L.pts.size() >= 2) job->flow_lines.push_back(L); L = FlowLine{}; };
+                std::vector<uint8_t>& hard = quad_flow_dev().line_hard;
+                hard.clear();
+                FlowLine L; char buf[256]; bool cur_hard = false;
+                auto push = [&]() {
+                    if (L.pts.size() >= 2) { job->flow_lines.push_back(L); hard.push_back(cur_hard ? 1 : 0); }
+                    L = FlowLine{}; cur_hard = false;
+                };
                 while (std::fgets(buf, sizeof buf, f)) {
                     float x, y, z;
                     if (std::sscanf(buf, "%f %f %f", &x, &y, &z) == 3) { L.pts.push_back(Vec3(x, y, z)); L.nrm.push_back(Vec3(0, 0, 1)); }
-                    else push();
+                    else {
+                        push();
+                        if (buf[0] == '#' && std::strstr(buf, "hard")) cur_hard = true;
+                    }
                 }
                 push();
                 std::fclose(f);

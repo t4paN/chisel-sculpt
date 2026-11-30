@@ -2,6 +2,12 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-11-30 — Quad flow: wide-grid tools, springs, hard landmark lines (dev)
+- `CHISEL_FLOW_SPLIT_SNAP=1`: each split casts its new points along the surface normal onto the surface, so a wide starting grid fills deep sockets instead of bridging them.
+- `CHISEL_QUAD_SPRING=rounds`: spring relax before the final quad relax (one rest length, tangent steps, seam and line points slide along their row); evens out quad sizes without new poles.
+- `CHISEL_QUAD_REFINE` / `CHISEL_QUAD_REFINE_SAG`: split oversized or sagging squares one level before the last split, the ring round them closed with lone tris; costs about two poles per border side.
+- A lines file line headed `# hard` stays hard in every soft mode (landmark creases among soft layout lines).
+
 ## 2026-11-30 — Quad flow: dev knobs, symmetric solve, pole spots (dev)
 - Dev knobs panel in the SDF merge dialog (special projects only): Flow lines, line mode, pole spots, clean-up and pole settings, presets ("Crease sym"), all mirrored by the env hooks.
 - Line mode "Crease" (`CHISEL_FLOW_SOFT=3`): a line stays hard only where the surface folds more than `CHISEL_FLOW_CREASE_DEG` across it (default 55), soft elsewhere. Fewer folds to untangle, no jagged lip facets.
