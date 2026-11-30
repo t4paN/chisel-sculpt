@@ -2,6 +2,14 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-11-30 — Quad flow: dev knobs, symmetric solve, pole spots (dev)
+- Dev knobs panel in the SDF merge dialog (special projects only): Flow lines, line mode, pole spots, clean-up and pole settings, presets ("Crease sym"), all mirrored by the env hooks.
+- Line mode "Crease" (`CHISEL_FLOW_SOFT=3`): a line stays hard only where the surface folds more than `CHISEL_FLOW_CREASE_DEG` across it (default 55), soft elsewhere. Fewer folds to untangle, no jagged lip facets.
+- Symmetric solve (`CHISEL_FLOW_SYM=1`): the whole model is solved, each smoothing pass averaged with its x-mirror twin; no cut. The clean-up still breaks part of the symmetry.
+- Pole spots (`CHISEL_QUAD_POLE_SPOTS=file`): a locked twist round each spot makes a pole form there; the clean-up keeps it.
+- Mirror merge now uses Flow lines (the +x half of each) beside the seam instead of dropping them.
+- Dev hooks: `CHISEL_QUAD_PAIRS` (pairs travel, off), `CHISEL_FLOW_SPLIT_SNAP` (snap after each split).
+
 ## 2026-11-30 — Quad flow: poles slide, soft Flow lines (dev)
 - Edge rotations may leave a free point's corner straight for a moment (settling straightens it), so 3-5 pole pairs can now slide; line and seam points still keep the ~6 degree turn. Smiley R192: poles 522 -> 477 plain, 554 -> 468 mirrored, 726 -> 662 with Flow lines.
 - Pole price on by default with Flow lines; lone tris with no partner drift toward cheaper ground before they become poles. Near small lines 169 -> 160 poles, near big lines 71 -> 110.

@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <vector>
 #include "mesh.h"   // Vec3
 
 class Scene;
@@ -39,6 +40,34 @@ struct SdfRow    { const char* label; const SdfChoice* items; int count; int def
 const SdfRow& sdf_mode_row();
 const SdfRow& sdf_pattern_row();
 const SdfRow& sdf_poles_row();
+
+// Quad flow dev panel (special projects only): the knobs the CHISEL_QUAD_* / CHISEL_FLOW_*
+// env hooks set, live in the merge dialog so combos can be tried by hand. The env vars give
+// the starting values, read once. CHISEL_FLOW_LINES and CHISEL_QUAD_POLE_SPOTS may list
+// several files, ':'-separated; the panel picks one.
+struct QuadFlowDev {
+    std::vector<std::string> line_files, spot_files;
+    int   lines = 0;          // -1 none, 0 the model's own (drawn with U), i + 1 = line_files[i]
+    int   spots = 0;          // 0 none, i + 1 = spot_files[i]
+    int   soft = 0;           // lines: 0 hard, 1 soft, 2 small ones soft, 3 soft unless on a crease
+    float soft_r0 = 0.35f;    // "small" = under this share of the model's size
+    float crease_deg = 55.0f; // "crease" = the surface turns more than this across the line
+    float spot_r = 2.5f;      // spot ring's outer edge, grid steps
+    int   spot_lv = 99;       // lock the ring on the N coarsest levels only
+    bool  spot_phase = false; // start each twist where the free field's rows run
+    int   clean = 60;         // grid clean-up rounds, 0 = off
+    int   tri_de = 2;         // a travelling tri's step may cost this much valence
+    float min_turn = 0.1f;    // corners must turn at least this (sine), ~6 degrees
+    float place_k = 1.0f;     // pole price strength (needs lines)
+    float place_r0 = 0.35f;   // line size where the price flips from dear to cheap
+    bool  pairs = false;      // pairs travel (measured no gain)
+    bool  sym = false;        // symmetric solve: whole model, each pass averaged with its x-mirror
+};
+QuadFlowDev& quad_flow_dev();
+// Dev presets for the knobs: 0 = the env/defaults at startup, 1 = "Crease sym" (rings-tee
+// lines in crease mode at 55 deg, mirrored back spots, symmetric solve, clean 150, tri 2,
+// corner 0.05, price off). Adds the preset's files to the lists when they're missing.
+void quad_flow_preset(int which);
 
 struct SdfPatternOpts {
     int  pattern  = (int)SdfPattern::CurvatureNudge;

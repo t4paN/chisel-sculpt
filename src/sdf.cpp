@@ -1815,7 +1815,7 @@ void smooth_position(const Level& L, const std::vector<Vec3>& o, std::vector<Vec
             Vec3 q = acc[v] * (1.0f / cnt[v]);
             q = L.V[v] + tang(q - L.V[v], L.N[v]);
             p[v] = snap_toward(L.V[v], q, o[v], L.N[v], s);   // the grid point nearest the vert
-            if (lock && (*lock)[v]) p[v] = g ? g->onto(p[v], L.N[v]) : onto_seam(p[v], L.N[v]);
+            if (lock && (*lock)[v]) p[v] = (g && (*lock)[v] != 3) ? g->onto(p[v], L.N[v]) : onto_seam(p[v], L.N[v]);
         }
     }
 }
@@ -1855,19 +1855,23 @@ std::vector<uint8_t> g_flow_pin;
 // the maps are rebuilt each round, allocation is fine here.
 // P/seam/pin are per vertex; tri + qd (hidden diagonals) in, same out, vertices compacted
 // (remap gives old -> new, 0xFFFFFFFF = gone).
-struct QuadCleanStats { uint32_t poles0 = 0, poles1 = 0, tris0 = 0, tris1 = 0, doublets = 0, tripairs = 0, tristeps = 0, collapses = 0, rotations = 0, walks = 0; bool reverted = false; };
+struct QuadCleanStats { uint32_t poles0 = 0, poles1 = 0, tris0 = 0, tris1 = 0, doublets = 0, tripairs = 0, tristeps = 0, collapses = 0, rotations = 0, walks = 0, pairsteps = 0; bool reverted = false; };
 QuadCleanStats quad_clean(std::vector<Vec3>& P, std::vector<uint32_t>& tri, std::unordered_set<uint64_t>& qd,
                           std::vector<uint8_t>* seam, std::vector<uint8_t>* pin, int rounds,
                           const std::function<Vec3(Vec3, bool)>& snap,
                           const std::function<Vec3(Vec3)>& normal_at,
-                          std::vector<uint32_t>& remap, const std::vector<float>* place = nullptr) {
+                          std::vector<uint32_t>& remap, const std::vector<float>* place = nullptr,
+                          const std::vector<uint8_t>* want = nullptr) {
     using namespace flow;
     QuadCleanStats st;
     const uint32_t nv = (uint32_t)P.size();
     auto is_s = [&](uint32_t v) { return seam && v < seam->size() && (*seam)[v]; };
     auto is_p = [&](uint32_t v) { return pin && v < pin->size() && (*pin)[v]; };
-    auto fixed = [&](uint32_t v) { return is_s(v) || is_p(v); };
-    auto target = [&](uint32_t v) { return is_s(v) ? 3 : 4; };
+    // want: a pole spot's point (its wanted edge count, 0 = none). Its pole is the
+    // right state there, so nothing cancels it, and the point never moves.
+    auto is_w = [&](uint32_t v) { return want && v < want->size() && (*want)[v] != 0; };
+    auto fixed = [&](uint32_t v) { return is_s(v) || is_p(v) || is_w(v); };
+    auto target = [&](uint32_t v) { return (is_w(v) && (*want)[v] != 255) ? (int)(*want)[v] : is_s(v) ? 3 : 4; };
     // place: per-point price of a pole (1 = plain). Dearer near small Flow lines, cheaper
     // near big ones, so the moves below push poles off the tight features.
     auto wgt = [&](uint32_t v) { return (is_s(v) ? 2.0f : 1.0f) * (place && v < place->size() ? (*place)[v] : 1.0f); };
@@ -1876,6 +1880,12 @@ QuadCleanStats quad_clean(std::vector<Vec3>& P, std::vector<uint32_t>& tri, std:
     // Faces: quads = tri pairs over a qd diagonal, in tri winding; the rest stay tris.
     struct Face { uint32_t v[4]; uint8_t n; uint8_t alive; };
     std::vector<Face> F;
+    // 255 = a corner of a spot's lone tri (the tri is the pole there): it stays put.
+    auto frozen = [&](uint32_t f) {
+        if (!want || F[f].n != 3) return false;
+        for (int i = 0; i < 3; i++) if (!is_w(F[f].v[i]) || (*want)[F[f].v[i]] != 255) return false;
+        return true;
+    };
     {
         const size_t nt = tri.size() / 3;
         std::unordered_map<uint64_t, uint32_t> diag_tri; diag_tri.reserve(qd.size() * 2);
@@ -1944,7 +1954,7 @@ QuadCleanStats quad_clean(std::vector<Vec3>& P, std::vector<uint32_t>& tri, std:
         if (nn.dot(sn) <= 0.0f) return false;
         // Every corner must turn the surface's way, and by at least ~6 degrees: a corner
         // that's nearly straight (a quad with three corners in a row) is a sliver.
-        static const float MIN_TURN = env_float("CHISEL_QUAD_MIN_TURN", 0.1f);   // sin of the turn
+        const float MIN_TURN = quad_flow_dev().min_turn;   // sin of the turn
         const Vec3 su = unit(sn);
         for (int i = 0; i < n; i++) {
             const Vec3 a = P[v[(i+n-1)%n]], b = P[v[i]], d = P[v[(i+1)%n]];
@@ -2046,6 +2056,7 @@ QuadCleanStats quad_clean(std::vector<Vec3>& P, std::vector<uint32_t>& tri, std:
                 const auto fp = ef[k];
                 const uint32_t f1 = (uint32_t)fp.first, f2 = (uint32_t)fp.second;
                 if (!F[f1].alive || !F[f2].alive || F[f1].n != 3 || F[f2].n != 3 || fdirty[f1] || fdirty[f2]) continue;
+                if (frozen(f1) || frozen(f2)) continue;
                 const uint32_t a0 = (uint32_t)(k >> 32), b0 = (uint32_t)k;
                 if (is_p(a0) && is_p(b0)) continue;            // a guide row's own edge
                 if (is_s(a0) && is_s(b0)) continue;
@@ -2079,7 +2090,7 @@ QuadCleanStats quad_clean(std::vector<Vec3>& P, std::vector<uint32_t>& tri, std:
         // five ways; the way whose tri lands nearest the partner wins if it gets closer and
         // costs at most TRI_DE in valence. Two that touch pair up next round (above).
         {
-            static const int TRI_DE = (int)env_float("CHISEL_QUAD_TRI_DE", 2.0f);   // dev
+            const int TRI_DE = quad_flow_dev().tri_de;
             std::vector<uint32_t> lone;
             std::vector<Vec3> cen;
             double el = 0.0; size_t ne = 0;
@@ -2123,7 +2134,7 @@ QuadCleanStats quad_clean(std::vector<Vec3>& P, std::vector<uint32_t>& tri, std:
             };
             for (uint32_t i = 0; i < lone.size(); i++) {
                 const uint32_t ft = lone[i];
-                if (!F[ft].alive || fdirty[ft]) continue;
+                if (!F[ft].alive || fdirty[ft] || frozen(ft)) continue;
                 if (mate[i] < 0 && !place) continue;
               bool found = false;
               uint32_t best_q = 0, bt[3] = {0, 0, 0}, bq[4] = {0, 0, 0, 0};
@@ -2243,6 +2254,172 @@ QuadCleanStats quad_clean(std::vector<Vec3>& P, std::vector<uint32_t>& tri, std:
         }
 
         poly_bad("collapses", round);
+        // Pairs travel. Most poles left by now are 3-5 pairs (a row that ends), and a pair
+        // cancels against one facing the other way. Each pair takes the nearest opposite
+        // pair within ~12 grid steps (greedy, closest first) and steps toward it by one edge
+        // rotation: the rotation whose poles end nearer the partner, with no new poles and
+        // at most PAIR_DE more cost (the price may make a step slightly dearer). Two that
+        // meet cancel through the downhill rotations and collapses. The random walk can't
+        // do this: it almost never carries a pair ten steps the same way.
+        // OFF by default: measured 477 -> 469 poles at best (2026-11-30). Pairs only slide
+        // across their 3 -> 5 line, few opposite pairs share a line, and the rest would
+        // need a "climb" (a row added or taken away), which no rotation does.
+        const int PAIR_ON = quad_flow_dev().pairs ? 1 : 0;
+        static const float PAIR_DE = env_float("CHISEL_QUAD_PAIR_DE", 0.3f);            // dev
+        static const float PAIR_LINE = env_float("CHISEL_QUAD_PAIR_LINE", 1.0f);        // dev
+        if (PAIR_ON) {
+            struct RotPlan { uint32_t f1, f2, n1[4], n2[4], a[4]; int d[4]; };
+            auto runs4 = [&](uint32_t f, uint32_t x, uint32_t y) {
+                for (int i = 0; i < 4; i++) if (F[f].v[i] == x && F[f].v[(i+1)%4] == y) return i;
+                return -1;
+            };
+            // Edge u-v rotated (o = 0: new edge r-p, o = 1: s-q), checked like the rotation
+            // pass below; out.a/out.d = the four points whose edge count changes, and by how much.
+            auto plan_rot = [&](uint64_t k, int o, RotPlan& out) {
+                auto it = ef.find(k);
+                if (it == ef.end() || it->second.second < 0) return false;
+                const uint32_t fa = (uint32_t)it->second.first, fb = (uint32_t)it->second.second;
+                if (!F[fa].alive || !F[fb].alive || F[fa].n != 4 || F[fb].n != 4 || fdirty[fa] || fdirty[fb]) return false;
+                const uint32_t u = (uint32_t)(k >> 32), v = (uint32_t)k;
+                if (is_p(u) && is_p(v)) return false;
+                uint32_t f1 = fa, f2 = fb;
+                int i1 = runs4(f1, u, v);
+                if (i1 < 0) { std::swap(f1, f2); i1 = runs4(f1, u, v); }
+                const int i2 = runs4(f2, v, u);
+                if (i1 < 0 || i2 < 0) return false;
+                const uint32_t p = F[f1].v[(i1+2)%4], q = F[f1].v[(i1+3)%4];
+                const uint32_t r = F[f2].v[(i2+2)%4], s2 = F[f2].v[(i2+3)%4];
+                const uint32_t H[6] = { u, r, s2, v, p, q };
+                for (int i = 0; i < 6; i++) { if (busy[H[i]]) return false; for (int j = i + 1; j < 6; j++) if (H[i] == H[j]) return false; }
+                if (val[u] <= 3 || val[v] <= 3) return false;
+                const uint32_t x = o ? s2 : r, y = o ? q : p;
+                if (ef.count(ekey(x, y)) || share_face(x, y) || (is_s(x) && is_s(y))) return false;
+                if (o == 0) { const uint32_t a1[4] = {r, s2, v, p}, a2[4] = {p, q, u, r}; std::copy(a1, a1+4, out.n1); std::copy(a2, a2+4, out.n2); }
+                else        { const uint32_t a1[4] = {s2, v, p, q}, a2[4] = {q, u, r, s2}; std::copy(a1, a1+4, out.n1); std::copy(a2, a2+4, out.n2); }
+                if (!face_ok(out.n1, 4, false) || !face_ok(out.n2, 4, false)) return false;
+                out.f1 = f1; out.f2 = f2;
+                out.a[0] = u; out.a[1] = v; out.a[2] = x; out.a[3] = y;
+                out.d[0] = -1; out.d[1] = -1; out.d[2] = 1; out.d[3] = 1;
+                return true;
+            };
+            double el = 0.0; size_t ne = 0;
+            for (uint32_t f = 0; f < F.size() && ne < 4096; f++)
+                if (F[f].alive && F[f].n == 4) { el += (P[F[f].v[0]] - P[F[f].v[1]]).length(); ne++; }
+            const float step_len = ne ? (float)(el / (double)ne) : 1.0f;
+            const float D = 12.0f * step_len;
+            // Pairs: a 3 (one edge short) next to a 5 (one over), along a polygon edge.
+            std::vector<uint32_t> pa, pb;                  // the 3, the 5
+            std::vector<uint8_t> inpair(nv, 0);
+            for (uint32_t a = 0; a < nv; a++) {
+                if (vf[a].empty() || gone[a] != 0xFFFFFFFFu || inpair[a] || val[a] != target(a) - 1) continue;
+                uint32_t best = 0xFFFFFFFFu;
+                for (uint32_t g : vf[a]) for (int i = 0; i < F[g].n; i++) if (F[g].v[i] == a)
+                    for (uint32_t b : { F[g].v[(i+1)%F[g].n], F[g].v[(i+F[g].n-1)%F[g].n] })
+                        if (!inpair[b] && val[b] == target(b) + 1) best = b;
+                if (best == 0xFFFFFFFFu) continue;
+                inpair[a] = inpair[best] = 1; pa.push_back(a); pb.push_back(best);
+            }
+            const uint32_t np = (uint32_t)pa.size();
+            std::vector<Vec3> pc(np), pd(np);
+            for (uint32_t i = 0; i < np; i++) { pc[i] = (P[pa[i]] + P[pb[i]]) * 0.5f; pd[i] = unit(P[pb[i]] - P[pa[i]]); }
+            std::unordered_map<uint64_t, std::vector<uint32_t>> cells;
+            auto cell_of = [&](Vec3 p, int dx, int dy, int dz) {
+                const int64_t x = (int64_t)std::floor(p.x / D) + dx, y = (int64_t)std::floor(p.y / D) + dy, z = (int64_t)std::floor(p.z / D) + dz;
+                return ((uint64_t)(x & 0x1FFFFF) << 42) | ((uint64_t)(y & 0x1FFFFF) << 21) | (uint64_t)(z & 0x1FFFFF);
+            };
+            for (uint32_t i = 0; i < np; i++) cells[cell_of(pc[i], 0, 0, 0)].push_back(i);
+            std::vector<std::pair<float, uint64_t>> cand;
+            for (uint32_t i = 0; i < np; i++)
+                for (int dx = -1; dx <= 1; dx++) for (int dy = -1; dy <= 1; dy++) for (int dz = -1; dz <= 1; dz++) {
+                    auto it = cells.find(cell_of(pc[i], dx, dy, dz));
+                    if (it == cells.end()) continue;
+                    for (uint32_t j : it->second) if (j > i && pd[i].dot(pd[j]) < -0.5f) {
+                        const float d = (pc[i] - pc[j]).length();
+                        // A pair only slides across its own 3 -> 5 direction (measured: no
+                        // single rotation moves it along), so a partner must sit on that
+                        // sliding line, within PAIR_LINE steps of it, or the two never meet.
+                        const float off = std::fabs((pc[j] - pc[i]).dot(unit(pd[i] - pd[j])));
+                        if (d < D && off < PAIR_LINE * step_len) cand.push_back({ d, ((uint64_t)i << 32) | j });
+                    }
+                }
+            std::sort(cand.begin(), cand.end());
+            std::vector<int32_t> mate(np, -1);
+            for (auto& c : cand) {
+                const uint32_t i = (uint32_t)(c.second >> 32), j = (uint32_t)c.second;
+                if (mate[i] < 0 && mate[j] < 0) { mate[i] = (int32_t)j; mate[j] = (int32_t)i; }
+            }
+            auto dev = [&](uint32_t w, int extra) { return val[w] + extra - target(w); };
+            if (std::getenv("CHISEL_QUAD_PAIR_DEBUG") && (round % 10 == 0)) {
+                uint32_t nm = 0, n3 = 0, n5 = 0, diag = 0;
+                for (uint32_t i = 0; i < np; i++) nm += mate[i] >= 0;
+                for (uint32_t a = 0; a < nv; a++) {
+                    if (vf[a].empty() || gone[a] != 0xFFFFFFFFu || inpair[a]) continue;
+                    if (val[a] == target(a) - 1) {
+                        n3++;
+                        bool d = false;   // a lone 3 with a lone 5 across a quad
+                        for (uint32_t g : vf[a]) if (F[g].n == 4) for (int j = 0; j < 4; j++) if (F[g].v[j] == a) {
+                            const uint32_t c = F[g].v[(j+2)%4]; d |= !inpair[c] && val[c] == target(c) + 1; }
+                        diag += d;
+                    }
+                    else if (val[a] == target(a) + 1) n5++;
+                }
+                int hist[4] = {0, 0, 0, 0};   // matched partner distance in steps: <1.5, <3, <6, more
+                for (uint32_t i = 0; i < np; i++) if (mate[i] > (int32_t)i) {
+                    const float d = (pc[i] - pc[mate[i]]).length() / step_len;
+                    hist[d < 1.5f ? 0 : d < 3.0f ? 1 : d < 6.0f ? 2 : 3]++;
+                }
+                std::printf("[quad-pairs] round %d: %u edge pairs (%u matched; partners <1.5 %d, <3 %d, <6 %d, farther %d steps), lone 3s %u (%u with a 5 across a quad), lone 5s %u\n",
+                            round, np, nm, hist[0], hist[1], hist[2], hist[3], n3, diag, n5);
+            }
+            for (uint32_t i = 0; i < np; i++) {
+                if (mate[i] < 0 || busy[pa[i]] || busy[pb[i]]) continue;
+                const Vec3 goal = pc[mate[i]];
+                // candidate edges: every polygon edge of the faces round the pair
+                std::vector<uint64_t> ks;
+                for (uint32_t w : { pa[i], pb[i] })
+                    for (uint32_t g : vf[w]) if (F[g].alive)
+                        for (int j = 0; j < F[g].n; j++) {
+                            const uint32_t c0 = F[g].v[j];
+                            for (uint32_t g2 : vf[c0]) if (F[g2].alive)
+                                for (int m = 0; m < F[g2].n; m++) ks.push_back(ekey(F[g2].v[m], F[g2].v[(m+1)%F[g2].n]));
+                        }
+                std::sort(ks.begin(), ks.end()); ks.erase(std::unique(ks.begin(), ks.end()), ks.end());
+                RotPlan best{}; bool found = false; float best_gain = 0.25f * step_len;
+                for (uint64_t k : ks) for (int o = 0; o < 2; o++) {
+                    RotPlan rp;
+                    if (!plan_rot(k, o, rp)) continue;
+                    // the points this step can change: the pair and the four rotated ones
+                    uint32_t W[6] = { pa[i], pb[i], rp.a[0], rp.a[1], rp.a[2], rp.a[3] };
+                    int dW[6] = { 0, 0, 0, 0, 0, 0 };
+                    for (int m = 0; m < 4; m++) for (int w = 0; w < 6; w++) if (W[w] == rp.a[m]) { dW[w] += rp.d[m]; break; }
+                    int n_old = 0, n_new = 0; float s_old = 0.0f, s_new = 0.0f, de = 0.0f; bool low = false;
+                    std::vector<uint32_t> seen;
+                    for (int w = 0; w < 6; w++) {
+                        if (std::find(seen.begin(), seen.end(), W[w]) != seen.end()) continue;
+                        seen.push_back(W[w]);
+                        int tot = 0;
+                        for (int w2 = 0; w2 < 6; w2++) if (W[w2] == W[w]) tot += dW[w2];
+                        const float dist = (P[W[w]] - goal).length();
+                        if (dev(W[w], 0) != 0) { n_old++; s_old += dist; }
+                        if (dev(W[w], tot) != 0) { n_new++; s_new += dist; }
+                        de += cost(W[w], val[W[w]] + tot) - cost(W[w], val[W[w]]);
+                        low |= val[W[w]] + tot < 3;
+                    }
+                    if (low || n_new > n_old || de > PAIR_DE) continue;
+                    const float gain = n_new < n_old ? 1e3f : (s_old - s_new) / (float)std::max(1, n_new);
+                    if (gain <= best_gain) continue;
+                    best_gain = gain; best = rp; found = true;
+                }
+                if (!found) continue;
+                F[best.f1] = {{best.n1[0], best.n1[1], best.n1[2], best.n1[3]}, 4, 1};
+                F[best.f2] = {{best.n2[0], best.n2[1], best.n2[2], best.n2[3]}, 4, 1};
+                fdirty[best.f1] = fdirty[best.f2] = 1;
+                for (int m = 0; m < 4; m++) { touch(best.n1[m]); touch(best.n2[m]); }
+                touch(pa[i]); touch(pb[i]);
+                st.pairsteps++; ops++;
+            }
+        }
+        poly_bad("pair steps", round);
         // Edge rotations: downhill always, sideways (a walk step) on a coin toss.
         std::vector<uint64_t> keys; keys.reserve(ef.size());
         for (auto& kv : ef) if (kv.second.second >= 0) keys.push_back(kv.first);
@@ -2468,8 +2645,10 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
     // Mirror: which verts of each level touch the seam (a coarse cluster does when any
     // of its verts does; the clustering cells start at x = 0, so none straddles it).
     // A guide (plain merge, no cut): the verts on its line play the seam's part for the
-    // fields only; the mesh stays whole and nothing else treats them specially.
-    if (seam) guide = nullptr;
+    // fields only; the mesh stays whole and nothing else treats them specially. Mirror
+    // merge + drawn lines: both, the seam's points marked 3 (rows along x = 0, slid onto
+    // it) and the lines' 1 (rows along the line, slid onto it).
+    if (seam && guide && guide->plane) guide = nullptr;
     // A drawn line sits on the sculpt it was drawn on, and smoothing cuts its corners
     // inside a curve: snap its points onto this surface, or a stretch more than the band
     // below it would catch no verts at all.
@@ -2487,10 +2666,14 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
     // Soft lines (dev, CHISEL_FLOW_SOFT): a soft line only turns the field to run along
     // it; its points aren't slid onto it or pinned, so rows may drift off it and poles
     // may cross it. 1 = every line soft, 2 = lines under _R0 of the model's size soft
-    // (the eyes), bigger ones stay hard (the mouth). pguide = the hard lines left (null
-    // when none): it alone moves and pins points; guide still steers the field.
-    static const int FSOFT = (int)env_float("CHISEL_FLOW_SOFT", 0.0f);
-    static const float FSOFT_R0 = env_float("CHISEL_FLOW_SOFT_R0", 0.35f);
+    // (the eyes), bigger ones stay hard (the mouth), 3 = soft unless the line sits on a
+    // crease: the surface turns more than _DEG (median) across it over one grid step
+    // (eye rims, mouth, brow edges stay hard; bridges over open surface go soft).
+    // pguide = the hard lines left (null when none): it alone moves and pins points;
+    // guide still steers the field.
+    const int FSOFT = quad_flow_dev().soft;
+    const float FSOFT_R0 = quad_flow_dev().soft_r0;
+    const float FSOFT_DEG = quad_flow_dev().crease_deg;
     FlowGuide hardg;
     const FlowGuide* pguide = guide;
     if (guide && !guide->plane && FSOFT > 0) {
@@ -2505,7 +2688,28 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
             for (uint32_t i = s0; i < e; i++) { const Vec3 q = guide->pts[i];
                 a = Vec3(std::min(a.x, q.x), std::min(a.y, q.y), std::min(a.z, q.z));
                 b = Vec3(std::max(b.x, q.x), std::max(b.y, q.y), std::max(b.z, q.z)); }
-            const bool soft = FSOFT == 1 || (b - a).length() < FSOFT_R0 * size;
+            bool soft = FSOFT == 1 || (FSOFT == 2 && (b - a).length() < FSOFT_R0 * size);
+            if (FSOFT == 3) {
+                // median turn of the surface normal across the line, one grid step each side
+                std::vector<float> turn;
+                for (uint32_t i = s0; i + 1 < e; i++) {
+                    const Vec3 m = (guide->pts[i] + guide->pts[i + 1]) * 0.5f;
+                    const Vec3 n = unit(grad(m));
+                    const Vec3 side = unit(n.cross(guide->pts[i + 1] - guide->pts[i]));
+                    if (side.length() < 0.5f) continue;
+                    Vec3 q[2] = { m + side * s, m - side * s };
+                    for (Vec3& p : q) for (int it = 0; it < 3; it++) {   // onto the surface
+                        const Vec3 g = grad(p);
+                        if (g.length() < 1e-12f) break;
+                        p = p - unit(g) * sample_field(field, grid, p);
+                    }
+                    const float c = std::max(-1.0f, std::min(1.0f, unit(grad(q[0])).dot(unit(grad(q[1])))));
+                    turn.push_back(std::acos(c) * 57.29578f);
+                }
+                float med = 0.0f;
+                if (!turn.empty()) { std::nth_element(turn.begin(), turn.begin() + turn.size() / 2, turn.end()); med = turn[turn.size() / 2]; }
+                soft = med < FSOFT_DEG;
+            }
             if (soft) nsoft++;
             else { nhard++; hardg.pts.insert(hardg.pts.end(), guide->pts.begin() + s0, guide->pts.begin() + e);
                    hardg.stroke_end.push_back((uint32_t)hardg.pts.size()); }
@@ -2517,41 +2721,177 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
     std::vector<std::vector<uint8_t>> SL;
     if (seam || guide) {
         SL.resize(H.size());
-        if (seam) SL[0] = *seam;
-        else {
-            SL[0].assign(nv, 0);
+        SL[0].assign(nv, 0);
+        if (seam) for (uint32_t v = 0; v < nv && v < seam->size(); v++) if ((*seam)[v]) SL[0][v] = 3;
+        if (guide) {
             uint32_t on = 0;
-            for (uint32_t v = 0; v < nv; v++) if (guide->on(L0f.V[v])) { SL[0][v] = 1; on++; }
-            std::printf("[sdf-flow] guide: %s, %u of %u surface points on it\n",
-                        guide->plane ? "x = 0" : "drawn", on, nv);
+            for (uint32_t v = 0; v < nv; v++) if (!SL[0][v] && guide->on(L0f.V[v])) { SL[0][v] = 1; on++; }
+            std::printf("[sdf-flow] guide: %s, %u of %u surface points on it%s\n",
+                        guide->plane ? "x = 0" : "drawn", on, nv, seam ? " (+x half, with the seam)" : "");
         }
         for (size_t lv = 0; lv + 1 < H.size(); lv++) {
             SL[lv + 1].assign(H[lv + 1].V.size(), 0);
-            for (size_t v = 0; v < H[lv].V.size(); v++)
-                if (SL[lv][v]) SL[lv + 1][H[lv].parent[v]] = 1;
+            for (size_t v = 0; v < H[lv].V.size(); v++) {
+                uint8_t& up = SL[lv + 1][H[lv].parent[v]];
+                up = std::max(up, SL[lv][v]);   // the seam (3) wins a shared cluster
+            }
         }
     }
     auto lock = [&](size_t lv) { return (seam || guide) ? &SL[lv] : nullptr; };
     // Position pins: the field's lock, less the soft lines' points.
     std::vector<std::vector<uint8_t>> SLown;
-    if (!seam && guide && pguide != guide && pguide) {
+    if (guide && pguide != guide && (pguide || seam)) {
         SLown.resize(H.size());
         SLown[0].assign(nv, 0);
-        for (uint32_t v = 0; v < nv; v++) if (pguide->on(L0f.V[v])) SLown[0][v] = 1;
+        if (seam) for (uint32_t v = 0; v < nv && v < seam->size(); v++) if ((*seam)[v]) SLown[0][v] = 3;
+        if (pguide) for (uint32_t v = 0; v < nv; v++) if (!SLown[0][v] && pguide->on(L0f.V[v])) SLown[0][v] = 1;
         for (size_t lv = 0; lv + 1 < H.size(); lv++) {
             SLown[lv + 1].assign(H[lv + 1].V.size(), 0);
-            for (size_t v = 0; v < H[lv].V.size(); v++)
-                if (SLown[lv][v]) SLown[lv + 1][H[lv].parent[v]] = 1;
+            for (size_t v = 0; v < H[lv].V.size(); v++) {
+                uint8_t& up = SLown[lv + 1][H[lv].parent[v]];
+                up = std::max(up, SLown[lv][v]);
+            }
         }
     }
     const std::vector<std::vector<uint8_t>>& SLp = (pguide == guide) ? SL : SLown;
     auto plock = [&](size_t lv) { return (seam || pguide) ? &SLp[lv] : nullptr; };
-    auto pin_dir = [&](Vec3 p, Vec3 n) { return guide ? guide->dir(p, n) : seam_dir(n); };
+    // mark: 3 = seam (rows along x = 0), else the line's own direction
+    auto pin_dir = [&](Vec3 p, Vec3 n, uint8_t mark) { return (guide && mark != 3) ? guide->dir(p, n) : seam_dir(n); };
+
+    // Pole spots (dev, CHISEL_QUAD_POLE_SPOTS=file, rows "x y z [k]"): a pole is where the
+    // grid's directions twist, so lock a twist round each spot and the pole must form
+    // inside it. In a ring 0.6-2.5 grid steps out, the direction turns k quarter-turns
+    // per trip round the spot: k = +1 makes a 3-edge pole (default), -1 a 5-edge one. A
+    // closed ball holds +8 in all; spots that sum to less leave the rest to the field.
+    struct PoleSpot { Vec3 c, n, e1, e2; int k; float ph = 0.0f; };
+    std::vector<PoleSpot> spots;
+    const QuadFlowDev& qdev = quad_flow_dev();
+    if (const char* sf = qdev.spots > 0 && qdev.spots <= (int)qdev.spot_files.size() ? qdev.spot_files[qdev.spots - 1].c_str() : nullptr) {
+        if (FILE* f = std::fopen(sf, "r")) {
+            char buf[256];
+            while (std::fgets(buf, sizeof buf, f)) {
+                float x, y, z; int k = 1;
+                const int got = std::sscanf(buf, "%f %f %f %d", &x, &y, &z, &k);
+                if (got < 3) continue;
+                Vec3 c(x, y, z);
+                for (int it = 0; it < 6; it++) {           // onto this surface
+                    const Vec3 g = grad(c);
+                    if (g.length() < 1e-12f) break;
+                    c = c - unit(g) * sample_field(field, grid, c);
+                }
+                PoleSpot sp; sp.c = c; sp.n = unit(grad(c)); sp.k = k;
+                // Start the twist from y (or z): both lie in the mirror plane, so a spot and its
+                // x-mirror twin get mirror-image twists (e2 = n x e1 flips with the reflection).
+                sp.e1 = unit(tang(std::fabs(sp.n.y) < 0.9f ? Vec3(0, 1, 0) : Vec3(0, 0, 1), sp.n));
+                sp.e2 = sp.n.cross(sp.e1);
+                spots.push_back(sp);
+            }
+            std::fclose(f);
+            std::printf("[sdf-flow] DEV: %zu pole spot(s) from %s\n", spots.size(), sf);
+        }
+    }
+    // Direction the twist wants at p, or false when p is outside every ring.
+    auto spot_dir = [&](Vec3 p, Vec3 n, Vec3& out) {
+        for (const PoleSpot& sp : spots) {
+            const Vec3 d = p - sp.c;
+            const float r = tang(d, sp.n).length();
+            const float SPOT_R = quad_flow_dev().spot_r;
+            if (r < 0.6f * s || r > SPOT_R * s || std::fabs(d.dot(sp.n)) > SPOT_R * s) continue;
+            const float phi = std::atan2(d.dot(sp.e2), d.dot(sp.e1));
+            const float a = phi * (float)sp.k * 0.25f + sp.ph;
+            const Vec3 t = tang(sp.e1 * std::cos(a) + sp.e2 * std::sin(a), n);
+            if (t.length() < 1e-9f) continue;
+            out = unit(t);
+            return true;
+        }
+        return false;
+    };
+    // The field's lock: the start line's points plus every spot ring.
+    std::vector<std::vector<uint8_t>> OL;
+    if (!spots.empty()) {
+        OL.resize(H.size());
+        uint32_t nring = 0;
+        const int SPOT_LV = quad_flow_dev().spot_lv;
+        for (size_t lv = 0; lv < H.size(); lv++) {
+            if ((seam || guide) && lv < SL.size()) OL[lv] = SL[lv]; else OL[lv].assign(H[lv].V.size(), 0);
+            if ((int)(H.size() - 1 - lv) >= SPOT_LV) continue;
+            Vec3 t;
+            for (uint32_t v = 0; v < H[lv].V.size(); v++)
+                if (spot_dir(H[lv].V[v], H[lv].N[v], t)) { OL[lv][v] = 2; if (lv == 0) nring++; }
+        }
+        std::printf("[sdf-flow] pole spots: %u surface points in the rings\n", nring);
+    }
+    auto olock = [&](size_t lv) { return spots.empty() ? lock(lv) : &OL[lv]; };
+
+    // Symmetric solve (dev, quad_flow_dev().sym; not with the mirror merge, which cuts):
+    // the whole model is solved, but after every smoothing pass each point's direction
+    // and grid point are averaged with its twin across x = 0 (and the twin set to the
+    // reflection), so both sides settle into one layout and rows may cross the middle
+    // freely. Points on x = 0 are their own twin: their rows run along the plane.
+    const bool SYM = quad_flow_dev().sym && !seam;
+    std::vector<std::vector<int32_t>> MP;    // per level: twin, -1 none
+    if (SYM) {
+        MP.resize(H.size());
+        uint32_t paired = 0, self = 0, none = 0;
+        for (size_t lv = 0; lv < H.size(); lv++) {
+            const Level& L = H[lv];
+            double el = 0.0; size_t ne = 0;
+            for (size_t e = 0; e < L.ea.size() && ne < 4096; e++, ne++) el += (L.V[L.ea[e]] - L.V[L.eb[e]]).length();
+            const float h = ne ? (float)(el / (double)ne) : e0;
+            std::unordered_map<uint64_t, std::vector<uint32_t>> cells;
+            auto key = [&](Vec3 p, int dx, int dy, int dz) {
+                const int64_t x = (int64_t)std::floor(p.x / h) + dx, y = (int64_t)std::floor(p.y / h) + dy, z = (int64_t)std::floor(p.z / h) + dz;
+                return ((uint64_t)(x & 0x1FFFFF) << 42) | ((uint64_t)(y & 0x1FFFFF) << 21) | (uint64_t)(z & 0x1FFFFF);
+            };
+            for (uint32_t v = 0; v < L.V.size(); v++) cells[key(L.V[v], 0, 0, 0)].push_back(v);
+            MP[lv].assign(L.V.size(), -1);
+            for (uint32_t v = 0; v < L.V.size(); v++) {
+                if (std::fabs(L.V[v].x) < 0.25f * h) { MP[lv][v] = (int32_t)v; if (lv == 0) self++; continue; }
+                const Vec3 q(-L.V[v].x, L.V[v].y, L.V[v].z);
+                float bd = 0.5f * h; int32_t b = -1;
+                for (int dx = -1; dx <= 1; dx++) for (int dy = -1; dy <= 1; dy++) for (int dz = -1; dz <= 1; dz++) {
+                    auto it = cells.find(key(q, dx, dy, dz));
+                    if (it == cells.end()) continue;
+                    for (uint32_t u : it->second) { const float d = (L.V[u] - q).length(); if (d < bd) { bd = d; b = (int32_t)u; } }
+                }
+                MP[lv][v] = b;
+                if (lv == 0) { if (b >= 0) paired++; else none++; }
+            }
+        }
+        std::printf("[sdf-flow] symmetric solve: %u points with a twin, %u on x = 0, %u without\n", paired, self, none);
+    }
+    auto refl = [](Vec3 v) { return Vec3(-v.x, v.y, v.z); };
+    auto sym_orient = [&](size_t lv, std::vector<Vec3>& o) {
+        if (!SYM) return;
+        const Level& L = H[lv];
+        for (uint32_t v = 0; v < L.V.size(); v++) {
+            const int32_t m = MP[lv][v];
+            if (m < 0 || (uint32_t)m < v) continue;
+            if ((uint32_t)m == v) { o[v] = seam_dir(L.N[v]); continue; }
+            const Vec3 b = best_rep(o[v], refl(o[m]), refl(L.N[m]));
+            const Vec3 t = tang(o[v] + b, L.N[v]);
+            if (t.length() > 1e-9f) o[v] = unit(t);
+            const Vec3 r = tang(refl(o[v]), L.N[m]);
+            if (r.length() > 1e-9f) o[m] = unit(r);
+        }
+    };
+    auto sym_position = [&](size_t lv, const std::vector<Vec3>& o, std::vector<Vec3>& P) {
+        if (!SYM) return;
+        const Level& L = H[lv];
+        for (uint32_t v = 0; v < L.V.size(); v++) {
+            const int32_t m = MP[lv][v];
+            if (m < 0 || (uint32_t)m < v) continue;
+            if ((uint32_t)m == v) { P[v] = onto_seam(P[v], L.N[v]); continue; }
+            const Vec3 b = snap_toward(P[v], refl(P[m]), o[v], L.N[v], s);   // twin's grid point, on our lattice
+            P[v] = (P[v] + b) * 0.5f;
+            P[m] = refl(P[v]);
+        }
+    };
 
     // Fields, coarse to fine.
     const int top = (int)H.size() - 1;
     std::vector<std::vector<Vec3>> O(H.size());
-    {
+    auto solve_fields = [&](bool use_spots) {
         const Level& T = H[top];
         O[top].resize(T.V.size());
         for (uint32_t v = 0; v < T.V.size(); v++) {
@@ -2569,19 +2909,50 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
             if (t.length() < 1e-6f) t = tang(Vec3(1, 0, 0), T.N[v]);
             if (t.length() < 1e-6f) t = tang(Vec3(0, 1, 0), T.N[v]);
             O[top][v] = unit(t);
-            if ((seam || guide) && SL[top][v]) O[top][v] = pin_dir(T.V[v], T.N[v]);
+            if ((seam || guide) && SL[top][v]) O[top][v] = pin_dir(T.V[v], T.N[v], SL[top][v]);
+            Vec3 sd;
+            if (use_spots && OL[top][v] == 2 && spot_dir(T.V[v], T.N[v], sd)) O[top][v] = sd;
         }
-        smooth_orient(T, O[top], OITERS, 0x1000u + top, lock(top));
+        smooth_orient(T, O[top], OITERS, 0x1000u + top, use_spots ? olock(top) : lock(top));
+        sym_orient(top, O[top]);
         for (int lv = top - 1; lv >= 0; lv--) {
             const Level& F = H[lv];
             O[lv].resize(F.V.size());
             for (uint32_t v = 0; v < F.V.size(); v++) {
                 Vec3 t = tang(O[lv + 1][F.parent[v]], F.N[v]);
                 O[lv][v] = t.length() > 1e-12f ? unit(t) : O[lv + 1][F.parent[v]];
-                if ((seam || guide) && SL[lv][v]) O[lv][v] = pin_dir(F.V[v], F.N[v]);
+                if ((seam || guide) && SL[lv][v]) O[lv][v] = pin_dir(F.V[v], F.N[v], SL[lv][v]);
+                Vec3 sd;
+                if (use_spots && OL[lv][v] == 2 && spot_dir(F.V[v], F.N[v], sd)) O[lv][v] = sd;
             }
-            smooth_orient(F, O[lv], OITERS, 0x1000u + lv, lock(lv));
+            smooth_orient(F, O[lv], OITERS, 0x1000u + lv, use_spots ? olock(lv) : lock(lv));
+            sym_orient(lv, O[lv]);
         }
+    };
+    if (spots.empty()) solve_fields(false);
+    else {
+        // Twist phase: solve once free, read which way the rows already run round each
+        // spot, start the twist there, then solve again with it locked. An arbitrary start
+        // makes the rows round the ring bend to meet it, which costs extra pole pairs.
+        const bool SPOT_PHASE = quad_flow_dev().spot_phase;   // measured worse (593 -> 670 poles)
+        if (SPOT_PHASE) {
+            solve_fields(false);
+            for (PoleSpot& sp : spots) {
+                float cx = 0.0f, cy = 0.0f;
+                for (uint32_t v = 0; v < H[0].V.size(); v++) {
+                    if (OL[0][v] != 2) continue;
+                    const Vec3 d = H[0].V[v] - sp.c;
+                    if (tang(d, sp.n).length() > 2.5f * s) continue;   // this spot's ring only
+                    const float phi = std::atan2(d.dot(sp.e2), d.dot(sp.e1));
+                    const Vec3 o = O[0][v];
+                    const float th = std::atan2(o.dot(sp.e2), o.dot(sp.e1));
+                    const float a = 4.0f * (th - phi * (float)sp.k * 0.25f);   // 4-way: mod 90 deg
+                    cx += std::cos(a); cy += std::sin(a);
+                }
+                sp.ph = std::atan2(cy, cx) * 0.25f;
+            }
+        }
+        solve_fields(true);
     }
     std::vector<Vec3> P, Pc;
     for (int lv = top; lv >= 0; lv--) {
@@ -2593,10 +2964,11 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
                 Vec3 q = F.V[v] + tang(Pc[F.parent[v]] - F.V[v], F.N[v]);
                 P[v] = snap_toward(F.V[v], q, O[lv][v], F.N[v], s);
             }
-            if (seam && SL[lv][v]) P[v] = onto_seam(P[v], F.N[v]);
-            else if (pguide && SLp[lv][v]) P[v] = pguide->onto(P[v], F.N[v]);
+            if (seam && SL[lv][v] == 3) P[v] = onto_seam(P[v], F.N[v]);
+            else if (pguide && SLp[lv][v] == 1) P[v] = pguide->onto(P[v], F.N[v]);
         }
         smooth_position(F, O[lv], P, s, PITERS, 0x2000u + lv, plock(lv), pguide);
+        sym_position(lv, O[lv], P);
         Pc.swap(P);
     }
     P.swap(Pc);     // level 0's grid points
@@ -2694,7 +3066,7 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
     if (guide) {
         GP.assign(nc, 0);
         if (pguide) {
-            for (uint32_t v = 0; v < nv; v++) if (SLp[0][v]) GP[cl[v]] = 1;
+            for (uint32_t v = 0; v < nv; v++) if (SLp[0][v] == 1) GP[cl[v]] = 1;
             for (uint32_t c = 0; c < nc; c++) if (GP[c]) CP[c] = pguide->onto(CP[c], CN[c]);
         }
     }
@@ -3186,7 +3558,7 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
         }
         // Quads: their own clean-up (quad_clean above). Dev: CHISEL_QUAD_CLEAN = rounds,
         // 0 = off (the first-cut grid, byte-identical).
-        static const int QCLEAN = (int)env_float("CHISEL_QUAD_CLEAN", 60.0f);
+        const int QCLEAN = quad_flow_dev().clean;
         if (quad && QCLEAN > 0) {
             const uint32_t n0 = base.vertex_count();
             std::vector<Vec3> P(n0);
@@ -3199,8 +3571,8 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
             // 3 grid steps. Dev: CHISEL_QUAD_PLACE = strength (0 = off), _R0, _DEBUG (zone counts).
             // Limit: a patch fenced in by lines keeps its poles (its corners fix how many it
             // needs), so poles only move within their patch, never across a line.
-            static const float PLACE_K  = env_float("CHISEL_QUAD_PLACE", 1.0f);
-            static const float PLACE_R0 = env_float("CHISEL_QUAD_PLACE_R0", 0.35f);
+            const float PLACE_K  = quad_flow_dev().place_k;
+            const float PLACE_R0 = quad_flow_dev().place_r0;
             std::vector<float> place;
             if (guide && !guide->plane && PLACE_K > 0.0f && !guide->stroke_end.empty()) {
                 Vec3 lo = P[0], hi = P[0];
@@ -3234,9 +3606,46 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
                                 R, ne ? el / ne : 0.0, size, hi_n, lo_n, n0);
                 }
             }
+            // Pole spots: the grid point holding each spot's pole (the nearest one with the
+            // wanted edge count within 2 steps, else the nearest point) is told that count.
+            std::vector<uint8_t> want;
+            if (!spots.empty()) {
+                want.assign(n0, 0);
+                std::vector<uint32_t> cnt(n0, 0);
+                for (size_t t = 0; t < base.indices.size(); t += 3)
+                    for (int j = 0; j < 3; j++) {
+                        const uint32_t a = base.indices[t + j], b = base.indices[t + (j+1)%3];
+                        if (!qd.count(ekey(a, b))) cnt[a]++;   // each polygon edge once (as a -> b in one of its two tris)
+                    }
+                for (const PoleSpot& sp : spots) {
+                    const int wv = sp.k > 0 ? 3 : 5;
+                    uint32_t best = 0, near = 0; float bd = 1e30f, nd = 1e30f;
+                    for (uint32_t v = 0; v < n0; v++) {
+                        const float d = (P[v] - sp.c).length();
+                        if (d < nd) { nd = d; near = v; }
+                        if ((int)cnt[v] == wv && d < bd && d < 2.0f * s) { bd = d; best = v; }
+                    }
+                    // a lone tri nearer than that pole is the pole (its centre becomes a 3 once split)
+                    float td = 1e30f; size_t tt = 0;
+                    for (size_t t = 0; t < base.indices.size(); t += 3) {
+                        const uint32_t a = base.indices[t], b = base.indices[t+1], c = base.indices[t+2];
+                        if (qd.count(ekey(a, b)) || qd.count(ekey(b, c)) || qd.count(ekey(c, a))) continue;
+                        const float d = ((P[a] + P[b] + P[c]) * (1.0f / 3.0f) - sp.c).length();
+                        if (d < td) { td = d; tt = t; }
+                    }
+                    if (wv == 3 && td < std::min(bd, s)) {
+                        for (int j = 0; j < 3; j++) want[base.indices[tt + j]] = 255;
+                    } else if (bd < 1e29f) want[best] = (uint8_t)wv;
+                    else want[near] = (uint8_t)wv;
+                    std::printf("[sdf-flow] pole spot: %s, %.2f steps off\n",
+                                (wv == 3 && td < std::min(bd, s)) ? "lone tri" : bd < 1e29f ? "pole" : "plain point (none near)",
+                                ((wv == 3 && td < std::min(bd, s)) ? td : bd < 1e29f ? bd : nd) / s);
+                }
+            }
             const auto qs = quad_clean(P, base.indices, qd, seam ? &CS : nullptr, guide ? &GP : nullptr, QCLEAN,
                                        [&](Vec3 p, bool on) { return snap_pt(p, on); },
-                                       [&](Vec3 p) { return unit(grad(p)); }, rm, place.empty() ? nullptr : &place);
+                                       [&](Vec3 p) { return unit(grad(p)); }, rm, place.empty() ? nullptr : &place,
+                                       want.empty() ? nullptr : &want);
             base.pos_x.resize(P.size()); base.pos_y.resize(P.size()); base.pos_z.resize(P.size());
             for (size_t v = 0; v < P.size(); v++) { base.pos_x[v] = P[v].x; base.pos_y[v] = P[v].y; base.pos_z[v] = P[v].z; }
             if (HOMEDBG) {
@@ -3244,8 +3653,8 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
                 for (size_t x = 0; x < rm.size(); x++) if (rm[x] != 0xFFFFFFFFu) h2[rm[x]] = HOME[x];
                 HOME.swap(h2);
             }
-            std::printf("[sdf-flow] quad clean-up: poles %u -> %u, lone tris %u -> %u (%u doublets, %u tri pairs, %u tri steps, %u collapses, %u rotations, %u walk steps)%s\n",
-                        qs.poles0, qs.poles1, qs.tris0, qs.tris1, qs.doublets, qs.tripairs, qs.tristeps, qs.collapses, qs.rotations, qs.walks,
+            std::printf("[sdf-flow] quad clean-up: poles %u -> %u, lone tris %u -> %u (%u doublets, %u tri pairs, %u tri steps, %u collapses, %u rotations, %u walk steps, %u pair steps)%s\n",
+                        qs.poles0, qs.poles1, qs.tris0, qs.tris1, qs.doublets, qs.tripairs, qs.tristeps, qs.collapses, qs.rotations, qs.walks, qs.pairsteps,
                         qs.reverted ? " REVERTED" : "");
         }
         // Mirror: seam points stay put and no flip lays an edge in the mirror plane.
@@ -3909,6 +4318,17 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
             qd.swap(q2);
         }
         tri.swap(nt2);
+        // Dev (CHISEL_FLOW_SPLIT_SNAP=1): put each split's new points on the surface
+        // before the next split. Snapped only at the end, a point hanging over a socket
+        // deeper than it is wide lands on the rim (nearer than the floor), and the floor
+        // is left to a few long strips; split by split, each point starts a cell away.
+        static const bool SPLIT_SNAP = env_float("CHISEL_FLOW_SPLIT_SNAP", 0.0f) > 0.0f;
+        if (SPLIT_SNAP && sd + 1 < splits)
+            for (size_t v = 0; v < CP.size(); v++) {
+                CP[v] = snap_pt(CP[v], is_s((uint32_t)v));
+                const Vec3 g = grad(CP[v]);
+                if (g.length() > 1e-12f) CN[v] = unit(g);
+            }
     }
 
     // Snap onto the SDF surface, untangle what the splits folded, compact, write back.
@@ -5031,22 +5451,27 @@ VoxelMergeJob* voxel_merge_begin(Scene& scene, ComputeState& cs,
     for (uint32_t id : scene.selected_ids())
         if (const MeshEntity* e = scene.find_entity(id))
             for (const FlowLine& L : e->flow_lines) if (L.pts.size() >= 2) job->flow_lines.push_back(L);
-    // Dev: CHISEL_FLOW_LINES=file adds lines from "x y z" rows, a blank row between lines
-    // (headless runs can't draw them). The file REPLACES the model's own lines: a merge
-    // result keeps the lines it was given, so adding them would double them every merge.
-    if (const char* fl = std::getenv("CHISEL_FLOW_LINES")) {
-        if (FILE* f = std::fopen(fl, "r")) {
-            job->flow_lines.clear();
-            FlowLine L; char buf[256];
-            auto push = [&]() { if (L.pts.size() >= 2) job->flow_lines.push_back(L); L = FlowLine{}; };
-            while (std::fgets(buf, sizeof buf, f)) {
-                float x, y, z;
-                if (std::sscanf(buf, "%f %f %f", &x, &y, &z) == 3) { L.pts.push_back(Vec3(x, y, z)); L.nrm.push_back(Vec3(0, 0, 1)); }
-                else push();
+    // Dev (CHISEL_FLOW_LINES / the Quad flow dev panel): a lines file from "x y z" rows, a
+    // blank row between lines (headless runs can't draw them). It REPLACES the model's own
+    // lines: a merge result keeps the lines it was given, so adding them would double them
+    // every merge. "None" drops the model's own too.
+    {
+        const QuadFlowDev& qd = quad_flow_dev();
+        if (qd.lines < 0) job->flow_lines.clear();
+        if (const char* fl = qd.lines > 0 && qd.lines <= (int)qd.line_files.size() ? qd.line_files[qd.lines - 1].c_str() : nullptr) {
+            if (FILE* f = std::fopen(fl, "r")) {
+                job->flow_lines.clear();
+                FlowLine L; char buf[256];
+                auto push = [&]() { if (L.pts.size() >= 2) job->flow_lines.push_back(L); L = FlowLine{}; };
+                while (std::fgets(buf, sizeof buf, f)) {
+                    float x, y, z;
+                    if (std::sscanf(buf, "%f %f %f", &x, &y, &z) == 3) { L.pts.push_back(Vec3(x, y, z)); L.nrm.push_back(Vec3(0, 0, 1)); }
+                    else push();
+                }
+                push();
+                std::fclose(f);
+                std::printf("[sdf-flow] DEV: %zu Flow line(s) from %s\n", job->flow_lines.size(), fl);
             }
-            push();
-            std::fclose(f);
-            std::printf("[sdf-flow] DEV: %zu Flow line(s) from %s\n", job->flow_lines.size(), fl);
         }
     }
     if (n_additive == 1 && n_cutter == 0 && scene.selected_ids().size() == 1) {
@@ -5779,9 +6204,31 @@ VoxelMergeStatus voxel_merge_tick(Scene& scene, ComputeState& cs,
             std::vector<uint8_t> seam;
             clip_to_plus_x(welded, grid.voxel, seam);
             weld_near_seam(welded, grid.voxel, seam);   // B: collapse the seam sliver column
-            if (flow && !j.flow_lines.empty())
-                std::printf("[sdf-flow] mirror merge: the seam is the start line, Flow lines not used\n");
-            if (flow) run_flow(&seam);
+            // Flow lines on a mirror merge: the +x half of each (cut where it crosses to -x),
+            // smoothed as on a plain merge; the seam stays the start line beside them.
+            FlowGuide mg;
+            if (flow && !j.flow_lines.empty()) {
+                mg.plane = false;
+                const float keep = -0.5f * grid.voxel;
+                for (const FlowLine& L : j.flow_lines) {
+                    const int n = (int)L.pts.size(), k = 4;
+                    uint32_t run = 0;
+                    for (int i = 0; i < n; i++) {
+                        const int lo = std::max(0, i - k), hi = std::min(n - 1, i + k);
+                        const int r = std::min(i - lo, hi - i);
+                        Vec3 m(0, 0, 0);
+                        for (int q = i - r; q <= i + r; q++) m += L.pts[q];
+                        m = m * (1.0f / (float)(2 * r + 1));
+                        if (m.x >= keep) { mg.pts.push_back(m); run++; }
+                        else if (run) { if (run >= 2) mg.stroke_end.push_back((uint32_t)mg.pts.size()); else mg.pts.pop_back(); run = 0; }
+                    }
+                    if (run >= 2) mg.stroke_end.push_back((uint32_t)mg.pts.size());
+                    else if (run) mg.pts.pop_back();
+                }
+                mg.band = 0.75f * grid.voxel;
+                std::printf("[sdf-flow] mirror merge: %zu Flow line piece(s) on the +x half\n", mg.stroke_end.size());
+            }
+            if (flow) run_flow(&seam, mg.stroke_end.empty() ? nullptr : &mg);
             if (!take_quads()) {
             CrossField flow_field;
             if (graph) build_graph_field(welded, j.field_cpu, grid, flow_field);
@@ -6105,6 +6552,62 @@ const SdfRow kPolesRow   = { "Poles",   kPolesItems,   1, (int)SdfPoles::WalkCan
 const SdfRow& sdf_mode_row()    { return kModeRow; }
 const SdfRow& sdf_pattern_row() { return kPatternRow; }
 const SdfRow& sdf_poles_row()   { return kPolesRow; }
+
+QuadFlowDev& quad_flow_dev() {
+    static QuadFlowDev d = [] {
+        QuadFlowDev q;
+        auto split = [](const char* v, std::vector<std::string>& out) {
+            if (!v) return;
+            std::string cur;
+            for (const char* c = v; ; c++) {
+                if (*c == ':' || *c == 0) { if (!cur.empty()) out.push_back(cur); cur.clear(); if (!*c) break; }
+                else cur += *c;
+            }
+        };
+        split(std::getenv("CHISEL_FLOW_LINES"), q.line_files);
+        split(std::getenv("CHISEL_QUAD_POLE_SPOTS"), q.spot_files);
+        q.lines = q.line_files.empty() ? 0 : 1;
+        q.spots = q.spot_files.empty() ? 0 : 1;
+        q.soft = (int)env_float("CHISEL_FLOW_SOFT", 0.0f);
+        q.soft_r0 = env_float("CHISEL_FLOW_SOFT_R0", 0.35f);
+        q.crease_deg = env_float("CHISEL_FLOW_CREASE_DEG", 55.0f);
+        q.spot_r = env_float("CHISEL_QUAD_SPOT_R", 2.5f);
+        q.spot_lv = (int)env_float("CHISEL_QUAD_SPOT_LV", 99.0f);
+        q.spot_phase = env_float("CHISEL_QUAD_SPOT_PHASE", 0.0f) > 0.0f;
+        q.clean = (int)env_float("CHISEL_QUAD_CLEAN", 60.0f);
+        q.tri_de = (int)env_float("CHISEL_QUAD_TRI_DE", 2.0f);
+        q.min_turn = env_float("CHISEL_QUAD_MIN_TURN", 0.1f);
+        q.place_k = env_float("CHISEL_QUAD_PLACE", 1.0f);
+        q.place_r0 = env_float("CHISEL_QUAD_PLACE_R0", 0.35f);
+        q.pairs = env_float("CHISEL_QUAD_PAIRS", 0.0f) > 0.0f;
+        q.sym = env_float("CHISEL_FLOW_SYM", 0.0f) > 0.0f;
+        return q;
+    }();
+    return d;
+}
+void quad_flow_preset(int which) {
+    QuadFlowDev& q = quad_flow_dev();
+    static const QuadFlowDev start = q;     // first call: what the session started with
+    if (which == 0) {
+        const auto lf = q.line_files, sf = q.spot_files;   // keep any files added since
+        q = start; q.line_files = lf; q.spot_files = sf;
+        return;
+    }
+    const char* home = std::getenv("HOME");
+    const std::string dir = std::string(home ? home : "") + "/Projects/CHISEL/flowshading/";
+    auto slot = [](std::vector<std::string>& files, const std::string& path) {
+        for (size_t i = 0; i < files.size(); i++) if (files[i] == path) return (int)i + 1;
+        files.push_back(path);
+        return (int)files.size();
+    };
+    if (which == 1) {
+        q.lines = slot(q.line_files, dir + "rings-tee.txt");
+        q.spots = slot(q.spot_files, dir + "spots-back-sym.txt");
+        q.soft = 3; q.crease_deg = 55.0f; q.sym = true;
+        q.clean = 150; q.tri_de = 2; q.min_turn = 0.05f; q.place_k = 0.0f;
+        q.spot_r = 2.5f; q.spot_phase = false; q.pairs = false;
+    }
+}
 
 // "Levels after" with Flow: the coarse grid the merge stashed, handed over once.
 bool sdf_take_flow_base(std::vector<float>& pos, std::vector<uint32_t>& idx, int& levels, float& edge) {
