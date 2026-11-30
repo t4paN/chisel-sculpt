@@ -13,6 +13,7 @@
 #include <cstring>
 #include <cmath>
 #include <chrono>
+#include <array>
 #include <vector>
 #include <unordered_map>
 #include <unordered_set>
