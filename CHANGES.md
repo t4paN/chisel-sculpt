@@ -2,6 +2,14 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-11-30 — Quad flow: patch layout prototype (Python, outside the repo)
+- Tracing rows out of every pole of today's result gives 833 four-sided patches on the smiley (220 on the 96-pole one), most one cell wide: tracing from the cleaned grid is not a usable layout source.
+- Layout designed from islands instead (`flowshading/layout.py`, not in the repo): curvature islands + six facing patches become a graph of regions, borders and corner points on the sculpt.
+- Rings get four cuts per hole, borders ending on a narrow island are carried across it, sharp bends in borders become corner points, islands thinner than a set width dissolve.
+- One solver picks which corners are poles so that every region is four-sided and facing sides can carry equal cell counts; a border ending on a straight side costs no pole. A second solver sets the cell counts.
+- Each patch is filled with a regular grid, stuck onto the sculpt and relaxed. Every cut is copied point for point across x = 0, so the result is mirrored without cutting the mesh.
+- Smiley at 69k quads: 11 poles (was 365), all points mirrored; size spread 0.41 (was 0.18) and rows on the landmark lines 44% / 83% (was 93% / 99%) are still worse than the field result.
+
 ## 2026-11-30 — Quad flow: wide-grid tools, springs, hard landmark lines (dev)
 - `CHISEL_FLOW_SPLIT_SNAP=1`: each split casts its new points along the surface normal onto the surface, so a wide starting grid fills deep sockets instead of bridging them.
 - `CHISEL_QUAD_SPRING=rounds`: spring relax before the final quad relax (one rest length, tangent steps, seam and line points slide along their row); evens out quad sizes without new poles.
