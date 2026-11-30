@@ -2,6 +2,13 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-11-30 — Quad flow: grid clean-up, ~half the poles
+- New clean-up on Quad flow's coarse grid before it is split: dissolves 2-edge points, pairs neighbouring lone tris into quads, fuses 3-5-3-5 quads, rotates edges downhill. Smiley test at R192: poles 1383 -> 522 plain, 1342 -> 704 with Flow lines, 1152 -> 554 mirrored; no lone tris left, watertight.
+- Lone tris travel: a tri and the quad beside it re-split as a pentagon, stepping the tri toward its nearest lone partner until they pair up (each leftover tri becomes a 3-edge pole once split).
+- Moves keep every corner turning at least ~6 degrees, so no sliver quads form along a Flow line; seam and Flow line points never move; a bad result puts the original grid back.
+- Pole price follows Flow line size (dearer near small lines, cheaper near big ones), to steer leftovers off tight features. Measured effect so far is small.
+- Dev hooks: `CHISEL_QUAD_CLEAN` (rounds, 0 = off), `CHISEL_QUAD_CLEAN_DEBUG`, `CHISEL_QUAD_TRI_DE`, `CHISEL_QUAD_MIN_TURN`, `CHISEL_QUAD_PLACE`, `CHISEL_QUAD_PLACE_R0`.
+
 ## 2026-11-30 — Flow pattern switch, two dev hooks
 - The Pattern dropdown's length follows the special-projects switch, so one flip shows or hides Flow / Quad flow. Flow's tooltip no longer says "not with mirror".
 - Dev hook: `CHISEL_FLOWLINE_DUMP=file` appends each drawn Flow line (points, normals, camera) in the `CHISEL_FLOW_LINES` format. Off unless set.

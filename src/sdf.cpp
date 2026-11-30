@@ -1836,6 +1836,533 @@ std::vector<uint64_t> g_quad_diag;
 // merge's own flips and pole walk to keep (g_pin).
 std::vector<uint8_t> g_flow_pin;
 
+// ---- Quad clean-up: dissolve doublets, collapse 3-5-3-5 quads, walk 3-5 pairs --------
+// Quad flow's grid comes out with ~13% of its points as poles, and nearly all of them
+// are 3-5 pairs one step apart (a row that starts or stops: two patches of the position
+// field disagreeing by one step). A ball only needs 8. The flips and the pole walk the
+// triangle grid gets would cut across the squares, so the quads get their own moves:
+//   doublet:  a 2-edge point between two quads -> one quad, the point goes
+//   collapse: a quad's two opposite corners fuse into one (3+3 -> 4, and the other two
+//             corners lose an edge each: 3-5-3-5 round a quad -> four regular points)
+//   rotate:   the edge between two quads turns one step inside their hexagon
+// Each is taken when it lowers sum (valence - 4)^2, a seam point counting double with
+// target 3 (its reflection doubles it, as in flip_valence). Like reduce_poles, a pair
+// can't cancel where it stands, so in walk rounds a rotation that costs nothing moves
+// it on a coin toss until it meets another pair. Seam and guide-row points never move
+// or merge, a guide row's own edges never turn. Positions of touched points relax to
+// their neighbours' mean (snap callback puts them back on the surface). One-shot op:
+// the maps are rebuilt each round, allocation is fine here.
+// P/seam/pin are per vertex; tri + qd (hidden diagonals) in, same out, vertices compacted
+// (remap gives old -> new, 0xFFFFFFFF = gone).
+struct QuadCleanStats { uint32_t poles0 = 0, poles1 = 0, tris0 = 0, tris1 = 0, doublets = 0, tripairs = 0, tristeps = 0, collapses = 0, rotations = 0, walks = 0; bool reverted = false; };
+QuadCleanStats quad_clean(std::vector<Vec3>& P, std::vector<uint32_t>& tri, std::unordered_set<uint64_t>& qd,
+                          std::vector<uint8_t>* seam, std::vector<uint8_t>* pin, int rounds,
+                          const std::function<Vec3(Vec3, bool)>& snap,
+                          const std::function<Vec3(Vec3)>& normal_at,
+                          std::vector<uint32_t>& remap, const std::vector<float>* place = nullptr) {
+    using namespace flow;
+    QuadCleanStats st;
+    const uint32_t nv = (uint32_t)P.size();
+    auto is_s = [&](uint32_t v) { return seam && v < seam->size() && (*seam)[v]; };
+    auto is_p = [&](uint32_t v) { return pin && v < pin->size() && (*pin)[v]; };
+    auto fixed = [&](uint32_t v) { return is_s(v) || is_p(v); };
+    auto target = [&](uint32_t v) { return is_s(v) ? 3 : 4; };
+    // place: per-point price of a pole (1 = plain). Dearer near small Flow lines, cheaper
+    // near big ones, so the moves below push poles off the tight features.
+    auto wgt = [&](uint32_t v) { return (is_s(v) ? 2.0f : 1.0f) * (place && v < place->size() ? (*place)[v] : 1.0f); };
+    auto cost = [&](uint32_t v, int val) { const int e = val - target(v); return (float)(e * e) * wgt(v); };
+
+    // Faces: quads = tri pairs over a qd diagonal, in tri winding; the rest stay tris.
+    struct Face { uint32_t v[4]; uint8_t n; uint8_t alive; };
+    std::vector<Face> F;
+    {
+        const size_t nt = tri.size() / 3;
+        std::unordered_map<uint64_t, uint32_t> diag_tri; diag_tri.reserve(qd.size() * 2);
+        std::vector<uint8_t> done(nt, 0);
+        for (size_t t = 0; t < nt; t++) {
+            for (int i = 0; i < 3 && !done[t]; i++) {   // a tri pairs once, even if two of its edges are flagged
+                const uint64_t k = ekey(tri[t*3+i], tri[t*3+(i+1)%3]);
+                if (!qd.count(k)) continue;
+                auto it = diag_tri.find(k);
+                if (it == diag_tri.end()) { diag_tri.emplace(k, (uint32_t)t); continue; }
+                if (done[it->second]) continue;
+                // t and its mate share diagonal k: quad = (a, b, c, d) with b off it in t0.
+                const uint32_t t0 = it->second;
+                const uint32_t x = (uint32_t)(k >> 32), y = (uint32_t)k;
+                uint32_t a = 0, b = 0, c = 0;
+                for (int j = 0; j < 3; j++) {
+                    const uint32_t w = tri[t0*3+j];
+                    if (w != x && w != y) { b = w; a = tri[t0*3+(j+2)%3]; c = tri[t0*3+(j+1)%3]; }
+                }
+                uint32_t d = 0;
+                for (int j = 0; j < 3; j++) { const uint32_t w = tri[t*3+j]; if (w != x && w != y) d = w; }
+                // t0 runs a -> b -> c, so the quad is a b c d.
+                F.push_back({{a, b, c, d}, 4, 1});
+                done[t0] = done[t] = 1;
+            }
+        }
+        for (size_t t = 0; t < nt; t++)
+            if (!done[t]) F.push_back({{tri[t*3], tri[t*3+1], tri[t*3+2], 0}, 3, 1});
+    }
+
+    std::unordered_map<uint64_t, std::pair<int32_t, int32_t>> ef;   // polygon edge -> faces
+    std::vector<int> val(nv, 0);
+    std::vector<std::vector<uint32_t>> vf(nv);                       // vertex -> faces
+    std::vector<uint32_t> gone(nv, 0xFFFFFFFFu);                     // merged into
+    auto rebuild = [&]() {
+        ef.clear(); ef.reserve(F.size() * 4);
+        for (auto& L : vf) L.clear();
+        for (uint32_t f = 0; f < F.size(); f++) {
+            if (!F[f].alive) continue;
+            for (int i = 0; i < F[f].n; i++) {
+                vf[F[f].v[i]].push_back(f);
+                auto ins = ef.emplace(ekey(F[f].v[i], F[f].v[(i+1)%F[f].n]), std::make_pair((int32_t)f, -1));
+                if (!ins.second) ins.first->second.second = (int32_t)f;
+            }
+        }
+        std::fill(val.begin(), val.end(), 0);
+        for (auto& kv : ef) { val[(uint32_t)(kv.first >> 32)]++; val[(uint32_t)kv.first]++; }
+    };
+    auto poles = [&]() {
+        uint32_t n = 0;
+        for (uint32_t v = 0; v < nv; v++) if (gone[v] == 0xFFFFFFFFu && val[v] > 0 && val[v] != target(v)) n++;
+        return n;
+    };
+    // A polygon faces the surface's way (Newell normal . surface normal at its middle) and
+    // is convex enough: every corner's turn agrees with it.
+    auto face_ok = [&](const uint32_t* v, int n) {
+        Vec3 c(0, 0, 0), nn(0, 0, 0);
+        for (int i = 0; i < n; i++) { c = c + P[v[i]]; nn = nn + P[v[i]].cross(P[v[(i+1)%n]]); }
+        c = c * (1.0f / (float)n);
+        const Vec3 sn = normal_at(c);
+        if (nn.dot(sn) <= 0.0f) return false;
+        // Every corner must turn the surface's way, and by at least ~6 degrees: a corner
+        // that's nearly straight (a quad with three corners in a row) is a sliver.
+        static const float MIN_TURN = env_float("CHISEL_QUAD_MIN_TURN", 0.1f);   // sin of the turn
+        const Vec3 su = unit(sn);
+        for (int i = 0; i < n; i++) {
+            const Vec3 a = P[v[(i+n-1)%n]], b = P[v[i]], d = P[v[(i+1)%n]];
+            const Vec3 e1 = b - a, e2 = d - b;
+            const float l = e1.length() * e2.length();
+            if (l < 1e-30f || e1.cross(e2).dot(su) <= MIN_TURN * l) return false;
+        }
+        return true;
+    };
+    rebuild();
+    st.poles0 = poles();
+    for (const Face& f : F) st.tris0 += f.alive && f.n == 3;
+    std::vector<uint8_t> busy(nv, 0), fdirty;
+    std::vector<uint32_t> touched;
+    auto touch = [&](uint32_t v) { if (!busy[v]) { busy[v] = 1; touched.push_back(v); } };
+    // x and y already meet in some face (as an edge or across it): a new edge between them
+    // would clash with that face's hidden diagonal once quads go back to tri pairs.
+    auto share_face = [&](uint32_t x, uint32_t y) {
+        for (uint32_t g : vf[x]) { if (!F[g].alive) continue; for (int i = 0; i < F[g].n; i++) if (F[g].v[i] == y) return true; }
+        return false;
+    };
+    // Dev: CHISEL_QUAD_CLEAN_DEBUG=1 checks the polygon mesh after each kind of move.
+    static const bool QDBG = std::getenv("CHISEL_QUAD_CLEAN_DEBUG") != nullptr;
+    auto poly_bad = [&](const char* what, int round) {
+        if (!QDBG) return;
+        std::unordered_map<uint64_t, int> c;
+        for (const Face& f : F) if (f.alive) for (int i = 0; i < f.n; i++) c[ekey(f.v[i], f.v[(i+1)%f.n])]++;
+        int bad = 0; uint64_t ex = 0;
+        for (auto& kv : c) {
+            const uint32_t a = (uint32_t)(kv.first >> 32), b = (uint32_t)kv.first;
+            if (kv.second != ((is_s(a) && is_s(b)) ? 1 : 2)) { bad++; ex = kv.first; }
+        }
+        // degenerate faces (a corner twice)
+        int degen = 0;
+        for (const Face& f : F) if (f.alive) for (int i = 0; i < f.n; i++) for (int j = i + 1; j < f.n; j++) degen += f.v[i] == f.v[j];
+        if (bad || degen) std::printf("[quad-clean-dbg] round %d after %s: %d bad edges (e.g. %u-%u x%d), %d degenerate faces\n",
+                                      round, what, bad, (uint32_t)(ex >> 32), (uint32_t)ex, bad ? c[ex] : 0, degen);
+    };
+    // Kept to put back if the result isn't a clean surface.
+    const std::vector<Vec3> P_in = P;
+    const std::vector<uint32_t> tri_in = tri;
+    const std::unordered_set<uint64_t> qd_in = qd;
+
+    int idle = 0;
+    for (int round = 0; round < rounds; round++) {
+        rebuild();
+        std::fill(busy.begin(), busy.end(), 0);
+        fdirty.assign(F.size(), 0);
+        touched.clear();
+        const bool walk = round % 2 == 1;
+        uint32_t ops = 0;
+
+        // Doublets.
+        for (uint32_t v = 0; v < nv; v++) {
+            if (val[v] != 2 || fixed(v) || busy[v] || vf[v].size() != 2) continue;
+            const uint32_t f1 = vf[v][0], f2 = vf[v][1];
+            if (F[f1].n != 4 || F[f2].n != 4 || fdirty[f1] || fdirty[f2]) continue;
+            auto from = [&](uint32_t f) {   // the quad rotated to start at v
+                int i = 0; while (F[f].v[i] != v) i++;
+                return std::array<uint32_t, 4>{ F[f].v[i], F[f].v[(i+1)%4], F[f].v[(i+2)%4], F[f].v[(i+3)%4] };
+            };
+            const auto q1 = from(f1), q2 = from(f2);   // (v a x b), (v b y a)
+            if (q1[1] != q2[3] || q1[3] != q2[1]) continue;
+            const uint32_t nq[4] = { q1[1], q1[2], q1[3], q2[2] };   // a x b y
+            if (nq[1] == nq[3] || busy[nq[0]] || busy[nq[2]]) continue;
+            {   // a and b may meet in no other face
+                int both = 0;
+                for (uint32_t g : vf[nq[0]]) { if (!F[g].alive) continue;
+                    for (int i = 0; i < F[g].n; i++) if (F[g].v[i] == nq[2]) both++; }
+                if (both != 2) continue;
+            }
+            if (!face_ok(nq, 4)) continue;
+            F[f1] = {{nq[0], nq[1], nq[2], nq[3]}, 4, 1};
+            F[f2].alive = 0;
+            fdirty[f1] = fdirty[f2] = 1;
+            gone[v] = nq[0];
+            touch(v); touch(nq[0]); touch(nq[2]);
+            st.doublets++; ops++;
+        }
+
+        poly_bad("doublets", round);
+        // Lone tris side by side -> one quad (their shared edge goes). Every tri left on the
+        // grid becomes a 3-edge pole once split, so this pays even at a small valence cost.
+        {
+            std::vector<uint64_t> tk;
+            for (auto& kv : ef) if (kv.second.second >= 0) tk.push_back(kv.first);
+            std::sort(tk.begin(), tk.end());
+            for (uint64_t k : tk) {
+                const auto fp = ef[k];
+                const uint32_t f1 = (uint32_t)fp.first, f2 = (uint32_t)fp.second;
+                if (!F[f1].alive || !F[f2].alive || F[f1].n != 3 || F[f2].n != 3 || fdirty[f1] || fdirty[f2]) continue;
+                const uint32_t a0 = (uint32_t)(k >> 32), b0 = (uint32_t)k;
+                if (is_p(a0) && is_p(b0)) continue;            // a guide row's own edge
+                if (is_s(a0) && is_s(b0)) continue;
+                // f1 runs a -> b -> c, f2 runs b -> a -> d: quad a d b c.
+                int i1 = -1;
+                for (int i = 0; i < 3; i++) if (F[f1].v[i] == a0 && F[f1].v[(i+1)%3] == b0) i1 = i;
+                const uint32_t a = i1 >= 0 ? a0 : b0, b = i1 >= 0 ? b0 : a0;
+                if (i1 < 0) for (int i = 0; i < 3; i++) if (F[f1].v[i] == a && F[f1].v[(i+1)%3] == b) i1 = i;
+                if (i1 < 0) continue;
+                const uint32_t c = F[f1].v[(i1+2)%3];
+                uint32_t d = 0xFFFFFFFFu;
+                for (int i = 0; i < 3; i++) { const uint32_t w = F[f2].v[i]; if (w != a && w != b) d = w; }
+                if (d == 0xFFFFFFFFu || d == c || busy[a] || busy[b] || busy[c] || busy[d]) continue;
+                if (val[a] <= 2 || val[b] <= 2 || share_face(c, d)) continue;
+                const float dv = cost(a, val[a] - 1) + cost(b, val[b] - 1) - cost(a, val[a]) - cost(b, val[b]);
+                if (dv > 1.0f) continue;
+                const uint32_t nq[4] = { a, d, b, c };
+                if (!face_ok(nq, 4)) continue;
+                F[f1] = {{a, d, b, c}, 4, 1};
+                F[f2].alive = 0;
+                fdirty[f1] = fdirty[f2] = 1;
+                touch(a); touch(b); touch(c); touch(d);
+                st.tripairs++; ops++;
+            }
+        }
+
+        poly_bad("tri pairs", round);
+        // Lone tris travel. Each still alone picks the nearest other lone tri (greedy
+        // matching, closest pairs first, within ~10 grid steps) and takes one step toward
+        // it: with a neighbouring quad it makes a pentagon, which splits into tri + quad
+        // five ways; the way whose tri lands nearest the partner wins if it gets closer and
+        // costs at most TRI_DE in valence. Two that touch pair up next round (above).
+        {
+            static const int TRI_DE = (int)env_float("CHISEL_QUAD_TRI_DE", 2.0f);   // dev
+            std::vector<uint32_t> lone;
+            std::vector<Vec3> cen;
+            double el = 0.0; size_t ne = 0;
+            for (uint32_t f = 0; f < F.size(); f++) {
+                if (!F[f].alive) continue;
+                if (F[f].n == 4 && ne < 4096) { el += (P[F[f].v[0]] - P[F[f].v[1]]).length(); ne++; }
+                if (F[f].n != 3 || fdirty[f]) continue;
+                lone.push_back(f);
+                cen.push_back((P[F[f].v[0]] + P[F[f].v[1]] + P[F[f].v[2]]) * (1.0f / 3.0f));
+            }
+            const float step_len = ne ? (float)(el / (double)ne) : 1.0f;
+            const float D = 10.0f * step_len;
+            // Greedy matching via a hash of cell D.
+            std::unordered_map<uint64_t, std::vector<uint32_t>> cells;
+            auto cell_of = [&](Vec3 p, int dx, int dy, int dz) {
+                const int64_t x = (int64_t)std::floor(p.x / D) + dx, y = (int64_t)std::floor(p.y / D) + dy, z = (int64_t)std::floor(p.z / D) + dz;
+                return ((uint64_t)(x & 0x1FFFFF) << 42) | ((uint64_t)(y & 0x1FFFFF) << 21) | (uint64_t)(z & 0x1FFFFF);
+            };
+            for (uint32_t i = 0; i < lone.size(); i++) cells[cell_of(cen[i], 0, 0, 0)].push_back(i);
+            std::vector<std::pair<float, uint64_t>> cand;
+            for (uint32_t i = 0; i < lone.size(); i++)
+                for (int dx = -1; dx <= 1; dx++) for (int dy = -1; dy <= 1; dy++) for (int dz = -1; dz <= 1; dz++) {
+                    auto it = cells.find(cell_of(cen[i], dx, dy, dz));
+                    if (it == cells.end()) continue;
+                    for (uint32_t j : it->second) if (j > i) {
+                        const float d = (cen[i] - cen[j]).length();
+                        if (d < D) cand.push_back({ d, ((uint64_t)i << 32) | j });
+                    }
+                }
+            std::sort(cand.begin(), cand.end());
+            std::vector<int32_t> mate(lone.size(), -1);
+            for (auto& c : cand) {
+                const uint32_t i = (uint32_t)(c.second >> 32), j = (uint32_t)c.second;
+                if (mate[i] < 0 && mate[j] < 0) { mate[i] = (int32_t)j; mate[j] = (int32_t)i; }
+            }
+            for (uint32_t i = 0; i < lone.size(); i++) {
+                if (mate[i] < 0) continue;
+                const uint32_t ft = lone[i];
+                if (!F[ft].alive || fdirty[ft]) continue;
+                const Vec3 goal = cen[mate[i]];
+                const Vec3 now = (P[F[ft].v[0]] + P[F[ft].v[1]] + P[F[ft].v[2]]) * (1.0f / 3.0f);
+                const float d_now = (now - goal).length();
+                float best_de = 1e30f; float best_d = d_now - 0.25f * step_len;
+                uint32_t best_q = 0, bt[3] = {0, 0, 0}, bq[4] = {0, 0, 0, 0};
+                bool found = false;
+                for (int e = 0; e < 3; e++) {
+                    const uint32_t a = F[ft].v[e], b = F[ft].v[(e+1)%3], c = F[ft].v[(e+2)%3];
+                    if (is_p(a) && is_p(b)) continue;
+                    auto it = ef.find(ekey(a, b));
+                    if (it == ef.end() || it->second.second < 0) continue;
+                    const uint32_t fq = (uint32_t)(it->second.first == (int32_t)ft ? it->second.second : it->second.first);
+                    if (!F[fq].alive || F[fq].n != 4 || fdirty[fq]) continue;
+                    int k = -1;
+                    for (int j = 0; j < 4; j++) if (F[fq].v[j] == b && F[fq].v[(j+1)%4] == a) k = j;
+                    if (k < 0) continue;
+                    const uint32_t x = F[fq].v[(k+2)%4], y = F[fq].v[(k+3)%4];
+                    const uint32_t Pn[5] = { a, x, y, b, c };
+                    bool distinct = true;
+                    for (int u = 0; u < 5; u++) for (int w = u + 1; w < 5; w++) distinct &= Pn[u] != Pn[w];
+                    bool busy5 = false;
+                    for (uint32_t w : Pn) busy5 |= busy[w] != 0;
+                    if (!distinct || busy5) continue;
+                    for (int o = 0; o < 5; o++) {
+                        if (o == 3) continue;                       // (b c a) + (a x y b): where it is
+                        const uint32_t t0 = Pn[o], t1 = Pn[(o+1)%5], t2 = Pn[(o+2)%5];
+                        const uint32_t q0 = t2, q1 = Pn[(o+3)%5], q2 = Pn[(o+4)%5], q3 = t0;
+                        if (is_s(t0) && is_s(t2)) continue;         // no edge laid in the mirror plane
+                        // the new diagonal t0-t2 may meet in no face but these two
+                        bool clash = false;
+                        for (uint32_t g : vf[t0]) {
+                            if (g == ft || g == fq || !F[g].alive) continue;
+                            for (int j = 0; j < F[g].n; j++) clash |= F[g].v[j] == t2;
+                        }
+                        if (clash) continue;
+                        // valence: a-b goes, t0-t2 comes
+                        int dv[5] = {0, 0, 0, 0, 0};
+                        dv[0]--; dv[3]--; dv[o]++; dv[(o+2)%5]++;
+                        float de = 0.0f; bool low = false;
+                        for (int u = 0; u < 5; u++) {
+                            if (!dv[u]) continue;
+                            de += cost(Pn[u], val[Pn[u]] + dv[u]) - cost(Pn[u], val[Pn[u]]);
+                            low |= val[Pn[u]] + dv[u] < 3;
+                        }
+                        if (low || de > TRI_DE) continue;
+                        const Vec3 nc = (P[t0] + P[t1] + P[t2]) * (1.0f / 3.0f);
+                        const float d = (nc - goal).length();
+                        if (d >= best_d && !(found && de < best_de && d < d_now - 0.25f * step_len)) continue;
+                        const uint32_t nt[3] = { t0, t1, t2 }, nq[4] = { q0, q1, q2, q3 };
+                        if (!face_ok(nt, 3) || !face_ok(nq, 4)) continue;
+                        best_d = d; best_de = de; found = true; best_q = fq;
+                        std::copy(nt, nt + 3, bt); std::copy(nq, nq + 4, bq);
+                    }
+                }
+                if (!found) continue;
+                F[ft] = {{bt[0], bt[1], bt[2], 0}, 3, 1};
+                F[best_q] = {{bq[0], bq[1], bq[2], bq[3]}, 4, 1};
+                fdirty[ft] = fdirty[best_q] = 1;
+                for (int u = 0; u < 3; u++) touch(bt[u]);
+                for (int u = 0; u < 4; u++) touch(bq[u]);
+                st.tristeps++; ops++;
+            }
+        }
+        poly_bad("tri steps", round);
+        // Diagonal collapses (only where they lower the cost).
+        for (uint32_t f = 0; f < F.size(); f++) {
+            if (!F[f].alive || F[f].n != 4 || fdirty[f]) continue;
+            for (int s = 0; s < 2; s++) {
+                const uint32_t a = F[f].v[s], b = F[f].v[s+1], c = F[f].v[(s+2)%4], d = F[f].v[(s+3)%4];
+                if (fixed(a) || fixed(c) || busy[a] || busy[b] || busy[c] || busy[d]) continue;
+                bool dirty = false;
+                for (uint32_t g : vf[a]) dirty |= fdirty[g] != 0;
+                for (uint32_t g : vf[c]) dirty |= fdirty[g] != 0;
+                if (dirty) continue;
+                // Neighbours of a and c may share only b and d (else the fuse is non-manifold).
+                std::unordered_set<uint32_t> na;
+                for (uint32_t g : vf[a]) for (int i = 0; i < F[g].n; i++)
+                    if (F[g].v[i] == a) { na.insert(F[g].v[(i+1)%F[g].n]); na.insert(F[g].v[(i+F[g].n-1)%F[g].n]); }
+                bool bad = false;
+                for (uint32_t g : vf[c]) for (int i = 0; i < F[g].n && !bad; i++)
+                    if (F[g].v[i] == c) {
+                        const uint32_t u1 = F[g].v[(i+1)%F[g].n], u2 = F[g].v[(i+F[g].n-1)%F[g].n];
+                        if ((na.count(u1) && u1 != b && u1 != d) || (na.count(u2) && u2 != b && u2 != d)) bad = true;
+                    }
+                if (bad || val[b] <= 3 || val[d] <= 3) continue;
+                const int vm = val[a] + val[c] - 2;
+                const float e_old = cost(a, val[a]) + cost(c, val[c]) + cost(b, val[b]) + cost(d, val[d]);
+                const float e_new = cost(a, vm) + cost(b, val[b] - 1) + cost(d, val[d] - 1);
+                if (e_new >= e_old - 1e-6f) continue;
+                // Try it: fuse c into a at the middle, check every face round the new point.
+                const Vec3 pa = P[a];
+                P[a] = snap((P[a] + P[c]) * 0.5f, false);
+                bool ok = true;
+                for (int pass = 0; pass < 2 && ok; pass++)
+                    for (uint32_t g : (pass ? vf[c] : vf[a])) {
+                        if (g == f) continue;
+                        uint32_t w[4]; for (int i = 0; i < F[g].n; i++) w[i] = F[g].v[i] == c ? a : F[g].v[i];
+                        if (!face_ok(w, F[g].n)) { ok = false; break; }
+                    }
+                if (!ok) { P[a] = pa; continue; }
+                for (uint32_t g : vf[c]) for (int i = 0; i < F[g].n; i++) if (F[g].v[i] == c) F[g].v[i] = a;
+                F[f].alive = 0;
+                for (uint32_t g : vf[a]) fdirty[g] = 1;
+                for (uint32_t g : vf[c]) fdirty[g] = 1;
+                gone[c] = a;
+                touch(a); touch(b); touch(c); touch(d);
+                st.collapses++; ops++;
+                break;
+            }
+        }
+
+        poly_bad("collapses", round);
+        // Edge rotations: downhill always, sideways (a walk step) on a coin toss.
+        std::vector<uint64_t> keys; keys.reserve(ef.size());
+        for (auto& kv : ef) if (kv.second.second >= 0) keys.push_back(kv.first);
+        std::sort(keys.begin(), keys.end());
+        for (uint64_t k : keys) {
+            const auto& fp = ef[k];
+            const uint32_t fa = (uint32_t)fp.first, fb = (uint32_t)fp.second;
+            if (!F[fa].alive || !F[fb].alive || F[fa].n != 4 || F[fb].n != 4 || fdirty[fa] || fdirty[fb]) continue;
+            uint32_t u = (uint32_t)(k >> 32), v = (uint32_t)k;
+            if (is_p(u) && is_p(v)) continue;                 // a guide row's own edge
+            // f1 runs u -> v; swap names so it does.
+            auto runs = [&](uint32_t f, uint32_t x, uint32_t y) {
+                for (int i = 0; i < 4; i++) if (F[f].v[i] == x && F[f].v[(i+1)%4] == y) return i;
+                return -1;
+            };
+            uint32_t f1 = fa, f2 = fb;
+            int i1 = runs(f1, u, v);
+            if (i1 < 0) { std::swap(f1, f2); i1 = runs(f1, u, v); }
+            const int i2 = runs(f2, v, u);
+            if (i1 < 0 || i2 < 0) continue;
+            // Hexagon in winding order: u r s v p q (f2 gives u r s v, f1 gives v p q u).
+            const uint32_t p = F[f1].v[(i1+2)%4], q = F[f1].v[(i1+3)%4];
+            const uint32_t r = F[f2].v[(i2+2)%4], s = F[f2].v[(i2+3)%4];
+            const uint32_t H[6] = { u, r, s, v, p, q };
+            bool any_busy = false;
+            for (int i = 0; i < 6; i++) for (int j = i + 1; j < 6; j++) any_busy |= H[i] == H[j];
+            for (uint32_t h : H) any_busy |= busy[h] != 0;
+            if (any_busy || val[u] <= 3 || val[v] <= 3) continue;
+            const float e_old = cost(u, val[u]) + cost(v, val[v]);
+            int best = -1; float best_d = 1e30f;
+            for (int o = 0; o < 2; o++) {   // new edge r-p (o = 0) or s-q (o = 1)
+                const uint32_t x = o ? s : r, y = o ? q : p;
+                if (x == y || ef.count(ekey(x, y)) || share_face(x, y)) continue;
+                if (is_s(x) && is_s(y)) continue;             // no edge laid in the mirror plane
+                const float dlt = cost(u, val[u] - 1) + cost(v, val[v] - 1) + cost(x, val[x] + 1) + cost(y, val[y] + 1)
+                              - e_old - cost(x, val[x]) - cost(y, val[y]);
+                if (dlt < best_d) { best_d = dlt; best = o; }
+            }
+            if (best < 0) continue;
+            bool take = best_d < -1e-6f;
+            bool moved_pole = false;
+            if (!take && std::fabs(best_d) <= 1e-6f && walk) {
+                for (uint32_t h : H) moved_pole |= val[h] != target(h);
+                take = moved_pole && coin(((uint64_t)round << 40) ^ k) < 0.5f;
+            }
+            if (!take) continue;
+            uint32_t n1[4], n2[4];
+            if (best == 0) { const uint32_t a1[4] = {r, s, v, p}, a2[4] = {p, q, u, r}; std::copy(a1, a1+4, n1); std::copy(a2, a2+4, n2); }
+            else           { const uint32_t a1[4] = {s, v, p, q}, a2[4] = {q, u, r, s}; std::copy(a1, a1+4, n1); std::copy(a2, a2+4, n2); }
+            if (!face_ok(n1, 4) || !face_ok(n2, 4)) continue;
+            F[f1] = {{n1[0], n1[1], n1[2], n1[3]}, 4, 1};
+            F[f2] = {{n2[0], n2[1], n2[2], n2[3]}, 4, 1};
+            fdirty[f1] = fdirty[f2] = 1;
+            for (uint32_t h : H) touch(h);
+            if (best_d < -1e-6f) st.rotations++; else st.walks++;
+            ops++;
+        }
+
+        poly_bad("rotations", round);
+        // Settle: touched points (and their rings) to their neighbours' mean, on the surface.
+        if (!touched.empty()) {
+            rebuild();
+            std::vector<uint32_t> ring = touched;
+            for (uint32_t t : touched)
+                for (uint32_t g : vf[t]) for (int i = 0; i < F[g].n; i++) ring.push_back(F[g].v[i]);
+            std::sort(ring.begin(), ring.end()); ring.erase(std::unique(ring.begin(), ring.end()), ring.end());
+            for (int it = 0; it < 2; it++)
+                for (uint32_t v : ring) {
+                    if (fixed(v) || gone[v] != 0xFFFFFFFFu || vf[v].empty()) continue;
+                    Vec3 sum(0, 0, 0); int cnt = 0;
+                    for (uint32_t g : vf[v]) for (int i = 0; i < F[g].n; i++)
+                        if (F[g].v[i] == v) { sum = sum + P[F[g].v[(i+1)%F[g].n]] + P[F[g].v[(i+F[g].n-1)%F[g].n]]; cnt += 2; }
+                    const Vec3 n = unit(normal_at(P[v]));
+                    Vec3 d = sum * (1.0f / (float)cnt) - P[v];
+                    d = d - n * d.dot(n);
+                    const Vec3 old = P[v];
+                    P[v] = snap(P[v] + d * 0.5f, false);
+                    bool ok = true;
+                    for (uint32_t g : vf[v]) ok = ok && face_ok(F[g].v, F[g].n);
+                    if (!ok) P[v] = old;
+                }
+        }
+        // Stop after 10 downhill rounds in a row that found nothing (the walk rounds in
+        // between keep moving pairs, so an early quiet round isn't the end).
+        if (!walk) { idle = ops == 0 ? idle + 1 : 0; if (idle >= 10) break; }
+    }
+    rebuild();
+    st.poles1 = poles();
+
+    // Back to tris + diagonals, vertices compacted.
+    remap.assign(nv, 0xFFFFFFFFu);
+    std::vector<Vec3> P2; std::vector<uint8_t> s2, p2;
+    auto id = [&](uint32_t v) {
+        if (remap[v] == 0xFFFFFFFFu) {
+            remap[v] = (uint32_t)P2.size(); P2.push_back(P[v]);
+            if (seam) s2.push_back((*seam)[v]);
+            if (pin) p2.push_back((*pin)[v]);
+        }
+        return remap[v];
+    };
+    tri.clear(); qd.clear();
+    // Each quad splits along its shorter diagonal, unless that pair of corners is already
+    // an edge or another quad's diagonal (after the moves two quads can share opposite
+    // corners): then along the other one.
+    std::unordered_set<uint64_t> taken;
+    for (const Face& f : F) {
+        if (!f.alive) continue;
+        for (int i = 0; i < f.n; i++) taken.insert(ekey(id(f.v[i]), id(f.v[(i+1)%f.n])));
+    }
+    for (const Face& f : F) {
+        if (!f.alive) continue;
+        uint32_t w[4]; for (int i = 0; i < f.n; i++) w[i] = id(f.v[i]);
+        if (f.n == 3) { tri.insert(tri.end(), w, w + 3); continue; }
+        bool d02 = (P2[w[0]] - P2[w[2]]).length() <= (P2[w[1]] - P2[w[3]]).length();
+        if (taken.count(d02 ? ekey(w[0], w[2]) : ekey(w[1], w[3]))) d02 = !d02;
+        taken.insert(d02 ? ekey(w[0], w[2]) : ekey(w[1], w[3]));
+        const uint32_t a = d02 ? w[0] : w[1], b = d02 ? w[1] : w[2], c = d02 ? w[2] : w[3], d = d02 ? w[3] : w[0];
+        const uint32_t q6[6] = { a, b, c, a, c, d };
+        tri.insert(tri.end(), q6, q6 + 6);
+        qd.insert(ekey(a, c));
+    }
+    for (const Face& f : F) st.tris1 += f.alive && f.n == 3;
+    // Safety net: every edge in two tris (a seam-seam edge in one, its twin comes with the
+    // reflection). Anything else -> the grid as it came in.
+    {
+        std::unordered_map<uint64_t, int> ec; ec.reserve(tri.size());
+        for (size_t t = 0; t < tri.size(); t += 3)
+            for (int i = 0; i < 3; i++) ec[ekey(tri[t+i], tri[t+(i+1)%3])]++;
+        size_t bad = 0;
+        for (auto& kv : ec) {
+            const uint32_t a = (uint32_t)(kv.first >> 32), b = (uint32_t)kv.first;
+            const bool se = seam && s2[a] && s2[b];
+            if (kv.second != (se ? 1 : 2)) bad++;
+        }
+        if (bad) {
+            std::printf("[sdf-flow] quad clean-up: %zu bad edges, keeping the grid as it was\n", bad);
+            P = P_in; tri = tri_in; qd = qd_in;
+            for (uint32_t v = 0; v < nv; v++) remap[v] = v;
+            st.reverted = true; st.poles1 = st.poles0; st.tris1 = st.tris0;
+            return st;
+        }
+    }
+    P.swap(P2);
+    if (seam) seam->swap(s2);
+    if (pin) pin->swap(p2);
+    return st;
+}
+
 // Mirror (seam != nullptr): m is the +x half from clip_to_plus_x, seam its x = 0 verts.
 // The grid gets a row along the seam (field pinned there, points slid onto x = 0), the
 // half comes back with its seam flags, and the caller reflects it as on the MC path.
@@ -2567,6 +3094,61 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
                 if (a != 0xFFFFFFFFu && b != 0xFFFFFFFFu) q2.insert(ekey(a, b));
             }
             qd.swap(q2);
+        }
+        // Quads: their own clean-up (quad_clean above). Dev: CHISEL_QUAD_CLEAN = rounds,
+        // 0 = off (the first-cut grid, byte-identical).
+        static const int QCLEAN = (int)env_float("CHISEL_QUAD_CLEAN", 60.0f);
+        if (quad && QCLEAN > 0) {
+            const uint32_t n0 = base.vertex_count();
+            std::vector<Vec3> P(n0);
+            for (uint32_t v = 0; v < n0; v++) P[v] = Vec3(base.pos_x[v], base.pos_y[v], base.pos_z[v]);
+            std::vector<uint32_t> rm;
+            // Where poles may go (drawn/found Flow lines only). A line's size = its extent over
+            // the model's; under PLACE_R0 it pushes poles away (dearer, up to x4 at its
+            // feet), over it it draws them in (cheaper, down to x0.5): the eyes keep their
+            // loops, the mouth arc and the open surface take the leftovers. Falls off over
+            // 3 grid steps. Dev: CHISEL_QUAD_PLACE = strength (0 = off), _R0.
+            static const float PLACE_K  = env_float("CHISEL_QUAD_PLACE", 1.0f);
+            static const float PLACE_R0 = env_float("CHISEL_QUAD_PLACE_R0", 0.35f);
+            std::vector<float> place;
+            if (guide && !guide->plane && PLACE_K > 0.0f && !guide->stroke_end.empty()) {
+                Vec3 lo = P[0], hi = P[0];
+                for (const Vec3& q : P) { lo = Vec3(std::min(lo.x, q.x), std::min(lo.y, q.y), std::min(lo.z, q.z));
+                                           hi = Vec3(std::max(hi.x, q.x), std::max(hi.y, q.y), std::max(hi.z, q.z)); }
+                const float size = (hi - lo).length();
+                const float R = 3.0f * s;
+                place.assign(n0, 1.0f);
+                uint32_t s0 = 0;
+                for (uint32_t e : guide->stroke_end) {
+                    if (e < s0 + 2) { s0 = e; continue; }
+                    Vec3 a = guide->pts[s0], b = guide->pts[s0];
+                    for (uint32_t i = s0; i < e; i++) { const Vec3 q = guide->pts[i];
+                        a = Vec3(std::min(a.x, q.x), std::min(a.y, q.y), std::min(a.z, q.z));
+                        b = Vec3(std::max(b.x, q.x), std::max(b.y, q.y), std::max(b.z, q.z)); }
+                    const float ext = std::max((b - a).length(), 1e-6f);
+                    const float c = std::min(3.0f, std::max(-0.5f, PLACE_K * (PLACE_R0 * size / ext - 1.0f)));
+                    for (uint32_t v = 0; v < n0; v++) {
+                        float d2 = 1e30f;
+                        for (uint32_t i = s0; i < e; i++) d2 = std::min(d2, (P[v] - guide->pts[i]).dot(P[v] - guide->pts[i]));
+                        if (d2 < 9.0f * R * R) place[v] += c * std::exp(-d2 / (R * R));
+                    }
+                    s0 = e;
+                }
+                for (float& w : place) w = std::min(4.0f, std::max(0.25f, w));
+            }
+            const auto qs = quad_clean(P, base.indices, qd, seam ? &CS : nullptr, guide ? &GP : nullptr, QCLEAN,
+                                       [&](Vec3 p, bool on) { return snap_pt(p, on); },
+                                       [&](Vec3 p) { return unit(grad(p)); }, rm, place.empty() ? nullptr : &place);
+            base.pos_x.resize(P.size()); base.pos_y.resize(P.size()); base.pos_z.resize(P.size());
+            for (size_t v = 0; v < P.size(); v++) { base.pos_x[v] = P[v].x; base.pos_y[v] = P[v].y; base.pos_z[v] = P[v].z; }
+            if (HOMEDBG) {
+                std::vector<Vec3> h2(P.size());
+                for (size_t x = 0; x < rm.size(); x++) if (rm[x] != 0xFFFFFFFFu) h2[rm[x]] = HOME[x];
+                HOME.swap(h2);
+            }
+            std::printf("[sdf-flow] quad clean-up: poles %u -> %u, lone tris %u -> %u (%u doublets, %u tri pairs, %u tri steps, %u collapses, %u rotations, %u walk steps)%s\n",
+                        qs.poles0, qs.poles1, qs.tris0, qs.tris1, qs.doublets, qs.tripairs, qs.tristeps, qs.collapses, qs.rotations, qs.walks,
+                        qs.reverted ? " REVERTED" : "");
         }
         // Mirror: seam points stay put and no flip lays an edge in the mirror plane.
         // Quads: no flips or walk, they would cut across the squares (the 4-way grid's
