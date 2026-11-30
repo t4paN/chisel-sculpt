@@ -2173,6 +2173,24 @@ int main(int argc, char* argv[]) {
                     input.notification_timer = 2.0f;
                     std::printf("[flowline] line of %zu points added, %zu on the mesh\n",
                                 g_flowline_live.pts.size(), lines.size());
+                    // Dev: CHISEL_FLOWLINE_DUMP=file appends each line in CHISEL_FLOW_LINES
+                    // format ("x y z" rows, blank row between lines), plus its normals and the
+                    // camera as comments, so hand-drawn examples can be studied offline.
+                    if (const char* df = std::getenv("CHISEL_FLOWLINE_DUMP")) {
+                        if (FILE* f = std::fopen(df, "a")) {
+                            const Vec3 ce = camera.get_position(), ct = camera.target;
+                            std::fprintf(f, "# line %zu on entity %u, %zu pts; eye %g %g %g target %g %g %g\n",
+                                         lines.size(), (unsigned)scene.active_entity().id,
+                                         g_flowline_live.pts.size(), ce.x, ce.y, ce.z, ct.x, ct.y, ct.z);
+                            for (size_t i = 0; i < g_flowline_live.pts.size(); ++i) {
+                                const Vec3& q = g_flowline_live.pts[i];
+                                const Vec3& m = g_flowline_live.nrm[i];
+                                std::fprintf(f, "%g %g %g # n %g %g %g\n", q.x, q.y, q.z, m.x, m.y, m.z);
+                            }
+                            std::fprintf(f, "\n");
+                            std::fclose(f);
+                        }
+                    }
                 }
                 g_flowline_live = FlowLine{};
             }

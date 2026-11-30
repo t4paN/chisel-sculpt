@@ -7,6 +7,7 @@
 #include "chisel_debug.h"
 #include "remesh.h"          // snap_mesh_to_soup
 #include "multires_stack.h"  // coarse splat soup: project_down_to_level, cascade_to_level
+#include "input.h"           // kSpecialProjects (Flow / Quad flow shown or hidden)
 #include <glad/glad.h>
 #include <cstdio>
 #include <cstring>
@@ -5406,16 +5407,17 @@ const SdfChoice kPatternItems[] = {
     { "Plain",           "Even triangles, no pull from the shape's bends" },
     { "Curvature, 6-way", "Triangle rows follow the shape's bends in 60-degree steps, the way triangles tile; the clean-up flips edges to match" },
     { "Graph paper",      "Triangle rows run along the world's X, Y and Z, like a grid laid over the model" },
-    { "Flow",             "Lays a fresh triangle grid whose rows flow round the shape as one: far fewer poles and kinks. A little slower. Not with mirror yet" },
+    { "Flow",             "Lays a fresh triangle grid whose rows flow round the shape as one: far fewer poles and kinks. A little slower" },
     { "Quad flow",        "Like Flow, on a square grid: each square is two triangles sharing a diagonal" },
 };
 const SdfChoice kPolesItems[] = {
     { "Walk & cancel", "Needless poles wander until pairs meet and cancel out" },
 };
 const SdfRow kModeRow    = { "Mode",    kModeItems,    2, 0 };
-// Flow and Quad flow are parked (special projects): hidden from the dialog, still
-// reachable with CHISEL_MERGE_PATTERN=4/5.
-const SdfRow kPatternRow = { "Pattern", kPatternItems, 4, (int)SdfPattern::CurvatureNudge, 6 };
+// Flow and Quad flow are parked (special projects): hidden from the dialog unless
+// kSpecialProjects (input.h), still reachable with CHISEL_MERGE_PATTERN=4/5.
+const SdfRow kPatternRow = { "Pattern", kPatternItems, kSpecialProjects ? 6 : 4,
+                             (int)SdfPattern::CurvatureNudge, 6 };
 const SdfRow kPolesRow   = { "Poles",   kPolesItems,   1, (int)SdfPoles::WalkCancel };
 }  // namespace
 const SdfRow& sdf_mode_row()    { return kModeRow; }

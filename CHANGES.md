@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-11-30 — Flow pattern switch, two dev hooks
+- The Pattern dropdown's length follows the special-projects switch, so one flip shows or hides Flow / Quad flow. Flow's tooltip no longer says "not with mirror".
+- Dev hook: `CHISEL_FLOWLINE_DUMP=file` appends each drawn Flow line (points, normals, camera) in the `CHISEL_FLOW_LINES` format. Off unless set.
+- Dev hook: `CHISEL_AUTO_EXPORT_OBJ=path` writes the opened file's active mesh as OBJ, then quits.
+
 ## 2026-11-29 — Move: big grabs ~30% faster on dense meshes
 - A grab's moving set is fixed from pen-down, so its one-ring is too: it is now expanded once per stroke and the normals list is held, instead of re-claimed every frame (~13M atomics at 1.5M tris). Orc at 6M, 300 px: 51 -> 65 fps native, 41 -> 51 fps in Chrome; 5.2M sphere, 900 px: 52 -> 70 fps; Vega 8 at 1.5M: 14 -> 21 fps. Same geometry, pixel-identical shading.
 - A frame with no hold drops the kept list as before, so it can't outlive the stroke; a new grab starts a clean list.

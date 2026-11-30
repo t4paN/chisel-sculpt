@@ -875,6 +875,28 @@ void app_files_frame(App& a) {
         }
     }
 
+    // Dev hook: CHISEL_AUTO_EXPORT_OBJ=<path> writes the active mesh (working level, as
+    // shown) to an OBJ a few frames after the auto-import, then quits. Lets offline
+    // scripts read a .chisel without reimplementing the multires cascade.
+    {
+        static int export_wait = 10;
+        if (const char* ep = std::getenv("CHISEL_AUTO_EXPORT_OBJ")) {
+            input.wake_requested = true;
+            if (--export_wait == 0) {
+                if (FILE* f = std::fopen(ep, "w")) {
+                    a.scene.materialize_active_cpu();   // GPU-resident sculpt -> CPU arrays
+                    const Mesh& m = a.scene.active_entity().mesh;
+                    m.write_obj(f, "export", 0);
+                    std::fclose(f);
+                    std::printf("[auto-export] %u verts, %u tris -> %s\n",
+                                m.vertex_count(), m.tri_count(), ep);
+                }
+                std::fflush(stdout);
+                std::_Exit(0);
+            }
+        }
+    }
+
     // Dev hook: CHISEL_AUTO_SUBD=<n> requests one level-up per frame for the
     // first n frames — drives the subdivision guard without the UI (pair with
     // CHISEL_LIMITS_MB to watch it refuse). A negative n steps DOWN instead, after
