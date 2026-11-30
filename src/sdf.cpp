@@ -1930,7 +1930,12 @@ QuadCleanStats quad_clean(std::vector<Vec3>& P, std::vector<uint32_t>& tri, std:
     };
     // A polygon faces the surface's way (Newell normal . surface normal at its middle) and
     // is convex enough: every corner's turn agrees with it.
-    auto face_ok = [&](const uint32_t* v, int n) {
+    // strict = false (edge rotations, settling): a corner may sit straight for now if its
+    // point is free to move, as the settle step and the quad relax straighten it; a point
+    // that can't move (seam, Flow line) still needs the full turn, or it stays a sliver.
+    // A rotation on a regular grid always leaves a straight corner, so without this no
+    // 3-5 pair could ever slide.
+    auto face_ok = [&](const uint32_t* v, int n, bool strict = true) {
         Vec3 c(0, 0, 0), nn(0, 0, 0);
         for (int i = 0; i < n; i++) { c = c + P[v[i]]; nn = nn + P[v[i]].cross(P[v[(i+1)%n]]); }
         c = c * (1.0f / (float)n);
@@ -1944,12 +1949,22 @@ QuadCleanStats quad_clean(std::vector<Vec3>& P, std::vector<uint32_t>& tri, std:
             const Vec3 a = P[v[(i+n-1)%n]], b = P[v[i]], d = P[v[(i+1)%n]];
             const Vec3 e1 = b - a, e2 = d - b;
             const float l = e1.length() * e2.length();
-            if (l < 1e-30f || e1.cross(e2).dot(su) <= MIN_TURN * l) return false;
+            const float need = (strict || fixed(v[i])) ? MIN_TURN : -0.05f;
+            if (l < 1e-30f || e1.cross(e2).dot(su) <= need * l) return false;
         }
         return true;
     };
     rebuild();
     st.poles0 = poles();
+    if (place && std::getenv("CHISEL_QUAD_PLACE_DEBUG")) {
+        int dear = 0, cheap = 0, mid = 0;
+        for (uint32_t v = 0; v < val.size() && v < place->size(); v++) {
+            if (vf[v].empty() || val[v] == target(v)) continue;
+            const float w = (*place)[v];
+            if (w > 1.5f) dear++; else if (w < 0.8f) cheap++; else mid++;
+        }
+        std::printf("[sdf-flow] place: poles before: %d dear, %d cheap, %d plain\n", dear, cheap, mid);
+    }
     for (const Face& f : F) st.tris0 += f.alive && f.n == 3;
     std::vector<uint8_t> busy(nv, 0), fdirty;
     std::vector<uint32_t> touched;
@@ -2099,16 +2114,27 @@ QuadCleanStats quad_clean(std::vector<Vec3>& P, std::vector<uint32_t>& tri, std:
                 const uint32_t i = (uint32_t)(c.second >> 32), j = (uint32_t)c.second;
                 if (mate[i] < 0 && mate[j] < 0) { mate[i] = (int32_t)j; mate[j] = (int32_t)i; }
             }
+            // With a pole price (Flow lines), a tri with no partner in reach, or one that can't
+            // get closer to its partner while it sits somewhere dear, drifts downhill in price
+            // instead: it will end as a pole, so it should end where poles are cheap.
+            auto price3 = [&](uint32_t a, uint32_t b, uint32_t c) {
+                return ((*place)[a] + (*place)[b] + (*place)[c]) * (1.0f / 3.0f);
+            };
             for (uint32_t i = 0; i < lone.size(); i++) {
-                if (mate[i] < 0) continue;
                 const uint32_t ft = lone[i];
                 if (!F[ft].alive || fdirty[ft]) continue;
-                const Vec3 goal = cen[mate[i]];
+                if (mate[i] < 0 && !place) continue;
+              bool found = false;
+              uint32_t best_q = 0, bt[3] = {0, 0, 0}, bq[4] = {0, 0, 0, 0};
+              for (int pass = mate[i] < 0 ? 1 : 0; pass < 2 && !found; pass++) {
+                const bool drift = pass == 1;
+                if (drift && (!place || price3(F[ft].v[0], F[ft].v[1], F[ft].v[2]) < 1.05f)) break;
+                const Vec3 goal = drift ? Vec3(0, 0, 0) : cen[mate[i]];
                 const Vec3 now = (P[F[ft].v[0]] + P[F[ft].v[1]] + P[F[ft].v[2]]) * (1.0f / 3.0f);
-                const float d_now = (now - goal).length();
-                float best_de = 1e30f; float best_d = d_now - 0.25f * step_len;
-                uint32_t best_q = 0, bt[3] = {0, 0, 0}, bq[4] = {0, 0, 0, 0};
-                bool found = false;
+                // "distance" = to the partner, or (drifting) the price under the tri
+                const float d_now = drift ? price3(F[ft].v[0], F[ft].v[1], F[ft].v[2]) : (now - goal).length();
+                const float gain = drift ? 0.02f : 0.25f * step_len;
+                float best_de = 1e30f; float best_d = d_now - gain;
                 for (int e = 0; e < 3; e++) {
                     const uint32_t a = F[ft].v[e], b = F[ft].v[(e+1)%3], c = F[ft].v[(e+2)%3];
                     if (is_p(a) && is_p(b)) continue;
@@ -2149,14 +2175,15 @@ QuadCleanStats quad_clean(std::vector<Vec3>& P, std::vector<uint32_t>& tri, std:
                         }
                         if (low || de > TRI_DE) continue;
                         const Vec3 nc = (P[t0] + P[t1] + P[t2]) * (1.0f / 3.0f);
-                        const float d = (nc - goal).length();
-                        if (d >= best_d && !(found && de < best_de && d < d_now - 0.25f * step_len)) continue;
+                        const float d = drift ? price3(t0, t1, t2) : (nc - goal).length();
+                        if (d >= best_d && !(found && de < best_de && d < d_now - gain)) continue;
                         const uint32_t nt[3] = { t0, t1, t2 }, nq[4] = { q0, q1, q2, q3 };
                         if (!face_ok(nt, 3) || !face_ok(nq, 4)) continue;
                         best_d = d; best_de = de; found = true; best_q = fq;
                         std::copy(nt, nt + 3, bt); std::copy(nq, nq + 4, bq);
                     }
                 }
+              }
                 if (!found) continue;
                 F[ft] = {{bt[0], bt[1], bt[2], 0}, 3, 1};
                 F[best_q] = {{bq[0], bq[1], bq[2], bq[3]}, 4, 1};
@@ -2264,7 +2291,7 @@ QuadCleanStats quad_clean(std::vector<Vec3>& P, std::vector<uint32_t>& tri, std:
             uint32_t n1[4], n2[4];
             if (best == 0) { const uint32_t a1[4] = {r, s, v, p}, a2[4] = {p, q, u, r}; std::copy(a1, a1+4, n1); std::copy(a2, a2+4, n2); }
             else           { const uint32_t a1[4] = {s, v, p, q}, a2[4] = {q, u, r, s}; std::copy(a1, a1+4, n1); std::copy(a2, a2+4, n2); }
-            if (!face_ok(n1, 4) || !face_ok(n2, 4)) continue;
+            if (!face_ok(n1, 4, false) || !face_ok(n2, 4, false)) continue;
             F[f1] = {{n1[0], n1[1], n1[2], n1[3]}, 4, 1};
             F[f2] = {{n2[0], n2[1], n2[2], n2[3]}, 4, 1};
             fdirty[f1] = fdirty[f2] = 1;
@@ -2293,7 +2320,7 @@ QuadCleanStats quad_clean(std::vector<Vec3>& P, std::vector<uint32_t>& tri, std:
                     const Vec3 old = P[v];
                     P[v] = snap(P[v] + d * 0.5f, false);
                     bool ok = true;
-                    for (uint32_t g : vf[v]) ok = ok && face_ok(F[g].v, F[g].n);
+                    for (uint32_t g : vf[v]) ok = ok && face_ok(F[g].v, F[g].n, false);
                     if (!ok) P[v] = old;
                 }
         }
@@ -2303,6 +2330,21 @@ QuadCleanStats quad_clean(std::vector<Vec3>& P, std::vector<uint32_t>& tri, std:
     }
     rebuild();
     st.poles1 = poles();
+    if (place && std::getenv("CHISEL_QUAD_PLACE_DEBUG")) {
+        int dear = 0, cheap = 0, mid = 0;
+        for (uint32_t v = 0; v < val.size() && v < place->size(); v++) {
+            if (vf[v].empty() || val[v] == target(v)) continue;
+            const float w = (*place)[v];
+            if (w > 1.5f) dear++; else if (w < 0.8f) cheap++; else mid++;
+        }
+        int dfix = 0, tdear = 0, tall = 0;
+        for (uint32_t v = 0; v < val.size() && v < place->size(); v++)
+            if (!vf[v].empty() && val[v] != target(v) && (*place)[v] > 1.5f && fixed(v)) dfix++;
+        for (const Face& f : F) if (f.alive && f.n == 3) {
+            tall++; float w = 0; for (int i = 0; i < 3; i++) w += (*place)[f.v[i]] / 3.0f; tdear += w > 1.5f; }
+        std::printf("[sdf-flow] place: poles after: %d dear (%d on a line), %d cheap, %d plain; lone tris %d, %d dear\n",
+                    dear, dfix, cheap, mid, tall, tdear);
+    }
 
     // Back to tris + diagonals, vertices compacted.
     remap.assign(nv, 0xFFFFFFFFu);
@@ -2441,6 +2483,36 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
             }
         guide = &snapped;
     }
+    // Soft lines (dev, CHISEL_FLOW_SOFT): a soft line only turns the field to run along
+    // it; its points aren't slid onto it or pinned, so rows may drift off it and poles
+    // may cross it. 1 = every line soft, 2 = lines under _R0 of the model's size soft
+    // (the eyes), bigger ones stay hard (the mouth). pguide = the hard lines left (null
+    // when none): it alone moves and pins points; guide still steers the field.
+    static const int FSOFT = (int)env_float("CHISEL_FLOW_SOFT", 0.0f);
+    static const float FSOFT_R0 = env_float("CHISEL_FLOW_SOFT_R0", 0.35f);
+    FlowGuide hardg;
+    const FlowGuide* pguide = guide;
+    if (guide && !guide->plane && FSOFT > 0) {
+        Vec3 lo = L0f.V[0], hi = L0f.V[0];
+        for (const Vec3& q : L0f.V) { lo = Vec3(std::min(lo.x, q.x), std::min(lo.y, q.y), std::min(lo.z, q.z));
+                                      hi = Vec3(std::max(hi.x, q.x), std::max(hi.y, q.y), std::max(hi.z, q.z)); }
+        const float size = (hi - lo).length();
+        hardg.plane = false; hardg.band = guide->band;
+        uint32_t s0 = 0, nsoft = 0, nhard = 0;
+        for (uint32_t e : guide->stroke_end) {
+            Vec3 a = guide->pts[s0], b = guide->pts[s0];
+            for (uint32_t i = s0; i < e; i++) { const Vec3 q = guide->pts[i];
+                a = Vec3(std::min(a.x, q.x), std::min(a.y, q.y), std::min(a.z, q.z));
+                b = Vec3(std::max(b.x, q.x), std::max(b.y, q.y), std::max(b.z, q.z)); }
+            const bool soft = FSOFT == 1 || (b - a).length() < FSOFT_R0 * size;
+            if (soft) nsoft++;
+            else { nhard++; hardg.pts.insert(hardg.pts.end(), guide->pts.begin() + s0, guide->pts.begin() + e);
+                   hardg.stroke_end.push_back((uint32_t)hardg.pts.size()); }
+            s0 = e;
+        }
+        pguide = nhard ? &hardg : nullptr;
+        std::printf("[sdf-flow] soft lines: %u soft, %u hard\n", nsoft, nhard);
+    }
     std::vector<std::vector<uint8_t>> SL;
     if (seam || guide) {
         SL.resize(H.size());
@@ -2459,6 +2531,20 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
         }
     }
     auto lock = [&](size_t lv) { return (seam || guide) ? &SL[lv] : nullptr; };
+    // Position pins: the field's lock, less the soft lines' points.
+    std::vector<std::vector<uint8_t>> SLown;
+    if (!seam && guide && pguide != guide && pguide) {
+        SLown.resize(H.size());
+        SLown[0].assign(nv, 0);
+        for (uint32_t v = 0; v < nv; v++) if (pguide->on(L0f.V[v])) SLown[0][v] = 1;
+        for (size_t lv = 0; lv + 1 < H.size(); lv++) {
+            SLown[lv + 1].assign(H[lv + 1].V.size(), 0);
+            for (size_t v = 0; v < H[lv].V.size(); v++)
+                if (SLown[lv][v]) SLown[lv + 1][H[lv].parent[v]] = 1;
+        }
+    }
+    const std::vector<std::vector<uint8_t>>& SLp = (pguide == guide) ? SL : SLown;
+    auto plock = [&](size_t lv) { return (seam || pguide) ? &SLp[lv] : nullptr; };
     auto pin_dir = [&](Vec3 p, Vec3 n) { return guide ? guide->dir(p, n) : seam_dir(n); };
 
     // Fields, coarse to fine.
@@ -2507,9 +2593,9 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
                 P[v] = snap_toward(F.V[v], q, O[lv][v], F.N[v], s);
             }
             if (seam && SL[lv][v]) P[v] = onto_seam(P[v], F.N[v]);
-            else if (guide && SL[lv][v]) P[v] = guide->onto(P[v], F.N[v]);
+            else if (pguide && SLp[lv][v]) P[v] = pguide->onto(P[v], F.N[v]);
         }
-        smooth_position(F, O[lv], P, s, PITERS, 0x2000u + lv, lock(lv), guide);
+        smooth_position(F, O[lv], P, s, PITERS, 0x2000u + lv, plock(lv), pguide);
         Pc.swap(P);
     }
     P.swap(Pc);     // level 0's grid points
@@ -2606,8 +2692,10 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
     std::vector<uint8_t> GP;
     if (guide) {
         GP.assign(nc, 0);
-        for (uint32_t v = 0; v < nv; v++) if (SL[0][v]) GP[cl[v]] = 1;
-        for (uint32_t c = 0; c < nc; c++) if (GP[c]) CP[c] = guide->onto(CP[c], CN[c]);
+        if (pguide) {
+            for (uint32_t v = 0; v < nv; v++) if (SLp[0][v]) GP[cl[v]] = 1;
+            for (uint32_t c = 0; c < nc; c++) if (GP[c]) CP[c] = pguide->onto(CP[c], CN[c]);
+        }
     }
     std::vector<uint8_t> CS;
     if (seam) {
@@ -3053,7 +3141,7 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
                 Vec3 d = sum * (1.0f / (float)cnt) - P[v];
                 d = d - n * d.dot(n);
                 Vec3 p = P[v] + d * 0.5f;
-                if (rv == 2) p = guide->onto(p, n);
+                if (rv == 2) p = pguide->onto(p, n);
                 np[v] = snap_pt(p, rv == 1);
             }
             P.swap(np);
@@ -3107,7 +3195,9 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
             // the model's; under PLACE_R0 it pushes poles away (dearer, up to x4 at its
             // feet), over it it draws them in (cheaper, down to x0.5): the eyes keep their
             // loops, the mouth arc and the open surface take the leftovers. Falls off over
-            // 3 grid steps. Dev: CHISEL_QUAD_PLACE = strength (0 = off), _R0.
+            // 3 grid steps. Dev: CHISEL_QUAD_PLACE = strength (0 = off), _R0, _DEBUG (zone counts).
+            // Limit: a patch fenced in by lines keeps its poles (its corners fix how many it
+            // needs), so poles only move within their patch, never across a line.
             static const float PLACE_K  = env_float("CHISEL_QUAD_PLACE", 1.0f);
             static const float PLACE_R0 = env_float("CHISEL_QUAD_PLACE_R0", 0.35f);
             std::vector<float> place;
@@ -3135,6 +3225,13 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
                     s0 = e;
                 }
                 for (float& w : place) w = std::min(4.0f, std::max(0.25f, w));
+                if (std::getenv("CHISEL_QUAD_PLACE_DEBUG")) {
+                    int hi_n = 0, lo_n = 0; double el = 0; size_t ne = 0;
+                    for (float w : place) { hi_n += w > 1.5f; lo_n += w < 0.8f; }
+                    for (size_t t = 0; t + 2 < base.indices.size(); t += 3) { el += (P[base.indices[t]] - P[base.indices[t+1]]).length(); ne++; }
+                    std::printf("[sdf-flow] place: R %.4f, base edge %.4f, size %.3f, %d dear / %d cheap of %u\n",
+                                R, ne ? el / ne : 0.0, size, hi_n, lo_n, n0);
+                }
             }
             const auto qs = quad_clean(P, base.indices, qd, seam ? &CS : nullptr, guide ? &GP : nullptr, QCLEAN,
                                        [&](Vec3 p, bool on) { return snap_pt(p, on); },
@@ -4934,9 +5031,11 @@ VoxelMergeJob* voxel_merge_begin(Scene& scene, ComputeState& cs,
         if (const MeshEntity* e = scene.find_entity(id))
             for (const FlowLine& L : e->flow_lines) if (L.pts.size() >= 2) job->flow_lines.push_back(L);
     // Dev: CHISEL_FLOW_LINES=file adds lines from "x y z" rows, a blank row between lines
-    // (headless runs can't draw them).
+    // (headless runs can't draw them). The file REPLACES the model's own lines: a merge
+    // result keeps the lines it was given, so adding them would double them every merge.
     if (const char* fl = std::getenv("CHISEL_FLOW_LINES")) {
         if (FILE* f = std::fopen(fl, "r")) {
+            job->flow_lines.clear();
             FlowLine L; char buf[256];
             auto push = [&]() { if (L.pts.size() >= 2) job->flow_lines.push_back(L); L = FlowLine{}; };
             while (std::fgets(buf, sizeof buf, f)) {

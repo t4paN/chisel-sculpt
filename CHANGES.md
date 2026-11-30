@@ -2,6 +2,12 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-11-30 — Quad flow: poles slide, soft Flow lines (dev)
+- Edge rotations may leave a free point's corner straight for a moment (settling straightens it), so 3-5 pole pairs can now slide; line and seam points still keep the ~6 degree turn. Smiley R192: poles 522 -> 477 plain, 554 -> 468 mirrored, 726 -> 662 with Flow lines.
+- Pole price on by default with Flow lines; lone tris with no partner drift toward cheaper ground before they become poles. Near small lines 169 -> 160 poles, near big lines 71 -> 110.
+- Dev switch `CHISEL_FLOW_SOFT`: a soft Flow line only turns the rows to run along it, without pinning them (1 = all soft, 2 = small lines soft, `CHISEL_FLOW_SOFT_R0` sets "small"). R128 with lines: 452 -> 310 poles, 825 -> 0 folds; creases stair-step more.
+- Dev: `CHISEL_FLOW_LINES` now replaces the model's own lines instead of adding to them (re-merges doubled them). `CHISEL_QUAD_PLACE_DEBUG` prints pole counts by price zone.
+
 ## 2026-11-30 — Quad flow: grid clean-up, ~half the poles
 - New clean-up on Quad flow's coarse grid before it is split: dissolves 2-edge points, pairs neighbouring lone tris into quads, fuses 3-5-3-5 quads, rotates edges downhill. Smiley test at R192: poles 1383 -> 522 plain, 1342 -> 704 with Flow lines, 1152 -> 554 mirrored; no lone tris left, watertight.
 - Lone tris travel: a tri and the quad beside it re-split as a pentagon, stepping the tri toward its nearest lone partner until they pair up (each leftover tri becomes a 3-edge pole once split).
