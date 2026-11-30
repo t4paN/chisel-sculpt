@@ -2,6 +2,13 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-11-30 — Quad flow: patch layout prototype, pass 7: fast corners, 3/5 pole pairs (Python, outside the repo)
+- Corner pick in 15-19 s instead of 3-4 min: a quick pick with no side lengths, then a repair that slides corners one or two border points (or drops / adds one where a middle pole suits), keeping a move only if the real cell counts improve. Mirror twins move together. It scores slightly better than the old solver by the same measure (71.9 vs 72.7). Old solver: `--exact`.
+- Why the quick pick alone fails: cell counts chain from patch to patch round the head, and corners picked patch by patch close that chain turned 90 degrees, forcing a 54-cell side to equal a 1-cell side. Lengths as fractions in the old solver did not speed it up.
+- A four-sided patch's facing sides may now differ, paid for with one 3/5 pole pair: the fill cuts a corner off along a curve, a 3-sided piece (3-pole) and a 5-sided rest (5-pole). `--pair-price`, 0 = off.
+- One pair can only absorb a mismatch of 4 cells or more (2+2, 1+3, 4+0); 1+1 and 2+0 are impossible with one pair. Smiley at 17k: only 2 of 9 patches could take a pair, 30 poles, size spread 0.29. Reaching ~100 spread-out poles needs fills for any even side counts with several pairs per patch (not started).
+- Pass 6's size spread of 0.20 was a lucky draw: a fresh run of the old solver through the same fill gives 0.25, the fast pick 0.27-0.28.
+
 ## 2026-11-30 — Quad flow: patch layout prototype, pass 6 (Python, outside the repo)
 - Corners are picked once at a fixed reference density and reused at every quad count, so a coarse and a fine run share one layout (the forehead rows no longer twist at 17k).
 - Rows are re-counted per region after each fill: regions whose cells come out too big get more rows on their borders, too small fewer.
