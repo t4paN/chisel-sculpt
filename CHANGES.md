@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-11-30 — Quad flow: patch layout prototype, mirror follow-up (Python, outside the repo)
+- A patch that is its own mirror image only gets row patterns with equal bundles at mirrored corners.
+- Every point is paired with its mirror twin before the relax and re-mirrored after each round; on a half-head patch the relax otherwise drifted about a quarter cell.
+- At 68k: every pole has its twin, points mirrored 98-100% per round. The rest comes from the sculpt itself being mirrored only to about 0.001, which is a visible fraction of a cell at that density.
+
 ## 2026-11-30 — Quad flow: patch layout prototype, pass 9: slivers out, best fit kept (Python, outside the repo)
 - Regions smaller than 40 cells join the neighbour they share the longest plain border with (landmark borders stay); the thin three-cornered slivers at the inner eye corners are gone.
 - The row re-count per region now corrects the quad count in the same loop and keeps the best round instead of the last; a separate count refill at the end had been undoing the fit.
