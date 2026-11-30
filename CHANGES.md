@@ -2,6 +2,12 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-11-30 — Quad flow: patch layout prototype, pass 6 (Python, outside the repo)
+- Corners are picked once at a fixed reference density and reused at every quad count, so a coarse and a fine run share one layout (the forehead rows no longer twist at 17k).
+- Rows are re-counted per region after each fill: regions whose cells come out too big get more rows on their borders, too small fewer.
+- The relax pulls each point toward its bigger neighbouring cells, which spreads cells evenly down into the eye sockets instead of bunching them at the rim.
+- Smiley at 17k quads: size spread 0.34 -> 0.20, 22 poles, mirrored, rows on the landmark lines 88% / 99%. At 68k the spread is still 0.30.
+
 ## 2026-11-30 — Quad flow: patch layout prototype, passes 4-5 (Python, outside the repo)
 - Regions may have three or five corners: a pole in the middle, a spoke to each side, one grid per corner. Only roomy, roundish regions qualify (no bands, no bowls); spokes stay within 10x of each other.
 - The corner solver now picks each region's corner count together with the corners and side lengths. Undersized cells on the smiley 8.5% -> 3.6%.
