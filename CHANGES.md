@@ -2,6 +2,12 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-11-30 — Quad flow: patch layout prototype, pass 9: slivers out, best fit kept (Python, outside the repo)
+- Regions smaller than 40 cells join the neighbour they share the longest plain border with (landmark borders stay); the thin three-cornered slivers at the inner eye corners are gone.
+- The row re-count per region now corrects the quad count in the same loop and keeps the best round instead of the last; a separate count refill at the end had been undoing the fit.
+- Smiley at 17k: size spread 0.22, cells under half the median 2.9%, over twice 0.2%, 56 poles, all mirrored; socket floors 1.21x the median cell (was 1.45x); the mouth crease band is no longer squeezed.
+- At 68k: cells under half the median 3.4% (pass 6: 6.8%), spread 0.30, 136 poles, but only 95% of points mirrored and the quad count overshoots; open.
+
 ## 2026-11-30 — Quad flow: patch layout prototype, pass 8: row patterns (Python, outside the repo)
 - New filler `flowshading/chords.py` for a four-sided patch with any cell counts (total even): the patch is described by its rows, each joining two border edges; a few rows turn a corner instead of crossing, and every quad is where two rows cross. Each turning bundle = one 3/5 pole pair at its bend.
 - Turning rows are drawn as an L (straight in, square turn), not a diagonal: the bend, and so the pair, can sit anywhere in the patch, still one clean pair. Diagonals multiplied the poles as soon as the bundle left the corner.
