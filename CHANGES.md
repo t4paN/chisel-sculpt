@@ -2,6 +2,12 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-11-30 — Quad flow: patch layout prototype, passes 4-5 (Python, outside the repo)
+- Regions may have three or five corners: a pole in the middle, a spoke to each side, one grid per corner. Only roomy, roundish regions qualify (no bands, no bowls); spokes stay within 10x of each other.
+- The corner solver now picks each region's corner count together with the corners and side lengths. Undersized cells on the smiley 8.5% -> 3.6%.
+- Landmark lines become layout borders: the line is traced on the sculpt, each end carried to the nearest border, and the border takes the true line's shape. An island wrapped round a landmark (the mouth crease inside the lips) merges into its wrapper, so the crease divides the lips instead of the lip edges.
+- Smiley at 68.5k quads: 22 poles, mirrored, rows on the landmark lines 87% / 100% (was 37% / 87%); size spread 0.38.
+
 ## 2026-11-30 — Quad flow: patch layout prototype (Python, outside the repo)
 - Tracing rows out of every pole of today's result gives 833 four-sided patches on the smiley (220 on the 96-pole one), most one cell wide: tracing from the cleaned grid is not a usable layout source.
 - Layout designed from islands instead (`flowshading/layout.py`, not in the repo): curvature islands + six facing patches become a graph of regions, borders and corner points on the sculpt.
