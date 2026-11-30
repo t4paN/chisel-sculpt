@@ -2,6 +2,13 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-11-30 — Quad flow: patch layout prototype, pass 8: row patterns (Python, outside the repo)
+- New filler `flowshading/chords.py` for a four-sided patch with any cell counts (total even): the patch is described by its rows, each joining two border edges; a few rows turn a corner instead of crossing, and every quad is where two rows cross. Each turning bundle = one 3/5 pole pair at its bend.
+- Turning rows are drawn as an L (straight in, square turn), not a diagonal: the bend, and so the pair, can sit anywhere in the patch, still one clean pair. Diagonals multiplied the poles as soon as the bundle left the corner.
+- What one pair now absorbs: 1+1 and 2+2 (one bundle); 2+0 and 6+0 take two. The corner cut from pass 7 is gone.
+- Row counter: any even mismatch smaller than the patch's shortest side, price per pair plus per cell. Patches crossing the mirror line may take pairs too (both bends mirror twins). A mirror twin's fill is copied point for point.
+- Smiley at 17k: 78-82 poles, all mirrored, size spread 0.24-0.25, cells under half the median 3-4%; calmer cheeks, no pinched fan at the inner eye corners; socket floors still coarse. Poles level off near 82: each patch takes at most one or two bundles, so more patches are next.
+
 ## 2026-11-30 — Quad flow: patch layout prototype, pass 7: fast corners, 3/5 pole pairs (Python, outside the repo)
 - Corner pick in 15-19 s instead of 3-4 min: a quick pick with no side lengths, then a repair that slides corners one or two border points (or drops / adds one where a middle pole suits), keeping a move only if the real cell counts improve. Mirror twins move together. It scores slightly better than the old solver by the same measure (71.9 vs 72.7). Old solver: `--exact`.
 - Why the quick pick alone fails: cell counts chain from patch to patch round the head, and corners picked patch by patch close that chain turned 90 degrees, forcing a 54-cell side to equal a 1-cell side. Lengths as fractions in the old solver did not speed it up.
