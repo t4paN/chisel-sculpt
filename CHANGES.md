@@ -2,6 +2,13 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-01 — Quad flow: layout graph in C++, Patch layout pattern in the merge (dev-only)
+- The layout graph (islands by curvature and facing, their borders, sharp bends, landmark lines, ring cuts, cuts across necks) is built in C++ too; `chisel-layout MESH auto` needs no Python. Smiley: every stage and all 67 arcs match the prototype, the final mesh is identical, graph in 1.6 s instead of 25 s.
+- New merge Pattern "Patch layout" behind special projects: the finished merge surface is re-laid by the patch layout, drawn Flow lines as landmarks, one quad per merge vertex.
+- The result is checked before it reaches the scene: every edge joins two quads, every point sits in one fan, no two quads share a diagonal; a quad wound backwards is turned round (one on the smiley, in the prototype too). A failed layout keeps the plain merge, with a note.
+- A region with no border no longer crashes the layout.
+- Merged smiley (R128, mirrored or not): the first corner pick has no answer with equal facing sides, so the repair can't start and the layout is refused. A repair that scores with 3/5 pairs works but takes minutes; built, switched off. Open.
+
 ## 2026-12-01 — Quad flow: patch layout ported to C++ (dev-only)
 - HiGHS 1.16 (MIT) vendored in `external/highs` as the integer solver; native on by default, web off (`CHISEL_WITH_HIGHS`) until Quad flow ships. The web build needs a 1 MB stack for it.
 - `src/patch_layout.cpp`: the prototype's stages after the graph: corner pick + repair, cell counts with 3/5 pole pairs, row-pattern fill, Coons map, relax re-mirrored each round, size fit keeping the best round.

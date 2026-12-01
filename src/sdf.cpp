@@ -8,6 +8,7 @@
 #include "remesh.h"          // snap_mesh_to_soup
 #include "multires_stack.h"  // coarse splat soup: project_down_to_level, cascade_to_level
 #include "input.h"           // kSpecialProjects (Flow / Quad flow shown or hidden)
+#include "patch_layout.h"    // Patch layout pattern (special project)
 #include <glad/glad.h>
 #include <cstdio>
 #include <cstring>
@@ -4638,6 +4639,57 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
     return true;
 }
 
+// Patch layout (special project): the finished merge surface re-laid as quads whose poles
+// sit only where a patch layout puts them (patch_layout.cpp: islands by shape and facing,
+// landmark lines as borders, corners picked by a small solver, each patch gridded). The
+// drawn Flow lines are the landmarks. Same density as the merge: one quad per merge vert.
+// Runs in the merge's last frame like Flow does; needs HiGHS (native builds), else the
+// plain merge is kept with a note.
+static bool patch_layout_remesh(Mesh& m, const std::vector<FlowLine>& lines, std::string& note) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const uint32_t nv = m.vertex_count();
+    patch_layout::Graph g;
+    std::vector<double> V(size_t(nv) * 3);
+    for (uint32_t v = 0; v < nv; v++) { V[3*v] = m.pos_x[v]; V[3*v+1] = m.pos_y[v]; V[3*v+2] = m.pos_z[v]; }
+    std::vector<int32_t> F(m.indices.begin(), m.indices.end());
+    std::vector<std::vector<double>> L;
+    for (const FlowLine& fl : lines) {
+        if (fl.pts.size() < 2) continue;
+        L.emplace_back();
+        for (const Vec3& p : fl.pts) { L.back().push_back(p.x); L.back().push_back(p.y); L.back().push_back(p.z); }
+    }
+    std::printf("[patch-layout] %u verts, %zu landmark line(s)\n", nv, L.size());
+    if (!patch_layout::build_graph(V, F, L, patch_layout::GraphOptions{}, g)) {
+        note = "Patch layout couldn't read this surface: kept the plain merge";
+        return false;
+    }
+    patch_layout::Options o;
+    o.quads = (int)std::max<uint32_t>(nv, 500u);
+    o.corner_quads = o.quads;
+    patch_layout::Result r;
+    if (!patch_layout::build(g, o, r)) {
+        note = "Patch layout couldn't lay this model (or this build has no solver): kept the plain merge";
+        return false;
+    }
+    // Each quad (a b c d) goes in as tris (a b c) + (a c d); their shared a-c is the hidden
+    // diagonal: edge 2 (c -> a) of the first, edge 0 (a -> c) of the second.
+    const size_t nx = r.X.size() / 3, nq = r.Q.size() / 4;
+    m.pos_x.resize(nx); m.pos_y.resize(nx); m.pos_z.resize(nx);
+    for (size_t i = 0; i < nx; i++) { m.pos_x[i] = (float)r.X[3*i]; m.pos_y[i] = (float)r.X[3*i+1]; m.pos_z[i] = (float)r.X[3*i+2]; }
+    m.norm_x.assign(nx, 0.0f); m.norm_y.assign(nx, 0.0f); m.norm_z.assign(nx, 0.0f);
+    m.indices.resize(nq * 6); m.quad_diag.resize(nq * 2);
+    for (size_t q = 0; q < nq; q++) {
+        const uint32_t a = (uint32_t)r.Q[4*q], b = (uint32_t)r.Q[4*q+1], c = (uint32_t)r.Q[4*q+2], d = (uint32_t)r.Q[4*q+3];
+        uint32_t* t = &m.indices[6*q];
+        t[0] = a; t[1] = b; t[2] = c; t[3] = a; t[4] = c; t[5] = d;
+        m.quad_diag[2*q] = 2; m.quad_diag[2*q+1] = 0;
+    }
+    m.mask.clear();
+    std::printf("[patch-layout] %zu quads, %d poles, size spread %.2f, %.1f s\n", nq, r.poles, r.spread,
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    return true;
+}
+
 // ---- Mirror-symmetric extraction -------------------------------------------
 // The MC case table bakes a fixed grid-space diagonal per ambiguous face, so a
 // +x feature and its -x twin tessellate the SAME world direction — geometry can
@@ -6580,6 +6632,10 @@ VoxelMergeStatus voxel_merge_tick(Scene& scene, ComputeState& cs,
 
         std::printf("[sdf-flow] relax + poles: %.0f ms\n",
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pole_t0).count());
+        if (j.pat.pattern == (int)SdfPattern::PatchLayout) {
+            std::string note;
+            if (!patch_layout_remesh(welded, j.flow_lines, note)) j.res.note = note;
+        }
 
         welded.build_adjacency();
         welded.recompute_normals();   // clean per-vertex normals (GPU normals were orientation-only)
@@ -6782,15 +6838,16 @@ const SdfChoice kPatternItems[] = {
     { "Graph paper",      "Triangle rows run along the world's X, Y and Z, like a grid laid over the model" },
     { "Flow",             "Lays a fresh triangle grid whose rows flow round the shape as one: far fewer poles and kinks. A little slower" },
     { "Quad flow",        "Like Flow, on a square grid: each square is two triangles sharing a diagonal" },
+    { "Patch layout",     "Quads laid patch by patch: poles only at the patch corners, mirrored when the model is. Drawn Flow lines become patch borders. Slow (seconds to a minute)" },
 };
 const SdfChoice kPolesItems[] = {
     { "Walk & cancel", "Needless poles wander until pairs meet and cancel out" },
 };
 const SdfRow kModeRow    = { "Mode",    kModeItems,    2, 0 };
-// Flow and Quad flow are parked (special projects): hidden from the dialog unless
-// kSpecialProjects (input.h), still reachable with CHISEL_MERGE_PATTERN=4/5.
-const SdfRow kPatternRow = { "Pattern", kPatternItems, kSpecialProjects ? 6 : 4,
-                             (int)SdfPattern::CurvatureNudge, 6 };
+// Flow, Quad flow and Patch layout are parked (special projects): hidden from the dialog
+// unless kSpecialProjects (input.h), still reachable with CHISEL_MERGE_PATTERN=4/5/6.
+const SdfRow kPatternRow = { "Pattern", kPatternItems, kSpecialProjects ? 7 : 4,
+                             (int)SdfPattern::CurvatureNudge, 7 };
 const SdfRow kPolesRow   = { "Poles",   kPolesItems,   1, (int)SdfPoles::WalkCancel };
 }  // namespace
 const SdfRow& sdf_mode_row()    { return kModeRow; }

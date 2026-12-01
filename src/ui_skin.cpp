@@ -4276,7 +4276,8 @@ void draw_skin_dialogs(InputState& input, int win_w, int win_h, const DialogInfo
         // Quad flow dev knobs (special projects only, not for users): what the
         // CHISEL_QUAD_* / CHISEL_FLOW_* env hooks set, to mix and match by hand.
         if (kSpecialProjects && (input.voxel_merge_pattern == (int)SdfPattern::QuadFlow ||
-                                 input.voxel_merge_pattern == (int)SdfPattern::Flow)) {
+                                 input.voxel_merge_pattern == (int)SdfPattern::Flow ||
+                                 input.voxel_merge_pattern == (int)SdfPattern::PatchLayout)) {
             static bool show = true;
             QuadFlowDev& q = quad_flow_dev();
             dlg_label("Dev knobs", label_w, row_h);

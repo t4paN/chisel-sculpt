@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -309,6 +310,7 @@ struct Layout {
     bool   self_sym_pairs = true;
     double spoke_ratio = 10.0;
     int    gen = 0;                                // bumped by every refresh (graph building caches)
+    std::set<int> diag_skip;                       // DIAG (temporary): regions whose cell rules quantize leaves out
 
     explicit Layout(const Surf& s) : S(s) {}
 
@@ -515,6 +517,7 @@ struct Layout {
                     int a = sec[size_t(i)].out_a;
                     if (best < 0 || arcs[size_t(a)].len > arcs[size_t(best)].len) best = a;
                 }
+            if (best < 0) return -1;          // a region with no border at all (a separate shell): nothing to lay
             const auto& A = arcs[size_t(best)];
             std::vector<double> d = cumlen(A.P);
             int k = int(std::lower_bound(d.begin(), d.end(), 0.5 * d.back()) - d.begin());
@@ -640,6 +643,7 @@ struct Layout {
         auto side_co = [&](const Side& sd, double s) { Co c; for (const auto& e : sd) c.push_back({e.first, s}); return c; };
         auto cat = [](Co a, const Co& b) { a.insert(a.end(), b.begin(), b.end()); return a; };
         for (int r : q.order) {
+            if (diag_skip.count(r)) continue;
             const auto& sides = q.sides[size_t(r)];
             size_t n = sides.size();
             if (n == 4) {
@@ -660,12 +664,15 @@ struct Layout {
                     M.row(cat(D[k], {{m_, -BIG}}), -kInf, 0); M.row(cat(neg(D[k]), {{m_, -BIG}}), -kInf, 0);    // d = 0 unless m
                     M.row(cat(D[k], {{u[k], -1}}), -kInf, 0); M.row(cat(neg(D[k]), {{u[k], -1}}), -kInf, 0);    // u >= |d|
                 }
-                M.row(cat(cat(D[0], D[1]), {{k_, -2}}), 0, 0);                                                 // d1 + d2 even
-                for (const auto& sd : sides)                    // turning rows need room: mismatch below every side
+                static const bool np_ = std::getenv("CHISEL_LAYOUT_DIAG_NOPARITY") != nullptr;   // DIAG (temporary)
+                static const bool nr_ = std::getenv("CHISEL_LAYOUT_DIAG_NOROOM") != nullptr;
+                if (!np_) M.row(cat(cat(D[0], D[1]), {{k_, -2}}), 0, 0);                                       // d1 + d2 even
+                if (!nr_) for (const auto& sd : sides)          // turning rows need room: mismatch below every side
                     M.row(cat(side_co(sd, -1), {{u[0], 1}, {u[1], 1}, {m_, BIG}}), -kInf, BIG - 1);
             } else {
                 int o = qoff[r];
-                for (size_t i = 0; i < n; ++i)
+                static const bool nn_ = std::getenv("CHISEL_LAYOUT_DIAG_NONGON") != nullptr;      // DIAG (temporary)
+                if (!nn_) for (size_t i = 0; i < n; ++i)
                     M.row(cat(side_co(sides[i], 1), {{o + int((i + n - 1) % n), -1}, {o + int((i + 1) % n), -1}}), 0, 0);
             }
         }
@@ -698,6 +705,7 @@ struct Layout {
         }
         std::vector<double> x;
         if (!M.solve(x, 1e-4, 60.0)) {
+            if (!diag_skip.empty()) return false;
             if (sym) { std::printf("cell counts: no mirrored answer, solving unmirrored\n"); return quantize(h, false, pair_price, q, mis_w); }
             std::printf("cell count solve failed\n"); return false;
         }
@@ -798,25 +806,35 @@ struct Layout {
 
     // local search: slide a corner (and its twin) along its region's border, keep it when the
     // whole layout scores better by the real cell counts
-    double improve_corners(double h, double pole_price, double len_w, int max_eval, bool sym, double mid_price) {
+    // pair_price: used only when the starting layout has no answer with every patch's facing
+    // sides equal (then nothing scores and the repair can't move): layouts are scored with
+    // 3/5 pairs allowed instead, each pair counted as its two poles.
+    double improve_corners(double h, double pole_price, double len_w, int max_eval, bool sym, double mid_price,
+                           double pair_price = -1.0) {
         auto t0 = std::chrono::steady_clock::now();
         std::vector<double> tgt = arc_targets(h);
         std::vector<int> twin;
         if (sym && !S.tw.empty()) twin = sector_twins();
         std::vector<double> dev(arcs.size(), 0.0);
+        double use_pp = -1.0;
         auto score = [&](std::vector<double>& dv) -> double {
             Quant q;
-            if (!quantize(h, sym, -1.0, q)) return kInf;
+            if (!quantize(h, sym, use_pp, q)) return kInf;
             dv.resize(arcs.size());
             double mis = 0;
             for (size_t a = 0; a < arcs.size(); ++a) { dv[a] = std::fabs(q.cnt[a] - tgt[a]); mis += dv[a]; }
             double poles = node_poles();
             int odd = 0; for (int r : loop_order) odd += corners_of(r) != 4;
             poles += mid_price * odd / std::max(pole_price, 1e-9);
+            if (use_pp > 0) poles += 2.0 * double(mismatched.size());
             double st = 0; for (int i = 0; i < int(sec.size()); ++i) st += strain(i);
             return st + pole_price * poles + len_w * mis;
         };
         double best = score(dev); int n_eval = 1, n_mov = 0;
+        if (best == kInf && pair_price > 0) {
+            std::printf("corner repair: no answer with equal facing sides, scoring with 3/5 pairs allowed\n");
+            use_pp = pair_price; best = score(dev); n_eval++;
+        }
         double mis0 = 0; for (double d : dev) mis0 += d;
         std::printf("corner repair: start score %.2f, misfit %.1f\n", best, mis0); std::fflush(stdout);
         std::vector<int> sec_reg(sec.size(), -1);
@@ -2659,7 +2677,11 @@ bool build(const Graph& g, const Options& o, Result& out) {
     };
     C.refresh(); graph_line();
     if (o.min_region > 0) { std::printf("[merge_small] %d\n", C.merge_small(o.min_region * S.area / o.corner_quads)); graph_line(); }
-    std::printf("[enough_nodes] %d\n", C.enough_nodes()); graph_line();
+    {
+        int en = C.enough_nodes();
+        std::printf("[enough_nodes] %d\n", en); graph_line();
+        if (en < 0) { std::printf("[layout] a piece of the surface has no layout border (separate shell?): refused\n"); return false; }
+    }
     const double h = std::sqrt(S.area / o.quads), hc = std::sqrt(S.area / (o.corner_quads > 0 ? o.corner_quads : o.quads));
     {
         auto tg = C.arc_targets(hc); double s = 0;
@@ -2678,7 +2700,28 @@ bool build(const Graph& g, const Options& o, Result& out) {
         for (int t : types) std::printf(" %d", t);
         std::printf(" %.2f s\n", secs() - tc); std::fflush(stdout);
     }
-    C.improve_corners(hc, o.pole_price, o.len_w, o.max_eval, o.sym, o.mid_price);
+    // The pairs fallback (last argument) works but scores ~10x slower: minutes on the merged
+    // smiley at R128. Off until the repair gets a time budget / cheaper pair scoring.
+    C.improve_corners(hc, o.pole_price, o.len_w, o.max_eval, o.sym, o.mid_price, -1.0);
+    if (std::getenv("CHISEL_LAYOUT_DIAG")) {          // DIAG (temporary): which region's rules make the counts impossible
+        const double ppd = o.pair_price > 0 ? o.pair_price : -1.0;
+        for (int r : C.loop_order) {
+            C.diag_skip = {r}; Quant q;
+            if (!C.quantize(h, false, ppd, q)) continue;
+            V3 c; int nf = 0;
+            for (size_t f = 0; f < S.F.size(); ++f) if (C.reg[f] == r) { c = c + S.V[size_t(S.F[f][0])]; nf++; }
+            c = c * (1.0 / std::max(nf, 1));
+            std::printf("[diag] without region %d's rules the counts solve: %d corners, %zu sides, at (%+.2f %+.2f %+.2f)\n",
+                        r, C.corners_of(r), q.sides[size_t(r)].size(), c.x, c.y, c.z);
+            for (const auto& sd : q.sides[size_t(r)]) {
+                std::printf("[diag]    side:");
+                for (const auto& e : sd) std::printf(" arc%d(%s, other region %d)", e.first, e.second ? "rev" : "fwd",
+                                                     C.arcs[size_t(e.first)].regs[0] == r ? C.arcs[size_t(e.first)].regs[1] : C.arcs[size_t(e.first)].regs[0]);
+                std::printf("\n");
+            }
+        }
+        C.diag_skip.clear();
+    }
     std::printf("corner solve: %.1f s (fast)\n", secs() - tc);
     {
         std::map<int, int> val; int poles = 0;
@@ -2755,6 +2798,80 @@ bool build(const Graph& g, const Options& o, Result& out) {
     out.X.clear(); for (const auto& x : X) { out.X.push_back(x.x); out.X.push_back(x.y); out.X.push_back(x.z); }
     out.Q.clear(); for (const auto& q : Q) out.Q.insert(out.Q.end(), q.begin(), q.end());
     out.qpatch = res.qpatch; out.poles = poles; out.spread = spread;
+    {
+        // A patch that filled wrong can leave the quads open or folded; that must never reach
+        // the scene. Every edge must join exactly two quads. A quad wound backwards (seen at a
+        // 3/5 pair on the smiley, in the prototype too) is turned round: windings are spread
+        // quad to quad from the first, then the whole shell made to face out.
+        const size_t nq = out.Q.size() / 4;
+        std::unordered_map<uint64_t, std::vector<int>> eq; eq.reserve(nq * 4);
+        for (size_t i = 0; i < nq; ++i)
+            for (int k = 0; k < 4; ++k) eq[ekey(out.Q[4 * i + size_t(k)], out.Q[4 * i + size_t((k + 1) % 4)])].push_back(int(i));
+        size_t bad = 0, badq = 0, badv = 0;
+        for (const auto& kv : eq) bad += kv.second.size() != 2;
+        // four different corners; the diagonal the app splits along (0-2) is neither an edge nor
+        // shared with another quad (two quads over the same two corners = a fold)
+        std::unordered_map<uint64_t, int> diag; diag.reserve(nq);
+        for (size_t i = 0; i < nq; ++i) diag[ekey(out.Q[4 * i], out.Q[4 * i + 2])]++;
+        for (size_t i = 0; i < nq; ++i) {
+            const int* c = &out.Q[4 * i];
+            bool dup = c[0] == c[1] || c[0] == c[2] || c[0] == c[3] || c[1] == c[2] || c[1] == c[3] || c[2] == c[3];
+            if (dup || eq.count(ekey(c[0], c[2])) || diag[ekey(c[0], c[2])] > 1) badq++;
+        }
+        {                                      // the quads round each point make one fan
+            std::unordered_map<int, std::vector<std::pair<int, int>>> fan;
+            for (size_t i = 0; i < nq; ++i)
+                for (int k = 0; k < 4; ++k)
+                    fan[out.Q[4 * i + size_t(k)]].push_back({out.Q[4 * i + size_t((k + 1) % 4)], out.Q[4 * i + size_t((k + 3) % 4)]});
+            for (const auto& kv : fan) {
+                // its ring (the far ends of each quad's two spokes, joined) must be one closed loop
+                const auto& f = kv.second;
+                std::unordered_map<int, std::vector<int>> ring;
+                for (const auto& e : f) { ring[e.first].push_back(e.second); ring[e.second].push_back(e.first); }
+                bool ok = ring.size() == f.size();
+                for (const auto& r : ring) ok = ok && r.second.size() == 2;
+                if (ok) {
+                    int start = f[0].first, prev = -1, cur = start; size_t n = 0;
+                    do { const auto& nb = ring[cur]; int nx = nb[0] != prev ? nb[0] : nb[1]; prev = cur; cur = nx; ++n; }
+                    while (cur != start && n <= f.size());
+                    ok = n == f.size();
+                }
+                badv += !ok;
+            }
+        }
+        if (bad || badq || badv) {
+            std::printf("[layout] result not a clean closed surface (%zu bad edges, %zu bad quads, %zu pinched points): refused\n", bad, badq, badv);
+            return false;
+        }
+        auto has_dir = [&](size_t q, int a, int b) {
+            for (int k = 0; k < 4; ++k) if (out.Q[4 * q + size_t(k)] == a && out.Q[4 * q + size_t((k + 1) % 4)] == b) return true;
+            return false;
+        };
+        std::vector<signed char> done(nq, 0); size_t flipped = 0;
+        for (size_t s0 = 0; s0 < nq; ++s0) {
+            if (done[s0]) continue;
+            done[s0] = 1; std::vector<size_t> st{s0};
+            while (!st.empty()) {
+                size_t q = st.back(); st.pop_back();
+                for (int k = 0; k < 4; ++k) {
+                    int a = out.Q[4 * q + size_t(k)], b = out.Q[4 * q + size_t((k + 1) % 4)];
+                    for (int o2 : eq[ekey(a, b)]) {
+                        size_t o = size_t(o2);
+                        if (o == q || done[o]) continue;
+                        if (has_dir(o, a, b)) { std::swap(out.Q[4 * o + 1], out.Q[4 * o + 3]); flipped++; }   // same way round = backwards
+                        done[o] = 1; st.push_back(o);
+                    }
+                }
+            }
+        }
+        double vol = 0;
+        for (size_t i = 0; i < nq; ++i) {
+            auto P = [&](int k) { size_t v = size_t(out.Q[4 * i + size_t(k)]); return V3{out.X[3 * v], out.X[3 * v + 1], out.X[3 * v + 2]}; };
+            vol += dot(P(0), cross(P(1), P(2))) + dot(P(0), cross(P(2), P(3)));
+        }
+        if (vol < 0) for (size_t i = 0; i < nq; ++i) std::swap(out.Q[4 * i + 1], out.Q[4 * i + 3]);
+        if (flipped) std::printf("[layout] %zu quad(s) were wound backwards: turned round\n", flipped);
+    }
     return true;
 #endif
 }
