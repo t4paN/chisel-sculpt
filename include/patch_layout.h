@@ -70,6 +70,8 @@ struct GraphOptions {
     double min_width = 0.05;   // feature islands thinner than this dissolve
     double collar    = 0.06;   // ring put back round a mostly wrapped island
     double width     = 0.3;    // regions narrower than this get cut across
+    double max_region = 0.04;  // patches over this share of the surface split into round pieces; 0 = off
+    double max_shape  = 2.3;   // ...if also out of round: (longest walk across)^2 / area over this (disc ~1.3)
     std::string dump_prefix;   // dev: per-stage label maps as PREFIX-L-<stage>.txt
 };
 // lines: xyz polylines (landmark creases); each becomes a border of the layout.

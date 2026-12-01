@@ -4679,6 +4679,11 @@ static bool patch_layout_remesh(Mesh& m, const std::vector<FlowLine>& lines, std
         for (const Vec3& p : fl.pts) { L.back().push_back(p.x); L.back().push_back(p.y); L.back().push_back(p.z); }
     }
     std::printf("[patch-layout] %u verts, %zu landmark line(s)\n", nv, L.size());
+    // Dev: CHISEL_LAYOUT_IN_DUMP=path.obj saves the surface the layout gets, so chisel-layout
+    // can iterate on it without the app (orc tuning, 2026-12-01).
+    if (const char* dp = std::getenv("CHISEL_LAYOUT_IN_DUMP")) {
+        if (FILE* f = std::fopen(dp, "w")) { m.write_obj(f, "layout-in", 0); std::fclose(f); }
+    }
     if (!patch_layout::build_graph(V, F, L, patch_layout::GraphOptions{}, g)) {
         note = "Patch layout couldn't read this surface: kept the plain merge";
         return false;

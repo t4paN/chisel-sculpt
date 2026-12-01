@@ -2011,6 +2011,122 @@ struct GraphBuilder {
         return comp;
     }
 
+    // Big patches split into round pieces (orc, 2026-12-01). Six facing directions are
+    // enough for a compact head; on the orc one "facing front" patch ran from the ear tip
+    // round the eye to the jaw (9.5% of the surface, median 1.2%), and no corner pick
+    // gives a shape like that equal facing sides: rows fanned 4:1 and the counts overshot
+    // by 40%. Any same-label piece over cap (share of the surface) is cut into k pieces
+    // grown over the surface from spread seeds (farthest-point picks, a few Lloyd rounds).
+    // Mirrored: only the x >= 0 half is cut, the x < 0 half copies its twin's labels, so a
+    // piece touching the middle joins its own mirror image into one.
+    bool split_big(std::vector<int>& L, double cap, double max_shape) {
+        const size_t n = S.V.size();
+        std::vector<int> tw = S.tw;
+        if (tw.size() != n) {
+            tw.resize(n);
+            par_for(int(n), [&](int a, int b) { for (int i = a; i < b; ++i) tw[size_t(i)] = S.tree.nearest(mirror(S.V[size_t(i)])); });
+        }
+        std::vector<double> va(n, 0.0);
+        for (size_t f = 0; f < S.F.size(); ++f) for (int k = 0; k < 3; ++k) va[size_t(S.F[f][size_t(k)])] += S.farea[f] / 3.0;
+        const double total = S.area, lim = cap * total;
+        int nc = 0;
+        std::vector<int> comp = components(n, E, [&](int a, int b) { return L[size_t(a)] == L[size_t(b)]; }, &nc);
+        std::vector<double> carea(size_t(nc), 0.0);
+        std::vector<char> neg(size_t(nc), 0);
+        for (size_t i = 0; i < n; ++i) { carea[size_t(comp[i])] += va[i]; if (S.V[i].x < 0) neg[size_t(comp[i])] = 1; }
+        int next = 0; for (int l : L) next = std::max(next, l + 1);
+        std::vector<int> out = L;
+        std::vector<char> cut(size_t(nc), 0);
+        std::vector<int> owner(n, -1);                    // piece per vertex (seed index), -1 = not in the set
+        std::vector<double> d(n, kInf);
+        int pieces_total = 0;
+        for (int c = 0; c < nc; ++c) {
+            if (carea[size_t(c)] <= lim) continue;
+            std::vector<int> mem; double half = 0;
+            for (size_t i = 0; i < n; ++i) if (comp[i] == c && S.V[i].x >= 0) { mem.push_back(int(i)); half += va[i]; }
+            if (mem.empty()) continue;                    // the x < 0 twin: copied below
+            {   // Shape: (longest walk across)^2 / area: a disc ~1.3. Smiley's big patches (17-18%) are
+                // round, 1.8-2.1, and lay fine whole (cutting them cost 56 -> 312 poles); every orc
+                // patch over 4% scored 2.45-11.5 (the cheek L 5.6). Only big AND out-of-round ones go.
+                std::vector<int> all; for (size_t i = 0; i < n; ++i) if (comp[i] == c) all.push_back(int(i));
+                std::vector<char> inn(n, 0); for (int v : all) inn[size_t(v)] = 1;
+                auto far_from = [&](int src, double& dmax) {
+                    for (int v : all) d[size_t(v)] = kInf;
+                    using QE = std::pair<double, int>;
+                    std::priority_queue<QE, std::vector<QE>, std::greater<QE>> pq;
+                    d[size_t(src)] = 0; pq.push({0.0, src}); int best = src; dmax = 0;
+                    while (!pq.empty()) {
+                        auto [du, u] = pq.top(); pq.pop();
+                        if (du > d[size_t(u)]) continue;
+                        if (du > dmax) { dmax = du; best = u; }
+                        for (int e = gs[size_t(u)]; e < gs[size_t(u) + 1]; ++e) {
+                            const int w = gn[size_t(e)];
+                            if (!inn[size_t(w)]) continue;
+                            const double nd = du + gw[size_t(e)];
+                            if (nd < d[size_t(w)]) { d[size_t(w)] = nd; pq.push({nd, w}); }
+                        }
+                    }
+                    return best;
+                };
+                double D = 0; int a0 = far_from(all[0], D); far_from(a0, D);
+                V3 cc; for (int v : all) cc = cc + S.V[size_t(v)]; cc = (1.0 / double(all.size())) * cc;
+                const double shp = D * D / carea[size_t(c)];
+                if (shp < max_shape) continue;
+                std::printf("[split_big] patch %.1f%% at (%+.2f %+.2f %+.2f), walk^2/area %.2f: cut\n", 100 * carea[size_t(c)] / total,
+                            cc.x, cc.y, cc.z, shp);
+            }
+            const bool self = neg[size_t(c)] != 0;        // crosses the middle: pieces there double up
+            int k = self ? int(std::ceil(half / (0.7 * lim))) : int(std::ceil(carea[size_t(c)] / lim));
+            k = std::max(k, 2);
+            std::vector<char> in(n, 0); for (int v : mem) in[size_t(v)] = 1;
+            // multi-source Dijkstra inside the piece; owner = nearest seed
+            auto grow = [&](const std::vector<int>& seeds) {
+                for (int v : mem) { d[size_t(v)] = kInf; owner[size_t(v)] = -1; }
+                using QE = std::pair<double, int>;
+                std::priority_queue<QE, std::vector<QE>, std::greater<QE>> pq;
+                for (size_t s = 0; s < seeds.size(); ++s) { d[size_t(seeds[s])] = 0; owner[size_t(seeds[s])] = int(s); pq.push({0.0, seeds[s]}); }
+                while (!pq.empty()) {
+                    auto [du, u] = pq.top(); pq.pop();
+                    if (du > d[size_t(u)]) continue;
+                    for (int e = gs[size_t(u)]; e < gs[size_t(u) + 1]; ++e) {
+                        const int w = gn[size_t(e)];
+                        if (!in[size_t(w)]) continue;
+                        const double nd = du + gw[size_t(e)];
+                        if (nd < d[size_t(w)]) { d[size_t(w)] = nd; owner[size_t(w)] = owner[size_t(u)]; pq.push({nd, w}); }
+                    }
+                }
+            };
+            std::vector<int> seeds = { mem[0] };
+            grow(seeds);                                   // farthest from an arbitrary start = an end
+            auto farthest = [&]() { int b = mem[0]; for (int v : mem) if (d[size_t(v)] < kInf && d[size_t(v)] > d[size_t(b)]) b = v; return b; };
+            seeds[0] = farthest();
+            for (int s = 1; s < k; ++s) { grow(seeds); seeds.push_back(farthest()); }
+            for (int it = 0; it < 6; ++it) {               // Lloyd: each seed to the vertex nearest its piece's centre
+                grow(seeds);
+                std::vector<V3> sum(seeds.size()); std::vector<double> w(seeds.size(), 0.0);
+                for (int v : mem) if (owner[size_t(v)] >= 0) { sum[size_t(owner[size_t(v)])] = sum[size_t(owner[size_t(v)])] + va[size_t(v)] * S.V[size_t(v)]; w[size_t(owner[size_t(v)])] += va[size_t(v)]; }
+                std::vector<double> bd(seeds.size(), kInf);
+                std::vector<int> ns = seeds;
+                for (int v : mem) {
+                    const int o = owner[size_t(v)]; if (o < 0 || w[size_t(o)] <= 0) continue;
+                    const double dd = norm(S.V[size_t(v)] - (1.0 / w[size_t(o)]) * sum[size_t(o)]);
+                    if (dd < bd[size_t(o)]) { bd[size_t(o)] = dd; ns[size_t(o)] = v; }
+                }
+                seeds = ns;
+            }
+            grow(seeds);
+            for (int v : mem) out[size_t(v)] = next + std::max(owner[size_t(v)], 0);
+            next += k; pieces_total += k; cut[size_t(c)] = 1;
+        }
+        if (!pieces_total) return false;
+        for (size_t i = 0; i < n; ++i)
+            if (S.V[i].x < 0 && cut[size_t(comp[size_t(tw[i])])]) out[i] = out[size_t(tw[i])];
+        int ncut = 0; for (char c : cut) ncut += c;
+        std::printf("[split_big] %d patch(es) over %.1f%% of the surface and out of round cut into %d pieces (per half)\n", ncut, 100 * cap, pieces_total);
+        L.swap(out);
+        return true;
+    }
+
     // Layout.__init__: arcs = the borders between regions, walked node to node
     void init_arcs(Layout& C, const std::vector<int>& reg) {
         std::vector<uint64_t> bedge;
@@ -2716,6 +2832,12 @@ bool build_graph(const std::vector<double>& V, const std::vector<int32_t>& F,
     }
     if (B.enclose(L, reg, o.collar * R)) reg = B.face_labels(L, nreg);
     stage("enclose", L, nreg);
+    if (o.max_region > 0) {
+        // Repeat: a piece touching the middle joins its mirror image and can come out at up to
+        // twice the cap (orc: the back of the head and neck stayed at 5-8%).
+        for (int pass = 0; pass < 3 && B.split_big(L, o.max_region, o.max_shape); ++pass) reg = B.face_labels(L, nreg);
+        stage("split", L, nreg);
+    }
     Layout C(S);
     B.init_arcs(C, reg); graph_line("complex", C);
     std::printf("[gstage] outline_corners %d\n", B.outline_corners(C)); graph_line("outline", C);
@@ -2857,6 +2979,9 @@ bool build(const Graph& g, const Options& o, Result& out) {
     C.boost.assign(size_t(C.nreg), 1.0);
     double hh = h, bsc = kInf; bool have_best = false, have_res = false;
     Filled best, res; std::vector<int> best_split; std::set<int> best_banned;
+    // Fallback when no round lands within 15% of the quad count: the best score anyway. It used
+    // to keep the LAST round: orc 2026-12-01 kept spread 2.01 over 1.26.
+    double fsc = kInf; Filled fbest; std::vector<int> f_split; std::set<int> f_banned; bool have_fb = false;
     for (int it = 0; it <= o.fit_sizes; ++it) {
         Filled r2;
         if (!fill(C, hh, o.relax, o.sym, o.area_w, pp, r2)) break;
@@ -2871,6 +2996,10 @@ bool build(const Graph& g, const Options& o, Result& out) {
         double sd = std::sqrt(var / double(qa.size()));
         lo /= double(qa.size()); hi /= double(qa.size());
         double sc = sd / mean + 2.0 * lo + 2.0 * hi;
+        // Poles are priced too (100 x pole share): later rounds even sizes by adding 3/5 pairs,
+        // and on the orc that was 118 -> 328 poles, clumped, for spread 0.66 -> 0.49.
+        int rpoles = 0; { std::vector<int> vv = unique_valence(Q, X.size()); for (int v : vv) rpoles += v != 4; }
+        sc += 100.0 * double(rpoles) / double(std::max<size_t>(Q.size(), 1));
         std::vector<double> rs(size_t(C.nreg), 0.0), rc(size_t(C.nreg), 0.0), ratio(size_t(C.nreg), 0.0);
         for (size_t i = 0; i < Q.size(); ++i) { rs[size_t(res.qpatch[i])] += qa[i]; rc[size_t(res.qpatch[i])] += 1; }
         double rmin = kInf, rmax = -kInf;
@@ -2878,9 +3007,11 @@ bool build(const Graph& g, const Options& o, Result& out) {
             ratio[size_t(r)] = rs[size_t(r)] / std::max(rc[size_t(r)], 1.0) / med;
             rmin = std::min(rmin, ratio[size_t(r)]); rmax = std::max(rmax, ratio[size_t(r)]);
         }
-        bool ok_n = std::fabs(double(Q.size()) / o.quads - 1.0) <= 0.04;
-        std::printf("size fit %d: spread %.2f, <0.5x %.1f%%, >2x %.1f%%; region cell size vs median %.2f..%.2f; %zu quads\n",
-                    it, sd / mean, 100 * lo, 100 * hi, rmin, rmax, Q.size());
+        // Count miss is a price, not a gate (orc 2026-12-01: a 4% gate kept spread 0.66 over 0.49 at +6%).
+        const double miss = std::fabs(double(Q.size()) / o.quads - 1.0);
+        bool ok_n = miss <= 0.15;
+        std::printf("size fit %d: spread %.2f, <0.5x %.1f%%, >2x %.1f%%; region cell size vs median %.2f..%.2f; %zu quads, %d poles\n",
+                    it, sd / mean, 100 * lo, 100 * hi, rmin, rmax, Q.size(), rpoles);
         if (!S.tw.empty()) {
             KdTree xt; xt.build(X.data(), int(X.size()));
             std::vector<double> el; for (const auto& qq : Q) el.push_back(norm(X[size_t(qq[1])] - X[size_t(qq[0])]));
@@ -2891,7 +3022,9 @@ bool build(const Graph& g, const Options& o, Result& out) {
             else std::printf("   mirror: 100%%\n");
         }
         std::printf("   [%.1f s]\n", secs()); std::fflush(stdout);
-        if (ok_n && sc < bsc) { bsc = sc; best = res; have_best = true; best_split = C.split_poles; best_banned = C.banned; }
+        if (ok_n && sc + miss < bsc) { bsc = sc + miss; best = res; have_best = true; best_split = C.split_poles; best_banned = C.banned; }
+        const double fs = sc + miss;
+        if (!have_best && fs < fsc) { fsc = fs; fbest = res; have_fb = true; f_split = C.split_poles; f_banned = C.banned; }
         for (int r = 0; r < C.nreg; ++r) {
             double f = rc[size_t(r)] > 0 ? ratio[size_t(r)] : 1.0;
             C.boost[size_t(r)] = std::min(4.0, std::max(0.4, C.boost[size_t(r)] * std::pow(std::sqrt(f), 0.8)));
@@ -2900,6 +3033,10 @@ bool build(const Graph& g, const Options& o, Result& out) {
     }
     if (!have_res) return false;
     if (have_best) { res = best; C.split_poles = best_split; C.banned = best_banned; }
+    else if (have_fb) {
+        std::printf("size fit: no round within 15%% of %d quads, keeping the best score anyway\n", o.quads);
+        res = fbest; C.split_poles = f_split; C.banned = f_banned;
+    }
     const auto& X = res.X; const auto& Q = res.Q;
     std::vector<double> qa(Q.size()); double mean = 0, var = 0, lo = 0, hi = 0;
     for (size_t i = 0; i < Q.size(); ++i) { qa[i] = quad_area(X, Q[i]); mean += qa[i]; }

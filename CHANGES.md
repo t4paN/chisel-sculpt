@@ -2,6 +2,12 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-01 — Quad flow: Patch layout on the orc (dev-only)
+- Big patches that are also out of round ((longest walk across)^2 / area over 2.3; a disc is ~1.3) are cut into round pieces before the borders are traced, mirrored, repeated until none is left (`GraphOptions::max_region` 4%, `max_shape`). On the orc the "facing front" patch ran from the ear tip round the eye to the jaw. The smiley's big patches are round: its layout is unchanged (56 poles).
+- The size fit keeps its best round, not its last, when no round lands near the quad count; the count miss and the poles (100 x pole share) are priced into the choice. Later rounds even sizes by adding 3/5 pairs: on the orc 118 -> 328 poles, clumped.
+- Orc, mirror merge, R128, in the app: 284 poles / size spread 2.01 / 208 s before, now 182 / 0.61 / 185 s, closed, 99% mirrored. Nose quads stretched, pole clumps at the mouth corners; Quad flow Clean on the same orc: 237 / 0.24 in 7 s.
+- Dev: `CHISEL_LAYOUT_IN_DUMP=path.obj` saves the surface the layout gets; `chisel-layout --patches F --max-region S --max-shape X`.
+
 ## 2026-12-01 — Quad flow: presets instead of dev sliders (dev-only)
 - The merge dialog's dev knobs are a Preset row (Default, Clean, Few poles, Crease sym, Crests) plus Lines; each preset sets every knob, including the wide start grid, snapped splits and spring relax that were env-only. `CHISEL_QUAD_PRESET=n` picks one; single-knob env hooks still override. The merge log names the preset.
 - Orc at R128, mirror merge: Clean 237 poles, size spread 0.29, no folds; Default 246 / 0.42; Crease sym 262 / 0.40; Few poles leaves 877 folds. Every preset flattens tooth tips and the lip rim that the plain merge keeps.
