@@ -2,12 +2,25 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-01 — Quad flow: presets instead of dev sliders (dev-only)
+- The merge dialog's dev knobs are a Preset row (Default, Clean, Few poles, Crease sym) plus Lines; each preset sets every knob, including the wide start grid, snapped splits and spring relax that were env-only. `CHISEL_QUAD_PRESET=n` picks one; single-knob env hooks still override. The merge log names the preset.
+- Orc at R128, mirror merge: Clean 237 poles, size spread 0.29, no folds; Default 246 / 0.42; Crease sym 262 / 0.40; Few poles leaves 877 folds. Every preset flattens tooth tips and the lip rim that the plain merge keeps.
+- Patch layout on the same orc (plain merge): closed but 284 poles, size spread 2.01, thin fans; 208 s.
+
+## 2026-12-01 — Quad flow: Patch layout works on merged sculpts, off the main thread (dev-only)
+- Corner repair: when the first pick has no answer with equal facing sides, sides may miss at a steep price per cell; the repair pushes the misses to zero, then scores as before. Merged smiley R128 (mirrored): 12 cells off, all fit after one move; 68k quads, 56 poles.
+- The repair scores a patch's candidate moves in parallel (same pick as one by one): 42 s to 10 s.
+- Points held by just two quads (doublets) are dissolved; two quads touching only at opposite corners split their tris along the other diagonal. Merged smiley without mirror: 75k quads, 131 poles, closed.
+- Points are placed exactly on the merge surface, not on a tangent-plane fit.
+- The layout runs on its own thread as a merge phase: the window stays live for its ~35 s. The web build still runs it in place (no solver there).
+- Bad quads are reported with why and where before a refusal.
+
 ## 2026-12-01 — Quad flow: layout graph in C++, Patch layout pattern in the merge (dev-only)
 - The layout graph (islands by curvature and facing, their borders, sharp bends, landmark lines, ring cuts, cuts across necks) is built in C++ too; `chisel-layout MESH auto` needs no Python. Smiley: every stage and all 67 arcs match the prototype, the final mesh is identical, graph in 1.6 s instead of 25 s.
 - New merge Pattern "Patch layout" behind special projects: the finished merge surface is re-laid by the patch layout, drawn Flow lines as landmarks, one quad per merge vertex.
 - The result is checked before it reaches the scene: every edge joins two quads, every point sits in one fan, no two quads share a diagonal; a quad wound backwards is turned round (one on the smiley, in the prototype too). A failed layout keeps the plain merge, with a note.
 - A region with no border no longer crashes the layout.
-- Merged smiley (R128, mirrored or not): the first corner pick has no answer with equal facing sides, so the repair can't start and the layout is refused. A repair that scores with 3/5 pairs works but takes minutes; built, switched off. Open.
+- Merged smiley (R128, mirrored or not): the first corner pick has no answer with equal facing sides, so the repair can't start and the layout is refused. A repair that scores with 3/5 pairs works but takes minutes; built, switched off.
 
 ## 2026-12-01 — Quad flow: patch layout ported to C++ (dev-only)
 - HiGHS 1.16 (MIT) vendored in `external/highs` as the integer solver; native on by default, web off (`CHISEL_WITH_HIGHS`) until Quad flow ships. The web build needs a 1 MB stack for it.

@@ -62,12 +62,19 @@ struct QuadFlowDev {
     float place_r0 = 0.35f;   // line size where the price flips from dear to cheap
     bool  pairs = false;      // pairs travel (measured no gain)
     bool  sym = false;        // symmetric solve: whole model, each pass averaged with its x-mirror
+    int   subdiv = 2;         // grid splits after the first solve; 3 = wider start grid, fewer poles
+    bool  split_snap = false; // each split casts its new points onto the surface (fills sockets)
+    int   spring = 0;         // spring-relax rounds (one rest length) after the plain ones
+    int   preset = 0;         // which kQuadFlowPresets entry the knobs match, -1 = hand-set (env)
     std::vector<uint8_t> line_hard;   // per line of the last dev lines file: "# hard" header = always hard
 };
 QuadFlowDev& quad_flow_dev();
-// Dev presets for the knobs: 0 = the env/defaults at startup, 1 = "Crease sym" (rings-tee
-// lines in crease mode at 55 deg, mirrored back spots, symmetric solve, clean 150, tri 2,
-// corner 0.05, price off). Adds the preset's files to the lists when they're missing.
+// Dev presets: whole knob sets with names, so the panel is a row of choices instead
+// of sliders. They leave Lines and Pole spots alone (those are per-model input).
+// CHISEL_QUAD_PRESET=n picks one at startup (before the single-knob env hooks).
+struct QuadFlowPreset { const char* name; const char* tip; };
+int quad_flow_preset_count();
+const QuadFlowPreset& quad_flow_preset_info(int which);
 void quad_flow_preset(int which);
 
 struct SdfPatternOpts {

@@ -4309,75 +4309,23 @@ void draw_skin_dialogs(InputState& input, int win_w, int win_h, const DialogInfo
                         ImGui::PopID();
                     }
                 };
-                {
-                    quad_flow_preset(-1);   // first call snapshots the startup knobs for "Start"
-                    dlg_label("Preset", label_w, row_h);
-                    ImGui::SameLine(0.0f, 0.0f);
-                    ImGui::PushID(7990);
-                    if (dlg_toggle("Start", false)) quad_flow_preset(0);
+                // Whole knob sets, not sliders (2026-12-01): the hand-tuning has converged,
+                // what's left is picking a recipe. Single-knob env hooks still override.
+                dlg_label("Preset", label_w, row_h);
+                ImGui::SameLine(0.0f, 0.0f);
+                for (int i = 0; i < quad_flow_preset_count(); i++) {
+                    if (i) ImGui::SameLine();
+                    ImGui::PushID(7990 + i);
+                    if (dlg_toggle(quad_flow_preset_info(i).name, q.preset == i)) quad_flow_preset(i);
                     ImGui::PopID();
-                    dlg_tip("Back to the knobs this session started with");
+                    dlg_tip(quad_flow_preset_info(i).tip);
+                }
+                if (q.preset < 0) {
                     ImGui::SameLine();
-                    ImGui::PushID(7991);
-                    if (dlg_toggle("Crease sym", false)) quad_flow_preset(1);
-                    ImGui::PopID();
-                    dlg_tip("Rings lines, crease 55, mirrored back spots, symmetric solve, clean-up 150");
+                    ImGui::TextDisabled("(hand-set by env)");
                 }
                 pick_row("Lines", q.lines, -1, q.line_files, { "None", "Model's" }, 8000);
                 dlg_tip("Flow lines: none, the model's own (drawn with U), or a dev file");
-                {
-                    static const char* const kSoft[4] = { "Hard", "Soft", "Small soft", "Crease" };
-                    dlg_label("Line mode", label_w, row_h);
-                    ImGui::SameLine(0.0f, 0.0f);
-                    for (int i = 0; i < 4; i++) {
-                        if (i) ImGui::SameLine();
-                        ImGui::PushID(8300 + i);
-                        if (dlg_toggle(kSoft[i], q.soft == i)) q.soft = i;
-                        ImGui::PopID();
-                    }
-                    dlg_tip("Hard pins rows on the lines; Soft only steers them; Small soft = eyes soft, mouth hard; "
-                            "Crease = hard only where the surface folds sharply across the line");
-                }
-                pick_row("Pole spots", q.spots, 0, q.spot_files, { "None" }, 8400);
-                dlg_tip("Lock a twist round each spot in the file, so a pole forms there");
-                auto slider_f = [&](const char* label, const char* id, float& v, float lo, float hi, const char* fmt, const char* tip) {
-                    dlg_label(label, label_w, row_h);
-                    ImGui::SameLine(0.0f, 0.0f);
-                    ImGui::SetNextItemWidth(220.0f);
-                    ImGui::SliderFloat(id, &v, lo, hi, fmt);
-                    dlg_tip(tip);
-                };
-                auto slider_i = [&](const char* label, const char* id, int& v, int lo, int hi, const char* tip) {
-                    dlg_label(label, label_w, row_h);
-                    ImGui::SameLine(0.0f, 0.0f);
-                    ImGui::SetNextItemWidth(220.0f);
-                    ImGui::SliderInt(id, &v, lo, hi);
-                    dlg_tip(tip);
-                };
-                slider_i("Clean-up", "##qfClean", q.clean, 0, 200, "Grid clean-up rounds; 0 = the raw grid");
-                slider_i("Tri step cost", "##qfTriDe", q.tri_de, 0, 4, "How much valence a travelling lone tri's step may cost");
-                slider_f("Min corner", "##qfTurn", q.min_turn, 0.0f, 0.3f, "%.2f", "Sine of the smallest corner turn a quad may have (0.1 ~ 6 deg)");
-                slider_f("Pole price", "##qfPlace", q.place_k, 0.0f, 3.0f, "%.1f", "Pushes poles off small lines onto big ones (needs lines); 0 = off");
-                slider_f("Price split", "##qfPlaceR0", q.place_r0, 0.05f, 1.0f, "%.2f", "Line size (share of the model) where poles turn from dear to cheap");
-                slider_f("Soft split", "##qfSoftR0", q.soft_r0, 0.05f, 1.0f, "%.2f", "Small soft: lines under this share of the model go soft");
-                slider_f("Crease deg", "##qfCrease", q.crease_deg, 5.0f, 90.0f, "%.0f", "Crease mode: a line stays hard where the surface turns more than this across it");
-                slider_f("Spot ring", "##qfSpotR", q.spot_r, 1.0f, 5.0f, "%.1f", "Spot twist ring's outer edge, in grid steps");
-                dlg_label("Extras", label_w, row_h);
-                ImGui::SameLine(0.0f, 0.0f);
-                ImGui::PushID(8500);
-                if (dlg_toggle("Pairs travel", q.pairs)) q.pairs = !q.pairs;
-                ImGui::PopID();
-                dlg_tip("Match 3-5 pairs with opposite ones and slide them together (measured: no gain)");
-                ImGui::SameLine();
-                ImGui::PushID(8501);
-                if (dlg_toggle("Spot phase", q.spot_phase)) q.spot_phase = !q.spot_phase;
-                ImGui::PopID();
-                dlg_tip("Start each spot's twist where the free field's rows run (measured: more poles)");
-                ImGui::SameLine();
-                ImGui::PushID(8502);
-                if (dlg_toggle("Symmetric", q.sym)) q.sym = !q.sym;
-                ImGui::PopID();
-                dlg_tip("Solve the whole model, each pass averaged with its x-mirror (not on Mirror merge)");
             }
         }
 

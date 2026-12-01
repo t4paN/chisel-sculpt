@@ -263,6 +263,43 @@ struct Surf {
         int i = tree.nearest(x); const V3& n = N[size_t(i)];
         return x - n * dot(x - V[size_t(i)], n);
     }
+    // The true closest point on the triangles round the nearest vertex and its ring. project()
+    // flattens onto one tangent plane, which on a sharp rim misses by a third of a cell; fine
+    // for the relax rounds (re-projected every round), not for points placed once.
+    V3 project_exact(const V3& x) const {
+        int i = tree.nearest(x);
+        V3 best = x; double bd = kInf;
+        auto tri = [&](int f) {
+            const auto& t = F[size_t(f)];
+            V3 c = closest_on_tri(x, V[size_t(t[0])], V[size_t(t[1])], V[size_t(t[2])]);
+            V3 d = c - x; double dd = dot(d, d);
+            if (dd < bd) { bd = dd; best = c; }
+        };
+        for (int k = vf_start[size_t(i)]; k < vf_start[size_t(i) + 1]; ++k) {
+            int f = vf[size_t(k)]; tri(f);
+            for (int v : F[size_t(f)])
+                if (v != i) for (int m = vf_start[size_t(v)]; m < vf_start[size_t(v) + 1]; ++m) tri(vf[size_t(m)]);
+        }
+        return best;
+    }
+    // closest point on triangle abc (Ericson, Real-Time Collision Detection 5.1.5)
+    static V3 closest_on_tri(const V3& p, const V3& a, const V3& b, const V3& c) {
+        V3 ab = b - a, ac = c - a, ap = p - a;
+        double d1 = dot(ab, ap), d2 = dot(ac, ap);
+        if (d1 <= 0 && d2 <= 0) return a;
+        V3 bp = p - b; double d3 = dot(ab, bp), d4 = dot(ac, bp);
+        if (d3 >= 0 && d4 <= d3) return b;
+        double vc = d1 * d4 - d3 * d2;
+        if (vc <= 0 && d1 >= 0 && d3 <= 0) return a + ab * (d1 / (d1 - d3));
+        V3 cp = p - c; double d5 = dot(ab, cp), d6 = dot(ac, cp);
+        if (d6 >= 0 && d5 <= d6) return c;
+        double vb = d5 * d2 - d1 * d6;
+        if (vb <= 0 && d2 >= 0 && d6 <= 0) return a + ac * (d2 / (d2 - d6));
+        double va = d3 * d6 - d5 * d4;
+        if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0) return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+        double den = 1.0 / (va + vb + vc);
+        return a + ab * (vb * den) + ac * (vc * den);
+    }
 };
 
 // ---- the layout graph ---------------------------------------------------------------
@@ -311,6 +348,11 @@ struct Layout {
     double spoke_ratio = 10.0;
     int    gen = 0;                                // bumped by every refresh (graph building caches)
     std::set<int> diag_skip;                       // DIAG (temporary): regions whose cell rules quantize leaves out
+    // soft_w > 0: facing sides (and a 3-/5-sided region's spoke sums) may miss by whole cells
+    // at soft_w per cell, so a layout with no exact answer still scores; soft_miss = cells
+    // missed per region in the last soft solve
+    double soft_w = 0.0;
+    std::vector<double> soft_miss;
 
     explicit Layout(const Surf& s) : S(s) {}
 
@@ -640,6 +682,7 @@ struct Layout {
             M.var(0.0, 0, kInf, false);                                          // spare
         }
         using Co = std::vector<std::pair<int, double>>;
+        std::vector<std::pair<int, int>> soft_vars;     // (region, slack var)
         auto side_co = [&](const Side& sd, double s) { Co c; for (const auto& e : sd) c.push_back({e.first, s}); return c; };
         auto cat = [](Co a, const Co& b) { a.insert(a.end(), b.begin(), b.end()); return a; };
         for (int r : q.order) {
@@ -654,7 +697,12 @@ struct Layout {
                     for (int k = 0; k < 2; ++k) {
                         std::map<int, double> s; for (auto& e : D[k]) s[e.first] += e.second;
                         bool any = false; for (auto& e : s) any |= e.second != 0.0;
-                        if (any) M.row(D[k], 0, 0);
+                        if (!any) continue;
+                        if (soft_w > 0) {
+                            int sp = M.var(soft_w, 0, kInf, false), sn = M.var(soft_w, 0, kInf, false);
+                            soft_vars.push_back({r, sp}); soft_vars.push_back({r, sn});
+                            M.row(cat(D[k], {{sp, -1}, {sn, 1}}), 0, 0);
+                        } else M.row(D[k], 0, 0);
                     }
                     continue;
                 }
@@ -664,16 +712,20 @@ struct Layout {
                     M.row(cat(D[k], {{m_, -BIG}}), -kInf, 0); M.row(cat(neg(D[k]), {{m_, -BIG}}), -kInf, 0);    // d = 0 unless m
                     M.row(cat(D[k], {{u[k], -1}}), -kInf, 0); M.row(cat(neg(D[k]), {{u[k], -1}}), -kInf, 0);    // u >= |d|
                 }
-                static const bool np_ = std::getenv("CHISEL_LAYOUT_DIAG_NOPARITY") != nullptr;   // DIAG (temporary)
-                static const bool nr_ = std::getenv("CHISEL_LAYOUT_DIAG_NOROOM") != nullptr;
-                if (!np_) M.row(cat(cat(D[0], D[1]), {{k_, -2}}), 0, 0);                                       // d1 + d2 even
-                if (!nr_) for (const auto& sd : sides)          // turning rows need room: mismatch below every side
+                M.row(cat(cat(D[0], D[1]), {{k_, -2}}), 0, 0);                                                 // d1 + d2 even
+                for (const auto& sd : sides)                    // turning rows need room: mismatch below every side
                     M.row(cat(side_co(sd, -1), {{u[0], 1}, {u[1], 1}, {m_, BIG}}), -kInf, BIG - 1);
             } else {
                 int o = qoff[r];
-                static const bool nn_ = std::getenv("CHISEL_LAYOUT_DIAG_NONGON") != nullptr;      // DIAG (temporary)
-                if (!nn_) for (size_t i = 0; i < n; ++i)
-                    M.row(cat(side_co(sides[i], 1), {{o + int((i + n - 1) % n), -1}, {o + int((i + 1) % n), -1}}), 0, 0);
+                for (size_t i = 0; i < n; ++i) {
+                    Co c = cat(side_co(sides[i], 1), {{o + int((i + n - 1) % n), -1}, {o + int((i + 1) % n), -1}});
+                    if (soft_w > 0) {
+                        int sp = M.var(soft_w, 0, kInf, false), sn = M.var(soft_w, 0, kInf, false);
+                        soft_vars.push_back({r, sp}); soft_vars.push_back({r, sn});
+                        c.push_back({sp, -1}); c.push_back({sn, 1});
+                    }
+                    M.row(c, 0, 0);
+                }
             }
         }
         for (const auto& kv : qoff) {
@@ -719,6 +771,8 @@ struct Layout {
         }
         mismatched.clear();
         for (const auto& kv : moff) if (x[size_t(kv.second)] > 0.5) mismatched.push_back(kv.first);
+        soft_miss.assign(size_t(nreg), 0.0);
+        for (const auto& sv : soft_vars) soft_miss[size_t(sv.first)] += std::round(x[size_t(sv.second)]);
         return true;
     }
 
@@ -816,29 +870,47 @@ struct Layout {
         std::vector<int> twin;
         if (sym && !S.tw.empty()) twin = sector_twins();
         std::vector<double> dev(arcs.size(), 0.0);
-        double use_pp = -1.0;
-        auto score = [&](std::vector<double>& dv) -> double {
+        double use_pp = -1.0, miss = 0.0;
+        // scores layout L (this one, or a worker's copy that differs only in which sectors are corners)
+        auto score_on = [&](Layout& L, std::vector<double>& dv, double& ms) -> double {
             Quant q;
-            if (!quantize(h, sym, use_pp, q)) return kInf;
-            dv.resize(arcs.size());
+            if (!L.quantize(h, sym, use_pp, q)) return kInf;
+            ms = 0; for (double m : L.soft_miss) ms += m;
+            dv.resize(L.arcs.size());
             double mis = 0;
-            for (size_t a = 0; a < arcs.size(); ++a) { dv[a] = std::fabs(q.cnt[a] - tgt[a]); mis += dv[a]; }
-            double poles = node_poles();
-            int odd = 0; for (int r : loop_order) odd += corners_of(r) != 4;
+            for (size_t a = 0; a < L.arcs.size(); ++a) { dv[a] = std::fabs(q.cnt[a] - tgt[a]); mis += dv[a]; }
+            double poles = L.node_poles();
+            int odd = 0; for (int r : L.loop_order) odd += L.corners_of(r) != 4;
             poles += mid_price * odd / std::max(pole_price, 1e-9);
-            if (use_pp > 0) poles += 2.0 * double(mismatched.size());
-            double st = 0; for (int i = 0; i < int(sec.size()); ++i) st += strain(i);
-            return st + pole_price * poles + len_w * mis;
+            if (use_pp > 0) poles += 2.0 * double(L.mismatched.size());
+            double st = 0; for (int i = 0; i < int(L.sec.size()); ++i) st += L.strain(i);
+            return st + pole_price * poles + len_w * mis + L.soft_w * ms;
         };
+        auto score = [&](std::vector<double>& dv) -> double { return score_on(*this, dv, miss); };
         double best = score(dev); int n_eval = 1, n_mov = 0;
-        if (best == kInf && pair_price > 0) {
+        if (best == kInf && pair_price > 0) {         // slow: scores with 3/5 pairs (kept for comparison)
             std::printf("corner repair: no answer with equal facing sides, scoring with 3/5 pairs allowed\n");
             use_pp = pair_price; best = score(dev); n_eval++;
         }
+        if (best == kInf) {
+            // No answer with every patch's facing sides equal: let sides miss at a steep price per
+            // cell, so the repair has something to push down. Layouts with an exact answer never
+            // get here and score as before.
+            soft_w = 10.0; best = score(dev); n_eval++;
+            std::printf("corner repair: no answer with equal facing sides; soft sides, %g cells off\n", miss);
+        }
+        std::vector<double> rsoft = soft_miss;
         double mis0 = 0; for (double d : dev) mis0 += d;
         std::printf("corner repair: start score %.2f, misfit %.1f\n", best, mis0); std::fflush(stdout);
         std::vector<int> sec_reg(sec.size(), -1);
         for (int r : loop_order) for (int i : loops[size_t(r)][0]) sec_reg[size_t(i)] = r;
+        // workers: copies of this layout, each scores one candidate move at a time
+#ifdef __EMSCRIPTEN__
+        const int nw = 1;
+#else
+        const int nw = int(std::min(std::max(1u, std::thread::hardware_concurrency()), 16u));
+#endif
+        std::vector<Layout> W(size_t(nw), *this);
         using Move = std::vector<std::pair<int, int>>;
         auto moves = [&](int r) {
             const auto& loop = loops[size_t(r)][0]; int m = int(loop.size());
@@ -874,9 +946,13 @@ struct Layout {
                     if (it == at.end()) { at[r] = rmis.size(); rmis.push_back({r, dev[ai]}); }
                     else rmis[it->second].second += dev[ai];
                 }
+            if (soft_w > 0)                                // missed sides first
+                for (auto& rm : rmis) if (size_t(rm.first) < rsoft.size()) rm.second += 1000.0 * rsoft[size_t(rm.first)];
             std::stable_sort(rmis.begin(), rmis.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
             for (const auto& rm : rmis) {
                 if (rm.second < 1.0 || improved) break;
+                // the region's valid moves, each with its twin's
+                std::vector<Move> cands;
                 for (Move mv : moves(rm.first)) {
                     for (size_t q = 0, n0 = mv.size(); q < n0; ++q) {
                         int x = mv[q].first;
@@ -887,15 +963,55 @@ struct Layout {
                     Move old; for (const auto& e : mv) old.push_back({e.first, sec[size_t(e.first)].k});
                     for (const auto& e : mv) sec[size_t(e.first)].k = e.second;
                     std::set<int> touched; for (const auto& e : mv) touched.insert(sec_reg[size_t(e.first)]);
-                    if (!valid(touched)) { for (const auto& e : old) sec[size_t(e.first)].k = e.second; continue; }
-                    std::vector<double> dv; double sc = score(dv); ++n_eval;
-                    if (sc < best - 1e-6) { best = sc; dev = dv; improved = true; ++n_mov; break; }
+                    bool ok = valid(touched);
                     for (const auto& e : old) sec[size_t(e.first)].k = e.second;
+                    if (ok) cands.push_back(mv);
+                }
+                // scored a batch at a time on the workers; the first improving move in order wins,
+                // the same pick a one-by-one search makes
+                for (size_t c0 = 0; c0 < cands.size() && !improved; c0 += size_t(nw)) {
+                    const size_t c1 = std::min(cands.size(), c0 + size_t(nw));
+                    std::vector<double> scs(c1 - c0, kInf), mss(c1 - c0, 0.0);
+                    std::vector<std::vector<double>> dvs(c1 - c0), sms(c1 - c0);
+                    auto job = [&](size_t w) {
+                        Layout& L = W[w];
+                        for (size_t i = 0; i < sec.size(); ++i) L.sec[i].k = sec[i].k;
+                        L.soft_w = soft_w;
+                        for (const auto& e : cands[c0 + w]) L.sec[size_t(e.first)].k = e.second;
+                        scs[w] = score_on(L, dvs[w], mss[w]);
+                        sms[w] = L.soft_miss;
+                    };
+#ifdef __EMSCRIPTEN__
+                    for (size_t w = 0; w < c1 - c0; ++w) job(w);
+#else
+                    std::vector<std::thread> pool;
+                    for (size_t w = 0; w < c1 - c0; ++w) pool.emplace_back(job, w);
+                    for (auto& th : pool) th.join();
+#endif
+                    n_eval += int(c1 - c0);
+                    size_t hit = c1 - c0;
+                    for (size_t w = 0; w < c1 - c0; ++w) if (scs[w] < best - 1e-6) { hit = w; break; }
+                    if (hit == c1 - c0) continue;
+                    for (const auto& e : cands[c0 + hit]) sec[size_t(e.first)].k = e.second;
+                    double sc = scs[hit]; std::vector<double> dv = dvs[hit];
+                    miss = mss[hit]; soft_miss = sms[hit];
+                    {
+                        best = sc; dev = dv; rsoft = soft_miss; improved = true; ++n_mov;
+                        if (soft_w > 0 && miss == 0) {      // exact again: back to the faster hard scoring
+                            soft_w = 0.0; rsoft.assign(rsoft.size(), 0.0);
+                            std::vector<double> d2; double b2 = score(d2); ++n_eval;
+                            if (b2 < kInf) { best = b2; dev = d2; std::printf("corner repair: facing sides all fit after %d moves\n", n_mov); }
+                            else soft_w = 10.0;
+                        }
+                    }
                 }
             }
         }
         double mis = 0; for (double d : dev) mis += d;
         double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        double left = 0; for (double m : rsoft) left += m;
+        if (soft_w > 0) std::printf("corner repair: %g cells still off between facing sides (3/5 pairs take them)\n", left);
+        soft_w = 0.0;
         std::printf("corner repair: %d moves, %d layouts scored, score %.2f, misfit %.1f, %.1f s\n", n_mov, n_eval, best, mis, secs);
         return best;
     }
@@ -1241,7 +1357,7 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
                     arc_ids[ai].push_back(it->second);
                 } else {
                     double t = j == c ? d.back() : j * (d.back() / c);
-                    arc_ids[ai].push_back(newv(S.project(interp(t, d, a.P))));
+                    arc_ids[ai].push_back(newv(S.project_exact(interp(t, d, a.P))));   // placed once: exact
                 }
             }
         }
@@ -1436,6 +1552,8 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
                 }
             }
         }
+        // last pass: every point exactly onto the sculpt (the rounds used the quick plane fit)
+        par_for(int(verts.size()), [&](int a, int b) { for (int i = a; i < b; ++i) verts[size_t(i)] = S.project_exact(verts[size_t(i)]); });
         out.X = std::move(verts); out.Q = std::move(quads); out.qpatch = std::move(qpatch); out.cnt = q.cnt;
         return true;
     }
@@ -2799,6 +2917,50 @@ bool build(const Graph& g, const Options& o, Result& out) {
     out.Q.clear(); for (const auto& q : Q) out.Q.insert(out.Q.end(), q.begin(), q.end());
     out.qpatch = res.qpatch; out.poles = poles; out.spread = spread;
     {
+        // Doublets: a point held by just two quads that share both its edges (a fill can leave
+        // one where a turning row meets a patch side). The two quads fold over the same two
+        // corners, so the point goes and they become one quad (a x c y).
+        size_t ndb = 0;
+        for (int round = 0; round < 8; ++round) {
+            const size_t nq0 = out.Q.size() / 4;
+            std::vector<std::vector<int>> vq(out.X.size() / 3);
+            for (size_t i = 0; i < nq0; ++i) for (int k = 0; k < 4; ++k) vq[size_t(out.Q[4 * i + size_t(k)])].push_back(int(i));
+            std::vector<char> gone(nq0, 0), vgone(vq.size(), 0);
+            size_t found = 0;
+            for (size_t v = 0; v < vq.size(); ++v) {
+                if (vq[v].size() != 2) continue;
+                int q1 = vq[v][0], q2 = vq[v][1];
+                if (gone[size_t(q1)] || gone[size_t(q2)]) continue;
+                auto at = [&](int q) { int k = 0; while (out.Q[4 * size_t(q) + size_t(k)] != int(v)) ++k; return k; };
+                int k1 = at(q1), k2 = at(q2);
+                int a = out.Q[4 * size_t(q1) + size_t((k1 + 1) % 4)], x = out.Q[4 * size_t(q1) + size_t((k1 + 2) % 4)], c = out.Q[4 * size_t(q1) + size_t((k1 + 3) % 4)];
+                int c2 = out.Q[4 * size_t(q2) + size_t((k2 + 1) % 4)], y = out.Q[4 * size_t(q2) + size_t((k2 + 2) % 4)], a2 = out.Q[4 * size_t(q2) + size_t((k2 + 3) % 4)];
+                if (c2 != c || a2 != a || x == y) continue;          // not a clean doublet: the checks below decide
+                out.Q[4 * size_t(q1)] = a; out.Q[4 * size_t(q1) + 1] = x; out.Q[4 * size_t(q1) + 2] = c; out.Q[4 * size_t(q1) + 3] = y;
+                gone[size_t(q2)] = 1; vgone[v] = 1; found++;
+            }
+            if (!found) break;
+            ndb += found;
+            std::vector<int32_t> Q2; std::vector<int32_t> qp2;
+            for (size_t i = 0; i < nq0; ++i) if (!gone[i]) {
+                Q2.insert(Q2.end(), out.Q.begin() + long(4 * i), out.Q.begin() + long(4 * i + 4));
+                if (i < out.qpatch.size()) qp2.push_back(out.qpatch[i]);
+            }
+            std::vector<int> remap(vq.size(), -1); std::vector<double> X2;
+            for (size_t v = 0; v < vq.size(); ++v) if (!vgone[v]) { remap[v] = int(X2.size() / 3); X2.insert(X2.end(), out.X.begin() + long(3 * v), out.X.begin() + long(3 * v + 3)); }
+            for (auto& i : Q2) i = remap[size_t(i)];
+            out.Q.swap(Q2); out.X.swap(X2); if (!qp2.empty()) out.qpatch.swap(qp2);
+        }
+        if (ndb) {
+            std::printf("[layout] %zu doublet point(s) dissolved\n", ndb);
+            std::vector<int> val(out.X.size() / 3, 0);
+            std::set<uint64_t> es;
+            for (size_t i = 0; i + 3 < out.Q.size(); i += 4) for (int k = 0; k < 4; ++k) es.insert(ekey(out.Q[i + size_t(k)], out.Q[i + size_t((k + 1) % 4)]));
+            for (uint64_t e : es) { val[size_t(e >> 32)]++; val[size_t(uint32_t(e))]++; }
+            out.poles = 0; for (int v : val) out.poles += v != 4;
+        }
+    }
+    {
         // A patch that filled wrong can leave the quads open or folded; that must never reach
         // the scene. Every edge must join exactly two quads. A quad wound backwards (seen at a
         // 3/5 pair on the smiley, in the prototype too) is turned round: windings are spread
@@ -2813,10 +2975,27 @@ bool build(const Graph& g, const Options& o, Result& out) {
         // shared with another quad (two quads over the same two corners = a fold)
         std::unordered_map<uint64_t, int> diag; diag.reserve(nq);
         for (size_t i = 0; i < nq; ++i) diag[ekey(out.Q[4 * i], out.Q[4 * i + 2])]++;
+        // Two quads that touch only at two opposite corners are a fine quad mesh, but split along
+        // that same diagonal their tris would stack: the second one splits along its other one.
+        for (size_t i = 0; i < nq; ++i) {
+            int* c = &out.Q[4 * i];
+            uint64_t d0 = ekey(c[0], c[2]), d1 = ekey(c[1], c[3]);
+            if (diag[d0] < 2 || eq.count(d1) || diag.count(d1)) continue;
+            diag[d0]--; diag[d1]++;
+            int t = c[0]; c[0] = c[1]; c[1] = c[2]; c[2] = c[3]; c[3] = t;
+        }
         for (size_t i = 0; i < nq; ++i) {
             const int* c = &out.Q[4 * i];
             bool dup = c[0] == c[1] || c[0] == c[2] || c[0] == c[3] || c[1] == c[2] || c[1] == c[3] || c[2] == c[3];
-            if (dup || eq.count(ekey(c[0], c[2])) || diag[ekey(c[0], c[2])] > 1) badq++;
+            const bool de = eq.count(ekey(c[0], c[2])) > 0, sd = diag[ekey(c[0], c[2])] > 1;
+            if (dup || de || sd) {
+                if (badq < 6) {
+                    const double* P = &out.X[3 * size_t(c[0])];
+                    std::printf("[layout]   bad quad %zu (region %d) at (%+.3f %+.3f %+.3f): %s\n", i, i < out.qpatch.size() ? out.qpatch[i] : -1,
+                                P[0], P[1], P[2], dup ? "repeated corner" : de ? "diagonal is an edge" : "diagonal shared with another quad");
+                }
+                badq++;
+            }
         }
         {                                      // the quads round each point make one fan
             std::unordered_map<int, std::vector<std::pair<int, int>>> fan;

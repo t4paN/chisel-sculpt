@@ -25,6 +25,10 @@
 #include <limits>
 #include <cstdlib>
 #include <memory>
+#include <atomic>
+#ifndef __EMSCRIPTEN__
+#include <thread>
+#endif
 
 // ============================================================================
 //  SDF voxel-merge — GPU-native pooled-soup + generalized winding number.
@@ -2599,13 +2603,19 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
     // (orc ear tip tore, 4 voxels off). 3.3 lands on the plain merge's count, poles the
     // same. Spacing isn't monotonic (3.5 and 3.7 left far more folds): measure, don't tune.
     static const float SPACING = env_float("CHISEL_FLOW_SPACING", 3.3f);
-    static const int   SUBDIV  = (int)env_float("CHISEL_FLOW_SUBDIV", 2.0f);
+    const int SUBDIV = quad_flow_dev().subdiv;   // dev knob (CHISEL_FLOW_SUBDIV / presets)
     static const int   OITERS  = (int)env_float("CHISEL_FLOW_OITERS", 30.0f);
     static const int   PITERS  = (int)env_float("CHISEL_FLOW_PITERS", 50.0f);
     const auto t0 = std::chrono::steady_clock::now();
     const uint32_t nv = m.vertex_count();
     const uint32_t nt = (uint32_t)(m.indices.size() / 3);
     if (nv < 64 || nt < 64) return false;
+    {
+        const QuadFlowDev& k = quad_flow_dev();
+        std::printf("[flow] preset %s: clean %d tri %d corner %.2f price %.1f soft %d sym %d subdiv %d snap %d spring %d\n",
+                    k.preset >= 0 ? quad_flow_preset_info(k.preset).name : "(env)", k.clean, k.tri_de,
+                    k.min_turn, k.place_k, k.soft, (int)k.sym, k.subdiv, (int)k.split_snap, k.spring);
+    }
 
     // Level 0: MC's verts, normals from the SDF, unique edges.
     std::vector<Level> H(1);
@@ -3510,7 +3520,7 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
         // edges, pushing) and stretches the floor (long ones, pulling), so the points
         // spread rim to floor and sizes even out without changing who joins whom: no
         // new poles. Tangent-plane steps, re-snapped; seam and line points stay put.
-        static const int SPRING = (int)env_float("CHISEL_QUAD_SPRING", 0.0f);
+        const int SPRING = quad_flow_dev().spring;   // dev knob (CHISEL_QUAD_SPRING / presets)
         float rest = 0.0f;
         if (SPRING > 0) {
             std::vector<float> L; L.reserve(E.size());
@@ -4316,7 +4326,7 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
         // nearest surface at the end, a point hanging over a socket deeper than it is
         // wide lands on the rim (nearer than the floor), and the floor gets a few long
         // strips. The cast drops it into the socket instead (as the adaptive base does).
-        static const bool SPLIT_SNAP = env_float("CHISEL_FLOW_SPLIT_SNAP", 0.0f) > 0.0f;
+        const bool SPLIT_SNAP = quad_flow_dev().split_snap;   // dev knob (CHISEL_FLOW_SPLIT_SNAP / presets)
         auto cast_pt = [&](Vec3 p, Vec3 n, float reach, bool on) {
             if (on) { p.x = 0.0f; n.x = 0.0f; }
             if (n.length() >= 1.0f) {
@@ -5169,8 +5179,19 @@ static void sdf_gl_check(const char* stage) {
 // *binding* state in between, so each tick re-establishes program + SSBO bindings
 // + uniforms before dispatching. Phases advance one step per tick (Sign — the
 // dominant pass — is budgeted across several ticks).
+// Patch layout runs off the main thread (tens of seconds): it owns its mesh and lines, so a
+// cancelled merge can drop the job while the thread finishes on its own copy.
+struct LayoutRun {
+    Mesh m;
+    std::vector<FlowLine> lines;
+    std::string note;
+    bool ok = false;
+    std::atomic<bool> done{false};
+};
+
 struct VoxelMergeJob {
-    enum class Phase { Splat, Expand, Sign, Mesh, MeshCount, MeshWrite, Finish, Done, Failed };
+    enum class Phase { Splat, Expand, Sign, Mesh, MeshCount, MeshWrite, Finish, Layout, Done, Failed };
+    std::shared_ptr<LayoutRun> layout;   // Phase::Layout: the patch layout in flight
     Phase phase = Phase::Splat;
 
     bool     mirror = false;
@@ -6070,6 +6091,93 @@ VoxelMergeStatus voxel_merge_tick(Scene& scene, ComputeState& cs,
         return VoxelMergeStatus::Failed;
     };
 
+    // The end of a merge (normals, attributes, splice into the scene): run straight from Finish,
+    // or after the patch layout's thread (Phase::Layout).
+    auto finish_tail = [&](Mesh& welded) -> VoxelMergeStatus {
+        const float wrap_off = (j.mirror && j.use_nets) ? j.wrap_t : j.wrap_keep;
+        auto src_on_skin = [&](Vec3 c, Vec3 n) {
+            const float hv = 0.5f * grid.voxel;
+            if (j.wrap) return sample_field(j.field_cpu, grid, c + n * (j.wrap_t + hv)) > 0.0f;
+            return sample_field(j.field_cpu, grid, c + n * hv) > 0.0f &&
+                   sample_field(j.field_cpu, grid, c - n * hv) < 0.0f;
+        };
+            welded.build_adjacency();
+            welded.recompute_normals();   // clean per-vertex normals (GPU normals were orientation-only)
+            report_pattern_stats(welded);  // needless poles + grain patches (sdf-patterns stage 0)
+
+            if (!j.texs.empty())
+                carry_textures(welded, j.pos, j.idx, j.soup_uv, j.soup_tex, j.texs, j.ntexs, j.soup_nrm, grid.voxel,
+                               src_on_skin, wrap_off);
+
+            // Reproject vertex paint + remesh density from the source meshes
+            // (skipped entirely if no source carries either attribute).
+            std::vector<uint32_t> pick;
+            const bool carry_layers = !j.layers.empty();
+            // Skin-aware pick first, so a coarse input's colour doesn't lose its own
+            // surface near a join to a dense neighbour's vertices (see pick_soup_sources).
+            std::vector<uint32_t> skin_pick;
+            if (j.any_paint || j.any_density) {
+                pick_soup_sources(welded, j.pos, j.idx, grid.voxel, src_on_skin, skin_pick, wrap_off);
+                transfer_attrs_world(welded, j.pos, j.vcol, j.any_paint,
+                                     j.vdens, j.any_density,
+                                     grid.origin, grid.voxel, grid.R,
+                                     carry_layers ? &pick : nullptr, &skin_pick);
+            }
+            if (carry_layers) {
+                // Every layer takes the same source vertex the composite did, so the
+                // result looks the same and every layer survives.
+                const uint32_t wvc = welded.vertex_count();
+                auto carry = [&](const std::vector<uint32_t>& src) {
+                    std::vector<uint32_t> out(wvc, 0u);
+                    for (uint32_t v = 0; v < wvc; v++)
+                        if (pick[v] != UINT32_MAX && pick[v] < src.size()) out[v] = src[pick[v]];
+                    return out;
+                };
+                welded.color = carry(j.layers_act);
+                for (int i = 0; i < (int)j.layers.layers.size(); i++) {
+                    if (i == j.layers.active) continue;
+                    PaintLayer& L = j.layers.layers[i];
+                    L.rgba   = carry(L.rgba);
+                    L.vcount = wvc;
+                    paint_layer_pack(L);
+                }
+                welded.paint_layers = std::move(j.layers);
+            }
+
+            j.res.out_tris  = welded.tri_count();
+            j.res.out_verts = welded.vertex_count();
+
+            // ---- Manifold report (surfaced so a bad merge is visible before print) ----
+            manifold_report(welded, j.res.boundary_edges, j.res.nonmanifold_edges, j.res.components);
+
+            // ---- H-D: gate the splice on the report (MC mirror path only). A reflected
+            //      MC merge MUST be watertight by construction; any boundary/non-manifold
+            //      edge means the seam failed to close -> refuse rather than detonate
+            //      downstream. SN is exempt: like the faithful path it tolerates the
+            //      naive-SN two-sheet non-manifold edges (MC remains the print default). ----
+            if (j.mirror && !j.use_nets && (j.res.boundary_edges != 0 || j.res.nonmanifold_edges != 0)) {
+                char buf[160];
+                std::snprintf(buf, sizeof(buf),
+                              "mirror seam did not close (%u bnd, %u nonmf) - merge refused "
+                              "to avoid corrupt topology",
+                              j.res.boundary_edges, j.res.nonmanifold_edges);
+                return fail(buf);
+            }
+
+            // ---- Splice into the scene as the merged entity ----
+            uint32_t merged_id = scene.merge_selected_into(welded, 0);
+            if (merged_id == 0) return fail("scene splice failed");
+            // The sources' Flow lines carry on to the result: a re-merge starts from them.
+            if (MeshEntity* me = scene.find_entity(merged_id)) me->flow_lines = std::move(j.flow_lines);
+
+            auto t1 = std::chrono::high_resolution_clock::now();
+            j.res.elapsed_ms = std::chrono::duration<double, std::milli>(t1 - j.t0).count();
+            g_merge_ms_per_corner = j.res.elapsed_ms / (double)j.corner_count;
+            j.res.success = true;
+            j.phase = Phase::Done;
+            return done(VoxelMergeStatus::Done);
+    };
+
     switch (j.phase) {
     case Phase::Splat: {
 
@@ -6633,85 +6741,33 @@ VoxelMergeStatus voxel_merge_tick(Scene& scene, ComputeState& cs,
         std::printf("[sdf-flow] relax + poles: %.0f ms\n",
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pole_t0).count());
         if (j.pat.pattern == (int)SdfPattern::PatchLayout) {
-            std::string note;
+#ifdef __EMSCRIPTEN__
+            std::string note;                  // no threads on the web (and no solver: fails fast)
             if (!patch_layout_remesh(welded, j.flow_lines, note)) j.res.note = note;
+#else
+            auto run = std::make_shared<LayoutRun>();
+            run->m = std::move(welded);        // on failure it comes back untouched = the plain merge
+            run->lines = std::move(j.flow_lines);
+            std::thread([run]() {
+                run->ok = patch_layout_remesh(run->m, run->lines, run->note);
+                run->done.store(true);
+            }).detach();
+            j.layout = run;
+            j.phase = Phase::Layout;
+            return done(VoxelMergeStatus::Working);
+#endif
         }
 
-        welded.build_adjacency();
-        welded.recompute_normals();   // clean per-vertex normals (GPU normals were orientation-only)
-        report_pattern_stats(welded);  // needless poles + grain patches (sdf-patterns stage 0)
-
-        if (!j.texs.empty())
-            carry_textures(welded, j.pos, j.idx, j.soup_uv, j.soup_tex, j.texs, j.ntexs, j.soup_nrm, grid.voxel,
-                           src_on_skin, wrap_off);
-
-        // Reproject vertex paint + remesh density from the source meshes
-        // (skipped entirely if no source carries either attribute).
-        std::vector<uint32_t> pick;
-        const bool carry_layers = !j.layers.empty();
-        // Skin-aware pick first, so a coarse input's colour doesn't lose its own
-        // surface near a join to a dense neighbour's vertices (see pick_soup_sources).
-        std::vector<uint32_t> skin_pick;
-        if (j.any_paint || j.any_density) {
-            pick_soup_sources(welded, j.pos, j.idx, grid.voxel, src_on_skin, skin_pick, wrap_off);
-            transfer_attrs_world(welded, j.pos, j.vcol, j.any_paint,
-                                 j.vdens, j.any_density,
-                                 grid.origin, grid.voxel, grid.R,
-                                 carry_layers ? &pick : nullptr, &skin_pick);
-        }
-        if (carry_layers) {
-            // Every layer takes the same source vertex the composite did, so the
-            // result looks the same and every layer survives.
-            const uint32_t wvc = welded.vertex_count();
-            auto carry = [&](const std::vector<uint32_t>& src) {
-                std::vector<uint32_t> out(wvc, 0u);
-                for (uint32_t v = 0; v < wvc; v++)
-                    if (pick[v] != UINT32_MAX && pick[v] < src.size()) out[v] = src[pick[v]];
-                return out;
-            };
-            welded.color = carry(j.layers_act);
-            for (int i = 0; i < (int)j.layers.layers.size(); i++) {
-                if (i == j.layers.active) continue;
-                PaintLayer& L = j.layers.layers[i];
-                L.rgba   = carry(L.rgba);
-                L.vcount = wvc;
-                paint_layer_pack(L);
-            }
-            welded.paint_layers = std::move(j.layers);
-        }
-
-        j.res.out_tris  = welded.tri_count();
-        j.res.out_verts = welded.vertex_count();
-
-        // ---- Manifold report (surfaced so a bad merge is visible before print) ----
-        manifold_report(welded, j.res.boundary_edges, j.res.nonmanifold_edges, j.res.components);
-
-        // ---- H-D: gate the splice on the report (MC mirror path only). A reflected
-        //      MC merge MUST be watertight by construction; any boundary/non-manifold
-        //      edge means the seam failed to close -> refuse rather than detonate
-        //      downstream. SN is exempt: like the faithful path it tolerates the
-        //      naive-SN two-sheet non-manifold edges (MC remains the print default). ----
-        if (j.mirror && !j.use_nets && (j.res.boundary_edges != 0 || j.res.nonmanifold_edges != 0)) {
-            char buf[160];
-            std::snprintf(buf, sizeof(buf),
-                          "mirror seam did not close (%u bnd, %u nonmf) - merge refused "
-                          "to avoid corrupt topology",
-                          j.res.boundary_edges, j.res.nonmanifold_edges);
-            return fail(buf);
-        }
-
-        // ---- Splice into the scene as the merged entity ----
-        uint32_t merged_id = scene.merge_selected_into(welded, 0);
-        if (merged_id == 0) return fail("scene splice failed");
-        // The sources' Flow lines carry on to the result: a re-merge starts from them.
-        if (MeshEntity* me = scene.find_entity(merged_id)) me->flow_lines = std::move(j.flow_lines);
-
-        auto t1 = std::chrono::high_resolution_clock::now();
-        j.res.elapsed_ms = std::chrono::duration<double, std::milli>(t1 - j.t0).count();
-        g_merge_ms_per_corner = j.res.elapsed_ms / (double)j.corner_count;
-        j.res.success = true;
-        j.phase = Phase::Done;
-        return done(VoxelMergeStatus::Done);
+        return finish_tail(welded);
+    }
+    case Phase::Layout: {
+        // the patch layout's thread: wait for it a frame at a time, the window stays live
+        if (!j.layout || !j.layout->done.load()) return done(VoxelMergeStatus::Working);
+        std::shared_ptr<LayoutRun> run = std::move(j.layout);
+        if (!run->ok) j.res.note = run->note;
+        j.flow_lines = std::move(run->lines);
+        Mesh welded = std::move(run->m);
+        return finish_tail(welded);
     }
 
     case Phase::Done:   return done(VoxelMergeStatus::Done);
@@ -6804,6 +6860,7 @@ float voxel_merge_progress(const VoxelMergeJob& j) {
             return j.phase == VoxelMergeJob::Phase::MeshCount ? 0.80f + 0.05f * f : 0.85f + 0.10f * f;
         }
         case VoxelMergeJob::Phase::Finish: return 0.95f;
+        case VoxelMergeJob::Phase::Layout: return 0.97f;
         case VoxelMergeJob::Phase::Done:   return 1.0f;
         case VoxelMergeJob::Phase::Failed: return 1.0f;
     }
@@ -6854,6 +6911,54 @@ const SdfRow& sdf_mode_row()    { return kModeRow; }
 const SdfRow& sdf_pattern_row() { return kPatternRow; }
 const SdfRow& sdf_poles_row()   { return kPolesRow; }
 
+namespace {
+// The knob sets behind the panel's Preset row (append only: CHISEL_QUAD_PRESET takes the
+// index). Recipes measured on the smiley at R128 (patch-layout-handoff.md "Best recipes").
+// Lines and Pole spots are not part of a preset.
+const QuadFlowPreset kQuadFlowPresetInfo[] = {
+    { "Default",    "The plain Quad flow: clean-up 60, corners >= 6 deg, pole price on, no snap or springs" },
+    { "Clean",      "Smiley's cleanest look (365 poles): surface-snapped splits, spring relax, symmetric solve, soft lines" },
+    { "Few poles",  "Smiley's fewest poles (96): wider start grid, snapped splits, springs, wider corners; not symmetric" },
+    { "Crease sym", "Lines hard only on sharp creases (55 deg), symmetric solve, long clean-up (150), price off" },
+};
+constexpr int kQuadFlowPresetCount = (int)(sizeof kQuadFlowPresetInfo / sizeof kQuadFlowPresetInfo[0]);
+
+void apply_knobs(QuadFlowDev& q, int which) {
+    // Every knob a preset owns gets set here, so presets don't leak into each other.
+    q.soft = 0; q.soft_r0 = 0.35f; q.crease_deg = 55.0f;
+    q.spot_r = 2.5f; q.spot_lv = 99; q.spot_phase = false;
+    q.clean = 60; q.tri_de = 2; q.min_turn = 0.1f; q.place_k = 1.0f; q.place_r0 = 0.35f;
+    q.pairs = false; q.sym = false; q.subdiv = 2; q.split_snap = false; q.spring = 0;
+    switch (which) {
+    case 1:  // Clean
+        q.tri_de = 3; q.place_k = 0.0f; q.split_snap = true; q.spring = 80; q.soft = 1; q.sym = true;
+        break;
+    case 2:  // Few poles
+        q.tri_de = 3; q.min_turn = 0.17f; q.place_k = 0.0f; q.subdiv = 3;
+        q.split_snap = true; q.spring = 80; q.soft = 1;
+        break;
+    case 3:  // Crease sym
+        q.soft = 3; q.sym = true; q.clean = 150; q.min_turn = 0.05f; q.place_k = 0.0f;
+        break;
+    default: break;
+    }
+    q.preset = which;
+}
+
+bool same_knobs(const QuadFlowDev& a, const QuadFlowDev& b) {
+    return a.soft == b.soft && a.soft_r0 == b.soft_r0 && a.crease_deg == b.crease_deg &&
+           a.spot_r == b.spot_r && a.spot_lv == b.spot_lv && a.spot_phase == b.spot_phase &&
+           a.clean == b.clean && a.tri_de == b.tri_de && a.min_turn == b.min_turn &&
+           a.place_k == b.place_k && a.place_r0 == b.place_r0 && a.pairs == b.pairs &&
+           a.sym == b.sym && a.subdiv == b.subdiv && a.split_snap == b.split_snap && a.spring == b.spring;
+}
+}  // namespace
+
+int quad_flow_preset_count() { return kQuadFlowPresetCount; }
+const QuadFlowPreset& quad_flow_preset_info(int which) {
+    return kQuadFlowPresetInfo[std::clamp(which, 0, kQuadFlowPresetCount - 1)];
+}
+
 QuadFlowDev& quad_flow_dev() {
     static QuadFlowDev d = [] {
         QuadFlowDev q;
@@ -6869,45 +6974,34 @@ QuadFlowDev& quad_flow_dev() {
         split(std::getenv("CHISEL_QUAD_POLE_SPOTS"), q.spot_files);
         q.lines = q.line_files.empty() ? 0 : 1;
         q.spots = q.spot_files.empty() ? 0 : 1;
-        q.soft = (int)env_float("CHISEL_FLOW_SOFT", 0.0f);
-        q.soft_r0 = env_float("CHISEL_FLOW_SOFT_R0", 0.35f);
-        q.crease_deg = env_float("CHISEL_FLOW_CREASE_DEG", 55.0f);
-        q.spot_r = env_float("CHISEL_QUAD_SPOT_R", 2.5f);
-        q.spot_lv = (int)env_float("CHISEL_QUAD_SPOT_LV", 99.0f);
-        q.spot_phase = env_float("CHISEL_QUAD_SPOT_PHASE", 0.0f) > 0.0f;
-        q.clean = (int)env_float("CHISEL_QUAD_CLEAN", 60.0f);
-        q.tri_de = (int)env_float("CHISEL_QUAD_TRI_DE", 2.0f);
-        q.min_turn = env_float("CHISEL_QUAD_MIN_TURN", 0.1f);
-        q.place_k = env_float("CHISEL_QUAD_PLACE", 1.0f);
-        q.place_r0 = env_float("CHISEL_QUAD_PLACE_R0", 0.35f);
-        q.pairs = env_float("CHISEL_QUAD_PAIRS", 0.0f) > 0.0f;
-        q.sym = env_float("CHISEL_FLOW_SYM", 0.0f) > 0.0f;
+        // A preset first, then any single-knob hook on top of it (old recipes still work).
+        apply_knobs(q, std::clamp((int)env_float("CHISEL_QUAD_PRESET", 0.0f), 0, kQuadFlowPresetCount - 1));
+        q.soft = (int)env_float("CHISEL_FLOW_SOFT", (float)q.soft);
+        q.soft_r0 = env_float("CHISEL_FLOW_SOFT_R0", q.soft_r0);
+        q.crease_deg = env_float("CHISEL_FLOW_CREASE_DEG", q.crease_deg);
+        q.spot_r = env_float("CHISEL_QUAD_SPOT_R", q.spot_r);
+        q.spot_lv = (int)env_float("CHISEL_QUAD_SPOT_LV", (float)q.spot_lv);
+        q.spot_phase = env_float("CHISEL_QUAD_SPOT_PHASE", q.spot_phase ? 1.0f : 0.0f) > 0.0f;
+        q.clean = (int)env_float("CHISEL_QUAD_CLEAN", (float)q.clean);
+        q.tri_de = (int)env_float("CHISEL_QUAD_TRI_DE", (float)q.tri_de);
+        q.min_turn = env_float("CHISEL_QUAD_MIN_TURN", q.min_turn);
+        q.place_k = env_float("CHISEL_QUAD_PLACE", q.place_k);
+        q.place_r0 = env_float("CHISEL_QUAD_PLACE_R0", q.place_r0);
+        q.pairs = env_float("CHISEL_QUAD_PAIRS", q.pairs ? 1.0f : 0.0f) > 0.0f;
+        q.sym = env_float("CHISEL_FLOW_SYM", q.sym ? 1.0f : 0.0f) > 0.0f;
+        q.subdiv = (int)env_float("CHISEL_FLOW_SUBDIV", (float)q.subdiv);
+        q.split_snap = env_float("CHISEL_FLOW_SPLIT_SNAP", q.split_snap ? 1.0f : 0.0f) > 0.0f;
+        q.spring = (int)env_float("CHISEL_QUAD_SPRING", (float)q.spring);
+        // Hooks that moved the knobs off the preset: show no preset as picked.
+        QuadFlowDev ref; apply_knobs(ref, q.preset);
+        if (!same_knobs(q, ref)) q.preset = -1;
         return q;
     }();
     return d;
 }
 void quad_flow_preset(int which) {
-    QuadFlowDev& q = quad_flow_dev();
-    static const QuadFlowDev start = q;     // first call: what the session started with
-    if (which == 0) {
-        const auto lf = q.line_files, sf = q.spot_files;   // keep any files added since
-        q = start; q.line_files = lf; q.spot_files = sf;
-        return;
-    }
-    const char* home = std::getenv("HOME");
-    const std::string dir = std::string(home ? home : "") + "/Projects/CHISEL/flowshading/";
-    auto slot = [](std::vector<std::string>& files, const std::string& path) {
-        for (size_t i = 0; i < files.size(); i++) if (files[i] == path) return (int)i + 1;
-        files.push_back(path);
-        return (int)files.size();
-    };
-    if (which == 1) {
-        q.lines = slot(q.line_files, dir + "rings-tee.txt");
-        q.spots = slot(q.spot_files, dir + "spots-back-sym.txt");
-        q.soft = 3; q.crease_deg = 55.0f; q.sym = true;
-        q.clean = 150; q.tri_de = 2; q.min_turn = 0.05f; q.place_k = 0.0f;
-        q.spot_r = 2.5f; q.spot_phase = false; q.pairs = false;
-    }
+    if (which < 0 || which >= kQuadFlowPresetCount) return;
+    apply_knobs(quad_flow_dev(), which);
 }
 
 // "Levels after" with Flow: the coarse grid the merge stashed, handed over once.
