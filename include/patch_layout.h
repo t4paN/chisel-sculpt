@@ -63,6 +63,22 @@ struct Result {
     double spread = 0.0;           // std / mean of quad areas
 };
 
+// Graph building (layout.py build_graph): islands by curvature + facing, their borders as
+// arcs, then sharp bends, landmark lines, ring cuts and cuts across narrow necks.
+struct GraphOptions {
+    double close     = 0.12;   // borders shorter than this between a ring's two ends close (share of radius)
+    double min_width = 0.05;   // feature islands thinner than this dissolve
+    double collar    = 0.06;   // ring put back round a mostly wrapped island
+    double width     = 0.3;    // regions narrower than this get cut across
+    std::string dump_prefix;   // dev: per-stage label maps as PREFIX-L-<stage>.txt
+};
+// lines: xyz polylines (landmark creases); each becomes a border of the layout.
+bool build_graph(const std::vector<double>& V, const std::vector<int32_t>& F,
+                 const std::vector<std::vector<double>>& lines, const GraphOptions& o, Graph& out);
+// layout.py --landmarks format: "x y z" per line, a blank or comment line ends a polyline.
+bool load_landmark_lines(const std::string& path, std::vector<std::vector<double>>& lines, std::string& err);
+bool save_graph_text(const std::string& path, const Graph& g);
+
 // Text format written by flowshading/m3-highs/export_graph.py; V/F come from the OBJ.
 bool load_graph_text(const std::string& path, Graph& g, std::string& err);
 bool load_obj_tris(const std::string& path, std::vector<double>& V, std::vector<int32_t>& F,

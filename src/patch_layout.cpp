@@ -16,6 +16,7 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <queue>
 #include <set>
 #include <sstream>
 #include <tuple>
@@ -307,6 +308,7 @@ struct Layout {
     std::vector<int> mismatched, split_poles;
     bool   self_sym_pairs = true;
     double spoke_ratio = 10.0;
+    int    gen = 0;                                // bumped by every refresh (graph building caches)
 
     explicit Layout(const Surf& s) : S(s) {}
 
@@ -330,6 +332,7 @@ struct Layout {
 
     // regions, smoothed arc shapes, nodes, the sectors round each node, loops
     void refresh() {
+        ++gen;
         const size_t nf = S.F.size();
         aedge.clear();
         for (size_t i = 0; i < arcs.size(); ++i) {
@@ -1420,6 +1423,1066 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
     }
 }
 
+
+// =====================================================================================
+// ---- graph building: layout.py islands .. cross_cuts (build_graph) ----------------------
+// The surface is split into islands (calm patches by facing + ridge / valley features),
+// the island borders become arcs, then sharp bends, landmark lines, ring cuts and cuts
+// across narrow necks are added. Same order and names as the prototype; ties between
+// equal-length edge paths may break differently (the prototype's set / heap order), so
+// the graph matches the prototype's in substance, not always arc for arc.
+
+using Edges = std::vector<std::array<int, 2>>;
+
+// sorted unique edges (u < v), like find_lines.edges_of
+Edges mesh_edges(const Surf& S) {
+    std::vector<uint64_t> k; k.reserve(S.ed.size());
+    for (const auto& kv : S.ed) k.push_back(kv.first);
+    std::sort(k.begin(), k.end());
+    Edges E(k.size());
+    for (size_t i = 0; i < k.size(); ++i) E[i] = {int(k[i] >> 32), int(uint32_t(k[i]))};
+    return E;
+}
+
+// labels of the connected pieces of the "same" edges, numbered by their lowest member
+// (scipy connected_components order)
+std::vector<int> components(size_t n, const Edges& E, const std::function<bool(int, int)>& same, int* count = nullptr) {
+    std::vector<int> par(n); std::iota(par.begin(), par.end(), 0);
+    auto find = [&](int x) {
+        while (par[size_t(x)] != x) { par[size_t(x)] = par[size_t(par[size_t(x)])]; x = par[size_t(x)]; }
+        return x;
+    };
+    for (const auto& e : E) {
+        if (!same(e[0], e[1])) continue;
+        int a = find(e[0]), b = find(e[1]);
+        if (a != b) par[size_t(std::max(a, b))] = std::min(a, b);
+    }
+    std::vector<int> lab(n, -1), out(n); int nc = 0;
+    for (size_t i = 0; i < n; ++i) {
+        int r = find(int(i));
+        if (lab[size_t(r)] < 0) lab[size_t(r)] = nc++;
+        out[i] = lab[size_t(r)];
+    }
+    if (count) *count = nc;
+    return out;
+}
+
+// Counter(vals).most_common(1): ties go to the value seen first
+int most_common(const std::vector<int>& vals) {
+    std::vector<std::pair<int, int>> cnt;                      // (value, count) in first-seen order
+    std::unordered_map<int, size_t> at;
+    for (int v : vals) {
+        auto it = at.find(v);
+        if (it == at.end()) { at[v] = cnt.size(); cnt.push_back({v, 1}); }
+        else cnt[it->second].second++;
+    }
+    int best = -1, bc = -1;
+    for (const auto& c : cnt) if (c.second > bc) { bc = c.second; best = c.first; }
+    return best;
+}
+
+template <class T> void smooth_vals(std::vector<T>& X, const Edges& E, int iters) {
+    const size_t n = X.size();
+    std::vector<double> deg(n, 0.0);
+    for (const auto& e : E) { deg[size_t(e[0])] += 1; deg[size_t(e[1])] += 1; }
+    std::vector<T> acc;
+    for (int it = 0; it < iters; ++it) {
+        acc = X;
+        for (const auto& e : E) acc[size_t(e[0])] += X[size_t(e[1])];
+        for (const auto& e : E) acc[size_t(e[1])] += X[size_t(e[0])];
+        for (size_t i = 0; i < n; ++i) X[i] = acc[i] / (deg[i] + 1);
+    }
+}
+struct M3 {
+    double m[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+    M3& operator+=(const M3& o) { for (int i = 0; i < 9; ++i) m[i] += o.m[i]; return *this; }
+    M3 operator/(double s) const { M3 r; for (int i = 0; i < 9; ++i) r.m[i] = m[i] / s; return r; }
+};
+
+// eigen pairs of a symmetric 3x3 (cyclic Jacobi); columns of Q are the vectors
+void eig_sym3(const double A_[9], double w[3], double Q[9]) {
+    double A[9]; std::memcpy(A, A_, sizeof A);
+    for (int i = 0; i < 9; ++i) Q[i] = (i % 4 == 0) ? 1.0 : 0.0;
+    for (int sweep = 0; sweep < 50; ++sweep) {
+        double off = A[1] * A[1] + A[2] * A[2] + A[5] * A[5];
+        double scale = A[0] * A[0] + A[4] * A[4] + A[8] * A[8] + 2 * off;
+        if (off <= 1e-30 * scale || off == 0) break;
+        for (int p = 0; p < 2; ++p)
+            for (int q = p + 1; q < 3; ++q) {
+                double apq = A[3 * p + q];
+                if (apq == 0) continue;
+                double app = A[3 * p + p], aqq = A[3 * q + q];
+                double th = 0.5 * (aqq - app) / apq;
+                double t = (th >= 0 ? 1.0 : -1.0) / (std::fabs(th) + std::sqrt(th * th + 1));
+                double c = 1 / std::sqrt(t * t + 1), s = t * c;
+                for (int k = 0; k < 3; ++k) {          // A = J^T A J
+                    double akp = A[3 * k + p], akq = A[3 * k + q];
+                    A[3 * k + p] = c * akp - s * akq; A[3 * k + q] = s * akp + c * akq;
+                }
+                for (int k = 0; k < 3; ++k) {
+                    double apk = A[3 * p + k], aqk = A[3 * q + k];
+                    A[3 * p + k] = c * apk - s * aqk; A[3 * q + k] = s * apk + c * aqk;
+                }
+                for (int k = 0; k < 3; ++k) {
+                    double qkp = Q[3 * k + p], qkq = Q[3 * k + q];
+                    Q[3 * k + p] = c * qkp - s * qkq; Q[3 * k + q] = s * qkp + c * qkq;
+                }
+            }
+    }
+    w[0] = A[0]; w[1] = A[4]; w[2] = A[8];
+}
+
+// find_lines.vertex_normals, summed in the prototype's order (corner 0 of every face, then 1, 2)
+std::vector<V3> normals_np(const Surf& S) {
+    std::vector<V3> fn(S.F.size()), N(S.V.size());
+    for (size_t f = 0; f < S.F.size(); ++f) {
+        const auto& t = S.F[f];
+        fn[f] = cross(S.V[size_t(t[1])] - S.V[size_t(t[0])], S.V[size_t(t[2])] - S.V[size_t(t[0])]);
+    }
+    for (int k = 0; k < 3; ++k)
+        for (size_t f = 0; f < S.F.size(); ++f) N[size_t(S.F[f][size_t(k)])] = N[size_t(S.F[f][size_t(k)])] + fn[f];
+    for (auto& n : N) { double l = norm(n) + 1e-30; n = {n.x / l, n.y / l, n.z / l}; }
+    return N;
+}
+
+// principal curvatures per vertex (find_lines.curvature): only their sum and absolute sum are used
+void curvature(const Surf& S, const std::vector<V3>& N, const Edges& E, std::vector<double>& ksum, std::vector<double>& kabs) {
+    const size_t n = S.V.size();
+    std::vector<V3> U(n), W(n);
+    for (size_t i = 0; i < n; ++i) {
+        V3 a = std::fabs(N[i].x) < 0.9 ? V3{1, 0, 0} : V3{0, 1, 0};
+        V3 u = cross(N[i], a); double l = norm(u); u = {u.x / l, u.y / l, u.z / l};
+        U[i] = u; W[i] = cross(N[i], u);
+    }
+    std::vector<M3> ATA(n); std::vector<V3> ATb(n);
+    for (int dir = 0; dir < 2; ++dir)
+        for (int row = 0; row < 2; ++row)
+            for (const auto& e : E) {
+                int i = dir == 0 ? e[0] : e[1], j = dir == 0 ? e[1] : e[0];
+                V3 dp = S.V[size_t(j)] - S.V[size_t(i)], dn = N[size_t(j)] - N[size_t(i)];
+                double x = dot(dp, U[size_t(i)]), y = dot(dp, W[size_t(i)]);
+                double r[3], b;
+                if (row == 0) { r[0] = x; r[1] = y; r[2] = 0; b = dot(dn, U[size_t(i)]); }
+                else          { r[0] = 0; r[1] = x; r[2] = y; b = dot(dn, W[size_t(i)]); }
+                auto& M = ATA[size_t(i)].m;
+                for (int p = 0; p < 3; ++p) for (int q = 0; q < 3; ++q) M[3 * p + q] += r[p] * r[q];
+                for (int p = 0; p < 3; ++p) ATb[size_t(i)][p] += r[p] * b;
+            }
+    std::vector<M3> T(n);
+    par_for(int(n), [&](int a0, int b0) {
+        for (int i = a0; i < b0; ++i) {
+            double A[9]; std::memcpy(A, ATA[size_t(i)].m, sizeof A);
+            A[0] += 1e-12; A[4] += 1e-12; A[8] += 1e-12;
+            double x[3] = {ATb[size_t(i)].x, ATb[size_t(i)].y, ATb[size_t(i)].z};
+            int piv[3] = {0, 1, 2};
+            for (int c = 0; c < 3; ++c) {                  // LU, partial pivoting
+                int p = c;
+                for (int r = c + 1; r < 3; ++r) if (std::fabs(A[3 * r + c]) > std::fabs(A[3 * p + c])) p = r;
+                if (p != c) { for (int k = 0; k < 3; ++k) std::swap(A[3 * c + k], A[3 * p + k]); std::swap(x[c], x[p]); std::swap(piv[c], piv[p]); }
+                for (int r = c + 1; r < 3; ++r) {
+                    double f = A[3 * c + c] != 0 ? A[3 * r + c] / A[3 * c + c] : 0.0;
+                    for (int k = c; k < 3; ++k) A[3 * r + k] -= f * A[3 * c + k];
+                    x[r] -= f * x[c];
+                }
+            }
+            double abc[3];
+            for (int r = 2; r >= 0; --r) {
+                double s = x[r];
+                for (int k = r + 1; k < 3; ++k) s -= A[3 * r + k] * abc[k];
+                abc[r] = A[3 * r + r] != 0 ? s / A[3 * r + r] : 0.0;
+            }
+            const V3& u = U[size_t(i)]; const V3& v = W[size_t(i)];
+            for (int p = 0; p < 3; ++p)
+                for (int q = 0; q < 3; ++q)
+                    T[size_t(i)].m[3 * p + q] = abc[0] * u[p] * u[q] + abc[1] * (u[p] * v[q] + v[p] * u[q]) + abc[2] * v[p] * v[q];
+        }
+    });
+    smooth_vals(T, E, 2);
+    ksum.assign(n, 0.0); kabs.assign(n, 0.0);
+    par_for(int(n), [&](int a0, int b0) {
+        for (int i = a0; i < b0; ++i) {
+            const V3& nn = N[size_t(i)];
+            double P[9], PT[9], B[9];
+            for (int p = 0; p < 3; ++p) for (int q = 0; q < 3; ++q) P[3 * p + q] = (p == q ? 1.0 : 0.0) - nn[p] * nn[q];
+            for (int p = 0; p < 3; ++p) for (int q = 0; q < 3; ++q) {
+                double s = 0; for (int k = 0; k < 3; ++k) s += P[3 * p + k] * T[size_t(i)].m[3 * k + q];
+                PT[3 * p + q] = s;
+            }
+            for (int p = 0; p < 3; ++p) for (int q = 0; q < 3; ++q) {
+                double s = 0; for (int k = 0; k < 3; ++k) s += PT[3 * p + k] * P[3 * k + q];
+                B[3 * p + q] = s;
+            }
+            double Sy[9];
+            for (int p = 0; p < 3; ++p) for (int q = 0; q < 3; ++q) Sy[3 * p + q] = 0.5 * (B[3 * p + q] + B[3 * q + p]);
+            double w[3], Q[9];
+            eig_sym3(Sy, w, Q);
+            int drop = 0; double bd = -1;                    // the eigenvector closest to the normal
+            for (int c = 0; c < 3; ++c) {
+                double al = std::fabs(Q[c] * nn.x + Q[3 + c] * nn.y + Q[6 + c] * nn.z);
+                if (al > bd) { bd = al; drop = c; }
+            }
+            double k1 = w[(drop + 1) % 3], k2 = w[(drop + 2) % 3];
+            ksum[size_t(i)] = k1 + k2; kabs[size_t(i)] = std::fabs(k1) + std::fabs(k2);
+        }
+    });
+}
+
+// Per-vertex label: 0..5 = calm surface by facing (+z -z +y -y +x -x), 6+ = feature islands.
+std::vector<int> islands(const Surf& S, const Edges& E, int kind_count[3], double kthr = 3.0, int smooth = 6, int minpts = 300, int iters = 12) {
+    const size_t n = S.V.size();
+    std::vector<V3> N = normals_np(S);
+    std::vector<double> ksum, kabs;
+    curvature(S, N, E, ksum, kabs);
+    double R = 0;
+    for (int a = 0; a < 3; ++a) {
+        double lo = kInf, hi = -kInf;
+        for (const auto& v : S.V) { lo = std::min(lo, v[a]); hi = std::max(hi, v[a]); }
+        R = std::max(R, hi - lo);
+    }
+    R *= 0.5;
+    std::vector<double> cv(n), H(n);
+    for (size_t i = 0; i < n; ++i) { cv[i] = kabs[i] * R / 2.0; H[i] = -ksum[i] * R / 2.0; }
+    smooth_vals(cv, E, smooth); smooth_vals(H, E, smooth);
+    std::vector<int> tw(n);                                  // always mirrored here, like the prototype
+    par_for(int(n), [&](int a, int b) { for (int i = a; i < b; ++i) tw[size_t(i)] = S.tree.nearest(mirror(S.V[size_t(i)])); });
+    {
+        std::vector<double> c2 = cv, h2 = H;
+        for (size_t i = 0; i < n; ++i) { cv[i] = 0.5 * (c2[i] + c2[size_t(tw[i])]); H[i] = 0.5 * (h2[i] + h2[size_t(tw[i])]); }
+    }
+    std::vector<int> lab(n);
+    for (size_t i = 0; i < n; ++i) lab[i] = cv[i] < kthr ? 0 : (H[i] > 0 ? 1 : 2);
+    auto comps = [&]() { return components(n, E, [&](int a, int b) { return lab[size_t(a)] == lab[size_t(b)]; }); };
+    std::vector<int> comp = comps();
+    {
+        std::vector<int> size(n, 0);
+        for (int c : comp) size[size_t(c)]++;
+        std::vector<char> small(n);
+        for (size_t i = 0; i < n; ++i) small[i] = size[size_t(comp[i])] < minpts;
+        std::vector<int> mi, mv;
+        for (int it = 0; it < 200; ++it) {
+            bool any = false; for (char c : small) if (c) { any = true; break; }
+            if (!any) break;
+            for (int dir = 0; dir < 2; ++dir) {          // gather first, then write (numpy fancy indexing)
+                mi.clear(); mv.clear();
+                for (const auto& e : E) {
+                    int i = dir == 0 ? e[0] : e[1], j = dir == 0 ? e[1] : e[0];
+                    if (small[size_t(i)] && !small[size_t(j)]) { mi.push_back(i); mv.push_back(lab[size_t(j)]); }
+                }
+                for (size_t k = 0; k < mi.size(); ++k) lab[size_t(mi[k])] = mv[k];
+                for (int i : mi) small[size_t(i)] = 0;
+            }
+        }
+    }
+    {
+        std::vector<int> l2 = lab;
+        for (size_t i = 0; i < n; ++i) if (!(S.V[i].x >= 0)) lab[i] = l2[size_t(tw[i])];
+    }
+    kind_count[0] = kind_count[1] = kind_count[2] = 0;
+    for (int l : lab) kind_count[l]++;
+    comp = comps();
+    std::vector<char> calm(n);
+    for (size_t i = 0; i < n; ++i) calm[i] = lab[i] == 0;
+    // the calm surface grown into six facing patches from their best-facing seeds
+    std::vector<std::vector<int>> nb(n);
+    for (const auto& e : E) { nb[size_t(e[0])].push_back(e[1]); nb[size_t(e[1])].push_back(e[0]); }
+    V3 prox[6] = {{0, 0, 1}, {0, 0, -1}, {0, 1, 0}, {0, -1, 0}, {1, 0, 0}, {-1, 0, 0}};
+    std::vector<int> patch(n, -1);
+    using HE = std::tuple<double, int, int>;
+    for (int it = 0; it < iters; ++it) {
+        int seeds[6];
+        for (int q = 0; q < 6; ++q) {
+            int best = 0; double bs = -kInf;
+            for (size_t i = 0; i < n; ++i) {
+                double sc = calm[i] ? dot(N[i], prox[q]) : -9.0;
+                if (sc > bs) { bs = sc; best = int(i); }
+            }
+            seeds[q] = best;
+        }
+        std::fill(patch.begin(), patch.end(), -1);
+        std::priority_queue<HE, std::vector<HE>, std::greater<HE>> hp;
+        for (int q = 0; q < 6; ++q) {
+            int s0 = seeds[q]; patch[size_t(s0)] = q;
+            for (int j : nb[size_t(s0)]) if (calm[size_t(j)]) hp.push({1 - dot(N[size_t(j)], prox[q]), j, q});
+        }
+        while (!hp.empty()) {
+            auto [d, j, q] = hp.top(); hp.pop(); (void)d;
+            if (patch[size_t(j)] >= 0) continue;
+            patch[size_t(j)] = q;
+            for (int m : nb[size_t(j)]) if (calm[size_t(m)] && patch[size_t(m)] < 0) hp.push({1 - dot(N[size_t(m)], prox[q]), m, q});
+        }
+        V3 sum[6];
+        for (size_t i = 0; i < n; ++i) if (patch[i] >= 0) sum[patch[i]] = sum[patch[i]] + N[i];
+        for (int q = 0; q < 6; ++q) { double l = norm(sum[q]) + 1e-30; prox[q] = {sum[q].x / l, sum[q].y / l, sum[q].z / l}; }
+        for (int q = 0; q < 4; ++q) prox[q].x = 0;            // keep the six directions mirrored
+        V3 m = 0.5 * (prox[4] + mirror(prox[5]));
+        prox[4] = m; prox[5] = mirror(m);
+        for (auto& p : prox) { double l = norm(p); p = {p.x / l, p.y / l, p.z / l}; }
+    }
+    {
+        static const int swap_[6] = {0, 1, 2, 3, 5, 4};
+        std::vector<int> p2 = patch;
+        for (size_t i = 0; i < n; ++i)
+            if (!(S.V[i].x >= 0)) { int t = p2[size_t(tw[i])]; patch[i] = t < 0 ? -1 : swap_[t]; }
+    }
+    std::vector<int> L(n);
+    for (size_t i = 0; i < n; ++i) {
+        if (calm[i] && patch[i] < 0) patch[i] = 0;
+        L[i] = calm[i] ? patch[i] : 6 + comp[i];
+    }
+    return L;
+}
+
+// Everything the graph stages share: mesh adjacency, edge paths, scratch marks.
+struct GraphBuilder {
+    const Surf& S;
+    Edges E;
+    std::vector<std::array<int, 3>> epairs;               // (edge key index, face a, face b), prototype dict order
+    std::vector<uint64_t> ekeys;
+    std::vector<int> gs, gn; std::vector<double> gw;     // weighted adjacency (CSR)
+    std::vector<double> dist; std::vector<int> pred, touched;
+    std::vector<int> mark; int stamp = 0;
+    std::vector<int> mark2; int stamp2 = 0;
+    double R = 1;
+
+    explicit GraphBuilder(const Surf& s) : S(s) {
+        E = mesh_edges(S);
+        const size_t nv = S.V.size();
+        gs.assign(nv + 1, 0);
+        for (const auto& e : E) { gs[size_t(e[0]) + 1]++; gs[size_t(e[1]) + 1]++; }
+        for (size_t i = 0; i < nv; ++i) gs[i + 1] += gs[i];
+        gn.resize(size_t(gs[nv])); gw.resize(gn.size());
+        std::vector<int> f(gs.begin(), gs.end() - 1);
+        for (const auto& e : E) {                           // ascending neighbour order, like csr
+            double w = norm(S.V[size_t(e[0])] - S.V[size_t(e[1])]);
+            gn[size_t(f[size_t(e[0])])] = e[1]; gw[size_t(f[size_t(e[0])]++)] = w;
+        }
+        for (const auto& e : E) { gn[size_t(f[size_t(e[1])])] = e[0]; gw[size_t(f[size_t(e[1])]++)] = norm(S.V[size_t(e[0])] - S.V[size_t(e[1])]); }
+        for (size_t i = 0; i < nv; ++i) {
+            std::vector<std::pair<int, double>> t;
+            for (int k = gs[i]; k < gs[i + 1]; ++k) t.push_back({gn[size_t(k)], gw[size_t(k)]});
+            std::sort(t.begin(), t.end());
+            for (int k = gs[i]; k < gs[i + 1]; ++k) { gn[size_t(k)] = t[size_t(k - gs[i])].first; gw[size_t(k)] = t[size_t(k - gs[i])].second; }
+        }
+        // interior edges in the order the prototype's edge dict first met them
+        std::unordered_map<uint64_t, int> seen; seen.reserve(S.F.size() * 2);
+        for (size_t fi = 0; fi < S.F.size(); ++fi)
+            for (int i = 0; i < 3; ++i) {
+                uint64_t k = ekey(S.F[fi][size_t(i)], S.F[fi][size_t((i + 1) % 3)]);
+                if (seen.emplace(k, int(ekeys.size())).second) ekeys.push_back(k);
+            }
+        for (size_t i = 0; i < ekeys.size(); ++i) {
+            const auto& fs = S.ed.at(ekeys[i]);
+            if (fs[1] >= 0) epairs.push_back({int(i), fs[0], fs[1]});
+        }
+        dist.assign(nv, kInf); pred.assign(nv, -1);
+        mark.assign(nv, 0); mark2.assign(nv, 0);
+        double ext = 0;
+        for (int a = 0; a < 3; ++a) {
+            double lo = kInf, hi = -kInf;
+            for (const auto& v : S.V) { lo = std::min(lo, v[a]); hi = std::max(hi, v[a]); }
+            ext = std::max(ext, hi - lo);
+        }
+        R = 0.5 * ext;
+    }
+    bool adjacent(int a, int b) const {
+        for (int k = gs[size_t(a)]; k < gs[size_t(a) + 1]; ++k) if (gn[size_t(k)] == b) return true;
+        return false;
+    }
+    // Dijkstra from src over edges ok(u, w) allows; nothing further than limit
+    template <class Ok> void dijkstra(int src, double limit, Ok ok) {
+        for (int v : touched) { dist[size_t(v)] = kInf; pred[size_t(v)] = -1; }
+        touched.clear();
+        using QE = std::pair<double, int>;
+        std::priority_queue<QE, std::vector<QE>, std::greater<QE>> pq;
+        dist[size_t(src)] = 0; touched.push_back(src); pq.push({0.0, src});
+        while (!pq.empty()) {
+            auto [d, u] = pq.top(); pq.pop();
+            if (d > dist[size_t(u)]) continue;
+            for (int k = gs[size_t(u)]; k < gs[size_t(u) + 1]; ++k) {
+                int w = gn[size_t(k)];
+                double nd = d + gw[size_t(k)];
+                if (nd > limit || nd >= dist[size_t(w)] || !ok(u, w)) continue;
+                if (dist[size_t(w)] == kInf) touched.push_back(w);
+                dist[size_t(w)] = nd; pred[size_t(w)] = u; pq.push({nd, w});
+            }
+        }
+    }
+    std::vector<int> path_to(int src, int t) const {
+        std::vector<int> p{t};
+        while (p.back() != src && pred[size_t(p.back())] >= 0) p.push_back(pred[size_t(p.back())]);
+        std::reverse(p.begin(), p.end());
+        return p;
+    }
+
+    // ---- label maps ------------------------------------------------------------------
+    // layout.face_labels: majority label per face; every label one connected piece, crumbs join a neighbour
+    std::vector<int> face_labels(const std::vector<int>& L, int& nreg, int minfaces = 150) const {
+        const size_t nf = S.F.size();
+        std::vector<int> fl(nf);
+        for (size_t f = 0; f < nf; ++f) {
+            const auto& t = S.F[f];
+            int a = L[size_t(t[0])], b = L[size_t(t[1])], c = L[size_t(t[2])];
+            int pk = 0; double bk = kInf;
+            for (int k = 0; k < 3; ++k) {          // a face and its mirror image pick the same corner
+                const V3& p = S.V[size_t(t[size_t(k)])];
+                double key = p.y * 1e3 + p.z + std::fabs(p.x) * 1e-3;
+                if (key < bk) { bk = key; pk = k; }
+            }
+            fl[f] = b == c ? b : ((a == b || a == c) ? a : L[size_t(t[size_t(pk)])]);
+        }
+        std::vector<int> comp; int nc = 0;
+        auto fcomps = [&]() {
+            std::vector<int> par(nf); std::iota(par.begin(), par.end(), 0);
+            auto find = [&](int x) {
+                while (par[size_t(x)] != x) { par[size_t(x)] = par[size_t(par[size_t(x)])]; x = par[size_t(x)]; }
+                return x;
+            };
+            for (const auto& p : epairs) {
+                if (fl[size_t(p[1])] != fl[size_t(p[2])]) continue;
+                int a = find(p[1]), b = find(p[2]);
+                if (a != b) par[size_t(std::max(a, b))] = std::min(a, b);
+            }
+            std::vector<int> lab(nf, -1); comp.assign(nf, 0); nc = 0;
+            for (size_t i = 0; i < nf; ++i) {
+                int r = find(int(i));
+                if (lab[size_t(r)] < 0) lab[size_t(r)] = nc++;
+                comp[i] = lab[size_t(r)];
+            }
+        };
+        for (int it = 0; it < 50; ++it) {
+            fcomps();
+            std::vector<int> size(size_t(nc), 0);
+            for (int c : comp) size[size_t(c)]++;
+            bool any = false;
+            for (int s : size) if (s < minfaces) { any = true; break; }
+            if (!any) break;
+            // each crumb takes the label it shares the most border with
+            std::map<int, std::vector<int>> vote;
+            for (const auto& p : epairs) {
+                int x = p[1], y = p[2];
+                if (fl[size_t(x)] == fl[size_t(y)]) continue;
+                bool sx = size[size_t(comp[size_t(x)])] < minfaces, sy = size[size_t(comp[size_t(y)])] < minfaces;
+                if (sx && !sy) vote[comp[size_t(x)]].push_back(fl[size_t(y)]);
+                if (sy && !sx) vote[comp[size_t(y)]].push_back(fl[size_t(x)]);
+            }
+            if (vote.empty()) break;
+            std::vector<int> to(size_t(nc), -1);
+            for (const auto& kv : vote) to[size_t(kv.first)] = most_common(kv.second);
+            for (size_t f = 0; f < nf; ++f) if (to[size_t(comp[f])] >= 0) fl[f] = to[size_t(comp[f])];
+        }
+        fcomps();
+        nreg = nc;
+        return comp;
+    }
+
+    // Layout.__init__: arcs = the borders between regions, walked node to node
+    void init_arcs(Layout& C, const std::vector<int>& reg) {
+        std::vector<uint64_t> bedge;
+        for (const auto& kv : S.ed)
+            if (kv.second[1] >= 0 && reg[size_t(kv.second[0])] != reg[size_t(kv.second[1])]) bedge.push_back(kv.first);
+        std::sort(bedge.begin(), bedge.end());
+        std::unordered_map<int, std::vector<int>> vb;
+        for (uint64_t k : bedge) { int u = int(k >> 32), v = int(uint32_t(k)); vb[u].push_back(v); vb[v].push_back(u); }
+        std::vector<int> nodes;
+        for (auto& kv : vb) { std::sort(kv.second.begin(), kv.second.end()); if (kv.second.size() != 2) nodes.push_back(kv.first); }
+        std::sort(nodes.begin(), nodes.end());
+        std::unordered_set<int> isnode(nodes.begin(), nodes.end());
+        std::unordered_set<uint64_t> used;
+        auto walk = [&](int u, int v) {
+            std::vector<int> path{u, v}; used.insert(ekey(u, v));
+            while (!isnode.count(path.back())) {
+                int nx = -1;
+                for (int x : vb[path.back()]) if (!used.count(ekey(x, path.back()))) { nx = x; break; }
+                if (nx < 0) break;
+                used.insert(ekey(nx, path.back())); path.push_back(nx);
+            }
+            return path;
+        };
+        C.arcs.clear();
+        for (int u : nodes)
+            for (int v : vb[u])
+                if (!used.count(ekey(u, v))) { Arc a; a.path = walk(u, v); C.arcs.push_back(a); }
+        for (uint64_t k : bedge) {
+            if (used.count(k)) continue;
+            // closed loop: put a node on it (highest point, x >= 0 side; on the mirror line if it crosses)
+            std::vector<int> loop = walk(int(k >> 32), int(uint32_t(k)));
+            loop.pop_back();
+            const double el = 0.012;
+            double xmin = kInf;
+            for (int v : loop) xmin = std::min(xmin, std::fabs(S.V[size_t(v)].x));
+            size_t kk = 0;
+            if (xmin < el) {
+                double by = -kInf;
+                for (size_t i = 0; i < loop.size(); ++i)
+                    if (std::fabs(S.V[size_t(loop[i])].x) < el && S.V[size_t(loop[i])].y > by) { by = S.V[size_t(loop[i])].y; kk = i; }
+            } else {
+                for (size_t i = 1; i < loop.size(); ++i) {
+                    const V3 &a = S.V[size_t(loop[i])], &b = S.V[size_t(loop[kk])];
+                    if (a.y > b.y || (a.y == b.y && a.x > b.x)) kk = i;
+                }
+            }
+            std::rotate(loop.begin(), loop.begin() + long(kk), loop.end());
+            loop.push_back(loop[0]);
+            Arc a; a.path = loop; C.arcs.push_back(a);
+        }
+        C.refresh();
+        rv_gen = -1;                                   // a fresh Layout: its gen numbers start over
+    }
+
+    // per region: its vertices, cached for one refresh
+    std::vector<std::vector<int>> rv; int rv_gen = -1;
+    const std::vector<int>& rverts(const Layout& C, int r) {
+        if (rv_gen != C.gen) {
+            rv.assign(size_t(C.nreg), {});
+            for (size_t f = 0; f < S.F.size(); ++f)
+                for (int v : S.F[f]) rv[size_t(C.reg[f])].push_back(v);
+            for (auto& l : rv) { std::sort(l.begin(), l.end()); l.erase(std::unique(l.begin(), l.end()), l.end()); }
+            rv_gen = C.gen;
+        }
+        return rv[size_t(r)];
+    }
+    // most common label among a region's vertices (lowest vertex first on ties)
+    int region_label(Layout& C, const std::vector<int>& L, int r) {
+        std::vector<int> vals;
+        for (int v : rverts(C, r)) vals.push_back(L[size_t(v)]);
+        return most_common(vals);
+    }
+
+    // layout.close_short_arcs
+    int close_short_arcs(std::vector<int>& L, const std::vector<int>& reg, double tol) {
+        Layout C(S); init_arcs(C, reg);
+        int n = 0;
+        for (const auto& a : C.arcs) {
+            const auto& p = a.path;
+            if (a.len > tol || p.front() == p.back()) continue;
+            std::set<int> third[2];
+            for (int e = 0; e < 2; ++e) {
+                int end = e == 0 ? p.front() : p.back();
+                for (int i = S.vf_start[size_t(end)]; i < S.vf_start[size_t(end) + 1]; ++i) {
+                    int r = C.reg[size_t(S.vf[size_t(i)])];
+                    if (r != a.regs[0] && r != a.regs[1]) third[e].insert(r);
+                }
+            }
+            std::vector<int> common;
+            for (int r : third[0]) if (third[1].count(r)) common.push_back(r);
+            if (common.size() != 1) continue;
+            int lab = region_label(C, L, common[0]);
+            V3 mid;
+            for (int v : p) mid = mid + S.V[size_t(v)];
+            mid = mid * (1.0 / double(p.size()));
+            double rad = 0.5 * a.len + 0.6 * tol;
+            for (size_t i = 0; i < S.V.size(); ++i) if (norm(S.V[i] - mid) < rad) L[i] = lab;
+            n++;
+        }
+        return n;
+    }
+
+    // layout.merge_landmark_islands
+    int merge_landmark_islands(std::vector<int>& L, const std::vector<std::vector<V3>>& lines) const {
+        int n = 0;
+        for (const auto& P : lines) {
+            std::vector<int> vals;
+            for (const auto& q : P) vals.push_back(L[size_t(S.tree.nearest(q))]);
+            int lab = most_common(vals);
+            if (lab < 6) continue;
+            std::set<int> labs;
+            for (const auto& e : E) {
+                bool a = L[size_t(e[0])] == lab, b = L[size_t(e[1])] == lab;
+                if (a != b) labs.insert(a ? L[size_t(e[1])] : L[size_t(e[0])]);
+            }
+            if (labs.size() == 1 && *labs.begin() >= 6) {
+                int to = *labs.begin();
+                for (auto& l : L) if (l == lab) l = to;
+                n++;
+            }
+        }
+        return n;
+    }
+
+    // layout.min_width: no feature island thinner than 2r
+    int min_width(std::vector<int>& L, double r) const {
+        const size_t n = S.V.size();
+        std::vector<char> gone(n, 0);
+        std::set<int> labs;
+        for (int l : L) if (l >= 6) labs.insert(l);
+        for (int lab : labs) {
+            std::vector<int> in, out;
+            for (size_t i = 0; i < n; ++i) (L[i] == lab ? in : out).push_back(int(i));
+            if (in.empty() || out.empty()) continue;
+            std::vector<V3> po(out.size()); for (size_t i = 0; i < out.size(); ++i) po[i] = S.V[size_t(out[i])];
+            KdTree to; to.build(po.data(), int(po.size()));
+            std::vector<V3> core;
+            for (int v : in) { double d; to.nearest(S.V[size_t(v)], &d); if (d >= r) core.push_back(S.V[size_t(v)]); }
+            if (core.empty()) { for (int v : in) gone[size_t(v)] = 1; continue; }
+            KdTree tc; tc.build(core.data(), int(core.size()));
+            for (int v : in) { double d; tc.nearest(S.V[size_t(v)], &d); if (!(d <= 1.05 * r)) gone[size_t(v)] = 1; }
+        }
+        const bool mirrored = !S.tw.empty();
+        if (mirrored) { std::vector<char> g2 = gone; for (size_t i = 0; i < n; ++i) if (g2[size_t(S.tw[i])]) gone[i] = 1; }
+        std::vector<int> calm;
+        int ng = 0;
+        for (size_t i = 0; i < n; ++i) { if (L[i] < 6 && !gone[i]) calm.push_back(int(i)); ng += gone[i]; }
+        if (ng && !calm.empty()) {
+            std::vector<V3> pc(calm.size()); for (size_t i = 0; i < calm.size(); ++i) pc[i] = S.V[size_t(calm[i])];
+            KdTree tc; tc.build(pc.data(), int(pc.size()));
+            std::vector<int> L0 = L;
+            for (size_t i = 0; i < n; ++i) if (gone[i]) L[i] = L0[size_t(calm[size_t(tc.nearest(S.V[i]))])];
+            if (mirrored) {                                // the left half copies the right half's answer
+                static const int swap_[6] = {0, 1, 2, 3, 5, 4};
+                std::vector<int> L1 = L;
+                for (size_t i = 0; i < n; ++i)
+                    if (gone[i] && S.V[i].x < -1e-9) L[i] = swap_[L1[size_t(S.tw[i])]];
+            }
+        }
+        return ng;
+    }
+
+    // layout.enclose: an island mostly wrapped by another feature island gets wrapped completely
+    int enclose(std::vector<int>& L, const std::vector<int>& reg, double collar, double share = 0.6) {
+        Layout C(S); init_arcs(C, reg);
+        std::vector<int> L0 = L, lab_of(size_t(C.nreg));
+        for (int r = 0; r < C.nreg; ++r) lab_of[size_t(r)] = region_label(C, L0, r);
+        std::vector<std::vector<std::pair<int, double>>> per(size_t(C.nreg));   // insertion order
+        auto add = [&](int r, int o, double l) {
+            for (auto& q : per[size_t(r)]) if (q.first == o) { q.second += l; return; }
+            per[size_t(r)].push_back({o, l});
+        };
+        for (const auto& a : C.arcs) { add(a.regs[0], a.regs[1], a.len); add(a.regs[1], a.regs[0], a.len); }
+        int n = 0;
+        for (int r = 0; r < C.nreg; ++r) {
+            if (lab_of[size_t(r)] < 6 || per[size_t(r)].size() < 2) continue;
+            double tot = 0; int b = -1; double lb = -kInf;
+            for (const auto& q : per[size_t(r)]) { tot += q.second; if (q.second > lb) { lb = q.second; b = q.first; } }
+            if (lab_of[size_t(b)] < 6 || lb < share * tot) continue;
+            std::vector<V3> pts;
+            for (const auto& a : C.arcs) {
+                bool hasr = a.regs[0] == r || a.regs[1] == r, hasb = a.regs[0] == b || a.regs[1] == b;
+                if (hasr && !hasb) for (int v : a.path) pts.push_back(S.V[size_t(v)]);
+            }
+            if (pts.empty()) continue;
+            KdTree tp; tp.build(pts.data(), int(pts.size()));
+            ++stamp;
+            for (int v : rverts(C, r)) mark[size_t(v)] = stamp;
+            for (size_t i = 0; i < S.V.size(); ++i) {
+                double d; tp.nearest(S.V[i], &d);
+                if (d < collar && mark[i] != stamp) L[i] = lab_of[size_t(b)];
+            }
+            n++;
+        }
+        return n;
+    }
+
+    // ---- editing the graph -------------------------------------------------------------
+    std::vector<std::vector<int>> region_border_verts(const Layout& C, int r) const {
+        std::vector<std::vector<int>> out;
+        for (const auto& loop : C.loops[size_t(r)]) {
+            std::vector<int> vs;
+            for (int i : loop) { const auto& p = C.arcs[size_t(C.sec[size_t(i)].out_a)].path; vs.insert(vs.end(), p.begin(), p.end()); }
+            std::sort(vs.begin(), vs.end()); vs.erase(std::unique(vs.begin(), vs.end()), vs.end());
+            out.push_back(vs);
+        }
+        return out;
+    }
+    static bool has(const std::vector<int>& sorted, int v) { return std::binary_search(sorted.begin(), sorted.end(), v); }
+    bool is_node(const Layout& C, int v) const { return has(C.nodes, v); }
+
+    // shortest edge path from src through region r's inside to the nearest of targets (sorted)
+    std::vector<int> path_in_region(Layout& C, int r, int src, const std::vector<int>& tg) {
+        ++stamp;
+        for (int v : rverts(C, r)) if (!C.onarc[size_t(v)]) mark[size_t(v)] = stamp;
+        mark[size_t(src)] = stamp;
+        for (int t : tg) mark[size_t(t)] = stamp;
+        ++stamp2;
+        for (int t : tg) mark2[size_t(t)] = stamp2;
+        mark2[size_t(src)] = stamp2;
+        const int st = stamp, st2 = stamp2;
+        dijkstra(src, kInf, [&](int u, int w) {
+            if (mark[size_t(w)] != st) return false;
+            if (mark2[size_t(u)] == st2 && mark2[size_t(w)] == st2) {
+                // no travelling along the border; a single inside edge from border to border is fine
+                uint64_t k = ekey(u, w);
+                if (C.aedge.count(k)) return false;
+                const auto& fs = S.ed.at(k);
+                if (C.reg[size_t(fs[0])] != r || (fs[1] >= 0 && C.reg[size_t(fs[1])] != r)) return false;
+            }
+            return true;
+        });
+        int t = -1; double bd = kInf;
+        for (int q : tg) if (dist[size_t(q)] < bd) { bd = dist[size_t(q)]; t = q; }
+        if (t < 0) return {};
+        return path_to(src, t);
+    }
+    bool flat_here(const Layout& C, int v, int r, double flat = 130.0) const {
+        auto it = C.node_sec.find(v);
+        if (it == C.node_sec.end()) return false;
+        for (int j : it->second) if (C.sec[size_t(j)].reg == r && C.sec[size_t(j)].ang >= flat) return true;
+        return false;
+    }
+    std::vector<int> node_set_now(const Layout& C) const {
+        std::vector<int> ns;
+        for (const auto& a : C.arcs) { ns.push_back(a.path.front()); ns.push_back(a.path.back()); }
+        std::sort(ns.begin(), ns.end()); ns.erase(std::unique(ns.begin(), ns.end()), ns.end());
+        return ns;
+    }
+
+    bool add_cut(Layout& C, int r, int src, const std::vector<int>& targets, double snap = 0.0) {
+        std::vector<int> path = path_in_region(C, r, src, targets);
+        if (path.size() < 2) return false;
+        int end = path.back();
+        if (snap > 0 && !is_node(C, end)) {    // land on a node close by, if the region runs straight past it
+            int best = -1; double bd = kInf;
+            for (int v : C.nodes) {
+                if (!has(targets, v) || v == src) continue;
+                double d = norm(S.V[size_t(v)] - S.V[size_t(end)]);
+                if (d < snap && flat_here(C, v, r) && d < bd) { bd = d; best = v; }
+            }
+            if (best >= 0) {
+                std::vector<int> p2 = path_in_region(C, r, src, {best});
+                if (p2.size() >= 2) { path = p2; end = best; }
+            }
+        } else if (is_node(C, end) && !flat_here(C, end, r)) return false;
+        for (size_t k = 0; k + 1 < path.size(); ++k) if (C.aedge.count(ekey(path[k], path[k + 1]))) return false;
+        for (int v : {src, end}) if (!is_node(C, v)) C.split_arc_at(v);
+        { Arc a; a.path = path; C.arcs.push_back(a); }
+        if (!S.tw.empty()) {                       // the same cut on the other side, vert for vert
+            std::vector<int> mp; for (int v : path) mp.push_back(S.tw[size_t(v)]);
+            std::set<int> sp(path.begin(), path.end()), sm(mp.begin(), mp.end());
+            std::set<int> pin(path.begin() + 1, path.end() - 1), min_(mp.begin() + 1, mp.end() - 1);
+            bool overlap = false;
+            for (int v : min_) if (sp.count(v)) overlap = true;
+            for (int v : sm) if (pin.count(v)) overlap = true;
+            if (!overlap && !C.aedge.count(ekey(mp[0], mp[1])) && sm != sp) {
+                std::vector<int> now = node_set_now(C);
+                for (int v : {mp.front(), mp.back()}) if (!has(now, v)) C.split_arc_at(v);
+                Arc a; a.path = mp; C.arcs.push_back(a);
+            }
+        }
+        C.refresh();
+        return true;
+    }
+
+    // layout.outline_corners: a node where a border bends sharply
+    int outline_corners(Layout& C, double win = 0.05, double sharp = 55.0) {
+        int n = 0; const bool sym = !S.tw.empty();
+        const size_t na = C.arcs.size();
+        for (size_t ai = 0; ai < na; ++ai) {
+            const std::vector<V3> P = C.arcs[ai].P;            // shape from the last refresh
+            const std::vector<int> p = C.arcs[ai].path;         // path as it is now (may be cut short)
+            std::vector<double> d = cumlen(P);
+            if (d.back() < 4 * win) continue;
+            std::vector<double> ang(P.size(), 0.0);
+            for (size_t k = 0; k < P.size(); ++k) {
+                if (d[k] < win || d.back() - d[k] < win) continue;
+                size_t i0 = size_t(std::lower_bound(d.begin(), d.end(), d[k] - win) - d.begin());
+                size_t i1 = std::min(P.size() - 1, size_t(std::lower_bound(d.begin(), d.end(), d[k] + win) - d.begin()));
+                V3 t0 = P[k] - P[i0], t1 = P[i1] - P[k];
+                double c = dot(t0, t1) / (norm(t0) * norm(t1) + 1e-30);
+                ang[k] = std::acos(std::min(1.0, std::max(-1.0, c))) * 180.0 / kPi;
+            }
+            std::vector<size_t> picks;
+            for (;;) {
+                size_t k = size_t(std::max_element(ang.begin(), ang.end()) - ang.begin());
+                if (ang[k] < sharp) break;
+                picks.push_back(k);
+                double dk = d[k];
+                for (size_t q = 0; q < ang.size(); ++q) if (std::fabs(d[q] - dk) < 2 * win) ang[q] = 0;
+            }
+            for (size_t k : picks) {
+                if (k >= p.size()) continue;
+                if (sym && std::fabs(S.V[size_t(p[k])].x) < 0.03) {   // a bend next to the mirror line belongs on it
+                    long q = -1; double bx = kInf;
+                    for (size_t qq = 1; qq + 1 < p.size() && qq < d.size(); ++qq)
+                        if (std::fabs(d[qq] - d[k]) < 0.05 && std::fabs(S.V[size_t(p[qq])].x) < bx) { bx = std::fabs(S.V[size_t(p[qq])].x); q = long(qq); }
+                    if (q >= 0 && bx < 1e-6) k = size_t(q);
+                }
+                if (sym && S.V[size_t(p[k])].x < -1e-6) continue;
+                C.split_arc_at(p[k]); n++;
+                if (sym && S.tw[size_t(p[k])] != p[k]) { C.split_arc_at(S.tw[size_t(p[k])]); n++; }
+            }
+        }
+        if (n) C.refresh();
+        return n;
+    }
+
+    // layout.add_line: a landmark line becomes an arc, each end carried on to the nearest border
+    int add_line(Layout& C, const std::vector<V3>& P, double snap = 0.08) {
+        const bool sym = !S.tw.empty();
+        std::vector<int> ids;
+        for (const auto& q : P) { int v = S.tree.nearest(q); if (ids.empty() || v != ids.back()) ids.push_back(v); }
+        // nearest-vertex ids can repeat non-consecutively; the prototype only drops consecutive repeats
+        auto hop = [&](int a, int b) -> std::vector<int> {
+            if (adjacent(a, b)) return {a, b};
+            dijkstra(a, 0.2, [](int, int) { return true; });
+            std::vector<int> p = path_to(a, b);
+            if (p.front() == a) return p;
+            return {a, b};
+        };
+        std::vector<int> chain{ids[0]};
+        for (size_t k = 1; k < ids.size(); ++k) { auto h = hop(chain.back(), ids[k]); chain.insert(chain.end(), h.begin() + 1, h.end()); }
+        {
+            std::unordered_map<int, size_t> seen; std::vector<int> out;
+            for (int v : chain) {                       // drop any loop the snapping made
+                auto it = seen.find(v);
+                if (it != seen.end()) {
+                    out.resize(it->second + 1); seen.clear();
+                    for (size_t k = 0; k < out.size(); ++k) seen[out[k]] = k;
+                } else { seen[v] = out.size(); out.push_back(v); }
+            }
+            chain = out;
+        }
+        auto X = [&](int v) { return S.V[size_t(v)].x; };
+        double xmin = kInf, xmax = -kInf, xsum = 0;
+        for (int v : chain) { xmin = std::min(xmin, X(v)); xmax = std::max(xmax, X(v)); xsum += X(v); }
+        const bool cross = sym && xmin < -0.02 && xmax > 0.02;
+        if (sym && !cross && xsum / double(chain.size()) < 0) return 0;       // the right-hand twin gets mirrored
+        if (cross) {                                    // keep the x > 0 part, start it on the mirror line
+            if (X(chain.front()) > X(chain.back())) std::reverse(chain.begin(), chain.end());
+            size_t k0 = 0;
+            for (size_t k = 0; k < chain.size(); ++k) if (X(chain[k]) <= 1e-9) k0 = k;
+            std::vector<int> half(chain.begin() + long(k0), chain.end());
+            if (std::fabs(X(half[0])) > 1e-9) {
+                int a0 = -1; double bd = kInf;
+                for (size_t i = 0; i < S.V.size(); ++i)
+                    if (std::fabs(S.V[i].x) < 1e-9) { double d = norm(S.V[i] - S.V[size_t(half[0])]); if (d < bd) { bd = d; a0 = int(i); } }
+                if (a0 >= 0) { auto h = hop(a0, half[0]); h.pop_back(); half.insert(half.begin(), h.begin(), h.end()); }
+            }
+            std::vector<int> h2{half[0]};
+            for (size_t k = 1; k < half.size(); ++k) if (X(half[k]) > 1e-9) h2.push_back(half[k]);
+            chain = h2;
+        }
+        // keep the longest run that stays off existing borders
+        std::vector<int> bestrun, cur;
+        auto close_run = [&]() { if (cur.size() > bestrun.size()) bestrun = cur; cur.clear(); };
+        for (size_t k = 0; k < chain.size(); ++k) {
+            int v = chain[k];
+            if (C.onarc[size_t(v)] && !(cross && k == 0)) close_run();
+            else cur.push_back(v);
+        }
+        close_run();
+        chain = bestrun;
+        if (chain.size() < 4) return 0;
+        const int r = C.reg[size_t(S.vf[size_t(S.vf_start[size_t(chain[chain.size() / 2])])])];
+        std::vector<int> border;
+        for (const auto& b : region_border_verts(C, r)) border.insert(border.end(), b.begin(), b.end());
+        std::sort(border.begin(), border.end()); border.erase(std::unique(border.begin(), border.end()), border.end());
+        auto extend = [&](int end, const std::vector<int>& block) {
+            std::vector<char> keep = C.onarc;
+            for (int v : block) C.onarc[size_t(v)] = 1;
+            C.onarc[size_t(end)] = 0;
+            std::vector<int> p = path_in_region(C, r, end, border);
+            if (!p.empty() && !is_node(C, p.back())) {
+                int best = -1; double bd = kInf;
+                for (int v : C.nodes) {
+                    if (!has(border, v)) continue;
+                    double d = norm(S.V[size_t(v)] - S.V[size_t(p.back())]);
+                    if (d < snap && flat_here(C, v, r) && d < bd) { bd = d; best = v; }
+                }
+                if (best >= 0) { auto p2 = path_in_region(C, r, end, {best}); if (!p2.empty()) p = p2; }
+            }
+            C.onarc = keep;
+            return p;
+        };
+        std::vector<int> tail = extend(chain.back(), chain);
+        if (tail.empty()) return 0;
+        std::vector<int> full = chain; full.insert(full.end(), tail.begin() + 1, tail.end());
+        if (cross) {
+            std::vector<int> m;
+            for (auto it = full.rbegin(); it != full.rend(); ++it) m.push_back(S.tw[size_t(*it)]);
+            m.pop_back(); m.insert(m.end(), full.begin(), full.end()); full = m;
+        } else {
+            std::vector<int> head = extend(chain.front(), full);
+            if (head.empty()) return 0;
+            std::reverse(head.begin(), head.end()); head.pop_back();
+            head.insert(head.end(), full.begin(), full.end()); full = head;
+        }
+        { std::set<int> u(full.begin(), full.end()); if (u.size() != full.size()) return 0; }
+        std::vector<std::vector<int>> paths{full};
+        if (sym && !cross) { std::vector<int> m; for (int v : full) m.push_back(S.tw[size_t(v)]); paths.push_back(m); }
+        for (const auto& p : paths) {
+            for (int v : {p.front(), p.back()}) { auto now = node_set_now(C); if (!has(now, v)) C.split_arc_at(v); }
+            Arc a; a.path = p; a.landmark = true; C.arcs.push_back(a);
+        }
+        C.refresh();
+        return int(paths.size());
+    }
+
+    // layout.cut_holes: a ring region gets four cuts per hole, along the hole's main axes
+    int cut_holes(Layout& C, double snap = 0.1) {
+        int ncut = 0;
+        std::vector<std::pair<int, std::vector<int>>> jobs;
+        for (int r = 0; r < C.nreg; ++r) {
+            const auto& lp = C.loops[size_t(r)];
+            if (lp.size() < 2) continue;
+            auto bv = region_border_verts(C, r);
+            std::vector<double> lens;
+            for (const auto& loop : lp) { double s = 0; for (int i : loop) s += C.arcs[size_t(C.sec[size_t(i)].out_a)].len; lens.push_back(s); }
+            double lmax = *std::max_element(lens.begin(), lens.end());
+            for (size_t li = 0; li < bv.size(); ++li) {
+                if (lens[li] == lmax) continue;
+                const auto& pts = bv[li];
+                V3 mean;
+                for (int v : pts) mean = mean + S.V[size_t(v)];
+                mean = mean * (1.0 / double(pts.size()));
+                double Cv[9] = {0};
+                for (int v : pts) { V3 x = S.V[size_t(v)] - mean; for (int a = 0; a < 3; ++a) for (int b = 0; b < 3; ++b) Cv[3 * a + b] += x[a] * x[b]; }
+                double w[3], Q[9]; eig_sym3(Cv, w, Q);
+                int ord[3] = {0, 1, 2};
+                std::sort(ord, ord + 3, [&](int a, int b) { return w[a] > w[b]; });
+                std::vector<int> other;
+                for (size_t q = 0; q < bv.size(); ++q) if (q != li) other.insert(other.end(), bv[q].begin(), bv[q].end());
+                std::sort(other.begin(), other.end()); other.erase(std::unique(other.begin(), other.end()), other.end());
+                std::vector<int> onloop;
+                for (int q : C.nodes) if (has(pts, q)) onloop.push_back(q);
+                for (int ax = 0; ax < 2; ++ax) {
+                    // the prototype's SVD sign is arbitrary; fix it so the order of the four cuts is stable
+                    V3 d{Q[ord[ax]], Q[3 + ord[ax]], Q[6 + ord[ax]]};
+                    int big = 0; for (int a = 1; a < 3; ++a) if (std::fabs(d[a]) > std::fabs(d[big])) big = a;
+                    if (d[big] < 0) d = d * -1.0;
+                    for (int sg = 0; sg < 2; ++sg) {
+                        V3 dd = sg ? d * -1.0 : d;
+                        int v = -1; double bp = -kInf;
+                        for (int q : pts) { double s = dot(S.V[size_t(q)] - mean, dd); if (s > bp) { bp = s; v = q; } }
+                        int nv_ = -1; double bd = kInf;               // a bend node close by is the better corner
+                        for (int q : onloop) { double dq = norm(S.V[size_t(q)] - S.V[size_t(v)]); if (dq < 0.1 * lens[li] && dq < bd) { bd = dq; nv_ = q; } }
+                        if (nv_ >= 0) v = nv_;
+                        bool dup = false; for (const auto& j : jobs) if (j.first == v) dup = true;
+                        if (!dup) jobs.push_back({v, other});
+                    }
+                }
+            }
+        }
+        for (const auto& job : jobs) {
+            int v = job.first;
+            if (!S.tw.empty() && S.V[size_t(v)].x < -1e-6) continue;          // its twin's cut gets mirrored
+            std::set<int> rs;
+            for (int i = S.vf_start[size_t(v)]; i < S.vf_start[size_t(v) + 1]; ++i) rs.insert(C.reg[size_t(S.vf[size_t(i)])]);
+            for (int r2 : rs) {
+                auto bvs = region_border_verts(C, r2);
+                std::vector<int> all;
+                for (const auto& b : bvs) all.insert(all.end(), b.begin(), b.end());
+                std::sort(all.begin(), all.end()); all.erase(std::unique(all.begin(), all.end()), all.end());
+                std::vector<int> t2;
+                for (int q : job.second) if (q != v && has(all, q)) t2.push_back(q);
+                if (t2.empty()) continue;
+                if (add_cut(C, r2, v, t2, snap)) ncut++;
+                break;
+            }
+        }
+        return ncut;
+    }
+
+    // layout.cross_cuts: carry a border straight across a narrow region (a band, a neck)
+    int cross_cuts(Layout& C, double width, double flat = 130.0, double ratio = 2.2, double snap = 0.08, int maxcuts = 60, double min_area = 1.5) {
+        int ncut = 0;
+        std::set<std::pair<int, int>> banned;
+        auto first_faces = [&]() {
+            std::vector<int> ff(size_t(C.nreg), -1);
+            for (size_t f = 0; f < S.F.size(); ++f) if (ff[size_t(C.reg[f])] < 0) ff[size_t(C.reg[f])] = int(f);
+            return ff;
+        };
+        for (int round = 0; round < 4 * maxcuts; ++round) {
+            if (ncut >= maxcuts) break;
+            std::vector<int> rkey = first_faces();       // a region's name that survives re-numbering: its first face
+            bool have = false; double bdt = kInf; int bv = -1, br = -1, bt = -1;
+            std::set<std::pair<int, int>> tried;
+            for (size_t i = 0; i < C.sec.size(); ++i) {
+                const Sector& sc = C.sec[i];
+                int v = sc.node, r = sc.reg;
+                if (sc.ang < flat || tried.count({v, r}) || banned.count({v, rkey[size_t(r)]})) continue;
+                if (!S.tw.empty() && S.V[size_t(v)].x < -1e-6) continue;
+                if (C.node_sec.at(v).size() < 3 && sc.ang < 215) continue;
+                tried.insert({v, r});
+                ++stamp;
+                for (int q : rverts(C, r)) if (!C.onarc[size_t(q)]) mark[size_t(q)] = stamp;
+                mark[size_t(v)] = stamp;
+                const int st = stamp;
+                dijkstra(v, width, [&](int, int w) { return mark[size_t(w)] == st; });
+                std::vector<std::pair<double, int>> cand;
+                // the border as walked, per loop
+                for (const auto& loop : C.loops[size_t(r)]) {
+                    std::vector<int> vs;
+                    for (int si : loop) {
+                        const Sector& s2 = C.sec[size_t(si)];
+                        const auto& p = C.arcs[size_t(s2.out_a)].path;
+                        if (s2.out_e == 0) vs.insert(vs.end(), p.begin(), p.end() - 1);
+                        else vs.insert(vs.end(), p.rbegin(), p.rend() - 1);
+                    }
+                    const size_t m = vs.size();
+                    std::vector<double> pos(m, 0.0); double tot = 0;
+                    for (size_t q = 0; q < m; ++q) {
+                        double seg = norm(S.V[size_t(vs[(q + 1) % m])] - S.V[size_t(vs[q])]);
+                        pos[q] = tot; tot += seg;
+                    }
+                    std::vector<size_t> mine;
+                    for (size_t q = 0; q < m; ++q) if (vs[q] == v) mine.push_back(q);
+                    for (size_t q = 0; q < m; ++q) {
+                        int t = vs[q];
+                        if (t == v) continue;
+                        // t is a border vert: reached through an inside neighbour
+                        double dt = kInf;
+                        for (int k = gs[size_t(t)]; k < gs[size_t(t) + 1]; ++k) {
+                            int nb = gn[size_t(k)];
+                            if (dist[size_t(nb)] < kInf && !C.onarc[size_t(nb)]) dt = std::min(dt, dist[size_t(nb)] + gw[size_t(k)]);
+                        }
+                        if (!(dt <= width)) continue;
+                        if (!mine.empty()) {
+                            double along = kInf;
+                            for (size_t k : mine) { double a = std::fabs(pos[q] - pos[k]); along = std::min(along, std::min(a, tot - a)); }
+                            if (along < ratio * dt) continue;
+                        }
+                        cand.push_back({dt, t});
+                    }
+                }
+                if (!cand.empty() && !S.tw.empty() && std::fabs(S.V[size_t(v)].x) < 1e-6) {   // from the mirror line, stay on it
+                    std::vector<std::pair<double, int>> onax;
+                    for (const auto& c : cand) if (std::fabs(S.V[size_t(c.second)].x) < 1e-6) onax.push_back(c);
+                    if (!onax.empty()) cand = onax;
+                }
+                if (!cand.empty()) {
+                    auto c = *std::min_element(cand.begin(), cand.end());
+                    if (!have || c.first < bdt) { have = true; bdt = c.first; bv = v; br = r; bt = c.second; }
+                    tried.erase({v, r});
+                }
+            }
+            if (!have) break;
+            int t = bt;
+            {
+                int best = -1; double bd = kInf;
+                for (int q : C.nodes) {
+                    if (q == bv) continue;
+                    double d = norm(S.V[size_t(q)] - S.V[size_t(bt)]);
+                    if (d < snap && flat_here(C, q, br) && d < bd) { bd = d; best = q; }
+                }
+                if (best >= 0) t = best;
+            }
+            banned.insert({bv, rkey[size_t(br)]});
+            std::vector<Arc> keep = C.arcs;
+            const size_t nkeep = keep.size();
+            if (is_node(C, t) && !flat_here(C, t, br)) continue;      // lands on a corner
+            if (add_cut(C, br, bv, {t})) {
+                std::vector<double> ra = C.region_area();
+                double mn = kInf;
+                for (size_t a = nkeep; a < C.arcs.size(); ++a) for (int q : C.arcs[a].regs) mn = std::min(mn, ra[size_t(q)]);
+                if (mn < min_area * bdt * bdt) {          // would chop off a crumb: undo
+                    C.arcs.clear();
+                    for (const auto& a : keep) { Arc b; b.path = a.path; b.landmark = a.landmark; C.arcs.push_back(b); }
+                    C.refresh();
+                } else ncut++;
+            }
+        }
+        return ncut;
+    }
+};
+
+void graph_line(const char* tag, const Layout& C) {
+    double sq = 0, ls = 0;
+    for (const auto& s : C.sec) sq += s.ang * s.ang;
+    for (const auto& a : C.arcs) ls += a.len;
+    std::printf("[gstage] %s: regions %d arcs %zu nodes %zu sectors %zu | angle sq sum %.2f | arc length sum %.6f\n",
+                tag, C.nreg, C.arcs.size(), C.nodes.size(), C.sec.size(), sq, ls);
+    std::fflush(stdout);
+}
+
 } // namespace
 
 // ---- I/O ----------------------------------------------------------------------------
@@ -1468,6 +2531,105 @@ bool save_obj_quads(const std::string& path, const Result& r) {
     for (size_t i = 0; i + 2 < r.X.size(); i += 3) std::fprintf(f, "v %.6f %.6f %.6f\n", r.X[i], r.X[i + 1], r.X[i + 2]);
     for (size_t i = 0; i + 3 < r.Q.size(); i += 4)
         std::fprintf(f, "f %d %d %d %d\n", r.Q[i] + 1, r.Q[i + 1] + 1, r.Q[i + 2] + 1, r.Q[i + 3] + 1);
+    std::fclose(f);
+    return true;
+}
+
+// ---- graph building ---------------------------------------------------------------------
+bool build_graph(const std::vector<double>& V, const std::vector<int32_t>& F,
+                 const std::vector<std::vector<double>>& lines_in, const GraphOptions& o, Graph& out) {
+    auto T0 = std::chrono::steady_clock::now();
+    auto secs = [&]() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - T0).count(); };
+    Graph g0; g0.V = V; g0.F = F;
+    Surf S; S.init(g0);
+    if (S.V.empty() || S.F.empty()) return false;
+    GraphBuilder B(S);
+    const double R = B.R;
+    std::vector<std::vector<V3>> lines;
+    for (const auto& l : lines_in) {
+        std::vector<V3> P;
+        for (size_t i = 0; i + 2 < l.size(); i += 3) P.push_back({l[i], l[i + 1], l[i + 2]});
+        if (P.size() >= 2) lines.push_back(P);
+    }
+    auto stage = [&](const std::string& tag, const std::vector<int>& L, int nreg) {
+        std::map<int, long long> c; for (int l : L) c[l]++;
+        long long sq = 0; for (const auto& kv : c) sq += kv.second * kv.second;
+        std::printf("[gstage] %s: labels %zu nreg %d | label hist sq %lld  (%.1f s)\n", tag.c_str(), c.size(), nreg, sq, secs());
+        std::fflush(stdout);
+        if (!o.dump_prefix.empty()) {
+            FILE* f = std::fopen((o.dump_prefix + "-L-" + tag + ".txt").c_str(), "w");
+            if (f) { for (int l : L) std::fprintf(f, "%d\n", l); std::fclose(f); }
+        }
+    };
+    int kc[3];
+    std::vector<int> L = islands(S, B.E, kc);
+    std::printf("[gstage] kind: flat %d ridge %d valley %d  (%.1f s)\n", kc[0], kc[1], kc[2], secs());
+    int nreg = 0;
+    std::vector<int> reg = B.face_labels(L, nreg); stage("islands", L, nreg);
+    for (int i = 0; i < 4; ++i) {
+        if (!B.close_short_arcs(L, reg, o.close * R)) break;
+        reg = B.face_labels(L, nreg); stage("close" + std::to_string(i), L, nreg);
+    }
+    if (!lines.empty()) {
+        if (B.merge_landmark_islands(L, lines)) reg = B.face_labels(L, nreg);
+        stage("lmmerge", L, nreg);
+    }
+    if (o.min_width > 0) {
+        if (B.min_width(L, 0.5 * o.min_width * R)) reg = B.face_labels(L, nreg);
+        stage("minwidth", L, nreg);
+    }
+    if (B.enclose(L, reg, o.collar * R)) reg = B.face_labels(L, nreg);
+    stage("enclose", L, nreg);
+    Layout C(S);
+    B.init_arcs(C, reg); graph_line("complex", C);
+    std::printf("[gstage] outline_corners %d\n", B.outline_corners(C)); graph_line("outline", C);
+    if (!lines.empty()) {
+        for (const auto& P : lines) {
+            std::vector<double> d = cumlen(P);
+            size_t n = size_t(std::ceil(d.back() / 0.002));
+            for (size_t k = 0; k < n; ++k) C.lm.push_back(interp(double(k) * 0.002, d, P));
+        }
+        if (!S.tw.empty()) { size_t n = C.lm.size(); for (size_t k = 0; k < n; ++k) C.lm.push_back(mirror(C.lm[k])); }
+        C.lm_tree.build(C.lm.data(), int(C.lm.size()));
+    }
+    int nl = 0;
+    for (const auto& P : lines) nl += B.add_line(C, P);
+    std::printf("[gstage] add_line %d\n", nl); graph_line("lines", C);
+    std::printf("[gstage] cut_holes %d\n", B.cut_holes(C)); graph_line("holes", C);
+    std::printf("[gstage] cross_cuts %d\n", B.cross_cuts(C, o.width * R)); graph_line("cross", C);
+    std::printf("[gstage] graph built in %.1f s\n", secs()); std::fflush(stdout);
+    out.V = V; out.F = F; out.arcs.clear(); out.lm_pts.clear();
+    for (const auto& a : C.arcs) { Graph::Arc A; A.path.assign(a.path.begin(), a.path.end()); A.landmark = a.landmark; out.arcs.push_back(A); }
+    for (const auto& q : C.lm) { out.lm_pts.push_back(q.x); out.lm_pts.push_back(q.y); out.lm_pts.push_back(q.z); }
+    return true;
+}
+
+bool load_landmark_lines(const std::string& path, std::vector<std::vector<double>>& lines, std::string& err) {
+    std::ifstream f(path);
+    if (!f) { err = "can't open " + path; return false; }
+    lines.clear(); std::vector<double> cur; std::string line;
+    while (std::getline(f, line)) {
+        size_t h = line.find('#'); if (h != std::string::npos) line.resize(h);
+        std::istringstream s(line); std::vector<double> t; double x;
+        while (s >> x) t.push_back(x);
+        if (t.size() >= 3) { cur.push_back(t[0]); cur.push_back(t[1]); cur.push_back(t[2]); }
+        else if (!cur.empty()) { lines.push_back(cur); cur.clear(); }
+    }
+    if (!cur.empty()) lines.push_back(cur);
+    return true;
+}
+
+bool save_graph_text(const std::string& path, const Graph& g) {
+    FILE* f = std::fopen(path.c_str(), "w");
+    if (!f) return false;
+    std::fprintf(f, "chisel-layout-graph 1\nverts %zu faces %zu\narcs %zu\n", g.V.size() / 3, g.F.size() / 3, g.arcs.size());
+    for (const auto& a : g.arcs) {
+        std::fprintf(f, "%d %zu", a.landmark ? 1 : 0, a.path.size());
+        for (int v : a.path) std::fprintf(f, " %d", v);
+        std::fprintf(f, "\n");
+    }
+    std::fprintf(f, "lm %zu\n", g.lm_pts.size() / 3);
+    for (size_t i = 0; i + 2 < g.lm_pts.size(); i += 3) std::fprintf(f, "%.17g %.17g %.17g\n", g.lm_pts[i], g.lm_pts[i + 1], g.lm_pts[i + 2]);
     std::fclose(f);
     return true;
 }
