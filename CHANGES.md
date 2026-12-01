@@ -2,6 +2,13 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-01 — Quad flow: patch layout ported to C++ (dev-only)
+- HiGHS 1.16 (MIT) vendored in `external/highs` as the integer solver; native on by default, web off (`CHISEL_WITH_HIGHS`) until Quad flow ships. The web build needs a 1 MB stack for it.
+- `src/patch_layout.cpp`: the prototype's stages after the graph: corner pick + repair, cell counts with 3/5 pole pairs, row-pattern fill, Coons map, relax re-mirrored each round, size fit keeping the best round.
+- `chisel-layout` (native dev tool) runs it headless on an OBJ plus a layout graph exported from the prototype.
+- Smiley at 17k: the same mesh as the prototype, point for point (72 poles, spread 0.22), in 17 s instead of 3.5 min; 68k in 20 s instead of about 7 min.
+- The graph itself (islands, cuts, landmark lines) is still built by the prototype.
+
 ## 2026-11-30 — Quad flow: patch layout prototype, mirror follow-up (Python, outside the repo)
 - A patch that is its own mirror image only gets row patterns with equal bundles at mirrored corners.
 - Every point is paired with its mirror twin before the relax and re-mirrored after each round; on a half-head patch the relax otherwise drifted about a quarter cell.

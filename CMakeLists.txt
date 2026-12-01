@@ -295,6 +295,7 @@ add_executable(chisel
     src/compute_cascade.cpp
     src/brush_alpha.cpp
     src/sdf.cpp
+    src/patch_layout.cpp
     src/ui_overlay.cpp
     src/ui_skin.cpp
     src/ui_icons.cpp
@@ -323,6 +324,39 @@ else()
 endif()
 add_dependencies(chisel chisel_shaders chisel_fonts)
 target_link_libraries(chisel PRIVATE mikktspace)
+
+# HiGHS (vendored, MIT): mixed-integer solver for Quad flow's patch layout (whole row
+# counts per patch side). Off on the web until that ships: it adds ~0.8 MB gzip to the
+# wasm even at -Oz. See external/highs/CHISEL-VENDORED.md.
+if(EMSCRIPTEN)
+    option(CHISEL_WITH_HIGHS "Link the HiGHS solver (Quad flow patch layout)" OFF)
+else()
+    option(CHISEL_WITH_HIGHS "Link the HiGHS solver (Quad flow patch layout)" ON)
+endif()
+if(CHISEL_WITH_HIGHS)
+    foreach(_opt BUILD_SHARED_LIBS BUILD_TESTING BUILD_CXX_EXE BUILD_EXAMPLES
+                 BUILD_SHARED_EXTRAS_LIB ZLIB HIPO FORTRAN CSHARP)
+        set(${_opt} OFF CACHE BOOL "" FORCE)
+    endforeach()
+    add_subdirectory(external/highs EXCLUDE_FROM_ALL)
+    if(EMSCRIPTEN)
+        target_compile_options(highs PRIVATE -Oz)
+        target_compile_options(highs_extras PRIVATE -Oz)
+        # The 64 KB default stack overflows inside the simplex.
+        target_link_options(chisel PRIVATE -sSTACK_SIZE=1MB)
+    endif()
+    target_link_libraries(chisel PRIVATE highs)
+    target_compile_definitions(chisel PRIVATE CHISEL_HAS_HIGHS=1)
+    # Headless dev tool: patch layout on an OBJ + exported graph (checked against the
+    # Python prototype, flowshading/m3-highs/).
+    if(NOT EMSCRIPTEN)
+        add_executable(chisel-layout src/patch_layout_tool.cpp src/patch_layout.cpp)
+        target_include_directories(chisel-layout PRIVATE include)
+        target_compile_definitions(chisel-layout PRIVATE CHISEL_HAS_HIGHS=1)
+        find_package(Threads REQUIRED)
+        target_link_libraries(chisel-layout PRIVATE highs Threads::Threads)
+    endif()
+endif()
 
 # Emscripten web build: emdawnwebgpu port + emulated GLFW (compile+link), ASYNCIFY
 # for the event-loop-yielding async readbacks, memory growth, and an .html shell.
