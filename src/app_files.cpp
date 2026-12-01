@@ -1054,9 +1054,7 @@ void app_files_frame(App& a) {
                     if (k >= 0 && k < (row.all ? row.all : row.count)) dst = k;
                 }
             };
-            int nets = input.voxel_merge_surface_nets ? 1 : 0;
-            row_env("CHISEL_MERGE_MODE", sdf_mode_row(), nets);
-            input.voxel_merge_surface_nets = nets == 1;
+            // (CHISEL_MERGE_MODE gone with the Mode row: always Marching Cubes.)
             row_env("CHISEL_MERGE_PATTERN", sdf_pattern_row(), input.voxel_merge_pattern);
             row_env("CHISEL_MERGE_POLES", sdf_poles_row(), input.voxel_merge_poles);
             if (const char* env = std::getenv("CHISEL_MERGE_POLES_ON"))

@@ -167,23 +167,19 @@ void draw_voxel_merge_confirm(TextOverlay& text, int resolution, int close_holes
         std::snprintf(buf, sizeof buf, "%s%s", r.items[i].name, i == r.def ? " (default)" : "");
         return (const char*)buf;
     };
-    std::snprintf(line, sizeof(line), "Mode: %s   ( S )", pick(sdf_mode_row(), surface_nets ? 1 : 0));
-    text.draw_text(line, cx - 360.0f, cy + 34.0f, scale, win_w, win_h, CGA(light_cyan), 1.0f);
+    (void)surface_nets; (void)poles; (void)poles_on;   // Mode and Poles rows removed 2026-12-01
     std::snprintf(line, sizeof(line), "Pattern: %s   ( G )", pick(sdf_pattern_row(), pattern));
-    text.draw_text(line, cx - 360.0f, cy + 64.0f, scale, win_w, win_h, CGA(light_cyan), 1.0f);
-    std::snprintf(line, sizeof(line), "Poles: %s, %s   ( P, O )", pick(sdf_poles_row(), poles),
-                  poles_on ? "on" : "OFF");
-    text.draw_text(line, cx - 360.0f, cy + 94.0f, scale, win_w, win_h, CGA(light_cyan), 1.0f);
+    text.draw_text(line, cx - 360.0f, cy + 34.0f, scale, win_w, win_h, CGA(light_cyan), 1.0f);
 
     static const char* const kCloseHoles[3] = { "Normal", "More", "Most" };
     std::snprintf(line, sizeof(line), "Close holes: %s   ( H steps )", kCloseHoles[close_holes]);
-    text.draw_text(line, cx - 360.0f, cy + 124.0f, scale, win_w, win_h, CGA(light_cyan), 1.0f);
+    text.draw_text(line, cx - 360.0f, cy + 64.0f, scale, win_w, win_h, CGA(light_cyan), 1.0f);
 
-    text.draw_text("Y remesh   M mirror-remesh   N / ESC cancel", cx - 360.0f, cy + 160.0f,
+    text.draw_text("Y remesh   M mirror-remesh   N / ESC cancel", cx - 360.0f, cy + 100.0f,
                   scale, win_w, win_h, CGA(yellow), 1.0f);
 
     // Subtract option: carve the unselected meshes out of the selected union.
-    float oy = 190.0f;
+    float oy = 130.0f;
     if (n_unselected > 0) {
         std::snprintf(line, sizeof(line), "- subtract %d unselected mesh%s (carve)",
                       n_unselected, n_unselected == 1 ? "" : "es");

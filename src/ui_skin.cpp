@@ -4208,15 +4208,8 @@ void draw_skin_dialogs(InputState& input, int win_w, int win_h, const DialogInfo
                     ImVec2(p.x, p.y + (row_h - ns.y) * 0.5f), hint, note);
         }
 
-        // The Pattern block (sdf-patterns): how the merge lays its triangles. One
-        // dropdown per row; S / G / P cycle them, O turns the pole pass off.
-        dlg_label(sdf_mode_row().label, label_w, row_h);
-        ImGui::SameLine(0.0f, 0.0f);
-        {
-            const int k = dlg_combo("Mode", sdf_mode_row(), input.voxel_merge_surface_nets ? 1 : 0);
-            if (k >= 0) input.voxel_merge_surface_nets = k == 1;
-        }
-        key_hint("S");
+        // How the merge lays its triangles; G cycles. (Mode and Poles rows removed 2026-12-01:
+        // always Marching Cubes, pole clean-up always on, both had nothing left to choose.)
         dlg_label(sdf_pattern_row().label, label_w, row_h);
         ImGui::SameLine(0.0f, 0.0f);
         {
@@ -4224,20 +4217,6 @@ void draw_skin_dialogs(InputState& input, int win_w, int win_h, const DialogInfo
             if (k >= 0) input.voxel_merge_pattern = k;
         }
         key_hint("G");
-        dlg_label(sdf_poles_row().label, label_w, row_h);
-        ImGui::SameLine(0.0f, 0.0f);
-        {
-            const int k = dlg_combo("Poles", sdf_poles_row(), input.voxel_merge_poles);
-            if (k >= 0) input.voxel_merge_poles = k;
-        }
-        ImGui::SameLine();
-        ImGui::PushID("polesOn");
-        if (dlg_toggle(input.voxel_merge_poles_on ? "On" : "Off", input.voxel_merge_poles_on))
-            press_dialog_key(GLFW_KEY_O);
-        ImGui::PopID();
-        dlg_tip(input.voxel_merge_poles_on ? "Clean up needless poles (on by default)"
-                                           : "Leave the poles where the extractor put them");
-        key_hint("P  O");
 
         // How wide a hole the merge seals on a film model (an AI GLB). H steps through.
         dlg_label("Close holes", label_w, row_h);
@@ -4273,61 +4252,8 @@ void draw_skin_dialogs(InputState& input, int win_w, int win_h, const DialogInfo
         }
         key_hint("L");
 
-        // Quad flow dev knobs (special projects only, not for users): what the
-        // CHISEL_QUAD_* / CHISEL_FLOW_* env hooks set, to mix and match by hand.
-        if (kSpecialProjects && (input.voxel_merge_pattern == (int)SdfPattern::QuadFlow ||
-                                 input.voxel_merge_pattern == (int)SdfPattern::Flow ||
-                                 input.voxel_merge_pattern == (int)SdfPattern::PatchLayout)) {
-            static bool show = true;
-            QuadFlowDev& q = quad_flow_dev();
-            dlg_label("Dev knobs", label_w, row_h);
-            ImGui::SameLine(0.0f, 0.0f);
-            ImGui::PushID("qfdev");
-            if (dlg_toggle(show ? "Shown" : "Hidden", show)) show = !show;
-            ImGui::PopID();
-            if (show) {
-                auto base = [](const std::string& path) {
-                    const size_t k = path.find_last_of('/');
-                    return k == std::string::npos ? path : path.substr(k + 1);
-                };
-                auto pick_row = [&](const char* label, int& v, int first, const std::vector<std::string>& extra,
-                                    std::initializer_list<const char*> fixed, int id) {
-                    dlg_label(label, label_w, row_h);
-                    ImGui::SameLine(0.0f, 0.0f);
-                    int k = first;
-                    for (const char* f : fixed) {
-                        if (k != first) ImGui::SameLine();
-                        ImGui::PushID(id + k + 100);
-                        if (dlg_toggle(f, v == k)) v = k;
-                        ImGui::PopID();
-                        k++;
-                    }
-                    for (size_t i = 0; i < extra.size(); i++, k++) {
-                        ImGui::SameLine();
-                        ImGui::PushID(id + k + 100);
-                        if (dlg_toggle(base(extra[i]).c_str(), v == k)) v = k;
-                        ImGui::PopID();
-                    }
-                };
-                // Whole knob sets, not sliders (2026-12-01): the hand-tuning has converged,
-                // what's left is picking a recipe. Single-knob env hooks still override.
-                dlg_label("Preset", label_w, row_h);
-                ImGui::SameLine(0.0f, 0.0f);
-                for (int i = 0; i < quad_flow_preset_count(); i++) {
-                    if (i) ImGui::SameLine();
-                    ImGui::PushID(7990 + i);
-                    if (dlg_toggle(quad_flow_preset_info(i).name, q.preset == i)) quad_flow_preset(i);
-                    ImGui::PopID();
-                    dlg_tip(quad_flow_preset_info(i).tip);
-                }
-                if (q.preset < 0) {
-                    ImGui::SameLine();
-                    ImGui::TextDisabled("(hand-set by env)");
-                }
-                pick_row("Lines", q.lines, -1, q.line_files, { "None", "Model's" }, 8000);
-                dlg_tip("Flow lines: none, the model's own (drawn with U), or a dev file");
-            }
-        }
+        // (The Quad flow dev knobs panel is gone, 2026-12-01: Quad flow runs the Crests preset;
+        // CHISEL_QUAD_PRESET / CHISEL_FLOW_LINES and the single-knob env hooks still steer it.)
 
         // Density paint on the selection: offer the chained adaptive remesh.
         if (info.has_density) {

@@ -6996,7 +6996,8 @@ QuadFlowDev& quad_flow_dev() {
         q.lines = q.line_files.empty() ? 0 : 1;
         q.spots = q.spot_files.empty() ? 0 : 1;
         // A preset first, then any single-knob hook on top of it (old recipes still work).
-        apply_knobs(q, std::clamp((int)env_float("CHISEL_QUAD_PRESET", 0.0f), 0, kQuadFlowPresetCount - 1));
+        // Crests unless told otherwise (2026-12-01: the dev panel that picked one is gone).
+        apply_knobs(q, std::clamp((int)env_float("CHISEL_QUAD_PRESET", 4.0f), 0, kQuadFlowPresetCount - 1));
         q.soft = (int)env_float("CHISEL_FLOW_SOFT", (float)q.soft);
         q.soft_r0 = env_float("CHISEL_FLOW_SOFT_R0", q.soft_r0);
         q.crease_deg = env_float("CHISEL_FLOW_CREASE_DEG", q.crease_deg);

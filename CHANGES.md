@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-01 — SDF merge dialog: fewer rows
+- The Mode row is gone: merges always use Marching Cubes (S no longer toggles Surface Nets in the prompt; a saved Surface Nets pick is dropped). The Surface Nets code is still in, unused, until a later clean-up.
+- The Poles row is gone too (one choice): needless poles are always cleaned up; P and O no longer do anything in the prompt.
+- Quad flow's dev knobs panel is gone: Quad flow runs the Crests preset; `CHISEL_QUAD_PRESET` and the other env hooks still steer it.
+
 ## 2026-12-01 — Quad flow: Patch layout on the orc (dev-only)
 - Big patches that are also out of round ((longest walk across)^2 / area over 2.3; a disc is ~1.3) are cut into round pieces before the borders are traced, mirrored, repeated until none is left (`GraphOptions::max_region` 4%, `max_shape`). On the orc the "facing front" patch ran from the ear tip round the eye to the jaw. The smiley's big patches are round: its layout is unchanged (56 poles).
 - The size fit keeps its best round, not its last, when no round lands near the quad count; the count miss and the poles (100 x pole share) are priced into the choice. Later rounds even sizes by adding 3/5 pairs: on the orc 118 -> 328 poles, clumped.

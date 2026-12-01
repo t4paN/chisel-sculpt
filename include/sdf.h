@@ -27,9 +27,9 @@ struct SdfGrid {
 // How the merge lays its triangles, split into choices like a slicer's infill
 // patterns. One table feeds the dialog (every skin), the keys and the settings
 // file. Each row marks the entry that ships as the default; the dialog tags it
-// "(default)". Mode is the extractor (input.voxel_merge_surface_nets): entry 0 =
-// Marching Cubes, 1 = Surface Nets. New entries go at the END of a row so a saved
-// index keeps meaning the same thing.
+// "(default)". New entries go at the END of a row so a saved index keeps meaning the
+// same thing. Only Pattern is shown since 2026-12-01: the Mode row (Surface Nets, its
+// code still here, cleanup owed) and the Poles row (one choice) left the dialog.
 enum class SdfPattern { CurvatureNudge = 0, Plain = 1, Curvature6 = 2, GraphPaper = 3, Flow = 4, QuadFlow = 5, PatchLayout = 6 };
 enum class SdfPoles   { WalkCancel = 0 };
 
@@ -73,7 +73,7 @@ struct QuadFlowDev {
 QuadFlowDev& quad_flow_dev();
 // Dev presets: whole knob sets with names, so the panel is a row of choices instead
 // of sliders. They leave Lines and Pole spots alone (those are per-model input).
-// CHISEL_QUAD_PRESET=n picks one at startup (before the single-knob env hooks).
+// CHISEL_QUAD_PRESET=n picks one at startup (default 4 = Crests), before the single-knob env hooks.
 struct QuadFlowPreset { const char* name; const char* tip; };
 int quad_flow_preset_count();
 const QuadFlowPreset& quad_flow_preset_info(int which);

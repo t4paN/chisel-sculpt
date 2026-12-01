@@ -216,10 +216,7 @@ std::string serialize(const InputState& in) {
     append_kv(s, "camera_perspective",  in.camera_perspective);
     append_kv(s, "camera_fov",          in.camera_fov);
     append_kv(s, "remesh_detail",       in.remesh_detail);
-    append_kv(s, "sdf_mode",            in.voxel_merge_surface_nets ? 1 : 0);
     append_kv(s, "sdf_pattern",         in.voxel_merge_pattern);
-    append_kv(s, "sdf_poles",           in.voxel_merge_poles);
-    append_kv(s, "sdf_poles_on",        in.voxel_merge_poles_on);
     append_kv(s, "uv_padding",          in.uv_padding);
     append_kv(s, "sphere_kind",         (int)in.sphere_kind);
     append_kv(s, "gpu_memory_gb",       in.gpu_memory_gb);
@@ -430,20 +427,14 @@ void apply_global_key(InputState& in, const std::string& key, const std::string&
         int p = (int)std::strtol(val.c_str(), nullptr, 10);
         if (p >= 0 && p < fill_patterns().count()) in.fill_pattern = p;
     }
-    else if (key == "sdf_mode") {
-        // Indexes into the dialog's rows (sdf.h); an index a newer build added is dropped.
-        const int k = (int)std::strtol(val.c_str(), nullptr, 10);
-        if (k >= 0 && k < sdf_mode_row().count) in.voxel_merge_surface_nets = k == 1;
-    }
+    // sdf_mode / sdf_poles / sdf_poles_on: rows removed 2026-12-01 (always Marching Cubes,
+    // pole clean-up always on). Old files still carry the keys: read and dropped.
+    else if (key == "sdf_mode" || key == "sdf_poles" || key == "sdf_poles_on") {}
     else if (key == "sdf_pattern") {
+        // Index into the dialog's row (sdf.h); an index a newer build added is dropped.
         const int k = (int)std::strtol(val.c_str(), nullptr, 10);
         if (k >= 0 && k < sdf_pattern_row().count) in.voxel_merge_pattern = k;
     }
-    else if (key == "sdf_poles") {
-        const int k = (int)std::strtol(val.c_str(), nullptr, 10);
-        if (k >= 0 && k < sdf_poles_row().count) in.voxel_merge_poles = k;
-    }
-    else if (key == "sdf_poles_on") in.voxel_merge_poles_on = parse_bool(val);
     else if (key == "fill_angle") in.fill_angle = clampf(std::strtof(val.c_str(), nullptr), 0.0f, 180.0f);
     else if (key == "bucket_paint_walls") in.bucket_paint_walls = parse_bool(val);
 }
