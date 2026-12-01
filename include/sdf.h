@@ -65,6 +65,8 @@ struct QuadFlowDev {
     int   subdiv = 2;         // grid splits after the first solve; 3 = wider start grid, fewer poles
     bool  split_snap = false; // each split casts its new points onto the surface (fills sockets)
     int   spring = 0;         // spring-relax rounds (one rest length) after the plain ones
+    bool  mid_relax = false;  // also relax (plain + spring) after each split but the last
+    float refine_sag = 0.0f;  // split squares bridging a crest/socket (middle this far off, x size); 0 = off
     int   preset = 0;         // which kQuadFlowPresets entry the knobs match, -1 = hand-set (env)
     std::vector<uint8_t> line_hard;   // per line of the last dev lines file: "# hard" header = always hard
 };

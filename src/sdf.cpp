@@ -2612,9 +2612,9 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
     if (nv < 64 || nt < 64) return false;
     {
         const QuadFlowDev& k = quad_flow_dev();
-        std::printf("[flow] preset %s: clean %d tri %d corner %.2f price %.1f soft %d sym %d subdiv %d snap %d spring %d\n",
+        std::printf("[flow] preset %s: clean %d tri %d corner %.2f price %.1f soft %d sym %d subdiv %d snap %d spring %d mid %d crests %.2f\n",
                     k.preset >= 0 ? quad_flow_preset_info(k.preset).name : "(env)", k.clean, k.tri_de,
-                    k.min_turn, k.place_k, k.soft, (int)k.sym, k.subdiv, (int)k.split_snap, k.spring);
+                    k.min_turn, k.place_k, k.soft, (int)k.sym, k.subdiv, (int)k.split_snap, k.spring, (int)k.mid_relax, k.refine_sag);
     }
 
     // Level 0: MC's verts, normals from the SDF, unique edges.
@@ -4378,7 +4378,7 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
         // surface, lies more than t x the square's size off the corners' mean: the ones
         // bridging a socket or a ridge, whatever their area.
         static const float REFINE = env_float("CHISEL_QUAD_REFINE", 0.0f);
-        static const float RSAG = env_float("CHISEL_QUAD_REFINE_SAG", 0.0f);
+        const float RSAG = quad_flow_dev().refine_sag;   // dev knob (CHISEL_QUAD_REFINE_SAG / presets)
         if (quad && (REFINE > 0.0f || RSAG > 0.0f) && sd == splits - 1 && sd > 0) {
             const size_t ntri = tri.size() / 3;
             // Faces: tris paired across a hidden diagonal. corners in winding order.
@@ -4576,6 +4576,16 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
             qd.swap(q2);
         }
         tri.swap(nt2);
+        // Relax between splits too (quad_flow_dev().mid_relax). A tooth tip or lip rim
+        // narrower than a coarse cell is bridged by the coarse grid; only once a split's
+        // points land on the tip do its edges come out long, and springs on the final
+        // grid then pull points in one small step a round (200 rounds: still 1.5x long
+        // there, orc 2026-12-01). On this coarser level each round moves twice as far,
+        // and the next split inherits the spread. Who joins whom is unchanged: no poles.
+        if (quad && quad_flow_dev().mid_relax && sd < splits - 1) {
+            if (!SPLIT_SNAP) for (size_t v = 0; v < CP.size(); v++) CP[v] = snap_pt(CP[v], is_s((uint32_t)v));
+            quad_relax(CP, tri, QRELAX);
+        }
     }
 
     // Snap onto the SDF surface, untangle what the splits folded, compact, write back.
@@ -6917,9 +6927,10 @@ namespace {
 // Lines and Pole spots are not part of a preset.
 const QuadFlowPreset kQuadFlowPresetInfo[] = {
     { "Default",    "The plain Quad flow: clean-up 60, corners >= 6 deg, pole price on, no snap or springs" },
-    { "Clean",      "Smiley's cleanest look (365 poles): surface-snapped splits, spring relax, symmetric solve, soft lines" },
+    { "Clean",      "Even quads, poles spread out (orc: 237 poles): surface-snapped splits, 200 spring rounds on two levels, symmetric solve, soft lines" },
     { "Few poles",  "Smiley's fewest poles (96): wider start grid, snapped splits, springs, wider corners; not symmetric" },
     { "Crease sym", "Lines hard only on sharp creases (55 deg), symmetric solve, long clean-up (150), price off" },
+    { "Crests",     "Clean, plus extra squares where the grid bridges a crest (tooth tips, lip corners): rounder crests, more poles (orc: 317 vs 237)" },
 };
 constexpr int kQuadFlowPresetCount = (int)(sizeof kQuadFlowPresetInfo / sizeof kQuadFlowPresetInfo[0]);
 
@@ -6928,10 +6939,14 @@ void apply_knobs(QuadFlowDev& q, int which) {
     q.soft = 0; q.soft_r0 = 0.35f; q.crease_deg = 55.0f;
     q.spot_r = 2.5f; q.spot_lv = 99; q.spot_phase = false;
     q.clean = 60; q.tri_de = 2; q.min_turn = 0.1f; q.place_k = 1.0f; q.place_r0 = 0.35f;
-    q.pairs = false; q.sym = false; q.subdiv = 2; q.split_snap = false; q.spring = 0;
+    q.pairs = false; q.sym = false; q.subdiv = 2; q.split_snap = false; q.spring = 0; q.mid_relax = false; q.refine_sag = 0.0f;
     switch (which) {
+    case 4:  // Crests = Clean + crest refinement (falls through)
+        q.refine_sag = 0.35f;
+        [[fallthrough]];
     case 1:  // Clean
-        q.tri_de = 3; q.place_k = 0.0f; q.split_snap = true; q.spring = 80; q.soft = 1; q.sym = true;
+        q.tri_de = 3; q.place_k = 0.0f; q.split_snap = true; q.spring = 200; q.soft = 1; q.sym = true;
+        q.mid_relax = true;   // spring 200 + mid relax, not 80: orc crests (2026-12-01)
         break;
     case 2:  // Few poles
         q.tri_de = 3; q.min_turn = 0.17f; q.place_k = 0.0f; q.subdiv = 3;
@@ -6950,7 +6965,8 @@ bool same_knobs(const QuadFlowDev& a, const QuadFlowDev& b) {
            a.spot_r == b.spot_r && a.spot_lv == b.spot_lv && a.spot_phase == b.spot_phase &&
            a.clean == b.clean && a.tri_de == b.tri_de && a.min_turn == b.min_turn &&
            a.place_k == b.place_k && a.place_r0 == b.place_r0 && a.pairs == b.pairs &&
-           a.sym == b.sym && a.subdiv == b.subdiv && a.split_snap == b.split_snap && a.spring == b.spring;
+           a.sym == b.sym && a.subdiv == b.subdiv && a.split_snap == b.split_snap && a.spring == b.spring &&
+           a.mid_relax == b.mid_relax && a.refine_sag == b.refine_sag;
 }
 }  // namespace
 
@@ -6992,6 +7008,8 @@ QuadFlowDev& quad_flow_dev() {
         q.subdiv = (int)env_float("CHISEL_FLOW_SUBDIV", (float)q.subdiv);
         q.split_snap = env_float("CHISEL_FLOW_SPLIT_SNAP", q.split_snap ? 1.0f : 0.0f) > 0.0f;
         q.spring = (int)env_float("CHISEL_QUAD_SPRING", (float)q.spring);
+        q.mid_relax = env_float("CHISEL_QUAD_MID_RELAX", q.mid_relax ? 1.0f : 0.0f) > 0.0f;
+        q.refine_sag = env_float("CHISEL_QUAD_REFINE_SAG", q.refine_sag);
         // Hooks that moved the knobs off the preset: show no preset as picked.
         QuadFlowDev ref; apply_knobs(ref, q.preset);
         if (!same_knobs(q, ref)) q.preset = -1;

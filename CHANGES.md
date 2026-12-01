@@ -3,9 +3,11 @@
 Short, chronological log of notable changes. Newest on top.
 
 ## 2026-12-01 — Quad flow: presets instead of dev sliders (dev-only)
-- The merge dialog's dev knobs are a Preset row (Default, Clean, Few poles, Crease sym) plus Lines; each preset sets every knob, including the wide start grid, snapped splits and spring relax that were env-only. `CHISEL_QUAD_PRESET=n` picks one; single-knob env hooks still override. The merge log names the preset.
+- The merge dialog's dev knobs are a Preset row (Default, Clean, Few poles, Crease sym, Crests) plus Lines; each preset sets every knob, including the wide start grid, snapped splits and spring relax that were env-only. `CHISEL_QUAD_PRESET=n` picks one; single-knob env hooks still override. The merge log names the preset.
 - Orc at R128, mirror merge: Clean 237 poles, size spread 0.29, no folds; Default 246 / 0.42; Crease sym 262 / 0.40; Few poles leaves 877 folds. Every preset flattens tooth tips and the lip rim that the plain merge keeps.
 - Patch layout on the same orc (plain merge): closed but 284 poles, size spread 2.01, thin fans; 208 s.
+- Tooth tips and the lip rim were faceted, not cut off (the surface stays within a voxel): the coarse grid bridges them, so too few quads cover them (17 edges where the plain merge has 90). Clean now runs 200 spring rounds instead of 80, and relaxes after the middle split too (`CHISEL_QUAD_MID_RELAX`; that level moves points twice as far per round): points facing more than 35 deg off the true surface 56 -> 24, same 237 poles, ~+2 s. Smiley: same 365 poles, its halves match a little less on the plain merge.
+- New preset Crests = Clean plus splitting the squares that bridge a crest (`CHISEL_QUAD_REFINE_SAG`, now a knob): orc 325 poles, 10 points facing > 35 deg off, size spread 0.23; the smiley has no such squares and comes out as Clean.
 
 ## 2026-12-01 — Quad flow: Patch layout works on merged sculpts, off the main thread (dev-only)
 - Corner repair: when the first pick has no answer with equal facing sides, sides may miss at a steep price per cell; the repair pushes the misses to zero, then scores as before. Merged smiley R128 (mirrored): 12 cells off, all fit after one move; 68k quads, 56 poles.
