@@ -350,7 +350,7 @@ if(CHISEL_WITH_HIGHS)
     # Headless dev tool: patch layout on an OBJ + exported graph (checked against the
     # Python prototype, flowshading/m3-highs/).
     if(NOT EMSCRIPTEN)
-        add_executable(chisel-layout src/patch_layout_tool.cpp src/patch_layout.cpp)
+        add_executable(chisel-layout src/patch_layout_tool.cpp src/patch_layout.cpp src/patch_trace.cpp)
         target_include_directories(chisel-layout PRIVATE include)
         target_compile_definitions(chisel-layout PRIVATE CHISEL_HAS_HIGHS=1)
         find_package(Threads REQUIRED)

@@ -6,6 +6,9 @@
 //                 [--landmarks LINES.txt] [--graph-out G.txt] [--graph-only 1] [--dump PREFIX]
 // GRAPH "auto" builds the layout graph in C++ (its "[gstage]" lines match
 // flowshading/m3-highs/graph_ref.py) instead of reading one exported from Python.
+// GRAPH "trace" traces it from a cross field (trace_layout; flowshading/qw_layout.py) and takes its
+// corners as given: [--lam L] [--seeds N] [--b2b N] [--max-area A] [--min-cells C] [--iso I]
+// [--trace-dump PREFIX] (PREFIX-graph.txt / -corners.txt / -labels.txt / -sing.txt).
 #include "patch_layout.h"
 
 #include <cstdio>
@@ -25,6 +28,7 @@ int main(int argc, char** argv) {
     bool graph_only = false;
     std::string patches;   // --patches FILE: each quad's patch (region) id, one per line, OBJ face order
     patch_layout::GraphOptions go;
+    patch_layout::TraceOptions to;
     for (int i = 3; i + 1 < argc; i += 2) {
         const char* k = argv[i]; const char* v = argv[i + 1];
         if (!std::strcmp(k, "--quads")) o.quads = std::atoi(v);
@@ -33,6 +37,12 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(k, "--min-region")) o.min_region = std::atof(v);
         else if (!std::strcmp(k, "--relax")) o.relax = std::atoi(v);
         else if (!std::strcmp(k, "--fit-sizes")) o.fit_sizes = std::atoi(v);
+        else if (!std::strcmp(k, "--quad-corners")) o.quad_corners = std::atoi(v) != 0;
+        else if (!std::strcmp(k, "--corners")) o.corners_file = v;
+        else if (!std::strcmp(k, "--mis-w")) o.mis_w = std::atof(v);
+        else if (!std::strcmp(k, "--len")) o.len_mode = std::atoi(v);
+        else if (!std::strcmp(k, "--mip-gap")) o.mip_gap = std::atof(v);
+        else if (!std::strcmp(k, "--relax-all")) o.relax_all = std::atoi(v) != 0;
         else if (!std::strcmp(k, "--out")) out = v;
         else if (!std::strcmp(k, "--landmarks")) landmarks = v;
         else if (!std::strcmp(k, "--graph-out")) graph_out = v;
@@ -41,6 +51,15 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(k, "--patches")) patches = v;
         else if (!std::strcmp(k, "--max-region")) go.max_region = std::atof(v);
         else if (!std::strcmp(k, "--max-shape")) go.max_shape = std::atof(v);
+        else if (!std::strcmp(k, "--lam")) to.lam = std::atof(v);
+        else if (!std::strcmp(k, "--field-shift")) to.field_shift = std::atof(v);
+        else if (!std::strcmp(k, "--aniso-ref")) to.aniso_ref = std::atof(v);
+        else if (!std::strcmp(k, "--seeds")) to.seeds = std::atoi(v);
+        else if (!std::strcmp(k, "--b2b")) to.b2b = std::atoi(v);
+        else if (!std::strcmp(k, "--max-area")) to.max_area = std::atof(v);
+        else if (!std::strcmp(k, "--min-cells")) to.min_cells = std::atof(v);
+        else if (!std::strcmp(k, "--iso")) to.iso = std::atof(v);
+        else if (!std::strcmp(k, "--trace-dump")) to.dump_prefix = v;
         else { std::fprintf(stderr, "unknown option %s\n", k); return 2; }
     }
     patch_layout::Graph g; std::string err;
@@ -50,6 +69,10 @@ int main(int argc, char** argv) {
         if (!landmarks.empty() && !patch_layout::load_landmark_lines(landmarks, lines, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
         patch_layout::Graph built;
         if (!patch_layout::build_graph(g.V, g.F, lines, go, built)) { std::fprintf(stderr, "graph build failed\n"); return 1; }
+        g = std::move(built);
+    } else if (!std::strcmp(argv[2], "trace")) {
+        patch_layout::Graph built;
+        if (!patch_layout::trace_layout(g.V, g.F, to, built, o.corners)) { std::fprintf(stderr, "trace failed\n"); return 1; }
         g = std::move(built);
     } else if (!patch_layout::load_graph_text(argv[2], g, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
     if (!graph_out.empty() && !patch_layout::save_graph_text(graph_out, g)) { std::fprintf(stderr, "can't write %s\n", graph_out.c_str()); return 1; }

@@ -2,6 +2,15 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-02 — Quad flow: traced patch layout in C++ (dev-only)
+- `src/patch_trace.cpp`, `chisel-layout MESH trace`: a smooth cross field that follows the curvature, its singularities as pole spots, patch borders traced along the field (loops, border-to-border paths, splits inside bad patches, clean-up newest first), then the existing fill. Same result as the Python prototype; layout 5 s on the orc (was 131 s), 8 s on the smiley (was 515 s). Not wired into the app yet.
+- The curvature pull is weighted by how one-way the curvature is (`--aniso-ref`): ridges steer, round areas don't. Weighted against the median face, the smiley's ball was laid out like a globe: cells crowded at top and bottom, the back starved (size spread 1.23).
+- Patch fixes: a 2-sided patch gets a corner, mirrored to its twin; a 6-sided one drops its flattest corner (on the mirror line) or mirrored pair.
+- Fill: each size-fit round starts the cell-count solve from the last round's answer (orc fill 135 s to 66 s); the squared length term as stepped segments; `--mip-gap`.
+- Mirror merge, R128, `--aniso-ref 0.3`, poles / size spread (Crests in brackets): orc 88 / 0.31 (325 / 0.23), smiley 48 / 0.31 (365 / 0.17), male head 124 / 0.30 (424 / 0.23), frog head 84 / 0.33 (277 / 0.17). Shape kept as closely as Crests.
+- At 0.5: orc 60 poles, male head 92 / 0.16, but the frog head gets a squeezed strip along the mirror line.
+- `--field-shift` (pull towards the smoothest field) changes nothing on these models; off.
+
 ## 2026-12-01 — SDF merge dialog: fewer rows
 - The Mode row is gone: merges always use Marching Cubes (S no longer toggles Surface Nets in the prompt; a saved Surface Nets pick is dropped). The Surface Nets code is still in, unused, until a later clean-up.
 - The Poles row is gone too (one choice): needless poles are always cleaned up; P and O no longer do anything in the prompt.

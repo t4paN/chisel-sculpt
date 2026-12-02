@@ -20,6 +20,7 @@
 // default) build() reports failure and does nothing.
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace patch_layout {
@@ -45,6 +46,10 @@ struct Options {
     double short_price  = 1.0;     // fast pick: a side shorter than two cells
     double len_w        = 0.15;    // repair: weight of cell-count misfit
     double spoke_ratio  = 10.0;
+    double mis_w        = 0.3;     // price per cell a pair's facing sides differ (the paper: ~100x the length term)
+    bool   relax_all    = false;   // relax moves border points + corners too (no landmark lines to keep)
+    int    len_mode     = 0;       // row counts vs target: 0 = |n - t|, 1 = (n - t)^2, 2 = (n - t)^2 / t
+    double mip_gap      = 1e-4;    // row-count solve stops this close to the best possible (relative)
     double pair_price   = 2.0;     // facing sides may differ (one 3/5 pair); <= 0 = never
     double min_region   = 40.0;    // regions under this many cells (at corner_quads) merge; 0 = off
     bool   self_sym_pairs = true;  // regions crossing the mirror line may take pairs
@@ -53,6 +58,14 @@ struct Options {
     double area_w       = 1.0;     // 0 = plain smoothing, 1 = pull towards bigger neighbour cells
     int    max_eval     = 3000;    // repair: layouts scored at most
     bool   sym          = true;    // keep the layout mirrored when the sculpt is
+    // Traced layouts (flowshading/trace_layout.py): the surface is a quad mesh as tris, faces
+    // 2k and 2k+1 = quad k, and a patch's corners are where it owns just one quad. Corners are
+    // taken as given (no corner pick, no repair, no sliver merge).
+    bool   quad_corners = false;
+    // Traced layouts from a field (flowshading/qw_layout.py): "vert face" per line = a patch corner
+    // at that vert, on the patch holding that face. Taken as given, like quad_corners.
+    std::string corners_file;
+    std::vector<std::pair<int, int>> corners;   // the same, in memory (trace_layout's output)
 };
 
 struct Result {
@@ -86,6 +99,31 @@ bool load_graph_text(const std::string& path, Graph& g, std::string& err);
 bool load_obj_tris(const std::string& path, std::vector<double>& V, std::vector<int32_t>& F,
                    std::string& err);
 bool save_obj_quads(const std::string& path, const Result& r);
+
+// Traced layout (port of flowshading/qw_layout.py; from the paper "Reliable Feature-Line Driven
+// Quad-Remeshing", Pietroni et al. 2021): a smooth cross field with few singularities, then
+// field-aligned paths traced in rounds and cleaned up until every patch is a disc with 3..max_sides
+// sides, no inward turn, even facing sides and its singularity in the middle. Fills out.arcs (V/F =
+// the input) and lists each patch's corners as (vert, face) pairs for Options::corners.
+struct TraceOptions {
+    double lam       = 0.01;   // curvature pull vs smoothness
+    double field_shift = 0.0;  // 0..<1: towards the smoothest field where nothing pulls (spreads singularities)
+    double aniso_ref = 0.0;    // > 0: curvature pull weight = (|k1-k2| / whole bend / aniso_ref)^2; 0 = vs the median face
+    int    ksmooth   = 10;     // curvature tensor smoothing passes
+    double wcap      = 4.0;    // anisotropy weight cap (x median)
+    int    seeds     = 30;     // loop seeds (on the +x half when mirrored)
+    int    b2b       = 40;     // border-to-border starts per round
+    double eps       = 0.1;    // length share in the path cost (the rest: drift across the field)
+    int    max_sides = 5;      // the fill takes 3..5
+    int    recur     = 6;      // rounds over patches that still break a rule
+    int    quads     = 0;      // target quad count for the size rules (0 = one per mesh vert)
+    double max_area  = 0.03;   // patches over this share of the surface split
+    double min_cells = 9;      // ...patches under this many cells merge away in the clean-up
+    double iso       = 1.7;    // 4 sides: real area vs side lengths' product outside [1/iso, iso] splits
+    std::string dump_prefix;   // dev: PREFIX-graph.txt / -corners.txt / -labels.txt / -sing.txt
+};
+bool trace_layout(const std::vector<double>& V, const std::vector<int32_t>& F, const TraceOptions& o,
+                  Graph& out, std::vector<std::pair<int, int>>& corners);
 
 // Runs the whole pipeline; progress goes to stdout as "[stage] ..." lines.
 bool build(const Graph& g, const Options& o, Result& out);

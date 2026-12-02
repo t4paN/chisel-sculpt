@@ -177,7 +177,10 @@ struct Milp {
     }
     int nrows() const { return int(rlo.size()); }
     // true when a feasible answer came back (optimal or best found within the limit)
-    bool solve(std::vector<double>& x, double gap, double time_limit) const {
+    // hint: (column, value) pairs of a known answer (the last size-fit round's counts); the solver
+    // completes it and starts from there
+    bool solve(std::vector<double>& x, double gap, double time_limit,
+               const std::vector<std::pair<int, double>>* hint = nullptr) const {
 #ifdef CHISEL_HAS_HIGHS
         HighsLp lp;
         int n = int(c.size()), m = nrows();
@@ -197,12 +200,17 @@ struct Milp {
         hs.setOptionValue("time_limit", time_limit);
         hs.setOptionValue("mip_rel_gap", gap);
         if (hs.passModel(lp) == HighsStatus::kError) return false;
+        if (hint && !hint->empty()) {
+            std::vector<HighsInt> hi_; std::vector<double> hv_;
+            for (const auto& e : *hint) { hi_.push_back(HighsInt(e.first)); hv_.push_back(e.second); }
+            hs.setSolution(HighsInt(hi_.size()), hi_.data(), hv_.data());
+        }
         hs.run();
         if (hs.getInfo().primal_solution_status != kSolutionStatusFeasible) return false;
         x = hs.getSolution().col_value;
         return true;
 #else
-        (void)x; (void)gap; (void)time_limit;
+        (void)x; (void)gap; (void)time_limit; (void)hint;
         return false;
 #endif
     }
@@ -653,13 +661,21 @@ struct Layout {
 
     // whole cell counts per arc (and spokes of 3-/5-sided regions); pair_price < 0: facing
     // sides of a four-sided region equal, else they may differ at that price
-    bool quantize(double h, bool sym, double pair_price, Quant& q, double mis_w = 0.3) {
+    int    len_mode = 0;                           // quantize length term, see there
+    double mip_gap  = 1e-4;                        // quantize: stop when this close to the best possible
+    std::vector<int> warm_cnt;                     // quantize: the last answer's counts, a start for the next
+    double mis_w_fill = 0.3;                       // price per cell of a facing-sides miss (pairs)
+    bool quantize(double h, bool sym, double pair_price, Quant& q, double mis_w = -1.0) {
+        if (mis_w < 0) mis_w = mis_w_fill;
         if (!patches(q)) return false;
         const int na = int(arcs.size());
         std::vector<double> tgt = arc_targets(h);
         Milp M;
         for (int a = 0; a < na; ++a) M.var(0.0, 1, kInf, true);                 // n_a
-        for (int a = 0; a < na; ++a) M.var(1.0, 0, kInf, false);                // |n_a - target|
+        // length term per arc: len_mode 0 = |n - t|, 1 = (n - t)^2 (paper), 2 = (n - t)^2 / t (a short side
+        // off by 2 cells costs more than a long one). Squared spreads a chain's error over many arcs; the
+        // L1 term let a few arcs take it all (cell sizes 0.2x..3x the median on the orc, 2026-12-02).
+        for (int a = 0; a < na; ++a) M.var(len_mode == 0 ? 1.0 : 0.0, 0, kInf, false);   // |n - t| (len_mode 0)
         std::map<int, int> qoff;
         for (int r : q.order) {
             size_t n = q.sides[size_t(r)].size();
@@ -735,8 +751,26 @@ struct Layout {
                     if (i != j) M.row({{kv.second + int(i), spoke_ratio}, {kv.second + int(j), -1}}, 0, kInf);
         }
         for (int a = 0; a < na; ++a) {
-            M.row({{a, 1}, {na + a, -1}}, -kInf, tgt[size_t(a)]);
-            M.row({{a, -1}, {na + a, -1}}, -kInf, -tgt[size_t(a)]);
+            if (len_mode == 0) {
+                M.row({{a, 1}, {na + a, -1}}, -kInf, tgt[size_t(a)]);
+                M.row({{a, -1}, {na + a, -1}}, -kInf, -tgt[size_t(a)]);
+                continue;
+            }
+            // d^2 through breakpoints 0 1 2 3 5 8 13 20 (exact there; slope 50 beyond, the old 20..30 chord), as stepped segments:
+            // n - t = sum(up) - sum(down), each segment priced by its slope; convex, so the solve fills them in
+            // order. Same cost as chord rows (max of chords) but columns, not 16 rows per arc: 23 s -> ? s a solve
+            // on the orc (2026-12-02).
+            static const int B[] = {0, 1, 2, 3, 5, 8, 13, 20};
+            const double wa = len_mode == 2 ? 1.0 / std::max(tgt[size_t(a)], 1.0) : 1.0;
+            Co row{{a, 1.0}};
+            for (size_t b = 0; b < sizeof B / sizeof B[0]; ++b) {
+                const bool last = b + 1 == sizeof B / sizeof B[0];
+                const double w = last ? kInf : double(B[b + 1] - B[b]);
+                const double slope = double(B[b] + (last ? 30 : B[b + 1]));
+                const int up = M.var(wa * slope, 0, w, false), dn = M.var(wa * slope, 0, w, false);
+                row.push_back({up, -1.0}); row.push_back({dn, 1.0});
+            }
+            M.row(row, tgt[size_t(a)], tgt[size_t(a)]);
         }
         if (sym && !S.tw.empty()) {
             std::vector<int> atw = arc_twin_map();
@@ -756,13 +790,16 @@ struct Layout {
             }
         }
         std::vector<double> x;
-        if (!M.solve(x, 1e-4, 60.0)) {
+        std::vector<std::pair<int, double>> hint;
+        if (int(warm_cnt.size()) == na) for (int a = 0; a < na; ++a) hint.push_back({a, double(warm_cnt[size_t(a)])});
+        if (!M.solve(x, mip_gap, 60.0, &hint)) {
             if (!diag_skip.empty()) return false;
             if (sym) { std::printf("cell counts: no mirrored answer, solving unmirrored\n"); return quantize(h, false, pair_price, q, mis_w); }
             std::printf("cell count solve failed\n"); return false;
         }
         q.cnt.resize(size_t(na));
         for (int a = 0; a < na; ++a) q.cnt[size_t(a)] = int(std::lround(x[size_t(a)]));
+        warm_cnt = q.cnt;
         q.spokes.clear();
         for (const auto& kv : qoff) {
             std::vector<int> s;
@@ -1336,12 +1373,15 @@ double quad_area(const std::vector<V3>& X, const std::array<int, 4>& q) {
 
 // Every patch a grid / middle-pole n-gon / row pattern, shared border points welded, then
 // relaxed on the sculpt. False when the counts can't be solved.
-bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_price, Filled& out, bool verbose = true) {
+bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_price, Filled& out, bool verbose = true,
+          bool relax_all = false) {
     const Surf& S = L.S;
     for (;;) {                                   // a region with no row pattern gets banned, then retry
         L.mismatched.clear();
         Quant q;
+        const auto tq0 = std::chrono::steady_clock::now();
         if (!L.quantize(h, sym, pair_price, q)) return false;
+        if (verbose) std::printf("   [fill] cell counts %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - tq0).count());
         std::vector<V3> verts; std::vector<int> inner;
         auto newv = [&](V3 p) { verts.push_back(p); return int(verts.size()) - 1; };
         std::unordered_map<int, int> node_id;
@@ -1509,8 +1549,13 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
                 if (dm[i] < 0.5 * el_ && im[size_t(im[i])] == int(i)) { twv[i] = im[i]; ++ok; }
             if (verbose) std::printf("   points with an exact mirror twin before relax: %.1f%%\n", 100.0 * double(ok) / double(nx));
         }
+        if (verbose) std::printf("   [fill] patches filled %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - tq0).count());
         // relax the inside points (border points stay), re-projecting each round
         std::vector<int> free_(inner.begin(), inner.end()); std::sort(free_.begin(), free_.end());
+        // relax_all (traced layouts, no landmark lines): border points and corners move too, as in the
+        // paper's last smoothing; pinned borders kept a density step at every patch border (orc v3:
+        // 22.5% of quads over 2:1 vs 0% for Crests)
+        if (relax_all) { free_.resize(verts.size()); std::iota(free_.begin(), free_.end(), 0); }
         if (!free_.empty() && relax > 0) {
             std::vector<std::vector<int>> nb(nx);
             for (const auto& qq : quads)
@@ -2903,7 +2948,7 @@ bool build(const Graph& g, const Options& o, Result& out) {
     auto secs = [&]() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - T0).count(); };
     Surf S; S.init(g);
     Layout C(S);
-    C.self_sym_pairs = o.self_sym_pairs; C.spoke_ratio = o.spoke_ratio;
+    C.self_sym_pairs = o.self_sym_pairs; C.spoke_ratio = o.spoke_ratio; C.mis_w_fill = o.mis_w; C.len_mode = o.len_mode; C.mip_gap = o.mip_gap;
     for (size_t i = 0; i + 2 < g.lm_pts.size(); i += 3) C.lm.push_back({g.lm_pts[i], g.lm_pts[i + 1], g.lm_pts[i + 2]});
     if (!C.lm.empty()) C.lm_tree.build(C.lm.data(), int(C.lm.size()));
     for (const auto& a : g.arcs) { Arc A; A.path.assign(a.path.begin(), a.path.end()); A.landmark = a.landmark; C.arcs.push_back(A); }
@@ -2916,7 +2961,9 @@ bool build(const Graph& g, const Options& o, Result& out) {
         std::fflush(stdout);
     };
     C.refresh(); graph_line();
-    if (o.min_region > 0) { std::printf("[merge_small] %d\n", C.merge_small(o.min_region * S.area / o.corner_quads)); graph_line(); }
+    const bool use_list = !o.corners_file.empty() || !o.corners.empty();   // corners listed as (vert, face)
+    const bool given_corners = o.quad_corners || use_list;
+    if (o.min_region > 0 && !given_corners) { std::printf("[merge_small] %d\n", C.merge_small(o.min_region * S.area / o.corner_quads)); graph_line(); }
     {
         int en = C.enough_nodes();
         std::printf("[enough_nodes] %d\n", en); graph_line();
@@ -2930,6 +2977,41 @@ bool build(const Graph& g, const Options& o, Result& out) {
                     *std::min_element(tg.begin(), tg.end()), *std::max_element(tg.begin(), tg.end()));
     }
     double tc = secs();
+    if (given_corners) {
+        // quad_corners: corner = the sector's region owns one quad at the node (straight = 2, inward = 3+)
+        // corners_file: listed (vert, face) pairs; the sector is a corner when its region holds the face
+        int inward = 0;
+        std::set<std::pair<int, int>> listed;   // (vert, region)
+        if (!o.corners_file.empty()) {
+            std::ifstream cf(o.corners_file);
+            if (!cf) { std::printf("[layout] can't read %s\n", o.corners_file.c_str()); return false; }
+            int v = 0, f = 0;
+            while (cf >> v >> f) listed.insert({v, C.reg[size_t(f)]});
+        }
+        for (const auto& vf : o.corners) listed.insert({vf.first, C.reg[size_t(vf.second)]});
+        for (auto& sc : C.sec) {
+            if (use_list) { sc.k = listed.count({sc.node, sc.reg}) ? 1 : 2; continue; }
+            std::set<int> qs;
+            for (int i = S.vf_start[size_t(sc.node)]; i < S.vf_start[size_t(sc.node) + 1]; ++i) {
+                int f = S.vf[size_t(i)];
+                if (C.reg[size_t(f)] == sc.reg) qs.insert(f / 2);
+            }
+            sc.k = qs.size() == 1 ? 1 : 2;
+            inward += qs.size() >= 3;
+        }
+        std::vector<double> ra = C.region_area(), per(size_t(C.nreg), 0.0);
+        for (const auto& a : C.arcs) { per[size_t(a.regs[0])] += a.len; per[size_t(a.regs[1])] += a.len; }
+        C.roundness.assign(size_t(C.nreg), 0.0); C.ngon_ok.clear();
+        std::map<int, int> types;
+        for (int r : C.loop_order) {
+            C.roundness[size_t(r)] = 4.0 * std::sqrt(ra[size_t(r)]) / std::max(per[size_t(r)], 1e-9);
+            int nk = C.corners_of(r); types[nk]++;
+            if (nk == 3 || nk == 5) C.ngon_ok.insert(r);
+        }
+        std::printf("[quad corners] poles %d, inward corners %d, regions by corners {", C.node_poles(), inward);
+        for (const auto& kv : types) std::printf(" %d: %d", kv.first, kv.second);
+        std::printf(" }\n"); std::fflush(stdout);
+    } else {
     if (!C.solve_corners_fast(o.pole_price, o.sym, hc, o.mid_price, o.round_min, o.round_max, o.short_price)) return false;
     {
         int nc = 0; double st = 0;
@@ -2943,6 +3025,7 @@ bool build(const Graph& g, const Options& o, Result& out) {
     // The pairs fallback (last argument) works but scores ~10x slower: minutes on the merged
     // smiley at R128. Off until the repair gets a time budget / cheaper pair scoring.
     C.improve_corners(hc, o.pole_price, o.len_w, o.max_eval, o.sym, o.mid_price, -1.0);
+    }
     if (std::getenv("CHISEL_LAYOUT_DIAG")) {          // DIAG (temporary): which region's rules make the counts impossible
         const double ppd = o.pair_price > 0 ? o.pair_price : -1.0;
         for (int r : C.loop_order) {
@@ -2984,7 +3067,7 @@ bool build(const Graph& g, const Options& o, Result& out) {
     double fsc = kInf; Filled fbest; std::vector<int> f_split; std::set<int> f_banned; bool have_fb = false;
     for (int it = 0; it <= o.fit_sizes; ++it) {
         Filled r2;
-        if (!fill(C, hh, o.relax, o.sym, o.area_w, pp, r2)) break;
+        if (!fill(C, hh, o.relax, o.sym, o.area_w, pp, r2, true, o.relax_all)) break;
         res = r2; have_res = true;
         const auto& X = res.X; const auto& Q = res.Q;
         std::vector<double> qa(Q.size());
@@ -3107,7 +3190,17 @@ bool build(const Graph& g, const Options& o, Result& out) {
         for (size_t i = 0; i < nq; ++i)
             for (int k = 0; k < 4; ++k) eq[ekey(out.Q[4 * i + size_t(k)], out.Q[4 * i + size_t((k + 1) % 4)])].push_back(int(i));
         size_t bad = 0, badq = 0, badv = 0;
-        for (const auto& kv : eq) bad += kv.second.size() != 2;
+        for (const auto& kv : eq) {
+            if (kv.second.size() == 2) continue;
+            if (bad < 6) {
+                const int a = int(kv.first >> 32), b = int(uint32_t(kv.first));
+                const double* P = &out.X[3 * size_t(a)];
+                std::printf("[layout]   bad edge %d-%d at (%+.3f %+.3f %+.3f) in %zu quad(s), regions", a, b, P[0], P[1], P[2], kv.second.size());
+                for (int q : kv.second) std::printf(" %d", size_t(q) < out.qpatch.size() ? out.qpatch[size_t(q)] : -1);
+                std::printf("\n");
+            }
+            bad++;
+        }
         // four different corners; the diagonal the app splits along (0-2) is neither an edge nor
         // shared with another quad (two quads over the same two corners = a fold)
         std::unordered_map<uint64_t, int> diag; diag.reserve(nq);
