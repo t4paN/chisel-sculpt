@@ -1110,6 +1110,9 @@ void app_files_frame(App& a) {
             const char* env = std::getenv("CHISEL_AUTO_MERGE");
             auto_merge_frames = (env && std::atoi(env) != 0) ? 1 : 0;
         }
+        // keep frames coming until it fires: after a slow load the idle loop would sleep on
+        // input events and the merge would never start (headless, nobody moves the mouse)
+        if (auto_merge_frames > 0) input.wake_requested = true;
         if (auto_merge_frames > 0 && ++auto_merge_frames > 12 &&
             app_state == AppState::IDLE && !input.voxel_merge_in_progress) {
             input.voxel_merge_requested = true;

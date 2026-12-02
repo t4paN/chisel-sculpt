@@ -114,12 +114,58 @@ struct PInfo {
 struct State { std::vector<int> lab; std::vector<PInfo> info; std::vector<int> pe; };
 inline bool ok_all(const PInfo& s) { return s.valid && s.geom && s.vm && s.size; }
 
+// Faces wound against their neighbours: every edge still has two faces, so a merge calls the surface
+// watertight, but the half-edge twins don't pair up (a bird's claw tip, 2026-12-02). Each connected piece
+// is made to agree with its majority, so a surface that was already consistent comes out untouched.
+// Returns the number of faces flipped, -1 if an edge has more than two faces.
+int orient_faces(std::vector<int32_t>& F) {
+    const int nf = int(F.size() / 3);
+    std::unordered_map<uint64_t, std::array<int, 2>> em; em.reserve(F.size());
+    auto key = [](int a, int b) { return (uint64_t(uint32_t(std::min(a, b))) << 32) | uint32_t(std::max(a, b)); };
+    for (int f = 0; f < nf; ++f)
+        for (int k = 0; k < 3; ++k) {
+            auto it = em.find(key(F[3 * size_t(f) + size_t(k)], F[3 * size_t(f) + size_t((k + 1) % 3)]));
+            if (it == em.end()) em.emplace(key(F[3 * size_t(f) + size_t(k)], F[3 * size_t(f) + size_t((k + 1) % 3)]), std::array<int, 2>{f, -1});
+            else if (it->second[1] < 0) it->second[1] = f;
+            else return -1;
+        }
+    auto has = [&](int f, int a, int b) {       // face f runs a -> b
+        for (int k = 0; k < 3; ++k) if (F[3 * size_t(f) + size_t(k)] == a && F[3 * size_t(f) + size_t((k + 1) % 3)] == b) return true;
+        return false;
+    };
+    std::vector<int> flip(size_t(nf), -1), piece, q;
+    int total = 0;
+    for (int f0 = 0; f0 < nf; ++f0) {
+        if (flip[size_t(f0)] >= 0) continue;
+        piece.clear(); q.assign(1, f0); flip[size_t(f0)] = 0;
+        while (!q.empty()) {
+            const int f = q.back(); q.pop_back(); piece.push_back(f);
+            for (int k = 0; k < 3; ++k) {
+                int a = F[3 * size_t(f) + size_t(k)], b = F[3 * size_t(f) + size_t((k + 1) % 3)];
+                if (flip[size_t(f)]) std::swap(a, b);
+                const auto& e = em[key(a, b)];
+                const int g = e[0] == f ? e[1] : e[0];
+                if (g < 0 || flip[size_t(g)] >= 0) continue;
+                flip[size_t(g)] = has(g, a, b) ? 1 : 0;      // g must run b -> a once it agrees with f
+                q.push_back(g);
+            }
+        }
+        int nflip = 0; for (int f : piece) nflip += flip[size_t(f)];
+        const bool minority = 2 * nflip <= int(piece.size());
+        for (int f : piece)
+            if ((flip[size_t(f)] == 1) == minority) { std::swap(F[3 * size_t(f) + 1], F[3 * size_t(f) + 2]); ++total; }
+    }
+    return total;
+}
+
 } // namespace
 
-bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd, const TraceOptions& o,
+bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_in, const TraceOptions& o,
                   Graph& out, std::vector<std::pair<int, int>>& corners_out) {
     const auto T0 = std::chrono::steady_clock::now();
     auto secs = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - T0).count(); };
+    std::vector<int32_t> Fd = Fd_in;           // out.F carries this copy, so the fill sees the same winding
+    if (const int nfl = orient_faces(Fd); nfl > 0) std::printf("[trace] %d faces were wound against their neighbours: flipped\n", nfl);
     const int nv = int(Vd.size() / 3), nf = int(Fd.size() / 3), nh = 3 * nf;
     std::vector<P3> V(static_cast<size_t>(nv));
     for (int i = 0; i < nv; ++i) V[size_t(i)] = {Vd[3 * size_t(i)], Vd[3 * size_t(i) + 1], Vd[3 * size_t(i) + 2]};
@@ -557,7 +603,7 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd,
         const int eul = nvp - (3 * nfp + int(hs.size())) / 2 + nfp;
         outh.clear(); bool pinch = false;
         for (int h : hs) { if (outh.count(HA[size_t(h)])) pinch = true; outh[HA[size_t(h)]] = h; }
-        if (pinch || eul != 1) { st.why = "not a disc"; return st; }
+        if (pinch || eul != 1) { st.why = pinch ? "not a disc (border touches itself)" : "not a disc (euler " + std::to_string(eul) + ")"; return st; }
         std::vector<int> loop{hs[0]};
         for (;;) {
             auto it = outh.find(HB[size_t(loop.back())]);
@@ -975,19 +1021,45 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd,
         for (int v = 0; v < nv; ++v) if (in[size_t(v)]) vs.push_back(v);
         return vs;
     };
+    std::vector<std::array<int, 4>> ring_ends;   // the four cut ends of each ring opened into two strips
     auto try_split = [&](int r, const State& S, int nbad0) {
         const auto vs = patch_verts(S, r);
         std::vector<uint8_t> b, term; blocks(b, term);
         const auto vl = vlab();
         std::vector<uint8_t> in(size_t(nv), 0); for (int v : vs) in[size_t(v)] = 1;
         for (int v = 0; v < nv; ++v) if (!in[size_t(v)]) for (int d = 0; d < 4; ++d) b[size_t(4 * v + d)] = 1;
+        // a ring (two border loops, round a fin or a horn): a cut that ends on the loop it started from only
+        // splits a piece off, so it must end on the other one; then the ring opens into a 4-sided strip
+        std::vector<int> ring(size_t(nv), -1); std::vector<uint8_t> term_ring[2]; std::vector<Path> ring_cuts;
+        if (S.info[size_t(r)].why == "not a disc (euler 0)") {
+            std::unordered_map<int, int> oh; std::vector<int> bh;
+            for (int h = 0; h < nh; ++h)
+                if (S.lab[size_t(HF[size_t(h)])] == r && S.lab[size_t(HF[size_t(TW[size_t(h)])])] != r) { bh.push_back(h); oh[HA[size_t(h)]] = h; }
+            int id = 0;
+            for (int h0 : bh) {
+                if (ring[size_t(HA[size_t(h0)])] >= 0) continue;
+                for (int h = h0, g = 0; g <= int(bh.size()); ++g) {
+                    ring[size_t(HA[size_t(h)])] = id;
+                    auto it = oh.find(HB[size_t(h)]);
+                    if (it == oh.end() || it->second == h0) break;
+                    h = it->second;
+                }
+                ++id;
+            }
+            if (id == 2)
+                for (int k = 0; k < 2; ++k) {
+                    term_ring[k] = term;
+                    for (int v : vs) if (ring[size_t(v)] == k) for (int d = 0; d < 4; ++d) term_ring[k][size_t(4 * v + d)] = 0;
+                }
+        }
         for (int v : vs) {
             if (!vl[size_t(v)]) continue;
+            const bool rc = ring[size_t(v)] >= 0 && !term_ring[0].empty();
             for (int par = 0; par < 2; ++par) {
                 if (!(vl[size_t(v)] & (1 << par))) continue;
                 for (int dd : {par + 1, par + 3}) {
                     const int node = 4 * v + dd % 4; const uint8_t s_ = b[size_t(node)]; b[size_t(node)] = 0;
-                    auto p = trace(node, b, term, false);
+                    auto p = trace(node, b, rc ? term_ring[ring[size_t(v)]] : term, false);
                     b[size_t(node)] = s_;
                     if (!p || p->nodes.size() < 3) continue;
                     std::vector<Path> grp{*p};
@@ -1002,8 +1074,103 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd,
                     const int n1 = count_bad(analyse());
                     if (n1 < nbad0) { std::printf("   [repair] cut across patch %d: %d -> %d broken patches\n", r, nbad0, n1); return true; }
                     for (int k : ids) paths.erase(k);
+                    if (rc) ring_cuts.push_back(*p);
                 }
             }
+        }
+        // one cut leaves a ring one patch (both sides of the cut are still joined round the ring): two cuts,
+        // the second starting as far from the first as the ring allows, make two 4-sided strips
+        // one cut leaves a ring one patch (both sides of the cut are still joined round the ring): two cuts far
+        // apart make two 4-sided strips. The field rarely runs straight across a thin ring, so when it gives
+        // fewer than two, the rest are walked along mesh edges (shortest way to the other loop, away from
+        // singularities and the other cut) and labelled by the field.
+        if (!term_ring[0].empty()) {
+            auto edge_cut = [&](int s0, const std::vector<int>& avoid, bool seam_only = false) -> std::optional<Path> {
+                const int to = 1 - ring[size_t(s0)];
+                std::unordered_map<int, double> dist; std::unordered_map<int, int> prev;
+                std::set<int> bad(avoid.begin(), avoid.end());
+                using QE = std::pair<double, int>;
+                std::priority_queue<QE, std::vector<QE>, std::greater<QE>> pq;
+                dist[s0] = 0; pq.push({0.0, s0}); int end = -1;
+                while (!pq.empty()) {
+                    const auto [du, u] = pq.top(); pq.pop();
+                    if (du > dist[u]) continue;
+                    if (ring[size_t(u)] == to) { end = u; break; }
+                    for (int k = vs_start[size_t(u)]; k < vs_start[size_t(u) + 1]; ++k) {
+                        const int w = HB[size_t(vs_h[size_t(k)])];
+                        if (!in[size_t(w)] || bad.count(w) || sing[size_t(w)] || (seam_only && !SEAM[size_t(w)])) continue;
+                        if (ring[size_t(w)] >= 0 && ring[size_t(w)] != to) continue;      // no running along the start loop
+                        const double nd = du + len(HV[size_t(vs_h[size_t(k)])]);
+                        auto it = dist.find(w);
+                        if (it == dist.end() || nd < it->second) { dist[w] = nd; prev[w] = u; pq.push({nd, w}); }
+                    }
+                }
+                if (end < 0) return std::nullopt;
+                std::vector<int> vv{end}; while (vv.back() != s0) vv.push_back(prev[vv.back()]);
+                std::reverse(vv.begin(), vv.end());
+                if (vv.size() < 2) return std::nullopt;
+                Path p;
+                for (size_t i = 0; i < vv.size(); ++i) {
+                    const P3 dv = i + 1 < vv.size() ? V[size_t(vv[i + 1])] - V[size_t(vv[i])] : V[size_t(vv[i])] - V[size_t(vv[i - 1])];
+                    p.nodes.push_back(4 * vv[i] + label(vv[i], dv));
+                }
+                return p;
+            };
+            auto far_on_loop = [&](int lp, int from, const std::vector<int>& avoid) {
+                int best = -1; double bd = -1;
+                for (int v : vs)
+                    if (ring[size_t(v)] == lp && !std::count(avoid.begin(), avoid.end(), v)) {
+                        const double d = from >= 0 ? len(V[size_t(v)] - V[size_t(from)]) : 0.0;
+                        if (d > bd) { bd = d; best = v; }
+                    }
+                return best;
+            };
+            auto verts_of = [](const Path& p) { std::vector<int> o_; for (int nd : p.nodes) o_.push_back(nd / 4); return o_; };
+            while (ring_cuts.size() < 2) {
+                const int s0 = ring_cuts.empty() ? far_on_loop(0, -1, {}) : far_on_loop(ring[size_t(ring_cuts[0].nodes[0] / 4)], ring_cuts[0].nodes[0] / 4, verts_of(ring_cuts[0]));
+                if (s0 < 0) break;
+                auto p = edge_cut(s0, ring_cuts.empty() ? std::vector<int>{} : verts_of(ring_cuts[0]));
+                if (!p) break;
+                ring_cuts.push_back(*p);
+            }
+            auto try_pair = [&](std::vector<Path> grp) {
+                {   // the two must not share a vertex
+                    const auto a_ = verts_of(grp[0]), b_ = verts_of(grp[1]);
+                    for (int x : a_) if (std::count(b_.begin(), b_.end(), x)) return false;
+                }
+                if (SYM) for (size_t i = 0; i < 2; ++i) { Path q = mirror_of(grp[i]); if (vset(q.nodes) != vset(grp[i].nodes)) grp.push_back(q); }
+                std::vector<int> ids; for (const auto& g : grp) ids.push_back(add(g));
+                const int n1 = count_bad(analyse());
+                if (n1 < nbad0) {
+                    std::printf("   [repair] two cuts across ring patch %d: %d -> %d broken patches\n", r, nbad0, n1);
+                    for (size_t i = 0; i + 1 < grp.size(); i += 2)
+                        ring_ends.push_back({grp[i].nodes.front() / 4, grp[i].nodes.back() / 4, grp[i + 1].nodes.front() / 4, grp[i + 1].nodes.back() / 4});
+                    return true;
+                }
+                for (int k : ids) paths.erase(k);
+                return false;
+            };
+            // a ring on the mirror line (round a fin on the middle): cuts that are their own mirror image run along it
+            double mx = 0; for (int v : vs) mx += V[size_t(v)].x;
+            if (SYM && std::abs(mx / double(vs.size())) <= 1e-3) {
+                std::vector<int> st0; for (int v : vs) if (ring[size_t(v)] == 0 && SEAM[size_t(v)] && !sing[size_t(v)]) st0.push_back(v);
+                int sa = -1, sb = -1; double bd = -1;
+                for (size_t i = 0; i < st0.size(); ++i)
+                    for (size_t j = i + 1; j < st0.size(); ++j)
+                        if (const double d = len(V[size_t(st0[i])] - V[size_t(st0[j])]); d > bd) { bd = d; sa = st0[i]; sb = st0[j]; }
+                if (sa >= 0) {
+                    auto pa = edge_cut(sa, {}, true);
+                    auto pb = pa ? edge_cut(sb, verts_of(*pa), true) : std::nullopt;
+                    if (pa && pb && try_pair({*pa, *pb})) return true;
+                }
+            }
+            std::vector<std::array<double, 3>> pairs;   // (-distance, i, j): farthest starts first
+            for (size_t i = 0; i < ring_cuts.size(); ++i)
+                for (size_t j = i + 1; j < ring_cuts.size(); ++j)
+                    pairs.push_back({-len(V[size_t(ring_cuts[i].nodes[0] / 4)] - V[size_t(ring_cuts[j].nodes[0] / 4)]), double(i), double(j)});
+            std::sort(pairs.begin(), pairs.end());
+            for (size_t t = 0; t < pairs.size() && t < 8; ++t)
+                if (try_pair({ring_cuts[size_t(pairs[t][1])], ring_cuts[size_t(pairs[t][2])]})) return true;
         }
         return false;
     };
@@ -1048,13 +1215,48 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd,
     }
     for (int r = 0; r < np_; ++r) px[size_t(r)] /= std::max(1, pcnt[size_t(r)]);
     std::vector<int> mirror_after;
-    // last resort for 1-2 sided patches (two singularities an edge apart: no path fits between them):
-    // extra corners halfway along the longest sides; the patch next door gets a 3-pole there
+    // a strip from an opened ring: its corners are the four cut ends. The turns can miss one, since a cut
+    // walked along mesh edges needn't meet the border square (sharkface, 2026-12-02: a strip with a cut and a
+    // border piece on one side, and its neighbour strip's counts could never match)
+    for (const auto& re : ring_ends)
+        for (int r = 0; r < np_; ++r) {
+            PInfo& st = S.info[size_t(r)];
+            if (!st.has_loop) continue;
+            std::vector<int> cs;
+            for (int q = 0; q < int(st.loop.size()); ++q)
+                if (std::count(re.begin(), re.end(), HB[size_t(st.loop[size_t(q)])])) cs.push_back(q);
+            if (cs.size() != 4) continue;
+            std::set<int> now; for (int q : st.cq) now.insert(q);
+            if (st.valid && now == std::set<int>(cs.begin(), cs.end())) continue;
+            std::printf("   [ring strip] patch %d: corners at the cut ends (%d -> 4 sides)\n", r, st.n);
+            st.corners.clear();
+            for (int q : cs) st.corners.push_back({HB[size_t(st.loop[size_t(q)])], HF[size_t(st.loop[size_t(q)])]});
+            st.cq = cs; st.n = 4; st.valid = true; st.why.clear();
+        }
+    // last resort for 0-2 sided patches (two singularities an edge apart: no path fits between them; or a
+    // cap round a thin tip whose border bends nowhere): extra corners halfway along the longest sides, or a
+    // third of the way round a cap; the patch next door gets a 3-pole at each
     for (int r = 0; r < np_; ++r) {
         PInfo& st = S.info[size_t(r)];
-        if (st.valid || !st.has_loop || st.n < 1 || st.n > 2) continue;
+        if (st.valid || !st.has_loop || st.n < 0 || st.n > 2) continue;
         const int m = int(st.loop.size()); std::vector<int> cs = st.cq;
         if (SYM && px[size_t(r)] < -1e-3) { mirror_after.push_back(r); continue; }
+        if (cs.empty()) {                       // the cap: a 3-sided patch with its pole at the tip, as a quad mesh closes one
+            const bool self_twin = SYM && std::abs(px[size_t(r)]) <= 1e-3;
+            int q0 = 0;
+            if (self_twin) for (int q = 0; q < m; ++q) if (SEAM[size_t(HB[size_t(st.loop[size_t(q)])])]) { q0 = q; break; }
+            double L = 0; for (double l : st.ln) L += l;
+            cs.push_back(q0); double acc = 0;
+            for (int i = 1; i < m && cs.size() < 3; ++i) {
+                const int q = (q0 + i) % m; acc += st.ln[size_t(q)];
+                if (acc >= double(cs.size()) * L / 3) cs.push_back(q);
+            }
+            if (self_twin && cs.size() == 3) {  // the third is the second's mirror image, exactly
+                const int tv = TWV[size_t(HB[size_t(st.loop[size_t(cs[1])])])];
+                for (int q = 0; q < m; ++q) if (HB[size_t(st.loop[size_t(q)])] == tv && q != cs[1]) { cs[2] = q; break; }
+            }
+            std::sort(cs.begin(), cs.end()); cs.erase(std::unique(cs.begin(), cs.end()), cs.end());
+        }
         if (SYM && std::abs(px[size_t(r)]) <= 1e-3) {         // its own twin: the extra corner on the mirror line
             int bq = -1, bd = -1;
             for (int q = 0; q < m; ++q) {
@@ -1122,12 +1324,20 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd,
         for (int q : cs) st.corners.push_back({HB[size_t(st.loop[size_t(q)])], HF[size_t(st.loop[size_t(q)])]});
         st.cq = cs; st.n = int(cs.size()); st.valid = true; st.why.clear();
     }
-    if (!mirror_after.empty()) {               // the -x twins take their +x twin's corners, mirrored
+    // the -x twins take their +x twin's corners, mirrored: the repaired ones above, and every other one
+    // too, since a turn right on the edge of two labels can round one way on a side and the other way on
+    // its mirror (pepe, 2026-12-02: twin patches cornered at opposite ends of a one-edge stretch of the
+    // mirror line, and the mirrored cell count had no answer)
+    if (SYM) {
         std::vector<P3> cen(static_cast<size_t>(nf));
         for (int f = 0; f < nf; ++f) cen[size_t(f)] = (fv(f, 0) + fv(f, 1) + fv(f, 2)) * (1.0 / 3);
         NearGrid fg; fg.build(cen, 2 * EL);
-        for (int r : mirror_after) {
+        int evened = 0;
+        for (int r = 0; r < np_; ++r) {
+            if (px[size_t(r)] >= -1e-3) continue;
+            const bool repaired = std::count(mirror_after.begin(), mirror_after.end(), r) > 0;
             PInfo& st = S.info[size_t(r)];
+            if (!repaired && !st.valid) continue;
             const int ftw = fg.nearest(mirx(cen[size_t(firstf[size_t(r)])]));
             const PInfo& src = S.info[size_t(S.lab[size_t(ftw)])];
             if (!src.valid) continue;
@@ -1139,9 +1349,41 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd,
                     if (S.lab[size_t(f)] == r) { cs.push_back({tv, f}); break; }
                 }
             }
-            if (cs.size() == src.corners.size()) {
-                st.corners = cs; st.n = int(cs.size()); st.valid = true; st.why.clear();
-                std::printf("   [mirrored corners] patch %d: from patch %d\n", r, S.lab[size_t(ftw)]);
+            if (cs.size() != src.corners.size()) continue;
+            if (!repaired) {
+                std::set<int> a_, b_;
+                for (const auto& vf : st.corners) a_.insert(vf.first);
+                for (const auto& vf : cs) b_.insert(vf.first);
+                if (a_ == b_) continue;
+                ++evened;
+            }
+            st.corners = cs; st.n = int(cs.size()); st.valid = true; st.why.clear();
+            if (repaired) std::printf("   [mirrored corners] patch %d: from patch %d\n", r, S.lab[size_t(ftw)]);
+        }
+        if (evened) std::printf("   [mirrored corners] %d more patches took their twin's corners (a turn rounded the other way)\n", evened);
+        // a patch on the mirror line is its own twin: its corners must be too (scullhead, 2026-12-02). The
+        // +x half's corners and their mirror images, else the -x half's; left alone if neither gives 3..max sides
+        for (int r = 0; r < np_; ++r) {
+            PInfo& st = S.info[size_t(r)];
+            if (!st.valid || std::abs(px[size_t(r)]) > 1e-3) continue;
+            const int m = int(st.loop.size());
+            std::map<int, int> at;                           // vertex -> loop index
+            for (int q = 0; q < m; ++q) at[HB[size_t(st.loop[size_t(q)])]] = q;
+            std::set<int> cv; for (int q : st.cq) cv.insert(HB[size_t(st.loop[size_t(q)])]);
+            bool closed = true; for (int v : cv) closed = closed && cv.count(TWV[size_t(v)]);
+            if (closed) continue;
+            for (int side : {1, -1}) {
+                std::set<int> nv_;
+                for (int v : cv) if (side * V[size_t(v)].x >= -1e-6) { nv_.insert(v); nv_.insert(TWV[size_t(v)]); }
+                std::vector<int> cs; bool all = true;
+                for (int v : nv_) { auto it = at.find(v); if (it == at.end()) { all = false; break; } cs.push_back(it->second); }
+                if (!all || int(cs.size()) < 3 || int(cs.size()) > o.max_sides) continue;
+                std::sort(cs.begin(), cs.end());
+                std::printf("   [mirrored corners] patch %d on the mirror line: %d -> %zu sides, even both ways\n", r, st.n, cs.size());
+                st.corners.clear();
+                for (int q : cs) st.corners.push_back({HB[size_t(st.loop[size_t(q)])], HF[size_t(st.loop[size_t(q)])]});
+                st.cq = cs; st.n = int(cs.size());
+                break;
             }
         }
     }

@@ -2,6 +2,16 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-02 — Quad flow: Patch layout on more sculpts (dev-only)
+- Trace: faces wound against their neighbours are flipped to agree first. A merge can leave a few with every edge still two-faced; the bird head failed on two.
+- Trace: a patch with no corners (a cap round a thin tip: ear, fin, horn) gets three, a third of the way round; one on the mirror line starts on it.
+- Trace: a ring patch (two border loops, round a fin or horn) is opened by two cuts from loop to loop, along the field where it gives two, else along mesh edges, along the mirror line for a ring on it. The two strips take the four cut ends as corners. Shark and wolf heads failed on these.
+- Mirror: extra nodes for patches with too few border pieces come in twin pairs (or sit on the mirror line); every -x patch takes its +x twin's corners; a patch on the mirror line gets corners that are their own mirror image. One one-sided node or corner left the mirrored cell count with no answer, so it was solved unmirrored: lopsided and slow. 0 of 17 test sculpts fall back now (was 8).
+- When facing sides can't all match, a 4-sided patch may take a 3/5 pole pair instead of the count solve failing (shark head: one mirrored pair).
+- The fractional-spokes start is off again in the app and the quick preset: over 17 sculpts 382 s with it, 295 s without (one head 64 s vs 20 s).
+- "no mirrored answer" names the patches that don't mirror; the graph line counts arcs without a twin.
+- 13 sculpts, mirror merge R128, in the app: 12 lay out (the 13th merge isn't watertight and is still refused). Shark, bird, wolf: 156 / 268 / 138 poles vs Crests 1173 / 1022 / 448, worst surface miss about 1 voxel vs 8-11. Patch layout on the slow heads: 112 s to 30 s, 69 s to 18 s, 64 s to 16 s.
+
 ## 2026-12-02 — Quad flow: Patch layout keeps pockets, 3x faster (dev-only)
 - Fill: each patch is flattened (mean-value weights, then stretch-evening rounds), its rows are placed through that map onto the true surface, and relax slides points along the surface. Before, rows were blended in 3D and snapped to the nearest surface point, which put lids over pockets. Male head, R180, mirror off: worst surface miss 4.0 to 0.7 voxels, nostrils back; poles unchanged on all five test models.
 - Row counts are solved to within 2% of the best instead of 0.01%: same layouts; Patch layout in the app 120 s to 43 s on that head.

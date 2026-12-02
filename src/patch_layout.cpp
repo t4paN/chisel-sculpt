@@ -710,7 +710,18 @@ struct Layout {
             std::vector<double> d = cumlen(A.P);
             int k = int(std::lower_bound(d.begin(), d.end(), 0.5 * d.back()) - d.begin());
             k = std::max(1, std::min(int(A.path.size()) - 2, k));
-            split_arc_at(A.path[size_t(k)]); refresh(); ++n;
+            // mirrored: the twin region gets the twin node, or a layout half the mirror rows can't fit
+            // (hippo, 2026-12-02: one unpaired node and the mirrored cell count had no answer); an arc
+            // crossing the mirror line is split on it
+            int v = A.path[size_t(k)], vt = -1;
+            if (!S.tw.empty()) {
+                int ks = -1;
+                for (int j = 1; j + 1 < int(A.path.size()); ++j)
+                    if (S.tw[size_t(A.path[size_t(j)])] == A.path[size_t(j)] && (ks < 0 || std::abs(j - k) < std::abs(ks - k))) ks = j;
+                if (ks >= 0) v = A.path[size_t(ks)]; else vt = S.tw[size_t(v)];
+            }
+            split_arc_at(v); if (vt >= 0 && vt != v) { split_arc_at(vt); ++n; }
+            refresh(); ++n;
         }
         return n;
     }
@@ -811,6 +822,7 @@ struct Layout {
     // start. The full solve still proves its gap, so the answer is as good as before: R180 round 1 4.1 s.
     bool start_relay = false;
     int  relay_stage = 0, relay_win = 1;           // 1 = spokes fractional, 2 = counts held within relay_win of warm_cnt
+    static constexpr double kPairLastResort = 50.0;    // price of a 3/5 pair when nothing else fits
     bool quantize(double h, bool sym, double pair_price, Quant& q, double mis_w = -1.0) {
         if (mis_w < 0) mis_w = mis_w_fill;
         if (start_relay && relay_stage == 0 && warm_cnt.size() != arcs.size()) {
@@ -954,7 +966,30 @@ struct Layout {
         if (int(warm_cnt.size()) == na) for (int a = 0; a < na; ++a) hint.push_back({a, double(warm_cnt[size_t(a)])});
         if (!M.solve(x, mip_gap, mip_time, &hint)) {
             if (!diag_skip.empty() || relay_stage) return false;
-            if (sym) { std::printf("cell counts: no mirrored answer, solving unmirrored\n"); return quantize(h, false, pair_price, q, mis_w); }
+            if (sym) {
+                // say why: a region whose sides don't map onto its twin's (corners or nodes placed one-sided)
+                std::vector<int> atw = arc_twin_map(), rt_ = region_twins(), odd;
+                auto sides_as = [&](int r, bool map) {
+                    std::vector<std::vector<int>> o_;
+                    for (const auto& sd : q.sides[size_t(r)]) { std::vector<int> v; for (const auto& e : sd) v.push_back(map ? atw[size_t(e.first)] : e.first); std::sort(v.begin(), v.end()); o_.push_back(v); }
+                    std::sort(o_.begin(), o_.end()); return o_;
+                };
+                for (int r : q.order) if (rt_[size_t(r)] >= r && sides_as(r, true) != sides_as(rt_[size_t(r)], false)) odd.push_back(r);
+                if (!odd.empty() || pair_price >= 0) {
+                    std::printf("cell counts: no mirrored answer, solving unmirrored (%zu regions don't mirror their twin's sides:", odd.size());
+                    for (size_t i = 0; i < odd.size() && i < 6; ++i) std::printf(" %d/%d", odd[i], rt_[size_t(odd[i])]);
+                    std::printf(")\n");
+                    return quantize(h, false, pair_price, q, mis_w);
+                }
+            }
+            // facing sides can't all match (a corner one node off: sharkface's fin-tip ring, 2026-12-02): let a
+            // 4-sided patch take a 3/5 pole pair where it must, priced so it's only where it must
+            if (pair_price < 0) {
+                std::printf("cell counts: facing sides can't all match, allowing 3/5 pairs\n");
+                const bool ok = quantize(h, sym, kPairLastResort, q, mis_w);
+                if (ok) std::printf("cell counts: %zu patches took a 3/5 pair\n", mismatched.size());
+                return ok;
+            }
             std::printf("cell count solve failed\n"); return false;
         }
         q.cnt.resize(size_t(na));
@@ -3427,8 +3462,12 @@ bool build(const Graph& g, const Options& o, Result& out) {
         double sq = 0, ls = 0;
         for (const auto& s : C.sec) sq += s.ang * s.ang;
         for (const auto& a : C.arcs) ls += a.len;
-        std::printf("[graph] regions %d arcs %zu nodes %zu sectors %zu | angle sq sum %.2f | arc length sum %.6f | twin %s\n",
+        int unpaired = 0;          // arcs with no mirror twin: the mirrored cell count can't be met (one is enough)
+        if (!S.tw.empty()) for (int t : C.arc_twin_map()) unpaired += t < 0;
+        std::printf("[graph] regions %d arcs %zu nodes %zu sectors %zu | angle sq sum %.2f | arc length sum %.6f | twin %s",
                     C.nreg, C.arcs.size(), C.nodes.size(), C.sec.size(), sq, ls, S.tw.empty() ? "no" : "yes");
+        if (unpaired) std::printf(", %d arcs WITHOUT a twin", unpaired);
+        std::printf("\n");
         std::fflush(stdout);
     };
     C.refresh(); graph_line();

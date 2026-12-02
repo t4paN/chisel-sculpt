@@ -4707,7 +4707,8 @@ static bool patch_layout_remesh(Mesh& m, const std::vector<FlowLine>& lines, std
         // unequal facing sides instead of 3/5 pole pairs, relax moves borders too.
         o.fit_sizes = 1; o.mis_w = 20; o.pair_price = 0; o.len_mode = 2; o.relax_all = true; o.relax = 300;
         o.mip_gap = 0.02;   // row counts within 2% of the best: same layouts, ~4x faster than 0.01% (goggs R180 61 s -> 13 s)
-        o.start_relay = true;   // round 1 from a fractional-spokes answer: goggs R180 10.7 s -> 4.1 s
+        o.start_relay = false;  // fractional-spokes start: goggs R180 10.7 -> 4.1 s, but over 17 models 382 s on vs 295 off (meathead
+                                // 64 vs 20 s); worst cases matter more (2026-12-02)
     }
     patch_layout::Result r;
     if (!patch_layout::build(g, o, r)) {
