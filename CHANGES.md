@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-02 — Quad flow: Patch layout uses the traced layout (dev-only)
+- The merge's Patch layout pattern now traces its layout from a cross field, with the settings of chisel-layout's new `--preset quick` (curvature pull 0.5, 2 fills, one quad per merge vertex). Male head, mirror merge, R128: 92 poles, size spread 0.19, layout in ~35 s off the main thread.
+- Drawn Flow lines are ignored by it; `CHISEL_PATCH_LAYOUT=graph` brings back the older layout that uses them as borders.
+- `chisel-layout MESH trace --preset quick`: the same settings headless; flags given with it still win.
+
 ## 2026-12-02 — Quad flow: traced patch layout in C++ (dev-only)
 - `src/patch_trace.cpp`, `chisel-layout MESH trace`: a smooth cross field that follows the curvature, its singularities as pole spots, patch borders traced along the field (loops, border-to-border paths, splits inside bad patches, clean-up newest first), then the existing fill. Same result as the Python prototype; layout 5 s on the orc (was 131 s), 8 s on the smiley (was 515 s). Not wired into the app yet.
 - The curvature pull is weighted by how one-way the curvature is (`--aniso-ref`): ridges steer, round areas don't. Weighted against the median face, the smiley's ball was laid out like a globe: cells crowded at top and bottom, the back starved (size spread 1.23).

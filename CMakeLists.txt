@@ -296,6 +296,7 @@ add_executable(chisel
     src/brush_alpha.cpp
     src/sdf.cpp
     src/patch_layout.cpp
+    src/patch_trace.cpp
     src/ui_overlay.cpp
     src/ui_skin.cpp
     src/ui_icons.cpp

@@ -4660,11 +4660,13 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
 }
 
 // Patch layout (special project): the finished merge surface re-laid as quads whose poles
-// sit only where a patch layout puts them (patch_layout.cpp: islands by shape and facing,
-// landmark lines as borders, corners picked by a small solver, each patch gridded). The
-// drawn Flow lines are the landmarks. Same density as the merge: one quad per merge vert.
-// Runs in the merge's last frame like Flow does; needs HiGHS (native builds), else the
-// plain merge is kept with a note.
+// sit only where a patch layout puts them. The layout is traced (patch_trace.cpp: a cross
+// field along the curvature, patch borders traced along it) with chisel-layout's
+// "--preset quick" settings; its poles were 3-7x fewer than Crests' on four test sculpts.
+// The older layout (patch_layout.cpp: islands by shape and facing, drawn Flow lines as
+// borders) stays reachable with CHISEL_PATCH_LAYOUT=graph; the traced one ignores Flow lines.
+// Same density as the merge: one quad per merge vert. Needs HiGHS (native builds) for the
+// fill, else the plain merge is kept with a note.
 static bool patch_layout_remesh(Mesh& m, const std::vector<FlowLine>& lines, std::string& note) {
     const auto t0 = std::chrono::steady_clock::now();
     const uint32_t nv = m.vertex_count();
@@ -4684,13 +4686,27 @@ static bool patch_layout_remesh(Mesh& m, const std::vector<FlowLine>& lines, std
     if (const char* dp = std::getenv("CHISEL_LAYOUT_IN_DUMP")) {
         if (FILE* f = std::fopen(dp, "w")) { m.write_obj(f, "layout-in", 0); std::fclose(f); }
     }
-    if (!patch_layout::build_graph(V, F, L, patch_layout::GraphOptions{}, g)) {
-        note = "Patch layout couldn't read this surface: kept the plain merge";
-        return false;
-    }
     patch_layout::Options o;
     o.quads = (int)std::max<uint32_t>(nv, 500u);
     o.corner_quads = o.quads;
+    const char* lay = std::getenv("CHISEL_PATCH_LAYOUT");
+    if (lay && !std::strcmp(lay, "graph")) {
+        if (!patch_layout::build_graph(V, F, L, patch_layout::GraphOptions{}, g)) {
+            note = "Patch layout couldn't read this surface: kept the plain merge";
+            return false;
+        }
+    } else {
+        if (!L.empty()) std::printf("[patch-layout] traced layout: the %zu drawn Flow line(s) are ignored\n", L.size());
+        patch_layout::TraceOptions to;
+        to.aniso_ref = 0.5;   // curvature pulls by how one-way it is: ridges steer, round areas don't
+        if (!patch_layout::trace_layout(V, F, to, g, o.corners)) {
+            note = "Patch layout couldn't trace this surface (it must be closed): kept the plain merge";
+            return false;
+        }
+        // = chisel-layout --preset quick: 2 fills, squared row lengths, steep price on
+        // unequal facing sides instead of 3/5 pole pairs, relax moves borders too.
+        o.fit_sizes = 1; o.mis_w = 20; o.pair_price = 0; o.len_mode = 2; o.relax_all = true; o.relax = 300;
+    }
     patch_layout::Result r;
     if (!patch_layout::build(g, o, r)) {
         note = "Patch layout couldn't lay this model (or this build has no solver): kept the plain merge";
@@ -6910,7 +6926,7 @@ const SdfChoice kPatternItems[] = {
     { "Graph paper",      "Triangle rows run along the world's X, Y and Z, like a grid laid over the model" },
     { "Flow",             "Lays a fresh triangle grid whose rows flow round the shape as one: far fewer poles and kinks. A little slower" },
     { "Quad flow",        "Like Flow, on a square grid: each square is two triangles sharing a diagonal" },
-    { "Patch layout",     "Quads laid patch by patch: poles only at the patch corners, mirrored when the model is. Drawn Flow lines become patch borders. Slow (seconds to a minute)" },
+    { "Patch layout",     "Quads laid patch by patch along the curvature: few poles, only at the patch corners, mirrored when the model is. Slow (15-30 seconds)" },
 };
 const SdfChoice kPolesItems[] = {
     { "Walk & cancel", "Needless poles wander until pairs meet and cancel out" },
