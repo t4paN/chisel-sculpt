@@ -2,6 +2,15 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-02 — Quad flow: Patch layout on big merges, all cores (dev-only)
+- Merge: a marching-cubes edge whose corner sits exactly on the surface put several vertices on one point; the weld fused them and left holes, so big merges (chameleon R384, shark R256) came out not watertight and Patch layout refused them. The crossing is kept off the corners now (both shader twins); the merge log counts triangles the weld collapsed.
+- Trace: the cross field is solved on up to 16 threads (sums in fixed slices, so any thread count gives the same answer); 2.3M faces 40 s to 15 s.
+- Trace: the loops round traces its ~60 seed loops in parallel, and patch states are shared instead of copied each call. Output unchanged; trace 22 s to 14 s on a 570k-face head.
+- Row counts: past 5 s, up to 8 solver copies with different random seeds race and hand each other their answers, stopping once one is within the gap or the best answer has stood for a while. On the chameleon a single copy found no answer at all in 60 s on 3 seeds of 6, and Patch layout fell back to the plain merge. A solve done within 5 s is unchanged.
+- Row counts: a size-fit round's start (last round's counts) is completed once and is the bar to beat; before, the race stopped on the start itself and the round changed nothing.
+- Row counts: running out of time is no longer read as "no answer"; the mirror and 3/5-pair fallbacks are skipped then (each would also run out of time).
+- Chameleon, R320, no mirror, in the app (418k-vertex merge): Patch layout 130 s, 390k quads, 278 poles, spread 0.37, watertight; before, it gave up after 282 s and kept the plain merge. Meathead 64 s to 20 s; five test models unchanged byte for byte.
+
 ## 2026-12-02 — Quad flow: Patch layout on more sculpts (dev-only)
 - Trace: faces wound against their neighbours are flipped to agree first. A merge can leave a few with every edge still two-faced; the bird head failed on two.
 - Trace: a patch with no corners (a cap round a thin tip: ear, fin, horn) gets three, a third of the way round; one on the mirror line starts on it.

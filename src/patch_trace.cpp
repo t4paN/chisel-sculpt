@@ -30,6 +30,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <queue>
@@ -38,6 +39,13 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#ifndef __EMSCRIPTEN__
+#include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <thread>
+#endif
 
 namespace patch_layout {
 namespace {
@@ -111,7 +119,18 @@ struct PInfo {
     std::vector<std::array<int, 3>> inward;           // (vert, label in, label out + 2)
     bool has_loop = false; std::vector<int> loop, cq; std::vector<double> ln;
 };
-struct State { std::vector<int> lab; std::vector<PInfo> info; std::vector<int> pe; };
+// A read-only array several States share: analyse() hands out the same one until the labels change, so a
+// State costs nothing to make (it copied ~6 MB a call at 570k faces: 4 s of a 15 s trace, 2026-12-02).
+// Writing (mut) copies it first if anyone else holds it.
+template <class T> struct Shared {
+    std::shared_ptr<std::vector<T>> p = std::make_shared<std::vector<T>>();
+    const T& operator[](size_t i) const { return (*p)[i]; }
+    T& mut(size_t i) { if (p.use_count() > 1) p = std::make_shared<std::vector<T>>(*p); return (*p)[i]; }
+    size_t size() const { return p->size(); }
+    typename std::vector<T>::const_iterator begin() const { return p->cbegin(); }
+    typename std::vector<T>::const_iterator end() const { return p->cend(); }
+};
+struct State { Shared<int> lab; Shared<PInfo> info; Shared<int> pe; };
 inline bool ok_all(const PInfo& s) { return s.valid && s.geom && s.vm && s.size; }
 
 // Faces wound against their neighbours: every edge still has two faces, so a merge calls the surface
@@ -157,6 +176,54 @@ int orient_faces(std::vector<int32_t>& F) {
     }
     return total;
 }
+
+// Worker threads kept alive across many short jobs (the field solve runs ~1000 steps of a few ms each:
+// starting threads per step would eat the gain). run(n, fn) calls fn(0..n-1) spread over the threads and
+// returns when all are done. Serial on the web (no pthreads there).
+struct Pool {
+#ifdef __EMSCRIPTEN__
+    explicit Pool(int) {}
+    template <class Fn> void run(int n, Fn fn) { for (int i = 0; i < n; ++i) fn(i); }
+#else
+    std::vector<std::thread> th;
+    std::mutex mu; std::condition_variable cv_go, cv_idle;
+    const std::function<void(int)>* job = nullptr;
+    int njobs = 0, active = 0; uint64_t gen = 0; bool quit = false;
+    std::atomic<int> next{0}, done{0};
+    explicit Pool(int want) {
+        for (int t = 1; t < want; ++t)
+            th.emplace_back([this] {
+                uint64_t seen = 0;
+                for (;;) {
+                    const std::function<void(int)>* fn; int n;
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_go.wait(lk, [&] { return quit || gen != seen; });
+                        if (quit) return;
+                        seen = gen; fn = job; n = njobs; ++active;
+                    }
+                    for (int i; (i = next++) < n;) { (*fn)(i); ++done; }
+                    { std::lock_guard<std::mutex> lk(mu); --active; }
+                    cv_idle.notify_all();
+                }
+            });
+    }
+    ~Pool() { { std::lock_guard<std::mutex> lk(mu); quit = true; } cv_go.notify_all(); for (auto& t : th) t.join(); }
+    template <class Fn> void run(int n, Fn f) {
+        const std::function<void(int)> fn(f);
+        {   // a worker still inside the last job would take this job's numbers with the old job
+            std::unique_lock<std::mutex> lk(mu);
+            cv_idle.wait(lk, [&] { return active == 0; });
+            job = &fn; njobs = n; next = 0; done = 0; ++gen;
+        }
+        cv_go.notify_all();
+        for (int i; (i = next++) < n;) { fn(i); ++done; }
+        while (done.load() < n) std::this_thread::yield();
+        std::unique_lock<std::mutex> lk(mu);           // fn dies with this call: no worker may still hold it
+        cv_idle.wait(lk, [&] { return active == 0; });
+    }
+#endif
+};
 
 } // namespace
 
@@ -302,31 +369,62 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
     // Direction Fields" (Knoeppel et al. 2013): 0 = plain (the field fades where nothing pulls it, and its
     // singularities bunch up there: smiley, rings round the poles, 2026-12-02); towards 1 the smoothest field
     // fills the empty parts, singularities spread out (a ball: cube corners) and the features still steer it.
+    // Threaded: each step's loops run over 64 fixed slices of the faces and the sums are added slice by
+    // slice in order, so the answer doesn't depend on the thread count. 1.2M faces: 29 s on one core
+    // (chameleon at R384, 2026-12-02).
+#ifdef __EMSCRIPTEN__
+    Pool pool(1);
+#else
+    Pool pool(int(std::min(std::max(1u, std::thread::hardware_concurrency()), 16u)));
+#endif
+    constexpr int NCH = 64;
+    auto slice = [&](int c, int& f0, int& f1) { f0 = int(int64_t(nf) * c / NCH); f1 = int(int64_t(nf) * (c + 1) / NCH); };
     auto cg = [&](const std::vector<double>& dg, const std::vector<cplx>& b, std::vector<cplx>& x, double tol, int& its, double& rel) {
         std::vector<cplx> r(b), zz(static_cast<size_t>(nf)), pp(static_cast<size_t>(nf)), Ap(static_cast<size_t>(nf));
-        auto Amul = [&](const std::vector<cplx>& in, std::vector<cplx>& y) {
-            for (int f = 0; f < nf; ++f) {
-                cplx sm = (3.0 + dg[size_t(f)]) * in[size_t(f)];
-                for (int k = 0; k < 3; ++k) { const int h = 3 * f + k; sm -= std::conj(R4[size_t(h)]) * in[size_t(HF[size_t(TW[size_t(h)])])]; }
-                y[size_t(f)] = sm;
-            }
-        };
+        std::array<double, NCH> s1{}, s2{};
+        auto total = [](const std::array<double, NCH>& a) { double t = 0; for (double v : a) t += v; return t; };
         x.assign(static_cast<size_t>(nf), cplx(0, 0));
         double bn = 0; for (const cplx& c : b) bn += std::norm(c); bn = std::sqrt(bn);
-        for (int f = 0; f < nf; ++f) { zz[size_t(f)] = r[size_t(f)] / (3.0 + dg[size_t(f)]); pp[size_t(f)] = zz[size_t(f)]; }
-        double rz = 0; for (int f = 0; f < nf; ++f) rz += std::real(std::conj(r[size_t(f)]) * zz[size_t(f)]);
+        pool.run(NCH, [&](int c) {
+            int f0, f1; slice(c, f0, f1); double t = 0;
+            for (int f = f0; f < f1; ++f) {
+                zz[size_t(f)] = r[size_t(f)] / (3.0 + dg[size_t(f)]); pp[size_t(f)] = zz[size_t(f)];
+                t += std::real(std::conj(r[size_t(f)]) * zz[size_t(f)]);
+            }
+            s1[size_t(c)] = t;
+        });
+        double rz = total(s1);
         its = 0; rel = 1;
         for (; its < 200000 && bn > 0; ++its) {
-            Amul(pp, Ap);
-            double pAp = 0; for (int f = 0; f < nf; ++f) pAp += std::real(std::conj(pp[size_t(f)]) * Ap[size_t(f)]);
-            const double al = rz / pAp; double rn = 0;
-            for (int f = 0; f < nf; ++f) { x[size_t(f)] += al * pp[size_t(f)]; r[size_t(f)] -= al * Ap[size_t(f)]; rn += std::norm(r[size_t(f)]); }
-            rel = std::sqrt(rn) / bn;
+            pool.run(NCH, [&](int c) {          // Ap = A pp, and pp.Ap
+                int f0, f1; slice(c, f0, f1); double t = 0;
+                for (int f = f0; f < f1; ++f) {
+                    cplx sm = (3.0 + dg[size_t(f)]) * pp[size_t(f)];
+                    for (int k = 0; k < 3; ++k) { const int h = 3 * f + k; sm -= std::conj(R4[size_t(h)]) * pp[size_t(HF[size_t(TW[size_t(h)])])]; }
+                    Ap[size_t(f)] = sm;
+                    t += std::real(std::conj(pp[size_t(f)]) * sm);
+                }
+                s1[size_t(c)] = t;
+            });
+            const double al = rz / total(s1);
+            pool.run(NCH, [&](int c) {          // step x and r; precondition; |r|^2 and r.z
+                int f0, f1; slice(c, f0, f1); double t1 = 0, t2 = 0;
+                for (int f = f0; f < f1; ++f) {
+                    x[size_t(f)] += al * pp[size_t(f)]; r[size_t(f)] -= al * Ap[size_t(f)];
+                    t1 += std::norm(r[size_t(f)]);
+                    zz[size_t(f)] = r[size_t(f)] / (3.0 + dg[size_t(f)]);
+                    t2 += std::real(std::conj(r[size_t(f)]) * zz[size_t(f)]);
+                }
+                s1[size_t(c)] = t1; s2[size_t(c)] = t2;
+            });
+            rel = std::sqrt(total(s1)) / bn;
             if (rel < tol) { ++its; break; }
-            double rz2 = 0;
-            for (int f = 0; f < nf; ++f) { zz[size_t(f)] = r[size_t(f)] / (3.0 + dg[size_t(f)]); rz2 += std::real(std::conj(r[size_t(f)]) * zz[size_t(f)]); }
+            const double rz2 = total(s2);
             const double be = rz2 / rz; rz = rz2;
-            for (int f = 0; f < nf; ++f) pp[size_t(f)] = zz[size_t(f)] + be * pp[size_t(f)];
+            pool.run(NCH, [&](int c) {
+                int f0, f1; slice(c, f0, f1);
+                for (int f = f0; f < f1; ++f) pp[size_t(f)] = zz[size_t(f)] + be * pp[size_t(f)];
+            });
         }
     };
     double lam1 = 0; int cg_it = 0, ev_it = 0; double rel = 1;
@@ -460,9 +558,13 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
     for (int v = 0; v < nv; ++v) SEAM[size_t(v)] = std::abs(V[size_t(v)].x) < 1e-6;
 
     // ---- trace: shortest field path from node s, back to s (loop) or to the nearest terminal ----
-    std::vector<double> dist(size_t(NN), kInf); std::vector<int> plink(size_t(NN), -1), touched;
-    std::vector<int> vstamp(size_t(nv), 0); int vstamp_n = 0;
-    auto trace = [&](int s, const std::vector<uint8_t>& blocked, const std::vector<uint8_t>& terminal, bool loop) -> std::optional<Path> {
+    // search scratch, one per thread that traces: distances and links reset only where a search went
+    struct Scratch { std::vector<double> dist; std::vector<int> plink, touched, vstamp; int vstamp_n = 0; };
+    auto scratch = [&](Scratch& t) { if (t.dist.empty()) { t.dist.assign(size_t(NN), kInf); t.plink.assign(size_t(NN), -1); t.vstamp.assign(size_t(nv), 0); } };
+    Scratch main_ts; scratch(main_ts);
+    std::vector<int>& vstamp = main_ts.vstamp; int& vstamp_n = main_ts.vstamp_n;
+    auto trace_ts = [&](Scratch& T, int s, const std::vector<uint8_t>& blocked, const std::vector<uint8_t>& terminal, bool loop) -> std::optional<Path> {
+        std::vector<double>& dist = T.dist; std::vector<int>& plink = T.plink; std::vector<int>& touched = T.touched;
         for (int t : touched) { dist[size_t(t)] = kInf; plink[size_t(t)] = -1; }
         touched.clear();
         using QE = std::pair<double, int>;
@@ -503,9 +605,26 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
         p.nodes.push_back(s);
         for (int e : links) { if (gmid[size_t(e)] >= 0) p.nodes.push_back(gmid[size_t(e)]); p.nodes.push_back(gdst[size_t(e)]); }
         if (loop) p.nodes.pop_back();
-        ++vstamp_n;
-        for (int nd : p.nodes) { if (vstamp[size_t(nd / 4)] == vstamp_n) return std::nullopt; vstamp[size_t(nd / 4)] = vstamp_n; }
+        ++T.vstamp_n;
+        for (int nd : p.nodes) { if (T.vstamp[size_t(nd / 4)] == T.vstamp_n) return std::nullopt; T.vstamp[size_t(nd / 4)] = T.vstamp_n; }
         return p;
+    };
+    auto trace = [&](int s, const std::vector<uint8_t>& blocked, const std::vector<uint8_t>& terminal, bool loop) {
+        return trace_ts(main_ts, s, blocked, terminal, loop);
+    };
+    // many independent searches at once (same blocks for all), answers in the order asked: the loops round
+    // ran ~60 whole-surface searches one after another, half the trace on big merges (2026-12-02). At most 8
+    // scratches: each is ~12 bytes a field node (~30 MB at 600k verts).
+    std::vector<Scratch> par_ts;
+    auto trace_many = [&](const std::vector<std::pair<int, bool>>& jobs, const std::vector<uint8_t>& blocked, const std::vector<uint8_t>& terminal) {
+        std::vector<std::optional<Path>> out(jobs.size());
+        const int K = int(std::min<size_t>(jobs.size(), 8));
+        if (int(par_ts.size()) < K) par_ts.resize(size_t(K));
+        pool.run(K, [&](int k) {
+            scratch(par_ts[size_t(k)]);
+            for (size_t j = size_t(k); j < jobs.size(); j += size_t(K)) out[j] = trace_ts(par_ts[size_t(k)], jobs[j].first, blocked, terminal, jobs[j].second);
+        });
+        return out;
     };
 
     // ---- layout state + analysis ----
@@ -582,6 +701,7 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
     // A path's nodes never change after add(), so the set of path ids pins the whole state. Each call diffs
     // that set against the last call's and re-floods only the patches a path came or went from; patches are
     // numbered by their lowest face, as a full pass numbers them, so the answer is the same.
+    State s_snap; bool s_fresh = false;                       // what analyse() hands out, until the labels change
     std::vector<int> a_ids;                                   // the path ids the state is for
     std::unordered_map<int, std::vector<int>> a_he;           // per path: the half-edges it runs along, by step
     std::vector<int> a_pe(size_t(NE), -1), a_pk(size_t(NE), -1), a_lab(size_t(nf), -1);
@@ -692,6 +812,7 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
         std::vector<int> ids; ids.reserve(paths.size());
         for (const auto& kv : paths) ids.push_back(kv.first);
         if (!(a_have && ids == a_ids)) for (bool full = !a_have;; full = true) {
+            s_fresh = false;
             std::vector<int> grow, keep;          // faces to re-flood (ascending); old patches kept whole
             if (!full) {
                 std::vector<int> gone, came;
@@ -778,8 +899,11 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
             a_faces = std::move(nfc); a_info = std::move(ninfo); a_ids = ids; a_have = true;
             break;
         }
-        State S; S.lab = a_lab; S.info = a_info; S.pe = a_pe;
-        return S;
+        if (!s_fresh) {
+            s_snap.lab.p = std::make_shared<std::vector<int>>(a_lab); s_snap.pe.p = std::make_shared<std::vector<int>>(a_pe);
+            s_snap.info.p = std::make_shared<std::vector<PInfo>>(a_info); s_fresh = true;
+        }
+        return s_snap;
     };
     auto count_bad = [](const State& S) { int b = 0; for (const auto& s : S.info) b += !s.valid; return b; };
     auto patch_of_vert = [&](const State& S, int v) { return S.lab[size_t(HF[size_t(hv[size_t(v)])])]; };
@@ -901,9 +1025,10 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
     {
         std::vector<int> half;
         for (int v = 0; v < nv; ++v) if (plus_half(v) && !sing[size_t(v)]) half.push_back(v);
-        std::vector<Path> cands;
+        std::vector<Path> cands; std::vector<std::pair<int, bool>> jobs;
         for (int v : seeds(half, o.seeds))
-            for (int dd = 0; dd < 2; ++dd) { auto p = trace(4 * v + dd, blocked0, none, true); if (p) cands.push_back(*p); }
+            for (int dd = 0; dd < 2; ++dd) jobs.push_back({4 * v + dd, true});
+        for (auto& p : trace_many(jobs, blocked0, none)) if (p) cands.push_back(*p);
         run_round(cands, "loops");
     }
 
@@ -1220,7 +1345,7 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
     // border piece on one side, and its neighbour strip's counts could never match)
     for (const auto& re : ring_ends)
         for (int r = 0; r < np_; ++r) {
-            PInfo& st = S.info[size_t(r)];
+            PInfo& st = S.info.mut(size_t(r));
             if (!st.has_loop) continue;
             std::vector<int> cs;
             for (int q = 0; q < int(st.loop.size()); ++q)
@@ -1237,7 +1362,7 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
     // cap round a thin tip whose border bends nowhere): extra corners halfway along the longest sides, or a
     // third of the way round a cap; the patch next door gets a 3-pole at each
     for (int r = 0; r < np_; ++r) {
-        PInfo& st = S.info[size_t(r)];
+        PInfo& st = S.info.mut(size_t(r));
         if (st.valid || !st.has_loop || st.n < 0 || st.n > 2) continue;
         const int m = int(st.loop.size()); std::vector<int> cs = st.cq;
         if (SYM && px[size_t(r)] < -1e-3) { mirror_after.push_back(r); continue; }
@@ -1293,7 +1418,7 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
     // flattest corner (on the mirror line when there is one, else the flattest mirrored pair); the node
     // there becomes a pole of the patches next door
     for (int r = 0; r < np_; ++r) {
-        PInfo& st = S.info[size_t(r)];
+        PInfo& st = S.info.mut(size_t(r));
         if (st.valid || !st.has_loop || st.n != o.max_sides + 1) continue;
         if (SYM && px[size_t(r)] < -1e-3) { mirror_after.push_back(r); continue; }
         const int m = int(st.loop.size());
@@ -1336,7 +1461,7 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
         for (int r = 0; r < np_; ++r) {
             if (px[size_t(r)] >= -1e-3) continue;
             const bool repaired = std::count(mirror_after.begin(), mirror_after.end(), r) > 0;
-            PInfo& st = S.info[size_t(r)];
+            PInfo& st = S.info.mut(size_t(r));
             if (!repaired && !st.valid) continue;
             const int ftw = fg.nearest(mirx(cen[size_t(firstf[size_t(r)])]));
             const PInfo& src = S.info[size_t(S.lab[size_t(ftw)])];
@@ -1364,7 +1489,7 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
         // a patch on the mirror line is its own twin: its corners must be too (scullhead, 2026-12-02). The
         // +x half's corners and their mirror images, else the -x half's; left alone if neither gives 3..max sides
         for (int r = 0; r < np_; ++r) {
-            PInfo& st = S.info[size_t(r)];
+            PInfo& st = S.info.mut(size_t(r));
             if (!st.valid || std::abs(px[size_t(r)]) > 1e-3) continue;
             const int m = int(st.loop.size());
             std::map<int, int> at;                           // vertex -> loop index

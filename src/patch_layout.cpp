@@ -25,6 +25,8 @@
 #include <unordered_set>
 #include <utility>
 
+#include <condition_variable>
+#include <mutex>
 #ifndef __EMSCRIPTEN__
 #include <thread>
 #endif
@@ -157,6 +159,7 @@ struct KdTree {
 // Rows are given sparse; duplicate columns are summed and zeros dropped, like the
 // prototype's dense rows going through csr_matrix.
 struct Milp {
+    mutable bool out_of_time = false;   // the last solve stopped at its time limit with no answer at all
     std::vector<double> c, lb, ub;
     std::vector<char>   integ;
     std::vector<double> rlo, rhi, val;
@@ -179,6 +182,11 @@ struct Milp {
     // true when a feasible answer came back (optimal or best found within the limit)
     // hint: (column, value) pairs of a known answer (the last size-fit round's counts); the solver
     // completes it and starts from there
+    // Big count problems: several solver copies with different random seeds race, handing each other their
+    // answers. On the chameleon (684 patches) whether one copy found ANY answer in 60 s was a coin toss per seed
+    // (3 of 6 found none, 2026-12-02), and one that did then spent the rest of its minute proving that answer
+    // without changing it. Copy 0 runs alone first: a solve done within kRaceAfter is exactly as before.
+    static constexpr double kRaceAfter = 5.0;
     bool solve(std::vector<double>& x, double gap, double time_limit,
                const std::vector<std::pair<int, double>>* hint = nullptr) const {
 #ifdef CHISEL_HAS_HIGHS
@@ -194,23 +202,121 @@ struct Milp {
         lp.a_matrix_.start_.assign(start.begin(), start.end());   // NOT push_back: it starts as {0}
         lp.a_matrix_.index_.assign(idx.begin(), idx.end());
         lp.a_matrix_.value_ = val;
-        Highs hs;
-        hs.setOptionValue("output_flag", false);
-        hs.setOptionValue("threads", 1);
-        hs.setOptionValue("time_limit", time_limit);
-        hs.setOptionValue("mip_rel_gap", gap);
-        if (hs.passModel(lp) == HighsStatus::kError) return false;
+        using Clock = std::chrono::steady_clock;
+        auto since = [](Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); };
+        struct Race {
+            std::mutex mx; std::condition_variable cv;
+            std::vector<double> best_x; double best_obj = 1e300; int best_copy = -1; unsigned ver = 0;
+            Clock::time_point t0 = Clock::now(), t_best = Clock::now();
+            std::atomic<bool> stop{false};
+            int done = 0; bool proven = false, infeasible = false;
+            bool own = false;   // an answer the race found, better than the start it was handed
+        } R;
+        // A warm solve's start (last round's counts, made for another cell size) is completed here once: the
+        // arcs pinned, the rest is then a formality. Its score is the bar: only a better answer starts the
+        // "no better answer for a while" clock, else the race stopped on the start itself and the size-fit
+        // round changed nothing (chameleon, 2026-12-02).
+        std::vector<double> start_x;
         if (hint && !hint->empty()) {
-            std::vector<HighsInt> hi_; std::vector<double> hv_;
-            for (const auto& e : *hint) { hi_.push_back(HighsInt(e.first)); hv_.push_back(e.second); }
-            hs.setSolution(HighsInt(hi_.size()), hi_.data(), hv_.data());
+            HighsLp l0 = lp;
+            for (const auto& e : *hint) { l0.col_lower_[size_t(e.first)] = e.second; l0.col_upper_[size_t(e.first)] = e.second; }
+            Highs h0;
+            h0.setOptionValue("output_flag", false); h0.setOptionValue("threads", 1); h0.setOptionValue("time_limit", 10.0);
+            if (h0.passModel(l0) != HighsStatus::kError) {
+                h0.run();
+                if (h0.getInfo().primal_solution_status == kSolutionStatusFeasible) {
+                    start_x = h0.getSolution().col_value; R.best_x = start_x; R.best_obj = h0.getInfo().objective_function_value;
+                }
+            }
         }
-        hs.run();
-        if (hs.getInfo().primal_solution_status != kSolutionStatusFeasible) return false;
-        if (hs.getModelStatus() == HighsModelStatus::kTimeLimit)
+        struct Copy {
+            int seed = 0; Race* R = nullptr; unsigned seen = 0; double my_best = 1e300;
+            bool ok = false; std::vector<double> x; double obj = 1e300, dual = -1e300;
+            HighsModelStatus st = HighsModelStatus::kNotset;
+        };
+        auto run_copy = [&](Copy& C) {
+            Highs hs;
+            hs.setOptionValue("output_flag", false);
+            hs.setOptionValue("threads", 1);
+            hs.setOptionValue("time_limit", std::max(1.0, time_limit - since(R.t0)));
+            hs.setOptionValue("mip_rel_gap", gap);
+            if (C.seed) hs.setOptionValue("random_seed", C.seed);
+            if (hs.passModel(lp) != HighsStatus::kError) {
+                hs.setCallback([](int type, const std::string&, const HighsCallbackOutput* out, HighsCallbackInput* in, void* ud) {
+                    Copy& c_ = *static_cast<Copy*>(ud); Race& r = *c_.R;
+                    if (type == kCallbackMipInterrupt) { if (r.stop.load()) in->user_interrupt = true; return; }
+                    std::lock_guard<std::mutex> lk(r.mx);
+                    if (type == kCallbackMipImprovingSolution) {
+                        c_.my_best = std::min(c_.my_best, out->objective_function_value);
+                        if (out->objective_function_value < r.best_obj - 1e-9 * std::max(1.0, std::fabs(r.best_obj)) && !out->mip_solution.empty()) {
+                            r.best_obj = out->objective_function_value; r.best_x = out->mip_solution; r.best_copy = c_.seed;
+                            c_.seen = ++r.ver; r.t_best = Clock::now(); r.own = true;
+                        }
+                    } else if (type == kCallbackMipUserSolution) {          // another copy did better: take its answer
+                        if (r.ver != c_.seen && r.best_obj < c_.my_best && !r.best_x.empty()) {
+                            in->user_solution = r.best_x; in->user_has_solution = true; c_.my_best = r.best_obj;
+                        }
+                        c_.seen = r.ver;
+                    }
+                }, &C);
+                hs.startCallback(kCallbackMipInterrupt); hs.startCallback(kCallbackMipImprovingSolution); hs.startCallback(kCallbackMipUserSolution);
+                if (!start_x.empty()) { HighsSolution sol; sol.col_value = start_x; sol.value_valid = true; hs.setSolution(sol); }
+                hs.run();
+                C.st = hs.getModelStatus();
+                C.ok = hs.getInfo().primal_solution_status == kSolutionStatusFeasible;
+                if (C.ok) { C.x = hs.getSolution().col_value; C.obj = hs.getInfo().objective_function_value; C.dual = hs.getInfo().mip_dual_bound; }
+            }
+            std::lock_guard<std::mutex> lk(R.mx);
+            ++R.done;
+            if (C.st == HighsModelStatus::kOptimal) R.proven = true;     // within the gap: nobody needs to search on
+            if (C.st == HighsModelStatus::kInfeasible) R.infeasible = true;
+            R.cv.notify_all();
+        };
+        int P = 1;
+        std::vector<Copy> copies(8);
+        for (int k = 0; k < 8; ++k) { copies[size_t(k)].seed = k; copies[size_t(k)].R = &R; }
+#ifndef __EMSCRIPTEN__
+        const int hw = int(std::max(1u, std::thread::hardware_concurrency()));
+        const int maxP = std::max(1, std::min(8, hw / 3));
+        std::vector<std::thread> th;
+        th.emplace_back(run_copy, std::ref(copies[0]));
+        {
+            std::unique_lock<std::mutex> lk(R.mx);
+            R.cv.wait_for(lk, std::chrono::duration<double>(kRaceAfter), [&] { return R.done > 0; });
+            if (R.done == 0 && maxP > 1)
+                for (P = 1; P < maxP; ++P) th.emplace_back(run_copy, std::ref(copies[size_t(P)]));
+            // stop everyone once one copy is within the gap, the problem has no answer, or the best answer
+            // has stood for a while (half the time it took to find, at least 8 s)
+            while (R.done < P) {
+                R.cv.wait_for(lk, std::chrono::milliseconds(200));
+                const double stall = std::max(8.0, 0.5 * std::chrono::duration<double>(R.t_best - R.t0).count());
+                if (R.proven || R.infeasible || (R.own && P > 1 && since(R.t_best) > stall)) R.stop = true;
+            }
+        }
+        for (auto& t : th) t.join();
+#else
+        run_copy(copies[0]);
+#endif
+        int w = -1; double dual = -1e300;
+        for (int k = 0; k < P; ++k) {
+            const Copy& C = copies[size_t(k)];
+            if (C.ok) dual = std::max(dual, C.dual);
+            if (C.ok && (w < 0 || C.obj < copies[size_t(w)].obj - 1e-9 * std::max(1.0, std::fabs(C.obj)))) w = k;
+        }
+        bool any_time = false;
+        for (int k = 0; k < P; ++k) any_time |= copies[size_t(k)].st == HighsModelStatus::kTimeLimit || copies[size_t(k)].st == HighsModelStatus::kInterrupt;
+        out_of_time = w < 0 && any_time && !R.infeasible;
+        if (out_of_time) std::printf("   [counts] solver hit its %.0f s limit without any answer%s\n", time_limit, P > 1 ? " (any copy)" : "");
+        if (w < 0) return false;
+        const Copy& W = copies[size_t(w)];
+        const double gap_now = W.obj != 0 ? std::max(0.0, (W.obj - dual) / std::fabs(W.obj)) : 0.0;
+        if (P > 1)
+            std::printf("   [counts] %d solver copies raced: best answer from copy %d, stopped at %.1f s (gap %.2g%%)\n",
+                        P, R.best_copy >= 0 ? R.best_copy : w, since(R.t0), 100.0 * gap_now);
+        else if (W.st == HighsModelStatus::kTimeLimit)
             std::printf("   [counts] solver hit its %.0f s limit: best answer found so far kept (gap %.2g%%)\n",
-                        time_limit, 100.0 * hs.getInfo().mip_gap);
-        x = hs.getSolution().col_value;
+                        time_limit, 100.0 * gap_now);
+        x = W.x;
         return true;
 #else
         (void)x; (void)gap; (void)time_limit; (void)hint;
@@ -966,7 +1072,10 @@ struct Layout {
         if (int(warm_cnt.size()) == na) for (int a = 0; a < na; ++a) hint.push_back({a, double(warm_cnt[size_t(a)])});
         if (!M.solve(x, mip_gap, mip_time, &hint)) {
             if (!diag_skip.empty() || relay_stage) return false;
-            if (sym) {
+            // out of time is not "no answer": the fallbacks below would each run out of time too (chameleon at
+            // R320, 2026-12-02: 4 x 60 s and the plain merge kept)
+            if (M.out_of_time) { std::printf("cell counts: no answer in time\n"); return false; }
+            if (sym && !S.tw.empty()) {
                 // say why: a region whose sides don't map onto its twin's (corners or nodes placed one-sided)
                 std::vector<int> atw = arc_twin_map(), rt_ = region_twins(), odd;
                 auto sides_as = [&](int r, bool map) {
@@ -994,7 +1103,6 @@ struct Layout {
         }
         q.cnt.resize(size_t(na));
         for (int a = 0; a < na; ++a) q.cnt[size_t(a)] = int(std::lround(x[size_t(a)]));
-        warm_cnt = q.cnt;
         q.spokes.clear();
         for (const auto& kv : qoff) {
             std::vector<int> s;

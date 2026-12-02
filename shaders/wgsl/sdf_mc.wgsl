@@ -90,7 +90,10 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>,
             let tc = ca; ca = cb; cb = tc;
             let tf = fa; fa = fb; fb = tf;
         }
-        let tt = fa / (fa - fb);
+        // never exactly on a corner: a corner whose field is exactly 0 would put the vertex of every crossed
+        // edge it ends on at the same point, the weld fuses them, and the tris between collapse (holes and
+        // 3-face edges in big merges at R256-384, 2026-12-02). 0.1% of a voxel keeps them apart, unseen.
+        let tt = clamp(fa / (fa - fb), 0.001, 0.999);
         vpos[e] = P.u_origin + P.u_voxel * (vec3<f32>(ca) + tt * vec3<f32>(cb - ca));
         let nn = mix(grad(ca, R1), grad(cb, R1), vec3<f32>(tt));
         if (dot(nn,nn) > 0.0) { vnrm[e] = normalize(nn); } else { vnrm[e] = vec3<f32>(0.0, 0.0, 1.0); }

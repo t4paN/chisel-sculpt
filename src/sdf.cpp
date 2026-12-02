@@ -6515,6 +6515,14 @@ VoxelMergeStatus voxel_merge_tick(Scene& scene, ComputeState& cs,
         sort_soup(j.soup, j.out_tris);
         Mesh welded;
         hash_weld(j.soup, j.out_tris, grid.voxel * 1e-5f, welded);
+        {   // a tri whose corners the weld fused breaks the surface (holes, 3-face edges): say so
+            uint32_t collapsed = 0;
+            for (size_t t = 0; t + 2 < welded.indices.size(); t += 3) {
+                const uint32_t a = welded.indices[t], b = welded.indices[t + 1], c = welded.indices[t + 2];
+                collapsed += a == b || b == c || c == a;
+            }
+            if (collapsed) std::printf("[sdf] MC weld: %u tris collapsed (corners fused into one point)\n", collapsed);
+        }
 
 #ifdef CHISEL_DEBUG
         {
