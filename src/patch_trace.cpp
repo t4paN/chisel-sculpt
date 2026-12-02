@@ -27,11 +27,13 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <numeric>
 #include <optional>
 #include <queue>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -530,113 +532,207 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd,
         return close > 0.2 * double(p.nodes.size());
     };
 
+    // ---- patch labelling, updated in place between calls ----
+    // A path's nodes never change after add(), so the set of path ids pins the whole state. Each call diffs
+    // that set against the last call's and re-floods only the patches a path came or went from; patches are
+    // numbered by their lowest face, as a full pass numbers them, so the answer is the same.
+    std::vector<int> a_ids;                                   // the path ids the state is for
+    std::unordered_map<int, std::vector<int>> a_he;           // per path: the half-edges it runs along, by step
+    std::vector<int> a_pe(size_t(NE), -1), a_pk(size_t(NE), -1), a_lab(size_t(nf), -1);
+    std::vector<std::vector<int>> a_faces;                    // per patch, ascending
+    std::vector<PInfo> a_info;
+    std::unordered_map<int, std::vector<std::pair<int, int>>> a_multi;   // edge two+ paths run along: every (id, step); the highest id owns it
+    bool a_have = false;
+    std::vector<int> a_fst(size_t(nf), 0), a_vst(size_t(nv), 0); int a_st = 0;
+    auto lab_at = [&](int h, int end) {      // field label of travel along h at its start (0) / end (1)
+        const int e = EID[size_t(h)]; const auto& nd = paths.at(a_pe[size_t(e)]).nodes; const int k = a_pk[size_t(e)], m = int(nd.size());
+        const bool fwd = nd[size_t(k)] / 4 == HA[size_t(h)];
+        if (end == 0) return fwd ? nd[size_t(k)] % 4 : (nd[size_t((k + 1) % m)] % 4 + 2) % 4;
+        return fwd ? nd[size_t((k + 1) % m)] % 4 : (nd[size_t(k)] % 4 + 2) % 4;
+    };
+    std::unordered_map<int, int> outh;
+    auto patch_info = [&](const std::vector<int>& hs, int nvp, int nfp, double area, std::vector<int> sg) {
+        PInfo st; st.area = area;
+        if (hs.empty()) { st.why = "no border"; return st; }
+        const int eul = nvp - (3 * nfp + int(hs.size())) / 2 + nfp;
+        outh.clear(); bool pinch = false;
+        for (int h : hs) { if (outh.count(HA[size_t(h)])) pinch = true; outh[HA[size_t(h)]] = h; }
+        if (pinch || eul != 1) { st.why = "not a disc"; return st; }
+        std::vector<int> loop{hs[0]};
+        for (;;) {
+            auto it = outh.find(HB[size_t(loop.back())]);
+            if (it == outh.end() || it->second == loop[0]) break;
+            loop.push_back(it->second);
+            if (loop.size() > hs.size()) break;
+        }
+        if (loop.size() != hs.size()) { st.why = "two borders"; return st; }
+        const int m = int(loop.size());
+        std::vector<int> turns(static_cast<size_t>(m));
+        bool inward = false;
+        for (int q = 0; q < m; ++q) {
+            turns[size_t(q)] = ((lab_at(loop[size_t((q + 1) % m)], 0) - lab_at(loop[size_t(q)], 1)) % 4 + 4) % 4;
+            inward = inward || turns[size_t(q)] >= 2;
+        }
+        if (inward) {
+            st.n = -1; st.why = "inward turn";
+            for (int q = 0; q < m; ++q)
+                if (turns[size_t(q)] >= 2)
+                    st.inward.push_back({HB[size_t(loop[size_t(q)])], lab_at(loop[size_t(q)], 1), (lab_at(loop[size_t((q + 1) % m)], 0) + 2) % 4});
+            return st;
+        }
+        for (int q = 0; q < m; ++q) if (turns[size_t(q)] == 1) st.cq.push_back(q);
+        const int nn = int(st.cq.size()); st.n = nn;
+        for (int q : st.cq) st.corners.push_back({HB[size_t(loop[size_t(q)])], HF[size_t(loop[size_t(q)])]});
+        st.ln.resize(size_t(m));
+        for (int q = 0; q < m; ++q) { const int h = loop[size_t(q)]; st.ln[size_t(q)] = std::abs(dot(HV[size_t(h)], DIR(HA[size_t(h)], lab_at(h, 0)))); }
+        st.loop = loop; st.has_loop = true;
+        if (nn < 3 || nn > o.max_sides) { st.why = std::to_string(nn) + " sides"; return st; }
+        st.valid = true;
+        std::vector<double> e_;
+        for (int a = 0; a < nn; ++a) {
+            const int q0 = st.cq[size_t(a)], q1 = st.cq[size_t((a + 1) % nn)];
+            int q = (q0 + 1) % m; double sm = 0;
+            for (;;) { sm += st.ln[size_t(q)]; if (q == q1) break; q = (q + 1) % m; }
+            e_.push_back(sm);
+        }
+        const double tol = *std::min_element(e_.begin(), e_.end());
+        auto E = [&](int i) { return e_[size_t(((i % nn) + nn) % nn)]; };
+        bool g = true;
+        if (nn == 4) g = std::abs(E(0) - E(2)) <= tol && std::abs(E(1) - E(3)) <= tol;
+        else if (nn == 3) { for (int q = 0; q < 3; ++q) g = g && E(q) <= E(q + 1) + E(q + 2) + tol; }
+        else if (nn == 5) { for (int q = 0; q < 5; ++q) g = g && E(q) + E(q + 1) + E(q + 4) + tol >= E(q + 2) + E(q + 3); }
+        else { for (int q = 0; q < nn; ++q) g = g && E(q) <= E(q + 2) + E(q + 4) + tol; }
+        st.geom = g;
+        bool big = area > o.max_area * TOTA;
+        if (nn == 4) {
+            const double pa = 0.25 * (E(0) + E(2)) * (E(1) + E(3)), q = area / std::max(pa, 1e-12);
+            big = big || !(1.0 / o.iso <= q && q <= o.iso);
+        }
+        st.size = !big;
+        st.small = area >= o.min_cells * HQ * HQ;
+        std::sort(sg.begin(), sg.end());
+        std::vector<int> want;
+        if (nn == 3) want = {1}; else if (nn == 5) want = {-1}; else if (nn == 6) want = {-2};
+        st.vm = sg == want;
+        return st;
+    };
+    // a path's edges into a_pe / a_pk. An edge two paths share is owned by the higher id, as a full pass
+    // writing them in id order leaves it; a_multi remembers the others for when the owner goes.
+    auto put = [&](int id) {
+        const auto& nd = paths.at(id).nodes; const int m = int(nd.size()), cnt = paths.at(id).closed ? m : m - 1;
+        auto& he = a_he[id]; he.clear();
+        for (int k = 0; k < cnt; ++k) {
+            const int h = hedge(nd[size_t(k)] / 4, nd[size_t((k + 1) % m)] / 4), e = EID[size_t(h)];
+            he.push_back(h);
+            if (a_pe[size_t(e)] >= 0) {
+                auto& ml = a_multi[e];
+                if (ml.empty()) ml.push_back({a_pe[size_t(e)], a_pk[size_t(e)]});
+                ml.push_back({id, k});
+                if (id < a_pe[size_t(e)]) continue;
+            }
+            a_pe[size_t(e)] = id; a_pk[size_t(e)] = k;
+        }
+    };
+    auto unput = [&](int id, int e) {
+        auto it = a_multi.find(e);
+        if (it == a_multi.end()) { a_pe[size_t(e)] = -1; a_pk[size_t(e)] = -1; return; }
+        auto& ml = it->second;
+        ml.erase(std::remove_if(ml.begin(), ml.end(), [&](const std::pair<int, int>& x) { return x.first == id; }), ml.end());
+        const auto top = *std::max_element(ml.begin(), ml.end());
+        a_pe[size_t(e)] = top.first; a_pk[size_t(e)] = top.second;
+        if (ml.size() < 2) a_multi.erase(it);
+    };
     auto analyse = [&]() {
-        State S;
-        std::vector<int> pe(size_t(NE), -1), pk(size_t(NE), -1);
-        for (const auto& kv : paths) {
-            const auto& nd = kv.second.nodes; const int m = int(nd.size()), cnt = kv.second.closed ? m : m - 1;
-            for (int k = 0; k < cnt; ++k) {
-                const int h = hedge(nd[size_t(k)] / 4, nd[size_t((k + 1) % m)] / 4);
-                const int e = EID[size_t(h)]; pe[size_t(e)] = kv.first; pk[size_t(e)] = k;
+        std::vector<int> ids; ids.reserve(paths.size());
+        for (const auto& kv : paths) ids.push_back(kv.first);
+        if (!(a_have && ids == a_ids)) for (bool full = !a_have;; full = true) {
+            std::vector<int> grow, keep;          // faces to re-flood (ascending); old patches kept whole
+            if (!full) {
+                std::vector<int> gone, came;
+                std::set_difference(a_ids.begin(), a_ids.end(), ids.begin(), ids.end(), std::back_inserter(gone));
+                std::set_difference(ids.begin(), ids.end(), a_ids.begin(), a_ids.end(), std::back_inserter(came));
+                std::vector<char> hit(a_faces.size(), 0);
+                for (int id : gone) {
+                    for (int h : a_he[id]) {
+                        unput(id, EID[size_t(h)]);
+                        hit[size_t(a_lab[size_t(HF[size_t(h)])])] = 1; hit[size_t(a_lab[size_t(HF[size_t(TW[size_t(h)])])])] = 1;
+                    }
+                    a_he.erase(id);
+                }
+                for (int id : came) {
+                    put(id);
+                    for (int h : a_he[id]) { hit[size_t(a_lab[size_t(HF[size_t(h)])])] = 1; hit[size_t(a_lab[size_t(HF[size_t(TW[size_t(h)])])])] = 1; }
+                }
+                if (!full) {
+                    for (int r = 0; r < int(a_faces.size()); ++r)
+                        if (hit[size_t(r)]) grow.insert(grow.end(), a_faces[size_t(r)].begin(), a_faces[size_t(r)].end());
+                        else keep.push_back(r);
+                    std::sort(grow.begin(), grow.end());
+                }
             }
+            if (full) {
+                std::fill(a_pe.begin(), a_pe.end(), -1); std::fill(a_pk.begin(), a_pk.end(), -1); a_he.clear(); a_multi.clear();
+                for (int id : ids) put(id);
+                grow.resize(size_t(nf)); std::iota(grow.begin(), grow.end(), 0); keep.clear();
+            }
+            // flood the re-labelled faces, lowest face first, so each piece comes out in its final order
+            const int pend = ++a_st, done = ++a_st; bool leak = false;
+            for (int f : grow) a_fst[size_t(f)] = pend;
+            std::vector<std::vector<int>> comps; std::vector<int> stk;
+            for (int f0 : grow) {
+                if (a_fst[size_t(f0)] != pend) continue;
+                comps.emplace_back(); auto& cf = comps.back();
+                a_fst[size_t(f0)] = done; stk.assign(1, f0);
+                while (!stk.empty()) {
+                    const int f = stk.back(); stk.pop_back(); cf.push_back(f);
+                    for (int k = 0; k < 3; ++k) {
+                        const int h = 3 * f + k;
+                        if (a_pe[size_t(EID[size_t(h)])] >= 0) continue;
+                        const int g = HF[size_t(TW[size_t(h)])];
+                        if (a_fst[size_t(g)] == pend) { a_fst[size_t(g)] = done; stk.push_back(g); }
+                        else if (a_fst[size_t(g)] != done) leak = true;   // reached a patch thought untouched
+                    }
+                }
+                std::sort(cf.begin(), cf.end());
+            }
+            if (leak) { std::printf("[trace] patch labels drifted, full pass\n"); continue; }
+            // number all patches by their lowest face
+            std::vector<std::array<int, 3>> rr;        // (lowest face, old patch or -1, new piece or -1)
+            for (int r : keep) rr.push_back({a_faces[size_t(r)][0], r, -1});
+            for (int c = 0; c < int(comps.size()); ++c) rr.push_back({comps[size_t(c)][0], -1, c});
+            std::sort(rr.begin(), rr.end());
+            const int n = int(rr.size());
+            std::vector<std::vector<int>> nfc(static_cast<size_t>(n)); std::vector<PInfo> ninfo(static_cast<size_t>(n)); std::vector<char> isnew(size_t(n), 0);
+            for (int i = 0; i < n; ++i) {
+                const int r = rr[size_t(i)][1];
+                if (r >= 0) {
+                    nfc[size_t(i)] = std::move(a_faces[size_t(r)]); ninfo[size_t(i)] = std::move(a_info[size_t(r)]);
+                    if (r != i) for (int f : nfc[size_t(i)]) a_lab[size_t(f)] = i;
+                } else {
+                    nfc[size_t(i)] = std::move(comps[size_t(rr[size_t(i)][2])]); isnew[size_t(i)] = 1;
+                    for (int f : nfc[size_t(i)]) a_lab[size_t(f)] = i;
+                }
+            }
+            std::vector<std::vector<int>> sp(static_cast<size_t>(n));
+            for (int v : sv) { const int r = a_lab[size_t(HF[size_t(hv[size_t(v)])])]; if (isnew[size_t(r)]) sp[size_t(r)].push_back(Q4[size_t(v)]); }
+            std::vector<int> hs;
+            for (int i = 0; i < n; ++i) {
+                if (!isnew[size_t(i)]) continue;
+                hs.clear(); double area = 0; int nvp = 0; const int vst = ++a_st;
+                for (int f : nfc[size_t(i)]) {
+                    area += FAR[size_t(f)];
+                    for (int k = 0; k < 3; ++k) {
+                        const int h = 3 * f + k, v = HA[size_t(h)];
+                        if (a_lab[size_t(HF[size_t(TW[size_t(h)])])] != i) hs.push_back(h);
+                        if (a_vst[size_t(v)] != vst) { a_vst[size_t(v)] = vst; ++nvp; }
+                    }
+                }
+                ninfo[size_t(i)] = patch_info(hs, nvp, int(nfc[size_t(i)].size()), area, std::move(sp[size_t(i)]));
+            }
+            a_faces = std::move(nfc); a_info = std::move(ninfo); a_ids = ids; a_have = true;
+            break;
         }
-        std::vector<int> par(static_cast<size_t>(nf)); std::iota(par.begin(), par.end(), 0);
-        auto find = [&](int x) { while (par[size_t(x)] != x) { par[size_t(x)] = par[size_t(par[size_t(x)])]; x = par[size_t(x)]; } return x; };
-        for (int h = 0; h < nh; ++h)
-            if (HA[size_t(h)] < HB[size_t(h)] && pe[size_t(EID[size_t(h)])] < 0) {
-                const int a = find(HF[size_t(h)]), b = find(HF[size_t(TW[size_t(h)])]);
-                if (a != b) par[size_t(std::max(a, b))] = std::min(a, b);
-            }
-        std::vector<int> lab(static_cast<size_t>(nf)), rl(size_t(nf), -1); int n = 0;
-        for (int f = 0; f < nf; ++f) { const int r = find(f); if (rl[size_t(r)] < 0) rl[size_t(r)] = n++; lab[size_t(f)] = rl[size_t(r)]; }
-        std::vector<std::vector<int>> byp(static_cast<size_t>(n));
-        for (int h = 0; h < nh; ++h) if (lab[size_t(HF[size_t(h)])] != lab[size_t(HF[size_t(TW[size_t(h)])])]) byp[size_t(lab[size_t(HF[size_t(h)])])].push_back(h);
-        std::vector<int> nfp(size_t(n), 0), nvp(size_t(n), 0); std::vector<double> area(size_t(n), 0.0);
-        for (int f = 0; f < nf; ++f) { nfp[size_t(lab[size_t(f)])]++; area[size_t(lab[size_t(f)])] += FAR[size_t(f)]; }
-        for (int v = 0; v < nv; ++v) {
-            int seen[16]; int ns = 0;
-            for (int k = vs_start[size_t(v)]; k < vs_start[size_t(v) + 1]; ++k) {
-                const int r = lab[size_t(HF[size_t(vs_h[size_t(k)])])]; bool dup = false;
-                for (int i = 0; i < ns; ++i) dup = dup || seen[i] == r;
-                if (!dup) { if (ns < 16) seen[ns++] = r; nvp[size_t(r)]++; }
-            }
-        }
-        std::vector<std::vector<int>> sp(static_cast<size_t>(n));
-        for (int v : sv) sp[size_t(lab[size_t(HF[size_t(hv[size_t(v)])])])].push_back(Q4[size_t(v)]);
-        S.info.assign(size_t(n), PInfo{});
-        auto lab_at = [&](int h, int end) {      // field label of travel along h at its start (0) / end (1)
-            const int e = EID[size_t(h)]; const auto& nd = paths.at(pe[size_t(e)]).nodes; const int k = pk[size_t(e)], m = int(nd.size());
-            const bool fwd = nd[size_t(k)] / 4 == HA[size_t(h)];
-            if (end == 0) return fwd ? nd[size_t(k)] % 4 : (nd[size_t((k + 1) % m)] % 4 + 2) % 4;
-            return fwd ? nd[size_t((k + 1) % m)] % 4 : (nd[size_t(k)] % 4 + 2) % 4;
-        };
-        std::unordered_map<int, int> outh;
-        for (int r = 0; r < n; ++r) {
-            PInfo& st = S.info[size_t(r)]; st.area = area[size_t(r)];
-            const auto& hs = byp[size_t(r)];
-            if (hs.empty()) { st.why = "no border"; continue; }
-            const int eul = nvp[size_t(r)] - (3 * nfp[size_t(r)] + int(hs.size())) / 2 + nfp[size_t(r)];
-            outh.clear(); bool pinch = false;
-            for (int h : hs) { if (outh.count(HA[size_t(h)])) pinch = true; outh[HA[size_t(h)]] = h; }
-            if (pinch || eul != 1) { st.why = "not a disc"; continue; }
-            std::vector<int> loop{hs[0]};
-            for (;;) {
-                auto it = outh.find(HB[size_t(loop.back())]);
-                if (it == outh.end() || it->second == loop[0]) break;
-                loop.push_back(it->second);
-                if (loop.size() > hs.size()) break;
-            }
-            if (loop.size() != hs.size()) { st.why = "two borders"; continue; }
-            const int m = int(loop.size());
-            std::vector<int> turns(static_cast<size_t>(m));
-            bool inward = false;
-            for (int q = 0; q < m; ++q) {
-                turns[size_t(q)] = ((lab_at(loop[size_t((q + 1) % m)], 0) - lab_at(loop[size_t(q)], 1)) % 4 + 4) % 4;
-                inward = inward || turns[size_t(q)] >= 2;
-            }
-            if (inward) {
-                st.n = -1; st.why = "inward turn";
-                for (int q = 0; q < m; ++q)
-                    if (turns[size_t(q)] >= 2)
-                        st.inward.push_back({HB[size_t(loop[size_t(q)])], lab_at(loop[size_t(q)], 1), (lab_at(loop[size_t((q + 1) % m)], 0) + 2) % 4});
-                continue;
-            }
-            for (int q = 0; q < m; ++q) if (turns[size_t(q)] == 1) st.cq.push_back(q);
-            const int nn = int(st.cq.size()); st.n = nn;
-            for (int q : st.cq) st.corners.push_back({HB[size_t(loop[size_t(q)])], HF[size_t(loop[size_t(q)])]});
-            st.ln.resize(size_t(m));
-            for (int q = 0; q < m; ++q) { const int h = loop[size_t(q)]; st.ln[size_t(q)] = std::abs(dot(HV[size_t(h)], DIR(HA[size_t(h)], lab_at(h, 0)))); }
-            st.loop = loop; st.has_loop = true;
-            if (nn < 3 || nn > o.max_sides) { st.why = std::to_string(nn) + " sides"; continue; }
-            st.valid = true;
-            std::vector<double> e_;
-            for (int a = 0; a < nn; ++a) {
-                const int q0 = st.cq[size_t(a)], q1 = st.cq[size_t((a + 1) % nn)];
-                int q = (q0 + 1) % m; double sm = 0;
-                for (;;) { sm += st.ln[size_t(q)]; if (q == q1) break; q = (q + 1) % m; }
-                e_.push_back(sm);
-            }
-            const double tol = *std::min_element(e_.begin(), e_.end());
-            auto E = [&](int i) { return e_[size_t(((i % nn) + nn) % nn)]; };
-            bool g = true;
-            if (nn == 4) g = std::abs(E(0) - E(2)) <= tol && std::abs(E(1) - E(3)) <= tol;
-            else if (nn == 3) { for (int q = 0; q < 3; ++q) g = g && E(q) <= E(q + 1) + E(q + 2) + tol; }
-            else if (nn == 5) { for (int q = 0; q < 5; ++q) g = g && E(q) + E(q + 1) + E(q + 4) + tol >= E(q + 2) + E(q + 3); }
-            else { for (int q = 0; q < nn; ++q) g = g && E(q) <= E(q + 2) + E(q + 4) + tol; }
-            st.geom = g;
-            bool big = area[size_t(r)] > o.max_area * TOTA;
-            if (nn == 4) {
-                const double pa = 0.25 * (E(0) + E(2)) * (E(1) + E(3)), q = area[size_t(r)] / std::max(pa, 1e-12);
-                big = big || !(1.0 / o.iso <= q && q <= o.iso);
-            }
-            st.size = !big;
-            st.small = area[size_t(r)] >= o.min_cells * HQ * HQ;
-            std::vector<int> sg = sp[size_t(r)]; std::sort(sg.begin(), sg.end());
-            std::vector<int> want;
-            if (nn == 3) want = {1}; else if (nn == 5) want = {-1}; else if (nn == 6) want = {-2};
-            st.vm = sg == want;
-        }
-        S.lab = std::move(lab); S.pe = std::move(pe);
+        State S; S.lab = a_lab; S.info = a_info; S.pe = a_pe;
         return S;
     };
     auto count_bad = [](const State& S) { int b = 0; for (const auto& s : S.info) b += !s.valid; return b; };
@@ -657,11 +753,21 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd,
         }
     };
 
+    // distance to the paths so far, kept from round to round: paths only get added until the clean-up, so
+    // each round extends it from the new paths instead of starting over (a path gone = start over)
+    std::vector<double> dd; std::set<int> dd_ids;
     auto run_round = [&](std::vector<Path>& cands, const std::string& tag) {
         if (cands.empty()) return 0;
         State S = analyse();
-        std::vector<double> d(size_t(nv), kInf);
-        { std::vector<int> pv; for (const auto& kv : paths) for (int nd : kv.second.nodes) pv.push_back(nd / 4); vdist_update(pv, d); }
+        {
+            bool gone = dd.empty();
+            for (int id : dd_ids) if (!paths.count(id)) { gone = true; break; }
+            if (gone) { dd.assign(size_t(nv), kInf); dd_ids.clear(); }
+            std::vector<int> pv;
+            for (const auto& kv : paths) if (dd_ids.insert(kv.first).second) for (int nd : kv.second.nodes) pv.push_back(nd / 4);
+            vdist_update(pv, dd);
+        }
+        std::vector<double>& d = dd;
         auto score = [&](const Path& p) { double s = kInf; for (int nd : p.nodes) s = std::min(s, d[size_t(nd / 4)]); return s; };
         std::priority_queue<std::pair<double, int>> heap;
         for (int k = 0; k < int(cands.size()); ++k) heap.push({score(cands[size_t(k)]), -k});
@@ -698,8 +804,8 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd,
                     if (conflicts(q.nodes, vl2)) continue;
                 }
             }
-            add(p);
-            if (SYM && !same) add(q);
+            dd_ids.insert(add(p));
+            if (SYM && !same) dd_ids.insert(add(q));
             ++n_in;
             S = analyse();
             std::vector<int> nvx;

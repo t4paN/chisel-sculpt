@@ -50,10 +50,12 @@ struct Options {
     bool   relax_all    = false;   // relax moves border points + corners too (no landmark lines to keep)
     int    len_mode     = 0;       // row counts vs target: 0 = |n - t|, 1 = (n - t)^2, 2 = (n - t)^2 / t
     double mip_gap      = 1e-4;    // row-count solve stops this close to the best possible (relative)
+    bool   start_relay  = false;   // first row-count solve starts from a fractional-spokes answer (~2.5x faster on traced layouts)
     double pair_price   = 2.0;     // facing sides may differ (one 3/5 pair); <= 0 = never
     double min_region   = 40.0;    // regions under this many cells (at corner_quads) merge; 0 = off
     bool   self_sym_pairs = true;  // regions crossing the mirror line may take pairs
     int    fit_sizes    = 4;       // size-fit rounds after the first fill
+    double fit_time     = 60.0;    // seconds each size-fit round's row-count solve may take (the first gets 60)
     int    relax        = 300;
     double area_w       = 1.0;     // 0 = plain smoothing, 1 = pull towards bigger neighbour cells
     int    max_eval     = 3000;    // repair: layouts scored at most

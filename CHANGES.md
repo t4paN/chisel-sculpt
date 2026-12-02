@@ -2,6 +2,15 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-02 — Quad flow: Patch layout keeps pockets, 3x faster (dev-only)
+- Fill: each patch is flattened (mean-value weights, then stretch-evening rounds), its rows are placed through that map onto the true surface, and relax slides points along the surface. Before, rows were blended in 3D and snapped to the nearest surface point, which put lids over pockets. Male head, R180, mirror off: worst surface miss 4.0 to 0.7 voxels, nostrils back; poles unchanged on all five test models.
+- Row counts are solved to within 2% of the best instead of 0.01%: same layouts; Patch layout in the app 120 s to 43 s on that head.
+- Trace: patch labels are updated in place (only patches a path came or went from are re-flooded), and the distance-to-paths field is kept between rounds. Output unchanged; trace 27 s to 7 s.
+- The first row-count solve starts from a fractional-spokes answer (`Options::start_relay`, on in the quick preset and the app): whole spokes in 3-/5-sided patches took 8 of its 11 s. Now 4 s, scores within 0.6%.
+- In the app, same head: Patch layout 43 s to 14 s.
+- Mirror merge at R128 still lids the male head's nostrils: a 5-sided patch gets strips 1-2 cells across there (a cell-count issue, not the fill).
+- `chisel-layout --fit-time`, `--start-relay`.
+
 ## 2026-12-02 — Quad flow: Patch layout uses the traced layout (dev-only)
 - The merge's Patch layout pattern now traces its layout from a cross field, with the settings of chisel-layout's new `--preset quick` (curvature pull 0.5, 2 fills, one quad per merge vertex). Male head, mirror merge, R128: 92 poles, size spread 0.19, layout in ~35 s off the main thread.
 - Drawn Flow lines are ignored by it; `CHISEL_PATCH_LAYOUT=graph` brings back the older layout that uses them as borders.

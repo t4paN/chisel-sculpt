@@ -207,6 +207,9 @@ struct Milp {
         }
         hs.run();
         if (hs.getInfo().primal_solution_status != kSolutionStatusFeasible) return false;
+        if (hs.getModelStatus() == HighsModelStatus::kTimeLimit)
+            std::printf("   [counts] solver hit its %.0f s limit: best answer found so far kept (gap %.2g%%)\n",
+                        time_limit, 100.0 * hs.getInfo().mip_gap);
         x = hs.getSolution().col_value;
         return true;
 #else
@@ -215,6 +218,24 @@ struct Milp {
 #endif
     }
 };
+
+// dynamic share-out for uneven jobs (one patch each); serial on the web
+template <class Fn> void par_each(int n, Fn fn) {
+#ifdef __EMSCRIPTEN__
+    for (int i = 0; i < n; ++i) fn(i);
+#else
+    unsigned nt = std::min(std::max(1u, std::thread::hardware_concurrency()), 16u);
+    std::atomic<int> next{0};
+    auto work = [&]() { for (int i; (i = next++) < n;) fn(i); };
+    if (nt <= 1 || n < 2) { work(); return; }
+    std::vector<std::thread> pool;
+    for (unsigned t = 0; t < nt; ++t) pool.emplace_back(work);
+    for (auto& th : pool) th.join();
+#endif
+}
+
+// A point held on the sculpt itself: a triangle and barycentric weights, not a free 3D position.
+struct SP { int f = -1; double b[3] = {0, 0, 0}; };
 
 // ---- the sculpt ---------------------------------------------------------------------
 struct Surf {
@@ -225,6 +246,9 @@ struct Surf {
     std::vector<int> tw;                                      // mirror twin per vertex (empty: not mirrored)
     std::unordered_map<uint64_t, int> face_of;               // sorted corner triple -> face
     std::vector<double> farea;
+    std::vector<V3> fn;                                       // unit face normals
+    std::vector<std::array<int, 3>> fadj;                     // face across the edge opposite corner k (-1: none)
+    std::vector<int> ftw;                                     // mirror twin per face (empty: not mirrored)
     double area = 0;
     KdTree tree;
 
@@ -262,6 +286,120 @@ struct Surf {
         if (dmax < 1e-3) tw = tw_;
         face_of.reserve(nf);
         for (size_t f = 0; f < nf; ++f) face_of[tri_key(F[f][0], F[f][1], F[f][2])] = int(f);
+        fn.resize(nf); fadj.assign(nf, {-1, -1, -1});
+        for (size_t f = 0; f < nf; ++f) {
+            const auto& t = F[f];
+            V3 c = cross(V[size_t(t[1])] - V[size_t(t[0])], V[size_t(t[2])] - V[size_t(t[0])]);
+            fn[f] = c * (1.0 / (norm(c) + 1e-30));
+            for (int k = 0; k < 3; ++k) {
+                const auto& e = ed.at(ekey(t[size_t((k + 1) % 3)], t[size_t((k + 2) % 3)]));
+                fadj[f][size_t(k)] = e[0] == int(f) ? e[1] : e[0];
+            }
+        }
+        if (!tw.empty()) {
+            ftw.assign(nf, -1);
+            for (size_t f = 0; f < nf; ++f) {
+                const auto& t = F[f];
+                auto it = face_of.find(tri_key(tw[size_t(t[0])], tw[size_t(t[1])], tw[size_t(t[2])]));
+                if (it != face_of.end()) ftw[f] = it->second;
+            }
+        }
+    }
+    V3 at(const SP& p) const {
+        const auto& t = F[size_t(p.f)];
+        return V[size_t(t[0])] * p.b[0] + V[size_t(t[1])] * p.b[1] + V[size_t(t[2])] * p.b[2];
+    }
+    // barycentric weights of x (taken into the triangle's plane)
+    void bary(int f, const V3& x, double b[3]) const {
+        const auto& t = F[size_t(f)];
+        const V3 a = V[size_t(t[0])], v0 = V[size_t(t[1])] - a, v1 = V[size_t(t[2])] - a, v2 = x - a;
+        double d00 = dot(v0, v0), d01 = dot(v0, v1), d11 = dot(v1, v1), d20 = dot(v2, v0), d21 = dot(v2, v1);
+        double den = d00 * d11 - d01 * d01;
+        if (!(den > 1e-300)) { b[0] = 1; b[1] = b[2] = 0; return; }
+        b[1] = (d11 * d20 - d01 * d21) / den; b[2] = (d00 * d21 - d01 * d20) / den; b[0] = 1 - b[1] - b[2];
+    }
+    static void clamp_bary(double b[3]) {
+        double s = 0;
+        for (int k = 0; k < 3; ++k) { b[k] = std::max(0.0, b[k]); s += b[k]; }
+        if (s > 0) for (int k = 0; k < 3; ++k) b[k] /= s;
+        else { b[0] = 1; b[1] = b[2] = 0; }
+    }
+    SP at_vertex(int v) const {
+        SP p; p.f = vf[size_t(vf_start[size_t(v)])];
+        for (int k = 0; k < 3; ++k) p.b[k] = F[size_t(p.f)][size_t(k)] == v ? 1.0 : 0.0;
+        return p;
+    }
+    // closest point on the triangles round seed and its ring, as a surface point
+    SP locate(const V3& x, int seed) const {
+        SP best; double bd = kInf; V3 bc;
+        auto tri = [&](int f) {
+            const auto& t = F[size_t(f)];
+            V3 c = closest_on_tri(x, V[size_t(t[0])], V[size_t(t[1])], V[size_t(t[2])]);
+            V3 d = c - x; double dd = dot(d, d);
+            if (dd < bd) { bd = dd; best.f = f; bc = c; }
+        };
+        for (int k = vf_start[size_t(seed)]; k < vf_start[size_t(seed) + 1]; ++k) {
+            int f = vf[size_t(k)]; tri(f);
+            for (int v : F[size_t(f)])
+                if (v != seed) for (int m = vf_start[size_t(v)]; m < vf_start[size_t(v) + 1]; ++m) tri(vf[size_t(m)]);
+        }
+        if (best.f >= 0) { bary(best.f, bc, best.b); clamp_bary(best.b); }
+        return best;
+    }
+    SP locate_exact(const V3& x) const { return locate(x, tree.nearest(x)); }
+    // the same spot on the other half (mirrored sculpts are exact copies, triangle for triangle)
+    bool mirror_sp(const SP& p, SP& out) const {
+        if (ftw.empty() || p.f < 0) return false;
+        int g = ftw[size_t(p.f)];
+        if (g < 0) return false;
+        SP o; o.f = g; int hit = 0;
+        for (int k = 0; k < 3; ++k) {
+            int m = tw[size_t(F[size_t(p.f)][size_t(k)])];
+            for (int j = 0; j < 3; ++j) if (F[size_t(g)][size_t(j)] == m) { o.b[j] = p.b[k]; hit |= 1 << j; }
+        }
+        if (hit != 7) return false;
+        out = o; return true;
+    }
+    // Moves p by d along the sculpt: straight across each triangle, unfolded over every edge it
+    // crosses. A point can't leave the surface or jump a gap to a nearer wall, which snapping to
+    // the nearest surface point does in a pocket (the walls are nearer to the rim than the floor).
+    SP walk(SP p, V3 d) const {
+        if (p.f < 0) return p;
+        d = d - fn[size_t(p.f)] * dot(d, fn[size_t(p.f)]);
+        int came = -1;                                    // corner opposite the edge we came in over
+        for (int step = 0; step < 256; ++step) {
+            const auto& t = F[size_t(p.f)];
+            double q[3]; bary(p.f, at(p) + d, q);
+            if (came >= 0 && q[came] < 0) {               // running along the entry edge: rounding, not a way back
+                q[came] = 0; double s = q[0] + q[1] + q[2];
+                if (s > 0) for (double& w : q) w /= s;
+            }
+            if (q[0] >= 0 && q[1] >= 0 && q[2] >= 0) { std::copy(q, q + 3, p.b); return p; }
+            int k = -1; double tmin = kInf;               // first weight to reach 0: leave over the edge opposite it
+            for (int i = 0; i < 3; ++i)
+                if (q[i] < 0) { double tt = p.b[i] / (p.b[i] - q[i]); if (tt < tmin) { tmin = tt; k = i; } }
+            tmin = std::min(1.0, std::max(0.0, tmin));
+            double e[3];
+            for (int i = 0; i < 3; ++i) e[i] = p.b[i] + tmin * (q[i] - p.b[i]);
+            e[k] = 0; clamp_bary(e);
+            int g = fadj[size_t(p.f)][size_t(k)];
+            if (g < 0) { std::copy(e, e + 3, p.b); return p; }   // open border: stop on it
+            const int a = t[size_t((k + 1) % 3)], c = t[size_t((k + 2) % 3)];
+            const V3 r = d * (1 - tmin);
+            V3 eh = V[size_t(c)] - V[size_t(a)]; eh = eh * (1.0 / (norm(eh) + 1e-30));
+            auto perp = [&](V3 w) { w = w - eh * dot(w, eh); return w * (1.0 / (norm(w) + 1e-30)); };
+            const V3 out_f = perp(V[size_t(a)] - V[size_t(t[size_t(k)])]);
+            const auto& tg = F[size_t(g)];
+            int ia = -1, ic = -1, io = -1;
+            for (int j = 0; j < 3; ++j) { if (tg[size_t(j)] == a) ia = j; else if (tg[size_t(j)] == c) ic = j; else io = j; }
+            if (ia < 0 || ic < 0 || io < 0) { std::copy(e, e + 3, p.b); return p; }
+            const V3 in_g = perp(V[size_t(tg[size_t(io)])] - V[size_t(a)]);
+            d = eh * dot(r, eh) + in_g * dot(r, out_f);
+            p.f = g; p.b[ia] = e[(k + 1) % 3]; p.b[ic] = e[(k + 2) % 3]; p.b[io] = 0;
+            came = io;
+        }
+        clamp_bary(p.b);
+        return p;
     }
     static uint64_t tri_key(int a, int b, int c) {
         int s[3] = {a, b, c}; std::sort(s, s + 3);
@@ -663,15 +801,37 @@ struct Layout {
     // sides of a four-sided region equal, else they may differ at that price
     int    len_mode = 0;                           // quantize length term, see there
     double mip_gap  = 1e-4;                        // quantize: stop when this close to the best possible
+    double mip_time = 60.0;                        // quantize: seconds the solve may take (best found so far kept)
     std::vector<int> warm_cnt;                     // quantize: the last answer's counts, a start for the next
     double mis_w_fill = 0.3;                       // price per cell of a facing-sides miss (pairs)
+    // Round 1 has no earlier answer to start from, and finding any answer at all is its slow part: the spokes
+    // of 3-/5-sided patches must be whole, i.e. each such patch's border even, and that parity puzzle took 8 of
+    // 10.7 s on goggs R180 (2026-12-02). start_relay: solve with fractional spokes first (fast), re-solve the
+    // real rules with every count held within 1 (then 2) of that, and hand the result to the full solve as its
+    // start. The full solve still proves its gap, so the answer is as good as before: R180 round 1 4.1 s.
+    bool start_relay = false;
+    int  relay_stage = 0, relay_win = 1;           // 1 = spokes fractional, 2 = counts held within relay_win of warm_cnt
     bool quantize(double h, bool sym, double pair_price, Quant& q, double mis_w = -1.0) {
         if (mis_w < 0) mis_w = mis_w_fill;
+        if (start_relay && relay_stage == 0 && warm_cnt.size() != arcs.size()) {
+            const double g = mip_gap;
+            relay_stage = 1; bool ok = quantize(h, sym, pair_price, q, mis_w);
+            if (ok) {
+                relay_stage = 2; mip_gap = std::max(g, 0.05);       // only a start: the full solve below closes the gap
+                for (relay_win = 1; relay_win <= 2; ++relay_win) if ((ok = quantize(h, sym, pair_price, q, mis_w))) break;
+                mip_gap = g; relay_win = 1;
+            }
+            relay_stage = 0;
+            if (!ok) warm_cnt.clear();                               // no start: the full solve searches as before
+        }
         if (!patches(q)) return false;
         const int na = int(arcs.size());
         std::vector<double> tgt = arc_targets(h);
         Milp M;
-        for (int a = 0; a < na; ++a) M.var(0.0, 1, kInf, true);                 // n_a
+        for (int a = 0; a < na; ++a) {                                          // n_a
+            if (relay_stage == 2 && int(warm_cnt.size()) == na) M.var(0.0, std::max(1, warm_cnt[size_t(a)] - relay_win), warm_cnt[size_t(a)] + relay_win, true);
+            else M.var(0.0, 1, kInf, true);
+        }
         // length term per arc: len_mode 0 = |n - t|, 1 = (n - t)^2 (paper), 2 = (n - t)^2 / t (a short side
         // off by 2 cells costs more than a long one). Squared spreads a chain's error over many arcs; the
         // L1 term let a few arcs take it all (cell sizes 0.2x..3x the median on the orc, 2026-12-02).
@@ -681,7 +841,7 @@ struct Layout {
             size_t n = q.sides[size_t(r)].size();
             if (n == 4) continue;
             qoff[r] = int(M.c.size());
-            for (size_t i = 0; i < n; ++i) M.var(0.0, 1, kInf, true);           // spokes
+            for (size_t i = 0; i < n; ++i) M.var(0.0, 1, kInf, relay_stage != 1);   // spokes
         }
         std::vector<int> rt;
         if (pair_price >= 0) rt = region_twins();
@@ -792,8 +952,8 @@ struct Layout {
         std::vector<double> x;
         std::vector<std::pair<int, double>> hint;
         if (int(warm_cnt.size()) == na) for (int a = 0; a < na; ++a) hint.push_back({a, double(warm_cnt[size_t(a)])});
-        if (!M.solve(x, mip_gap, 60.0, &hint)) {
-            if (!diag_skip.empty()) return false;
+        if (!M.solve(x, mip_gap, mip_time, &hint)) {
+            if (!diag_skip.empty() || relay_stage) return false;
             if (sym) { std::printf("cell counts: no mirrored answer, solving unmirrored\n"); return quantize(h, false, pair_price, q, mis_w); }
             std::printf("cell count solve failed\n"); return false;
         }
@@ -1358,6 +1518,187 @@ struct Filled {
     std::vector<int> cnt;
 };
 
+// One patch's own sculpt triangles flattened onto its fill domain (unit square, or a regular
+// n-gon for 3/5 sides), so a fill point given in domain coordinates lands on the true surface,
+// pocket walls and floor included. The fill used to blend the borders in 3D and snap to the
+// nearest surface point; over a pocket the nearest point is the rim (goggs nostrils, 2026-12-02).
+// Mean-value weights: always positive, so the flattening can't fold on a convex domain.
+struct Chart {
+    using V2 = chords::V2;
+    bool ok = false;
+    int iters = 0;
+    double stretch0 = 0, stretch1 = 0;             // area-weighted stretch before / after the stretch rounds
+    std::vector<int> tris;                         // sculpt faces
+    std::vector<std::array<int, 3>> lt;            // their corners, local
+    std::vector<V2> uv;                            // per local vertex
+    double x0 = 0, y0 = 0, cs = 1; int gn = 1;     // bucket grid over the domain
+    std::vector<int> bstart, bid;
+
+    // border: (sculpt vertex, domain point) round the patch; false when the patch isn't a disc
+    // bounded by exactly that loop (then the caller keeps the old placement)
+    bool build(const Surf& S, const std::vector<int>& faces, const std::vector<std::pair<int, V2>>& border) {
+        tris = faces;
+        std::unordered_map<int, int> loc; loc.reserve(faces.size());
+        std::vector<int> gv; std::vector<int> nfaces;
+        lt.resize(faces.size());
+        for (size_t i = 0; i < faces.size(); ++i)
+            for (int k = 0; k < 3; ++k) {
+                int v = S.F[size_t(faces[i])][size_t(k)];
+                auto it = loc.find(v);
+                if (it == loc.end()) { it = loc.emplace(v, int(gv.size())).first; gv.push_back(v); nfaces.push_back(0); }
+                lt[i][size_t(k)] = it->second; nfaces[size_t(it->second)]++;
+            }
+        const size_t n = gv.size();
+        uv.assign(n, V2{0, 0});
+        std::vector<char> fixed(n, 0);
+        V2 cen{0, 0};
+        for (const auto& b : border) {
+            auto it = loc.find(b.first);
+            if (it == loc.end()) return false;
+            int i = it->second;
+            if (fixed[size_t(i)]) {
+                V2 d = uv[size_t(i)] - b.second;
+                if (d.x * d.x + d.y * d.y > 1e-18) return false;   // the loop passes here twice
+                continue;
+            }
+            fixed[size_t(i)] = 1; uv[size_t(i)] = b.second;
+        }
+        size_t nfix = 0;
+        for (size_t i = 0; i < n; ++i) if (fixed[i]) { cen = cen + uv[i]; ++nfix; }
+        if (nfix < 3) return false;
+        cen = cen * (1.0 / double(nfix));
+        // a vertex off the loop must have all its triangles in the patch (else there's another border)
+        for (size_t i = 0; i < n; ++i)
+            if (!fixed[i] && nfaces[i] != S.vf_start[size_t(gv[i]) + 1] - S.vf_start[size_t(gv[i])]) return false;
+        std::vector<std::vector<std::pair<int, double>>> nb(n);
+        for (const auto& t : lt)
+            for (int c = 0; c < 3; ++c) {
+                int i = t[size_t(c)], j = t[size_t((c + 1) % 3)], k = t[size_t((c + 2) % 3)];
+                if (fixed[size_t(i)]) continue;
+                const V3 P = S.V[size_t(gv[size_t(i)])];
+                V3 a = S.V[size_t(gv[size_t(j)])] - P, b = S.V[size_t(gv[size_t(k)])] - P;
+                double la = norm(a), lb = norm(b);
+                if (!(la > 0 && lb > 0)) continue;
+                double den = la * lb + dot(a, b), th = den > 1e-300 ? norm(cross(a, b)) / den : 1e6;   // tan(angle / 2)
+                th = std::min(th, 1e6);
+                nb[size_t(i)].push_back({j, th / la}); nb[size_t(i)].push_back({k, th / lb});
+            }
+        std::vector<int> inner;
+        for (size_t i = 0; i < n; ++i) if (!fixed[i]) { inner.push_back(int(i)); uv[i] = cen; }
+        // SOR; the factor is the textbook best for a grid this many points across
+        auto solve = [&]() {
+            const double D = std::max(2.0, std::sqrt(double(inner.size())) * 1.5);
+            double om = 2.0 / (1.0 + std::sin(kPi / D)), last = kInf;
+            for (int it = 0; it < 20000; ++it, ++iters) {
+                double md = 0;
+                for (int i : inner) {
+                    V2 s{0, 0}; double w = 0;
+                    for (const auto& e : nb[size_t(i)]) { s = s + uv[size_t(e.first)] * e.second; w += e.second; }
+                    if (!(w > 0)) continue;
+                    V2 d = s * (1.0 / w) - uv[size_t(i)];
+                    uv[size_t(i)] = uv[size_t(i)] + d * om;
+                    md = std::max(md, std::fabs(d.x) + std::fabs(d.y));
+                }
+                if (md < 1e-9) break;
+                if (it > 50 && md > last * 1.5 && om > 1.05) om = 1.0 + 0.5 * (om - 1.0);   // not settling: calmer
+                last = md;
+                if (!std::isfinite(md)) return false;
+            }
+            return true;
+        };
+        if (!inner.empty()) {
+            if (!solve()) return false;
+            // Stretch rounds (Yoshizawa, Belyaev, Seidel 2004): a pocket flattens into a sliver of the
+            // domain, so evenly spaced grid points skip it (goggs R128 nostrils: lids, fill alone).
+            // Each round divides the weights towards a vertex by its stretch, giving squeezed parts
+            // room, until the stretch stops falling.
+            std::vector<double> sv(n), sw(n);
+            auto stretch = [&]() {
+                double a2 = 0, a3 = 0;
+                for (size_t t = 0; t < lt.size(); ++t) {
+                    const V2 &p = uv[size_t(lt[t][0])], &q = uv[size_t(lt[t][1])], &r = uv[size_t(lt[t][2])];
+                    a2 += 0.5 * std::fabs((q.x - p.x) * (r.y - p.y) - (r.x - p.x) * (q.y - p.y));
+                    a3 += S.farea[size_t(tris[t])];
+                }
+                const double sc = a2 > 0 ? std::sqrt(a3 / a2) : 1.0;   // domain scaled to the patch's true area
+                std::fill(sv.begin(), sv.end(), 0.0); std::fill(sw.begin(), sw.end(), 0.0);
+                double tot = 0, ta = 0;
+                for (size_t t = 0; t < lt.size(); ++t) {
+                    const int i0 = lt[t][0], i1 = lt[t][1], i2 = lt[t][2];
+                    // a triangle with all three corners on the border (an ear where the border turns)
+                    // is set by the border alone and flattens to a sliver: no round can help it, and
+                    // its huge stretch would swamp the rest
+                    if (fixed[size_t(i0)] && fixed[size_t(i1)] && fixed[size_t(i2)]) continue;
+                    const double s1 = uv[size_t(i0)].x * sc, t1 = uv[size_t(i0)].y * sc, s2 = uv[size_t(i1)].x * sc, t2 = uv[size_t(i1)].y * sc,
+                                 s3 = uv[size_t(i2)].x * sc, t3 = uv[size_t(i2)].y * sc;
+                    const double A = 0.5 * ((s2 - s1) * (t3 - t1) - (s3 - s1) * (t2 - t1));
+                    const double a = S.farea[size_t(tris[t])];
+                    double st = 1e3;                                    // squashed flat: as stretched as allowed
+                    if (std::fabs(A) > 1e-300) {
+                        const V3 p1 = S.V[size_t(gv[size_t(i0)])], p2 = S.V[size_t(gv[size_t(i1)])], p3 = S.V[size_t(gv[size_t(i2)])];
+                        const V3 Ss = (p1 * (t2 - t3) + p2 * (t3 - t1) + p3 * (t1 - t2)) * (1.0 / (2 * A));
+                        const V3 St = (p1 * (s3 - s2) + p2 * (s1 - s3) + p3 * (s2 - s1)) * (1.0 / (2 * A));
+                        st = std::min(1e3, std::sqrt(0.5 * (dot(Ss, Ss) + dot(St, St))));
+                    }
+                    tot += a * st * st; ta += a;
+                    for (int v : lt[t]) { sv[size_t(v)] += a * st * st; sw[size_t(v)] += a; }
+                }
+                for (size_t i = 0; i < n; ++i) sv[i] = sw[i] > 0 ? std::sqrt(sv[i] / sw[i]) : 1.0;
+                return ta > 0 ? std::sqrt(tot / ta) : 0.0;
+            };
+            stretch0 = stretch1 = stretch();
+            for (int round = 0; round < 8; ++round) {
+                std::vector<V2> keep_uv = uv; auto keep_nb = nb;
+                for (int i : inner) for (auto& e : nb[size_t(i)]) e.second /= std::max(1e-3, sv[size_t(e.first)]);
+                if (!solve()) { uv = keep_uv; nb = keep_nb; break; }
+                double s = stretch();
+                if (!(s < stretch1 * 0.995)) { uv = keep_uv; nb = keep_nb; break; }
+                stretch1 = s;
+            }
+        }
+        // bucket grid
+        double x1 = -kInf, y1 = -kInf; x0 = kInf; y0 = kInf;
+        for (const auto& p : uv) { x0 = std::min(x0, p.x); y0 = std::min(y0, p.y); x1 = std::max(x1, p.x); y1 = std::max(y1, p.y); }
+        gn = std::max(1, std::min(128, int(std::sqrt(double(lt.size())))));
+        cs = std::max(x1 - x0, y1 - y0) / gn + 1e-12;
+        auto cell = [&](double x, double y, int& cx, int& cy) {
+            cx = std::max(0, std::min(gn - 1, int((x - x0) / cs))); cy = std::max(0, std::min(gn - 1, int((y - y0) / cs)));
+        };
+        std::vector<std::vector<int>> bk(size_t(gn * gn));
+        for (size_t i = 0; i < lt.size(); ++i) {
+            double a0 = kInf, a1 = -kInf, b0 = kInf, b1 = -kInf;
+            for (int v : lt[i]) { const V2& p = uv[size_t(v)]; a0 = std::min(a0, p.x); a1 = std::max(a1, p.x); b0 = std::min(b0, p.y); b1 = std::max(b1, p.y); }
+            int cx0, cy0, cx1, cy1; cell(a0, b0, cx0, cy0); cell(a1, b1, cx1, cy1);
+            for (int y = cy0; y <= cy1; ++y) for (int x = cx0; x <= cx1; ++x) bk[size_t(y * gn + x)].push_back(int(i));
+        }
+        bstart.assign(size_t(gn * gn + 1), 0);
+        for (size_t c = 0; c < bk.size(); ++c) bstart[c + 1] = bstart[c] + int(bk[c].size());
+        bid.clear(); bid.reserve(size_t(bstart.back()));
+        for (const auto& b : bk) bid.insert(bid.end(), b.begin(), b.end());
+        ok = true;
+        return true;
+    }
+    // domain point -> surface point (the flattened triangle holding it, its weights on the 3D corners)
+    SP eval(V2 p) const {
+        int best = -1; double bm = -kInf, bb[3] = {1, 0, 0};
+        auto test = [&](int i) {
+            const V2 &a = uv[size_t(lt[size_t(i)][0])], &b = uv[size_t(lt[size_t(i)][1])], &c = uv[size_t(lt[size_t(i)][2])];
+            V2 v0 = b - a, v1 = c - a, v2 = p - a;
+            double den = v0.x * v1.y - v1.x * v0.y;
+            if (std::fabs(den) < 1e-300) return;
+            double w1 = (v2.x * v1.y - v1.x * v2.y) / den, w2 = (v0.x * v2.y - v2.x * v0.y) / den, w0 = 1 - w1 - w2;
+            double m = std::min(w0, std::min(w1, w2));
+            if (m > bm) { bm = m; best = i; bb[0] = w0; bb[1] = w1; bb[2] = w2; }
+        };
+        int cx = std::max(0, std::min(gn - 1, int((p.x - x0) / cs))), cy = std::max(0, std::min(gn - 1, int((p.y - y0) / cs)));
+        for (int k = bstart[size_t(cy * gn + cx)]; k < bstart[size_t(cy * gn + cx) + 1]; ++k) test(bid[size_t(k)]);
+        if (bm < -1e-9) for (int i = 0; i < int(lt.size()); ++i) test(i);
+        SP s; if (best < 0) return s;
+        s.f = tris[size_t(best)]; std::copy(bb, bb + 3, s.b); Surf::clamp_bary(s.b);
+        return s;
+    }
+};
+
 std::vector<int> unique_valence(const std::vector<std::array<int, 4>>& Q, size_t nv) {
     std::vector<uint64_t> es; es.reserve(Q.size() * 4);
     for (const auto& q : Q) for (int k = 0; k < 4; ++k) es.push_back(ekey(q[size_t(k)], q[size_t((k + 1) % 4)]));
@@ -1376,14 +1717,75 @@ double quad_area(const std::vector<V3>& X, const std::array<int, 4>& q) {
 bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_price, Filled& out, bool verbose = true,
           bool relax_all = false) {
     const Surf& S = L.S;
+    using V2 = chords::V2;
+    // fill domains: the unit square for 4 sides (B[0] bottom, B[1] right, B[2] top, B[3] left, round
+    // counter-clockwise, as grid() and the row patterns lay them), a regular n-gon otherwise
+    auto dcorner = [](int n, int i) -> V2 {
+        i %= n;
+        if (n == 4) { static const V2 c4[4] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}}; return c4[i]; }
+        double a = 2.0 * kPi * i / n;
+        return {std::cos(a), std::sin(a)};
+    };
+    auto dside = [&](int n, int k, double s) { V2 a = dcorner(n, k), b = dcorner(n, k + 1); return a + (b - a) * s; };
+    std::vector<std::vector<int>> regf(size_t(L.nreg));
+    for (size_t f = 0; f < S.F.size(); ++f) regf[size_t(L.reg[f])].push_back(int(f));
     for (;;) {                                   // a region with no row pattern gets banned, then retry
         L.mismatched.clear();
         Quant q;
         const auto tq0 = std::chrono::steady_clock::now();
         if (!L.quantize(h, sym, pair_price, q)) return false;
         if (verbose) std::printf("   [fill] cell counts %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - tq0).count());
+        // every patch flattened onto its domain; a border vertex sits where its share of the side's
+        // cells puts it, so border point i of a side lands exactly on domain point i / n
+        std::vector<Chart> charts(size_t(L.nreg));
+        par_each(int(q.order.size()), [&](int oi) {
+            const int r = q.order[size_t(oi)];
+            const auto& sides = q.sides[size_t(r)];
+            const int n = int(sides.size());
+            if (n < 3) return;
+            std::vector<std::pair<int, V2>> border;
+            for (int k = 0; k < n; ++k) {
+                int nk = 0;
+                for (const auto& e : sides[size_t(k)]) nk += q.cnt[size_t(e.first)];
+                if (nk <= 0) return;
+                int o = 0;
+                for (const auto& e : sides[size_t(k)]) {
+                    const Arc& a = L.arcs[size_t(e.first)]; const std::vector<double> d = cumlen(a.P);
+                    const double len = d.back(); const int c = q.cnt[size_t(e.first)], np = int(a.path.size());
+                    for (int p = 0; p < np; ++p) {
+                        const int idx = e.second ? np - 1 - p : p;
+                        const double t = e.second ? len - d[size_t(idx)] : d[size_t(idx)];
+                        border.push_back({a.path[size_t(idx)], dside(n, k, (o + (len > 0 ? c * t / len : 0.0)) / nk)});
+                    }
+                    o += c;
+                }
+            }
+            charts[size_t(r)].build(S, regf[size_t(r)], border);
+        });
+        if (verbose) {
+            int nok = 0, mx = 0; double w0 = 0, w1 = 0, wa = 0, m0 = 0, m1 = 0;
+            for (int r : q.order) {
+                const Chart& c = charts[size_t(r)];
+                nok += c.ok; mx = std::max(mx, c.iters);
+                if (!c.ok) continue;
+                double a = 0; for (int f : c.tris) a += S.farea[size_t(f)];
+                w0 += a * c.stretch0; w1 += a * c.stretch1; wa += a; m0 = std::max(m0, c.stretch0); m1 = std::max(m1, c.stretch1);
+            }
+            std::printf("   [fill] patches flattened %d of %zu (most solve rounds %d), stretch %.3f -> %.3f (worst patch %.2f -> %.2f), %.1f s\n",
+                        nok, q.order.size(), mx, wa > 0 ? w0 / wa : 0.0, wa > 0 ? w1 / wa : 0.0, m0, m1,
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - tq0).count());
+        }
         std::vector<V3> verts; std::vector<int> inner;
-        auto newv = [&](V3 p) { verts.push_back(p); return int(verts.size()) - 1; };
+        std::vector<SP> sp;                       // each point as a spot on the sculpt (f < 0: not known yet)
+        std::vector<V2> dom; std::vector<int> dom_r;   // its domain point in patch dom_r
+        auto newv = [&](V3 p) { verts.push_back(p); sp.push_back(SP{}); dom.push_back(V2{0, 0}); dom_r.push_back(-1); return int(verts.size()) - 1; };
+        auto newsp = [&](const SP& s) {
+            if (s.f < 0) return newv(V3{});
+            int id = newv(S.at(s)); sp[size_t(id)] = s; return id;
+        };
+        auto newdom = [&](const Chart* ch, V2 x, int r) {
+            int id = newsp(ch->eval(x)); dom[size_t(id)] = x; dom_r[size_t(id)] = r; return id;
+        };
         std::unordered_map<int, int> node_id;
         std::vector<std::vector<int>> arc_ids(L.arcs.size());
         for (size_t ai = 0; ai < L.arcs.size(); ++ai) {
@@ -1393,23 +1795,45 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
                 if (j == 0 || j == c) {
                     int v = j == 0 ? a.path.front() : a.path.back();
                     auto it = node_id.find(v);
-                    if (it == node_id.end()) it = node_id.emplace(v, newv(S.V[size_t(v)])).first;
+                    if (it == node_id.end()) it = node_id.emplace(v, newsp(S.at_vertex(v))).first;
                     arc_ids[ai].push_back(it->second);
                 } else {
+                    // placed once: exact, on the triangles round the path vertex it's beside (not
+                    // round the nearest vertex, which in a narrow pocket can be on the far wall)
                     double t = j == c ? d.back() : j * (d.back() / c);
-                    arc_ids[ai].push_back(newv(S.project_exact(interp(t, d, a.P))));   // placed once: exact
+                    size_t k = size_t(std::max<long>(0, long(std::upper_bound(d.begin(), d.end(), t) - d.begin()) - 1));
+                    k = std::min(k, d.size() - 1);
+                    int seed = k + 1 < d.size() && d[k + 1] - t < t - d[k] ? a.path[k + 1] : a.path[k];
+                    SP s = S.locate(interp(t, d, a.P), seed);
+                    arc_ids[ai].push_back(s.f >= 0 ? newsp(s) : newv(S.project_exact(interp(t, d, a.P))));
                 }
             }
         }
         std::vector<std::array<int, 4>> quads; std::vector<int> qpatch;
         auto grid = [&](const std::vector<int>& bot, const std::vector<int>& right, const std::vector<int>& top,
-                        const std::vector<int>& left, int r) {
+                        const std::vector<int>& left, int r, const Chart* ch) {
             int n = int(bot.size()) - 1, m = int(left.size()) - 1;
             std::vector<int> G(size_t((m + 1) * (n + 1)), -1);
             auto g = [&](int j, int i) -> int& { return G[size_t(j * (n + 1) + i)]; };
             for (int i = 0; i <= n; ++i) { g(0, i) = bot[size_t(i)]; g(m, i) = top[size_t(i)]; }
             for (int j = 0; j <= m; ++j) { g(j, n) = right[size_t(j)]; g(j, 0) = left[size_t(j)]; }
-            if (n > 1 && m > 1) {
+            if (ch) {
+                for (const auto* b : {&bot, &right, &top, &left})
+                    for (int id : *b) if (dom_r[size_t(id)] != r) ch = nullptr;
+            }
+            if (n > 1 && m > 1 && ch) {
+                // Coons blend in the flat domain, then read off the sculpt
+                const V2 b0 = dom[size_t(bot[0])], b1 = dom[size_t(bot[size_t(n)])];
+                const V2 t0 = dom[size_t(top[0])], t1 = dom[size_t(top[size_t(n)])];
+                for (int j = 1; j < m; ++j)
+                    for (int i = 1; i < n; ++i) {
+                        double u = double(i) / n, v = double(j) / m;
+                        V2 x = dom[size_t(bot[size_t(i)])] * (1 - v) + dom[size_t(top[size_t(i)])] * v
+                             + dom[size_t(left[size_t(j)])] * (1 - u) + dom[size_t(right[size_t(j)])] * u
+                             - (b0 * ((1 - u) * (1 - v)) + b1 * (u * (1 - v)) + t0 * ((1 - u) * v) + t1 * (u * v));
+                        int id = newdom(ch, x, r); inner.push_back(id); g(j, i) = id;
+                    }
+            } else if (n > 1 && m > 1) {
                 const V3 b0 = verts[size_t(bot[0])], b1 = verts[size_t(bot[size_t(n)])];
                 const V3 t0 = verts[size_t(top[0])], t1 = verts[size_t(top[size_t(n)])];
                 std::vector<V3> Xi;
@@ -1430,24 +1854,32 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
                 for (int i = 0; i < n; ++i) { quads.push_back({g(j, i), g(j, i + 1), g(j + 1, i + 1), g(j + 1, i)}); qpatch.push_back(r); }
         };
         auto rev = [](std::vector<int> v) { std::reverse(v.begin(), v.end()); return v; };
-        auto ngon = [&](const std::vector<std::vector<int>>& B, const std::vector<int>& q_, int r) {
+        auto ngon = [&](const std::vector<std::vector<int>>& B, const std::vector<int>& q_, int r, const Chart* ch) {
             int n = int(B.size());
             std::vector<int> mids(static_cast<size_t>(n));
             V3 c{};
             for (int i = 0; i < n; ++i) { mids[size_t(i)] = B[size_t(i)][size_t(q_[size_t((i + n - 1) % n)])]; c = c + verts[size_t(mids[size_t(i)])]; }
-            int ctr = newv(S.project(c * (1.0 / n))); inner.push_back(ctr);
-            std::vector<std::vector<int>> sp(static_cast<size_t>(n));
+            if (ch) for (int m_ : mids) if (dom_r[size_t(m_)] != r) ch = nullptr;
+            // flat: centre = the domain's centre, spokes straight in the domain
+            int ctr = ch ? newdom(ch, V2{0, 0}, r) : newv(S.project(c * (1.0 / n)));
+            inner.push_back(ctr);
+            std::vector<std::vector<int>> spk(static_cast<size_t>(n));
             for (int i = 0; i < n; ++i) {
                 std::vector<int> ids{mids[size_t(i)]};
                 V3 m0 = verts[size_t(mids[size_t(i)])], cc = verts[size_t(ctr)];
-                for (int t = 1; t < q_[size_t(i)]; ++t) { ids.push_back(newv(S.project(m0 + (cc - m0) * (double(t) / q_[size_t(i)])))); inner.push_back(ids.back()); }
-                ids.push_back(ctr); sp[size_t(i)] = ids;
+                const V2 d0 = dom[size_t(mids[size_t(i)])], dc = dom[size_t(ctr)];
+                for (int t = 1; t < q_[size_t(i)]; ++t) {
+                    const double f = double(t) / q_[size_t(i)];
+                    ids.push_back(ch ? newdom(ch, d0 + (dc - d0) * f, r) : newv(S.project(m0 + (cc - m0) * f)));
+                    inner.push_back(ids.back());
+                }
+                ids.push_back(ctr); spk[size_t(i)] = ids;
             }
             for (int i = 0; i < n; ++i) {
                 int a_i = q_[size_t((i + n - 1) % n)];
                 std::vector<int> bot(B[size_t(i)].begin(), B[size_t(i)].begin() + a_i + 1);
                 std::vector<int> lf = rev(B[size_t((i + n - 1) % n)]); lf.resize(size_t(q_[size_t(i)] + 1));
-                grid(bot, sp[size_t(i)], sp[size_t((i + n - 1) % n)], lf, r);
+                grid(bot, spk[size_t(i)], spk[size_t((i + n - 1) % n)], lf, r, ch);
             }
         };
         std::set<int> mis(L.mismatched.begin(), L.mismatched.end());
@@ -1468,6 +1900,12 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
                 B.push_back(ids);
             }
             int n = int(B.size());
+            const Chart* ch = n >= 3 && charts[size_t(r)].ok ? &charts[size_t(r)] : nullptr;
+            if (ch)
+                for (int k = 0; k < n; ++k) {
+                    const auto& b = B[size_t(k)]; const int nk = int(b.size()) - 1;
+                    for (int i = 0; i <= nk; ++i) { dom[size_t(b[size_t(i)])] = dside(n, k, double(i) / nk); dom_r[size_t(b[size_t(i)])] = r; }
+                }
             if (n == 4 && mis.count(r)) {
                 int tw = rt.empty() ? -1 : rt[size_t(r)];
                 if (tw >= 0 && done.count(tw) && !S.tw.empty()) {
@@ -1480,7 +1918,10 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
                     std::set<int> gs; for (const auto& qq : gq) gs.insert(qq.begin(), qq.end());
                     std::map<int, int> m_;
                     for (int g : gs) {
-                        if (gin.count(g)) { m_[g] = newv(mirror(verts[size_t(g)])); inner.push_back(m_[g]); }
+                        if (gin.count(g)) {
+                            SP ms; m_[g] = S.mirror_sp(sp[size_t(g)], ms) ? newsp(ms) : newv(mirror(verts[size_t(g)]));
+                            inner.push_back(m_[g]);
+                        }
                         else m_[g] = bl[size_t(bt.nearest(mirror(verts[size_t(g)])))];
                     }
                     for (const auto& qq : gq) { quads.push_back({m_[qq[3]], m_[qq[2]], m_[qq[1]], m_[qq[0]]}); qpatch.push_back(r); }
@@ -1520,6 +1961,7 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
                 for (size_t lv = 0; lv < cf.UV.size(); ++lv) {
                     if (loc[lv] >= 0) continue;
                     double u = cf.UV[lv].x, v = cf.UV[lv].y;
+                    if (ch) { loc[lv] = newdom(ch, V2{u, v}, r); inner.push_back(loc[lv]); gin.insert(loc[lv]); continue; }
                     V3 X3 = (1 - v) * side_at(0, u) + v * side_at(2, 1 - u) + (1 - u) * side_at(3, 1 - v) + u * side_at(1, v)
                           - ((1 - u) * (1 - v) * c0 + u * (1 - v) * c1 + u * v * c2 + (1 - u) * v * c3);
                     loc[lv] = newv(S.project(X3)); inner.push_back(loc[lv]); gin.insert(loc[lv]);
@@ -1530,12 +1972,20 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
                 done[r] = {gq, gin}; L.split_poles.push_back(r);
                 continue;
             }
-            if (n == 4) { grid(B[0], B[1], rev(B[2]), rev(B[3]), r); continue; }
-            ngon(B, q.spokes[r], r);
+            if (n == 4) { grid(B[0], B[1], rev(B[2]), rev(B[3]), r, ch); continue; }
+            ngon(B, q.spokes[r], r, ch);
         }
         if (retry) continue;
         std::vector<V3>& X = verts;
         const size_t nx = X.size();
+        // points placed the old way (no flat patch) get a spot on the sculpt too: the nearest one
+        par_for(int(nx), [&](int a, int b) {
+            for (int i = a; i < b; ++i) {
+                if (sp[size_t(i)].f >= 0) continue;
+                sp[size_t(i)] = S.locate_exact(X[size_t(i)]);
+                if (sp[size_t(i)].f >= 0) X[size_t(i)] = S.at(sp[size_t(i)]);
+            }
+        });
         // mirror twin of every point, taken while the halves are still exact copies
         std::vector<int> twv;
         if (sym && !S.tw.empty() && !quads.empty()) {
@@ -1550,7 +2000,8 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
             if (verbose) std::printf("   points with an exact mirror twin before relax: %.1f%%\n", 100.0 * double(ok) / double(nx));
         }
         if (verbose) std::printf("   [fill] patches filled %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - tq0).count());
-        // relax the inside points (border points stay), re-projecting each round
+        // relax the inside points (border points stay); each move is walked along the sculpt, so a
+        // point on a pocket wall stays on it (snapping to the nearest point jumped it to the rim)
         std::vector<int> free_(inner.begin(), inner.end()); std::sort(free_.begin(), free_.end());
         // relax_all (traced layouts, no landmark lines): border points and corners move too, as in the
         // paper's last smoothing; pinned borders kept a density step at every patch border (orc v3:
@@ -1567,6 +2018,7 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
             std::vector<std::vector<int>> vq(nx);
             for (size_t qi = 0; qi < quads.size(); ++qi) for (int v : quads[qi]) vq[size_t(v)].push_back(int(qi));
             std::vector<double> A(quads.size()); std::vector<V3> cq(quads.size()), Xn(free_.size());
+            std::vector<SP> spn(free_.size());
             for (int it = 0; it < relax; ++it) {
                 par_for(int(quads.size()), [&](int a, int b) {
                     for (int i = a; i < b; ++i) {
@@ -1578,7 +2030,8 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
                 par_for(int(free_.size()), [&](int a, int b) {
                     for (int fi = a; fi < b; ++fi) {
                         int v = free_[size_t(fi)]; const V3 x = X[size_t(v)];
-                        const V3& n = S.N[size_t(S.tree.nearest(x))];
+                        const SP& p = sp[size_t(v)];
+                        const V3& n = p.f >= 0 ? S.fn[size_t(p.f)] : S.N[size_t(S.tree.nearest(x))];
                         V3 s{}; for (int w : nb[size_t(v)]) s = s + X[size_t(w)];
                         V3 mv = s * (1.0 / double(nb[size_t(v)].size())) - x;
                         if (area_w > 0) {
@@ -1587,18 +2040,35 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
                             mv = (1 - area_w) * mv + area_w * (ws * (1.0 / wa) - x);
                         }
                         mv = mv - n * dot(mv, n);
-                        Xn[size_t(fi)] = S.project(x + mv * 0.6);
+                        if (p.f >= 0) { spn[size_t(fi)] = S.walk(p, mv * 0.6); Xn[size_t(fi)] = S.at(spn[size_t(fi)]); }
+                        else { spn[size_t(fi)] = p; Xn[size_t(fi)] = S.project(x + mv * 0.6); }
                     }
                 });
-                for (size_t fi = 0; fi < free_.size(); ++fi) X[size_t(free_[fi])] = Xn[fi];
+                for (size_t fi = 0; fi < free_.size(); ++fi) { X[size_t(free_[fi])] = Xn[fi]; sp[size_t(free_[fi])] = spn[fi]; }
                 if (!twv.empty()) {
+                    // twins meet halfway; the second half then takes the first's exact mirror spot
                     std::vector<V3> Y = X;
-                    for (size_t i = 0; i < nx; ++i) if (twv[i] >= 0) X[i] = (Y[i] + mirror(Y[size_t(twv[i])])) * 0.5;
+                    par_for(int(nx), [&](int a, int b) {
+                        for (int i = a; i < b; ++i) {
+                            const int j = twv[size_t(i)];
+                            if (j < i) continue;
+                            const V3 avg = (Y[size_t(i)] + mirror(Y[size_t(j)])) * 0.5;
+                            if (sp[size_t(i)].f < 0) { X[size_t(i)] = avg; if (j != i) X[size_t(j)] = mirror(avg); continue; }
+                            sp[size_t(i)] = S.walk(sp[size_t(i)], avg - Y[size_t(i)]); X[size_t(i)] = S.at(sp[size_t(i)]);
+                            if (j == i) continue;
+                            SP m;
+                            if (S.mirror_sp(sp[size_t(i)], m)) sp[size_t(j)] = m;
+                            else if (sp[size_t(j)].f >= 0) sp[size_t(j)] = S.walk(sp[size_t(j)], mirror(X[size_t(i)]) - Y[size_t(j)]);
+                            X[size_t(j)] = sp[size_t(j)].f >= 0 ? S.at(sp[size_t(j)]) : mirror(X[size_t(i)]);
+                        }
+                    });
                 }
             }
         }
-        // last pass: every point exactly onto the sculpt (the rounds used the quick plane fit)
-        par_for(int(verts.size()), [&](int a, int b) { for (int i = a; i < b; ++i) verts[size_t(i)] = S.project_exact(verts[size_t(i)]); });
+        // last pass: a point without a spot on the sculpt goes exactly onto it (the rest are on it)
+        par_for(int(verts.size()), [&](int a, int b) {
+            for (int i = a; i < b; ++i) if (sp[size_t(i)].f < 0) verts[size_t(i)] = S.project_exact(verts[size_t(i)]);
+        });
         out.X = std::move(verts); out.Q = std::move(quads); out.qpatch = std::move(qpatch); out.cnt = q.cnt;
         return true;
     }
@@ -2949,6 +3419,7 @@ bool build(const Graph& g, const Options& o, Result& out) {
     Surf S; S.init(g);
     Layout C(S);
     C.self_sym_pairs = o.self_sym_pairs; C.spoke_ratio = o.spoke_ratio; C.mis_w_fill = o.mis_w; C.len_mode = o.len_mode; C.mip_gap = o.mip_gap;
+    C.start_relay = o.start_relay;
     for (size_t i = 0; i + 2 < g.lm_pts.size(); i += 3) C.lm.push_back({g.lm_pts[i], g.lm_pts[i + 1], g.lm_pts[i + 2]});
     if (!C.lm.empty()) C.lm_tree.build(C.lm.data(), int(C.lm.size()));
     for (const auto& a : g.arcs) { Arc A; A.path.assign(a.path.begin(), a.path.end()); A.landmark = a.landmark; C.arcs.push_back(A); }
@@ -3066,6 +3537,7 @@ bool build(const Graph& g, const Options& o, Result& out) {
     // to keep the LAST round: orc 2026-12-01 kept spread 2.01 over 1.26.
     double fsc = kInf; Filled fbest; std::vector<int> f_split; std::set<int> f_banned; bool have_fb = false;
     for (int it = 0; it <= o.fit_sizes; ++it) {
+        C.mip_time = it == 0 ? 60.0 : o.fit_time;
         Filled r2;
         if (!fill(C, hh, o.relax, o.sym, o.area_w, pp, r2, true, o.relax_all)) break;
         res = r2; have_res = true;

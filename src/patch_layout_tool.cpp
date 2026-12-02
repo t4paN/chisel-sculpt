@@ -11,7 +11,7 @@
 // [--trace-dump PREFIX] (PREFIX-graph.txt / -corners.txt / -labels.txt / -sing.txt).
 // --preset quick: the traced layout's best settings so far in one word (anywhere on the line; flags
 // given with it still win): curvature pull 0.5, 2 fills, one quad per mesh vertex, squared row
-// lengths, pole pairs off, relax moving borders too. Orc / male head ~20-40 s.
+// lengths, pole pairs off, relax moving borders too, counts solved to within 2%. Orc / male head ~5-15 s.
 #include "patch_layout.h"
 
 #include <cstdio>
@@ -39,6 +39,8 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i + 1], "quick")) { std::fprintf(stderr, "unknown preset %s (known: quick)\n", argv[i + 1]); return 2; }
         quick = true;
         to.aniso_ref = 0.5; o.fit_sizes = 1; o.mis_w = 20; o.pair_price = 0; o.len_mode = 2; o.relax_all = true; o.relax = 300;
+        o.mip_gap = 0.02;   // row counts within 2% of the best: same layouts, ~4x faster than 0.01% (goggs R180 61 s -> 13 s)
+        o.start_relay = true;   // round 1 from a fractional-spokes answer: goggs R180 10.7 s -> 4.1 s
     }
     for (int i = 3; i + 1 < argc; i += 2) {
         const char* k = argv[i]; const char* v = argv[i + 1];
@@ -54,6 +56,8 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(k, "--mis-w")) o.mis_w = std::atof(v);
         else if (!std::strcmp(k, "--len")) o.len_mode = std::atoi(v);
         else if (!std::strcmp(k, "--mip-gap")) o.mip_gap = std::atof(v);
+        else if (!std::strcmp(k, "--fit-time")) o.fit_time = std::atof(v);
+        else if (!std::strcmp(k, "--start-relay")) o.start_relay = std::atoi(v) != 0;
         else if (!std::strcmp(k, "--relax-all")) o.relax_all = std::atoi(v) != 0;
         else if (!std::strcmp(k, "--out")) out = v;
         else if (!std::strcmp(k, "--landmarks")) landmarks = v;
