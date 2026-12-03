@@ -6628,7 +6628,11 @@ VoxelMergeStatus voxel_merge_tick(Scene& scene, ComputeState& cs,
         // Dev hook: CHISEL_EVEN_ITERS=0 puts the last relax back on plain neighbour averaging.
         static const int even_iters = (int)env_float("CHISEL_EVEN_ITERS", 8.0f);
         // The dialog's Poles toggle: off = no walk (as CHISEL_POLE_ROUNDS=0; flips still run).
-        const int walk_rounds = j.pat.poles_on ? pole_rounds : 0;
+        // Patch layout lays its own quads over the surface, so the triangles' poles mean nothing to it: no
+        // walk. A 606k-vert chameleon saves 7.5 s; six models laid out as well on balance without it
+        // (2026-12-03: spread better on 3, worse on 1; poles fewer on 2, more on 2).
+        const bool is_patch_layout = j.pat.pattern == (int)SdfPattern::PatchLayout;
+        const int walk_rounds = j.pat.poles_on && !is_patch_layout ? pole_rounds : 0;
         // The dialog's Pattern row. Curvature nudge: the 4-way cross field from the SDF's
         // curvature pulls edges along the bends. Plain: the same relax with no field.
         const bool graph = j.pat.pattern == (int)SdfPattern::GraphPaper;
