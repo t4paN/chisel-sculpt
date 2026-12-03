@@ -6931,6 +6931,10 @@ float voxel_merge_estimate_seconds(int resolution) {
     return (float)(g_merge_ms_per_corner * (double)corners / 1000.0);
 }
 
+bool voxel_merge_waiting(const VoxelMergeJob& j) {
+    return j.phase == VoxelMergeJob::Phase::Layout && j.layout && !j.layout->done.load();
+}
+
 float voxel_merge_progress(const VoxelMergeJob& j) {
     switch (j.phase) {
         case VoxelMergeJob::Phase::Splat:  return 0.02f;

@@ -1202,13 +1202,18 @@ int main(int argc, char* argv[]) {
 #ifdef __EMSCRIPTEN__
             active = active || !g_web_import_path.empty() || !g_web_alpha_path.empty();
 #endif
+            // A merge waiting on the patch layout's thread moves nothing on screen (its bar
+            // sits at 97%), so it doesn't keep frames coming: a scene redraw every vsync took
+            // the GPU from the layout's own work. Input still draws as usual, and the idle
+            // wait (0.1 s) notices the thread ending; that frame finishes the merge.
+            const bool merge_wait = vmerge_job && voxel_merge_waiting(*vmerge_job);
             const bool busy = bench::active()
                 || app_state != AppState::IDLE
                 || brush_stroke.is_active() || brush_stroke.reconciling()
                 || brush_stroke.dab_readbacks_pending()
-                || vmerge_job
+                || (vmerge_job && !merge_wait)
                 || input.remesh_requested || input.remesh_in_progress
-                || input.voxel_merge_requested || input.voxel_merge_in_progress
+                || input.voxel_merge_requested || (input.voxel_merge_in_progress && !merge_wait)
                 || input.drag_mode != InputState::DragMode::NONE
                 || input.touch_gesture
                 || input.slider_mode != InputState::SliderMode::NONE

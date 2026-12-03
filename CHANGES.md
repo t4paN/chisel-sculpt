@@ -2,6 +2,9 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-03 — No redraws while a merge waits on the patch layout
+- While a merge only waits on the patch layout's thread, the main loop skips frames as it does when idle (input still draws; the merge finishes within 0.1 s of the thread). A subdivided chameleon (3.3M tris) drew 6634 frames during its merge, now 1706; layout 113.3 -> 111.7 s, same result.
+
 ## 2026-12-03 — Patch layout: the app runs its GPU stages
 - Native GL: the cross field, the trace's loop searches and the row counts run on the GPU from the layout's own thread, in a hidden window's GL context of its own (not shared with the app's). HiGHS stays the fallback for the counts; `CHISEL_LAYOUT_CPU=1` keeps it all on the CPU.
 - GL backend scratch that holds GL names (staging buffers, read tickets) is per thread; the `CHISEL_GPU_MEM` ledger takes a lock.

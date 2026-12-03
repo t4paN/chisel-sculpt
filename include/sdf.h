@@ -163,6 +163,9 @@ VoxelMergeStatus voxel_merge_tick(Scene& scene, ComputeState& cs,
 
 // Progress in [0,1] for the HUD.
 float voxel_merge_progress(const VoxelMergeJob& job);
+// True while the job only waits on its own thread (the patch layout): nothing on screen
+// moves for it, so the main loop may skip frames meanwhile (main.cpp, the idle skip).
+bool voxel_merge_waiting(const VoxelMergeJob& job);
 
 // The resolution steps behind the merge prompt's Detail control. The cap is lower on
 // the web (32-bit heap) and on any device whose buffers can't hold one grid.
