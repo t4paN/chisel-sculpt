@@ -53,9 +53,28 @@ struct CountProblem {
     std::vector<int> start;                            // a valid answer to start from (the round before), or empty
 };
 using CountSolver = bool (*)(const CountProblem&, std::vector<int>& cnt);
+// The fill's relax rounds handed to another solver (layout_gpu.cpp: the same rounds on the GPU, in floats).
+// The sculpt, flat: corners (xyz), triangles, unit face normals, the face across the edge opposite each corner
+// (-1: open), mirror twins per corner / per face (empty: no exact mirror). The points: quads (4 each), each
+// point's quad neighbours and quads (CSR), free = it moves, twin = its exact mirror twin or -1 (empty: no twin
+// pass). Each round, as fill() in patch_layout.cpp: every free point goes step of the way to its neighbours'
+// mean (area_w of it toward its quads' area-weighted centres), flat to its face and walked along the sculpt;
+// then twins meet halfway. Every point must already have a spot on the sculpt (face >= 0).
+struct RelaxProblem {
+    std::vector<float> V, fn;
+    std::vector<int> F, fadj, tw, ftw;
+    std::vector<int> quads, nb_off, nb, vq_off, vq, twin;
+    std::vector<unsigned char> free_;
+    int rounds = 0;
+    double area_w = 0, step = 0.6;
+};
+// X (3 a point), pf / pb (each point's face, its 3 weights): the start in, the relaxed points out; false = no
+// answer (the CPU relaxes)
+using RelaxSolver = bool (*)(const RelaxProblem&, std::vector<double>& X, std::vector<int>& pf, std::vector<double>& pb);
 
 struct Options {
     CountSolver count_solver = nullptr;   // set: row counts from it first (HiGHS when it gives up)
+    RelaxSolver relax_solver = nullptr;   // set: the fills' relax rounds there first (the CPU when it gives up)
     int    quads        = 4300;    // target quad count
     int    corner_quads = 68700;   // density corners are picked at (same layout at every count)
     double pole_price   = 0.6;

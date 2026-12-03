@@ -1,0 +1,244 @@
+// fill_relax.comp — GLSL 430 sibling of shaders/wgsl/fill_relax.wgsl.
+// Patch layout fill (layout_gpu.cpp relax(), the rounds of fill() in patch_layout.cpp): the quads' points evened
+// out on the sculpt. A point is a spot on it (face + barycentric weights) and its position; it moves by walking
+// straight across each triangle, unfolded over every edge it crosses, so it can't leave the surface or jump a
+// gap to a nearer wall (a pocket's walls are nearer to its rim than its floor is). One round, three dispatches:
+//   mode 0  per quad: its centre and area (Q)
+//   mode 1  per point: a free one goes step of the way to its neighbours' mean (area_w of that toward its quads'
+//           area-weighted centres), flat to its face, walked; the rest pass through. Pin -> Pout
+//   mode 2  per mirror pair, run by its lower index: both meet halfway, the second takes the first's exact mirror
+//           spot (walked there if the faces don't pair up); a point with no twin passes through. Pin -> Pout
+// Points: two uvec4 each, (x, y, z as float bits, face) and (w0, w1, w2 as float bits, 0): a face index kept
+// as float bits would be a denormal, which a GPU may flush to zero.
+// The walk works relative to the face's first corner, so a move far smaller than the model keeps its digits.
+#version 430
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 40) readonly buffer SfB { float Sf[]; };     // corners xyz | face normals
+layout(std430, binding = 41) readonly buffer SiB { uint Si[]; };      // triangles | across | corner twin | face twin
+layout(std430, binding = 42) readonly buffer GB { uint G[]; };        // nb_off | nb | vq_off | vq | quads | free | twin
+layout(std430, binding = 43) readonly buffer PinB { uvec4 Pin[]; };
+layout(std430, binding = 44) buffer PoutB { uvec4 Pout[]; };
+layout(std430, binding = 45) buffer QB { vec4 Q[]; };                 // centre xyz, area
+
+layout(std140, binding = 63) uniform Params {
+    uint nx; uint nq; uint mode; uint flags;           // flags: 1 = exact mirror twins on the sculpt
+    uint off_fn; uint off_fadj; uint off_tw; uint off_ftw;
+    uint off_nb; uint off_vqo; uint off_vq; uint off_q;
+    uint off_flag; uint off_twin; uint pad0; uint pad1;
+    float area_w; float stepw; float pad2; float pad3;
+} P;
+
+const uint NONE = 0xFFFFFFFFu;
+
+struct Spot { uint f; vec3 b; };
+
+vec3 vtx(uint i) { return vec3(Sf[3u * i], Sf[3u * i + 1u], Sf[3u * i + 2u]); }
+vec3 fnorm(uint f) {
+    uint o = P.off_fn + 3u * f;
+    return vec3(Sf[o], Sf[o + 1u], Sf[o + 2u]);
+}
+uint corner(uint f, uint k) { return Si[3u * f + k]; }
+vec3 mirror3(vec3 v) { return vec3(-v.x, v.y, v.z); }
+
+vec3 pos_of(uint i) { return uintBitsToFloat(Pin[2u * i].xyz); }
+Spot spot_of(uint i) {
+    Spot p;
+    p.f = Pin[2u * i].w;
+    p.b = uintBitsToFloat(Pin[2u * i + 1u].xyz);
+    return p;
+}
+vec3 spot_pos(Spot p) {
+    return vtx(corner(p.f, 0u)) * p.b.x + vtx(corner(p.f, 1u)) * p.b.y + vtx(corner(p.f, 2u)) * p.b.z;
+}
+void put(uint i, Spot p) {
+    Pout[2u * i] = uvec4(floatBitsToUint(spot_pos(p)), p.f);
+    Pout[2u * i + 1u] = uvec4(floatBitsToUint(p.b), 0u);
+}
+void pass_on(uint i) {
+    Pout[2u * i] = Pin[2u * i];
+    Pout[2u * i + 1u] = Pin[2u * i + 1u];
+}
+
+vec3 clamp_bary(vec3 b) {
+    vec3 c = max(b, vec3(0.0));
+    float s = c.x + c.y + c.z;
+    if (s > 0.0) return c / s;
+    return vec3(1.0, 0.0, 0.0);
+}
+
+// weights of (spot b + d) in face f, d taken into its plane
+vec3 bary_move(uint f, vec3 b, vec3 d) {
+    vec3 a = vtx(corner(f, 0u));
+    vec3 e0 = vtx(corner(f, 1u)) - a;
+    vec3 e1 = vtx(corner(f, 2u)) - a;
+    vec3 n = cross(e0, e1);
+    float den = dot(n, n);
+    if (!(den > 0.0)) return vec3(1.0, 0.0, 0.0);
+    vec3 v = e0 * b.y + e1 * b.z + d;
+    float w1 = dot(cross(v, e1), n) / den;
+    float w2 = dot(cross(e0, v), n) / den;
+    return vec3(1.0 - w1 - w2, w1, w2);
+}
+
+vec3 unit_perp(vec3 w, vec3 eh) {
+    vec3 u = w - eh * dot(w, eh);
+    return u * (1.0 / (length(u) + 1e-30));
+}
+
+// p moved by d along the sculpt (Surf::walk in patch_layout.cpp)
+Spot walk(Spot p0, vec3 d0) {
+    Spot p = p0;
+    vec3 n0 = fnorm(p.f);
+    vec3 d = d0 - n0 * dot(d0, n0);
+    uint came = 3u;                                   // corner opposite the edge we came in over (3: none)
+    for (uint it = 0u; it < 256u; it++) {
+        vec3 q = bary_move(p.f, p.b, d);
+        if (came < 3u) {
+            if (q[came] < 0.0) {                      // running along the entry edge: rounding, not a way back
+                q[came] = 0.0;
+                float s = q.x + q.y + q.z;
+                if (s > 0.0) q = q / s;
+            }
+        }
+        if (q.x >= 0.0 && q.y >= 0.0 && q.z >= 0.0) {
+            p.b = q;
+            return p;
+        }
+        uint k = 0u;                                  // first weight to reach 0: leave over the edge opposite it
+        float tmin = 3.0e38;
+        vec3 bb = p.b;
+        for (uint i = 0u; i < 3u; i++) {
+            float qi = q[i];
+            if (qi < 0.0) {
+                float tt = bb[i] / (bb[i] - qi);
+                if (tt < tmin) {
+                    tmin = tt;
+                    k = i;
+                }
+            }
+        }
+        tmin = clamp(tmin, 0.0, 1.0);
+        vec3 e = bb + (q - bb) * tmin;
+        e[k] = 0.0;
+        e = clamp_bary(e);
+        uint g = Si[P.off_fadj + 3u * p.f + k];
+        if (g == NONE) {                              // open border: stop on it
+            p.b = e;
+            return p;
+        }
+        uint a = corner(p.f, (k + 1u) % 3u);
+        uint c = corner(p.f, (k + 2u) % 3u);
+        vec3 r = d * (1.0 - tmin);
+        vec3 va = vtx(a);
+        vec3 eh = unit_perp(vtx(c) - va, vec3(0.0));
+        vec3 out_f = unit_perp(va - vtx(corner(p.f, k)), eh);
+        uint ia = 3u, ic = 3u, io = 3u;
+        for (uint j = 0u; j < 3u; j++) {
+            uint m = corner(g, j);
+            if (m == a) ia = j; else if (m == c) ic = j; else io = j;
+        }
+        if (ia == 3u || ic == 3u || io == 3u) {
+            p.b = e;
+            return p;
+        }
+        vec3 in_g = unit_perp(vtx(corner(g, io)) - va, eh);
+        d = eh * dot(r, eh) + in_g * dot(r, out_f);
+        vec3 nb = vec3(0.0);
+        nb[ia] = e[(k + 1u) % 3u];
+        nb[ic] = e[(k + 2u) % 3u];
+        p.f = g;
+        p.b = nb;
+        came = io;
+    }
+    p.b = clamp_bary(p.b);
+    return p;
+}
+
+// the same spot on the other half (face NONE: the faces don't pair up)
+Spot mirror_spot(Spot p) {
+    Spot o;
+    o.f = NONE;
+    o.b = vec3(0.0);
+    if ((P.flags & 1u) == 0u) return o;
+    uint g = Si[P.off_ftw + p.f];
+    if (g == NONE) return o;
+    uint hit = 0u;
+    vec3 b = vec3(0.0);
+    vec3 pb = p.b;
+    for (uint k = 0u; k < 3u; k++) {
+        uint m = Si[P.off_tw + corner(p.f, k)];
+        for (uint j = 0u; j < 3u; j++) {
+            if (corner(g, j) == m) {
+                b[j] = pb[k];
+                hit = hit | (1u << j);
+            }
+        }
+    }
+    if (hit != 7u) return o;
+    o.f = g;
+    o.b = b;
+    return o;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u;
+    if (P.mode == 0u) {
+        if (i >= P.nq) return;
+        uint o = P.off_q + 4u * i;
+        vec3 a = pos_of(G[o]);
+        vec3 b = pos_of(G[o + 1u]);
+        vec3 c = pos_of(G[o + 2u]);
+        vec3 d = pos_of(G[o + 3u]);
+        float area = 0.5 * (length(cross(b - a, c - a)) + length(cross(c - a, d - a)));
+        Q[i] = vec4((a + b + c + d) * 0.25, area);
+        return;
+    }
+    if (i >= P.nx) return;
+    if (P.mode == 1u) {
+        if ((G[P.off_flag + i] & 1u) == 0u) {
+            pass_on(i);
+            return;
+        }
+        vec3 x = pos_of(i);
+        Spot p = spot_of(i);
+        vec3 n = fnorm(p.f);
+        uint s0 = G[i];
+        uint s1 = G[i + 1u];
+        vec3 s = vec3(0.0);
+        for (uint k = s0; k < s1; k++) s += pos_of(G[P.off_nb + k]);
+        vec3 mv = vec3(0.0);
+        if (s1 > s0) mv = s / float(s1 - s0) - x;
+        if (P.area_w > 0.0) {
+            vec3 ws = vec3(0.0);
+            float wa = 0.0;
+            uint q0 = G[P.off_vqo + i];
+            uint q1 = G[P.off_vqo + i + 1u];
+            for (uint k = q0; k < q1; k++) {
+                vec4 cq = Q[G[P.off_vq + k]];
+                ws += cq.xyz * cq.w;
+                wa += cq.w;
+            }
+            if (wa > 0.0) mv = (1.0 - P.area_w) * mv + P.area_w * (ws / wa - x);
+        }
+        mv = mv - n * dot(mv, n);
+        put(i, walk(p, mv * P.stepw));
+        return;
+    }
+    // mode 2: mirror twins meet halfway
+    uint j = G[P.off_twin + i];
+    if (j == NONE) {
+        pass_on(i);
+        return;
+    }
+    if (j < i) return;                                // the pair's lower index writes both
+    vec3 yi = pos_of(i);
+    vec3 yj = pos_of(j);
+    vec3 avg = (yi + mirror3(yj)) * 0.5;
+    Spot si = walk(spot_of(i), avg - yi);
+    put(i, si);
+    if (j == i) return;
+    Spot pj = mirror_spot(si);
+    if (pj.f == NONE) pj = walk(spot_of(j), mirror3(spot_pos(si)) - yj);
+    put(j, pj);
+}

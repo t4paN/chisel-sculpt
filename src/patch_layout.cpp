@@ -927,6 +927,7 @@ struct Layout {
     double mip_time = 60.0;                        // quantize: seconds the solve may take (best found so far kept)
     std::vector<int> warm_cnt;                     // quantize: the last answer's counts, a start for the next
     CountSolver count_solver = nullptr;            // quantize: tried before HiGHS (layout_gpu.cpp)
+    RelaxSolver relax_solver = nullptr;            // fill: the relax rounds there first (layout_gpu.cpp)
     double mis_w_fill = 0.3;                       // price per cell of a facing-sides miss (pairs)
     // Round 1 has no earlier answer to start from, and finding any answer at all is its slow part: the spokes
     // of 3-/5-sided patches must be whole, i.e. each such patch's border even, and that parity puzzle took 8 of
@@ -2259,6 +2260,7 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
         // 22.5% of quads over 2:1 vs 0% for Crests)
         if (relax_all) { free_.resize(verts.size()); std::iota(free_.begin(), free_.end(), 0); }
         if (!free_.empty() && relax > 0) {
+            const auto tr0 = std::chrono::steady_clock::now();
             std::vector<std::vector<int>> nb(nx);
             for (const auto& qq : quads)
                 for (int k = 0; k < 4; ++k) {
@@ -2268,9 +2270,45 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
             for (auto& l : nb) { std::sort(l.begin(), l.end()); l.erase(std::unique(l.begin(), l.end()), l.end()); }
             std::vector<std::vector<int>> vq(nx);
             for (size_t qi = 0; qi < quads.size(); ++qi) for (int v : quads[qi]) vq[size_t(v)].push_back(int(qi));
+            // the GPU first (the same rounds in floats, layout_gpu.cpp); every point needs its spot for it
+            bool gpu_done = false;
+            if (L.relax_solver && std::all_of(sp.begin(), sp.end(), [](const SP& p) { return p.f >= 0; })) {
+                RelaxProblem R;
+                R.V.resize(3 * S.V.size()); R.fn.resize(3 * S.F.size());
+                R.F.resize(3 * S.F.size()); R.fadj.resize(3 * S.F.size());
+                for (size_t i = 0; i < S.V.size(); ++i) { R.V[3 * i] = float(S.V[i].x); R.V[3 * i + 1] = float(S.V[i].y); R.V[3 * i + 2] = float(S.V[i].z); }
+                for (size_t f = 0; f < S.F.size(); ++f)
+                    for (int k = 0; k < 3; ++k) {
+                        R.F[3 * f + size_t(k)] = S.F[f][size_t(k)]; R.fadj[3 * f + size_t(k)] = S.fadj[f][size_t(k)];
+                        R.fn[3 * f + size_t(k)] = float(k == 0 ? S.fn[f].x : k == 1 ? S.fn[f].y : S.fn[f].z);
+                    }
+                R.tw = S.tw; R.ftw = S.ftw;
+                R.quads.reserve(4 * quads.size());
+                for (const auto& qq : quads) R.quads.insert(R.quads.end(), qq.begin(), qq.end());
+                R.nb_off.assign(nx + 1, 0); R.vq_off.assign(nx + 1, 0);
+                for (size_t i = 0; i < nx; ++i) { R.nb_off[i + 1] = R.nb_off[i] + int(nb[i].size()); R.vq_off[i + 1] = R.vq_off[i] + int(vq[i].size()); }
+                R.nb.reserve(size_t(R.nb_off[nx])); R.vq.reserve(size_t(R.vq_off[nx]));
+                for (size_t i = 0; i < nx; ++i) { R.nb.insert(R.nb.end(), nb[i].begin(), nb[i].end()); R.vq.insert(R.vq.end(), vq[i].begin(), vq[i].end()); }
+                R.twin = twv;
+                R.free_.assign(nx, 0);
+                for (int v : free_) R.free_[size_t(v)] = 1;
+                R.rounds = relax; R.area_w = area_w; R.step = 0.6;
+                std::vector<double> Xf(3 * nx), pb(3 * nx); std::vector<int> pf(nx);
+                for (size_t i = 0; i < nx; ++i) {
+                    Xf[3 * i] = X[i].x; Xf[3 * i + 1] = X[i].y; Xf[3 * i + 2] = X[i].z;
+                    pf[i] = sp[i].f; for (int k = 0; k < 3; ++k) pb[3 * i + size_t(k)] = sp[i].b[k];
+                }
+                if (L.relax_solver(R, Xf, pf, pb) && pf.size() == nx) {
+                    for (size_t i = 0; i < nx; ++i) {
+                        X[i] = {Xf[3 * i], Xf[3 * i + 1], Xf[3 * i + 2]};
+                        sp[i].f = pf[i]; for (int k = 0; k < 3; ++k) sp[i].b[k] = pb[3 * i + size_t(k)];
+                    }
+                    gpu_done = true;
+                } else if (verbose) std::printf("   [fill] GPU relax gave up: the CPU relaxes\n");
+            }
             std::vector<double> A(quads.size()); std::vector<V3> cq(quads.size()), Xn(free_.size());
             std::vector<SP> spn(free_.size());
-            for (int it = 0; it < relax; ++it) {
+            for (int it = 0; it < (gpu_done ? 0 : relax); ++it) {
                 par_for(int(quads.size()), [&](int a, int b) {
                     for (int i = a; i < b; ++i) {
                         const auto& qq = quads[size_t(i)];
@@ -2315,6 +2353,8 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
                     });
                 }
             }
+            if (verbose) std::printf("   [fill] relax %d rounds %.1f s%s\n", relax,
+                                     std::chrono::duration<double>(std::chrono::steady_clock::now() - tr0).count(), gpu_done ? " (GPU)" : "");
         }
         // last pass: a point without a spot on the sculpt goes exactly onto it (the rest are on it)
         par_for(int(verts.size()), [&](int a, int b) {
@@ -3670,7 +3710,7 @@ bool build(const Graph& g, const Options& o, Result& out) {
     Surf S; S.init(g);
     Layout C(S);
     C.self_sym_pairs = o.self_sym_pairs; C.spoke_ratio = o.spoke_ratio; C.mis_w_fill = o.mis_w; C.len_mode = o.len_mode; C.mip_gap = o.mip_gap;
-    C.start_relay = o.start_relay; C.count_solver = o.count_solver;
+    C.start_relay = o.start_relay; C.count_solver = o.count_solver; C.relax_solver = o.relax_solver;
     for (size_t i = 0; i + 2 < g.lm_pts.size(); i += 3) C.lm.push_back({g.lm_pts[i], g.lm_pts[i + 1], g.lm_pts[i + 2]});
     if (!C.lm.empty()) C.lm_tree.build(C.lm.data(), int(C.lm.size()));
     for (const auto& a : g.arcs) { Arc A; A.path.assign(a.path.begin(), a.path.end()); A.landmark = a.landmark; C.arcs.push_back(A); }

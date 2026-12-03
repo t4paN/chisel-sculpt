@@ -1480,4 +1480,146 @@ bool solve_field(const patch_layout::FieldSystem& A, const std::vector<std::comp
     return ok && rel < std::max(tol, 1e-6);
 }
 
+// ---- fill relax ---------------------------------------------------------------------------------------
+// fill()'s relax rounds (patch_layout.cpp) on the GPU, in floats: fill_relax.wgsl/.comp, three dispatches a round
+// (quads' centres and areas, the free points' walk, the mirror twins), points ping-ponged between two buffers.
+// The sculpt and the point graph go up once, the points come back once at the end. A few rounds per submit:
+// each is a few ms, and GL would otherwise queue all 900 dispatches as one job (xe's 5 s limit, see dispatch()).
+namespace {
+struct RelaxParams {
+    uint32_t nx, nq, mode, flags;
+    uint32_t off_fn, off_fadj, off_tw, off_ftw;
+    uint32_t off_nb, off_vqo, off_vq, off_q;
+    uint32_t off_flag, off_twin, pad0, pad1;
+    float    area_w, stepw, pad2, pad3;
+};
+static_assert(sizeof(RelaxParams) == 80, "std140 block");
+}
+
+bool relax(const patch_layout::RelaxProblem& R, std::vector<double>& X, std::vector<int>& pf, std::vector<double>& pb) {
+    using Clock = std::chrono::steady_clock;
+    const size_t nx = pf.size(), nq = R.quads.size() / 4, nv = R.V.size() / 3, nf = R.F.size() / 3;
+    if (!g_on || nx == 0 || nq == 0 || R.rounds <= 0 || X.size() != 3 * nx || pb.size() != 3 * nx ||
+        R.nb_off.size() != nx + 1 || R.vq_off.size() != nx + 1 || R.free_.size() != nx ||
+        R.fn.size() != 3 * nf || R.fadj.size() != 3 * nf || (!R.twin.empty() && R.twin.size() != nx)) return false;
+    const auto t0 = Clock::now();
+    auto u32 = [](int v) { return v < 0 ? NONE : uint32_t(v); };
+    RelaxParams rp{};
+    rp.nx = uint32_t(nx); rp.nq = uint32_t(nq);
+    rp.area_w = float(R.area_w); rp.stepw = float(R.step);
+    // the sculpt: floats (corners, face normals), ints (triangles, across, corner twin, face twin)
+    std::vector<float> sf(R.V);
+    rp.off_fn = uint32_t(sf.size());
+    sf.insert(sf.end(), R.fn.begin(), R.fn.end());
+    std::vector<uint32_t> si;
+    si.reserve(6 * nf + nv + nf);
+    for (int v : R.F) si.push_back(u32(v));
+    rp.off_fadj = uint32_t(si.size());
+    for (int v : R.fadj) si.push_back(u32(v));
+    const bool mir = R.tw.size() == nv && R.ftw.size() == nf;
+    rp.off_tw = uint32_t(si.size());
+    if (mir) for (int v : R.tw) si.push_back(u32(v));
+    rp.off_ftw = uint32_t(si.size());
+    if (mir) for (int v : R.ftw) si.push_back(u32(v));
+    si.push_back(0);                                   // never an empty buffer
+    rp.flags = mir ? 1u : 0u;
+    // the points' graph
+    std::vector<uint32_t> G;
+    G.reserve(2 * (nx + 1) + R.nb.size() + R.vq.size() + R.quads.size() + 2 * nx);
+    for (int v : R.nb_off) G.push_back(uint32_t(v));
+    rp.off_nb = uint32_t(G.size());
+    for (int v : R.nb) G.push_back(uint32_t(v));
+    rp.off_vqo = uint32_t(G.size());
+    for (int v : R.vq_off) G.push_back(uint32_t(v));
+    rp.off_vq = uint32_t(G.size());
+    for (int v : R.vq) G.push_back(uint32_t(v));
+    rp.off_q = uint32_t(G.size());
+    for (int v : R.quads) G.push_back(uint32_t(v));
+    rp.off_flag = uint32_t(G.size());
+    for (unsigned char c : R.free_) G.push_back(c ? 1u : 0u);
+    rp.off_twin = uint32_t(G.size());
+    const bool twins = !R.twin.empty();
+    if (twins) for (int v : R.twin) G.push_back(u32(v));
+    // the points: (x, y, z, face) and (w0, w1, w2, 0), floats as bits
+    std::vector<uint32_t> pts(8 * nx);
+    for (size_t i = 0; i < nx; ++i) {
+        if (pf[i] < 0 || size_t(pf[i]) >= nf) return false;
+        const float x[3] = {float(X[3 * i]), float(X[3 * i + 1]), float(X[3 * i + 2])};
+        const float b[3] = {float(pb[3 * i]), float(pb[3 * i + 1]), float(pb[3 * i + 2])};
+        std::memcpy(&pts[8 * i], x, 12); pts[8 * i + 3] = uint32_t(pf[i]);
+        std::memcpy(&pts[8 * i + 4], b, 12); pts[8 * i + 7] = 0;
+    }
+    const uint64_t cap = gpu::device_limits().max_storage_binding_size;
+    const uint64_t pbytes = uint64_t(pts.size()) * 4, qbytes = uint64_t(nq) * 16;
+    if (uint64_t(sf.size()) * 4 > cap || uint64_t(si.size()) * 4 > cap || uint64_t(G.size()) * 4 > cap || pbytes > cap) {
+        std::printf("   [relax] GPU: past the %llu MB a buffer: the CPU relaxes\n", (unsigned long long)(cap >> 20));
+        return false;
+    }
+    gpu::Buffer Bsf = gpu::create_buffer(g_dev, sf.data(), uint64_t(sf.size()) * 4, gpu::Usage::Storage);
+    gpu::Buffer Bsi = gpu::create_buffer(g_dev, si.data(), uint64_t(si.size()) * 4, gpu::Usage::Storage);
+    gpu::Buffer Bg = gpu::create_buffer(g_dev, G.data(), uint64_t(G.size()) * 4, gpu::Usage::Storage);
+    gpu::Buffer Bp[2] = {gpu::create_buffer(g_dev, pts.data(), pbytes, gpu::Usage::Storage | gpu::Usage::CopySrc),
+                         gpu::create_buffer(g_dev, pts.data(), pbytes, gpu::Usage::Storage | gpu::Usage::CopySrc)};
+    gpu::Buffer Bq = gpu::create_buffer(g_dev, nullptr, qbytes, gpu::Usage::Storage);
+    gpu::Buffer Bu[3];
+    for (uint32_t m = 0; m < 3; ++m) {
+        RelaxParams pm = rp; pm.mode = m;
+        Bu[m] = gpu::create_buffer(g_dev, &pm, sizeof pm, gpu::Usage::Uniform);
+    }
+    using gpu::Bind;
+    const auto SR = Bind::StorageRead, SW = Bind::StorageReadWrite;
+    gpu::BindEntry lay[] = {{40, SR, Bsf.size}, {41, SR, Bsi.size}, {42, SR, Bg.size}, {43, SR, pbytes}, {44, SW, pbytes},
+                            {45, SW, qbytes}, {63, Bind::Uniform, sizeof(RelaxParams)}};
+    gpu::ComputePipeline k = gpu::create_compute_pipeline(g_dev, gpu::embedded_shader("fill_relax"), lay, 7);
+    gpu::BindGroup bg[3][2]{};                         // [mode][0: points 0 -> 1, 1: points 1 -> 0]
+    if (k.handle)
+        for (int m = 0; m < 3; ++m)
+            for (int dir = 0; dir < 2; ++dir) {
+                gpu::BindBufferEntry e[] = {{40, &Bsf, Bsf.size}, {41, &Bsi, Bsi.size}, {42, &Bg, Bg.size}, {43, &Bp[dir], pbytes},
+                                            {44, &Bp[1 - dir], pbytes}, {45, &Bq, qbytes}, {63, &Bu[m], sizeof(RelaxParams)}};
+                bg[m][dir] = gpu::create_bind_group(g_dev, k, e, 7);
+            }
+    bool ok = k.handle != 0;
+    if (!ok) std::printf("   [relax] GPU: fill_relax didn't compile\n");
+    const auto t_up = Clock::now();
+    int cur = 0;                                       // the buffer holding the points now
+    const int per = std::max(1, int(env_d("CHISEL_RELAX_BATCH", 8)));
+    const uint32_t gq = (uint32_t(nq) + 63u) / 64u, gx = (uint32_t(nx) + 63u) / 64u;
+    for (int it = 0; ok && it < R.rounds;) {
+        gpu::ComputeBatch cb = gpu::begin_compute(g_dev);
+        for (int r = 0; r < per && it < R.rounds; ++r, ++it) {
+            gpu::dispatch_1d(cb, k, bg[0][cur], gq);
+            gpu::dispatch_1d(cb, k, bg[1][cur], gx); cur = 1 - cur;
+            if (twins) { gpu::dispatch_1d(cb, k, bg[2][cur], gx); cur = 1 - cur; }
+        }
+        gpu::end_compute_pass(cb);
+        gpu::submit(cb);
+        gpu::flush(g_dev);
+    }
+    if (ok) gpu::read_buffer(g_dev, Bp[cur], 0, pbytes, pts.data());
+    const auto t_run = Clock::now();
+    for (auto& row : bg) for (auto& g : row) gpu::release_bind_group(g);
+    if (k.handle) gpu::release_compute_pipeline(k);
+    for (gpu::Buffer* B : {&Bsf, &Bsi, &Bg, &Bp[0], &Bp[1], &Bq, &Bu[0], &Bu[1], &Bu[2]}) if (B->size) gpu::release_buffer(*B);
+    if (!ok) return false;
+    // back to doubles; any point off a face or not finite = something went wrong: the CPU relaxes from the start
+    std::vector<double> Xo(3 * nx), bo(3 * nx);
+    std::vector<int> fo(nx);
+    for (size_t i = 0; i < nx; ++i) {
+        float x[3], b[3];
+        std::memcpy(x, &pts[8 * i], 12); std::memcpy(b, &pts[8 * i + 4], 12);
+        const uint32_t f = pts[8 * i + 3];
+        if (f >= nf) { std::printf("   [relax] GPU: point %zu came back off the sculpt\n", i); return false; }
+        for (int c = 0; c < 3; ++c) {
+            if (!std::isfinite(x[c]) || !std::isfinite(b[c])) { std::printf("   [relax] GPU: point %zu came back not a number\n", i); return false; }
+            Xo[3 * i + size_t(c)] = x[c]; bo[3 * i + size_t(c)] = b[c];
+        }
+        fo[i] = int(f);
+    }
+    X.swap(Xo); pb.swap(bo); pf.swap(fo);
+    std::printf("   [relax] GPU: %d rounds, %zu points, %zu quads%s: upload %.2f s, rounds %.2f s\n", R.rounds, nx, nq,
+                twins ? ", twins" : "", std::chrono::duration<double>(t_up - t0).count(), std::chrono::duration<double>(t_run - t_up).count());
+    return true;
+}
+
 } // namespace layout_gpu

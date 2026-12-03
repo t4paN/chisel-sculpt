@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-03 — Patch layout: the fills' relax on the GPU
+- The 300 relax rounds of each fill run on the GPU (fill_relax kernel): quad centres, each free point's walk across the sculpt's triangles (unfolded over every edge it crosses, so it stays on pocket walls), then the mirror twins. Floats, worked relative to each triangle's first corner; the CPU relaxes if the GPU gives up.
+- 606k-vert chameleon: relax 6.6 -> 0.5 s a fill; in the app, layout 55.9 -> 43.5 s, merge 65.1 -> 52.7 s, same poles and size spread. One-fill outputs match the CPU's to 0.0001 of an edge on average (worst point 0.07) on five models.
+- Native GL app and `chisel-layout --gpu-relax 1`; web and native WebGPU stay on the CPU.
+
 ## 2026-12-03 — Patch layout: no triangle pole walk before it
 - The merge no longer walks the triangle mesh's poles when Patch layout re-lays it as quads: 7.5 s of a 606k-vert chameleon's merge. Six models laid out as well on balance without it (size spread better on 3, worse on 1; poles fewer on 2, more on 2).
 

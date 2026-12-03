@@ -1,7 +1,8 @@
 #pragma once
-// Patch layout on the GPU (layout_gpu.cpp): the row counts (a swarm search instead of the HiGHS solve) and
-// the cross field's linear solve. attach() once with a device whose context is current on the calling thread
-// (GL: this thread for good); solve_counts() is then a patch_layout::CountSolver, solve_field() a FieldSolver.
+// Patch layout on the GPU (layout_gpu.cpp): the row counts (a swarm search instead of the HiGHS solve), the
+// cross field's linear solve, the loops round's searches and the fills' relax. attach() once with a device whose
+// context is current on the calling thread (GL: this thread for good); solve_counts() is then a
+// patch_layout::CountSolver, solve_field() a FieldSolver, trace_loops() a LoopSolver, relax() a RelaxSolver.
 #include <complex>
 #include <vector>
 
@@ -24,4 +25,5 @@ bool solve_counts(const patch_layout::CountProblem& p, std::vector<int>& cnt);
 bool trace_loops(const patch_layout::LoopGraph& g, const std::vector<int>& starts, std::vector<std::vector<int>>& loops);
 bool solve_field(const patch_layout::FieldSystem& A, const std::vector<std::complex<double>>& b,
                  std::vector<std::complex<double>>& x, double tol, int& its);
+bool relax(const patch_layout::RelaxProblem& R, std::vector<double>& X, std::vector<int>& pf, std::vector<double>& pb);
 }

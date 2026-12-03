@@ -4716,8 +4716,8 @@ static bool patch_layout_remesh(Mesh& m, const std::vector<FlowLine>& lines, std
 #ifdef CHISEL_LAYOUT_GPU_APP
         if (hold.on) {
             to.field_solver = layout_gpu::solve_field; to.loop_solver = layout_gpu::trace_loops;
-            o.count_solver = layout_gpu::solve_counts;
-            std::printf("[patch-layout] GPU: cross field, loop searches, row counts (HiGHS where they give up)\n");
+            o.count_solver = layout_gpu::solve_counts; o.relax_solver = layout_gpu::relax;
+            std::printf("[patch-layout] GPU: cross field, loop searches, row counts (HiGHS where they give up), relax\n");
         }
 #endif
         if (!patch_layout::trace_layout(V, F, to, g, o.corners)) {

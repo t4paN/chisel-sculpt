@@ -17,6 +17,7 @@
 #ifdef CHISEL_LAYOUT_GPU
 // --gpu-counts 1: row counts from the GPU swarm (layout_gpu.cpp) in a hidden GL window, HiGHS as fallback
 // --gpu-field 1: the cross field's linear solve on the GPU (same window), the CPU as fallback
+// --gpu-paths 1: the loops round's searches on the GPU; --gpu-relax 1: the fills' relax rounds on the GPU
 #include <glad/glad.h>
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
@@ -43,7 +44,7 @@ int main(int argc, char** argv) {
     std::string patches;   // --patches FILE: each quad's patch (region) id, one per line, OBJ face order
     patch_layout::GraphOptions go;
     patch_layout::TraceOptions to;
-    bool quick = false, quads_set = false, corner_set = false, gpu_counts = false, gpu_field = false, gpu_paths = false;
+    bool quick = false, quads_set = false, corner_set = false, gpu_counts = false, gpu_field = false, gpu_paths = false, gpu_relax = false;
     for (int i = 3; i + 1 < argc; i += 2) {
         if (std::strcmp(argv[i], "--preset")) continue;
         if (std::strcmp(argv[i + 1], "quick")) { std::fprintf(stderr, "unknown preset %s (known: quick)\n", argv[i + 1]); return 2; }
@@ -72,6 +73,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(k, "--gpu-counts")) gpu_counts = std::atoi(v) != 0;
         else if (!std::strcmp(k, "--gpu-field")) gpu_field = std::atoi(v) != 0;
         else if (!std::strcmp(k, "--gpu-paths")) gpu_paths = std::atoi(v) != 0;
+        else if (!std::strcmp(k, "--gpu-relax")) gpu_relax = std::atoi(v) != 0;
         else if (!std::strcmp(k, "--relax-all")) o.relax_all = std::atoi(v) != 0;
         else if (!std::strcmp(k, "--out")) out = v;
         else if (!std::strcmp(k, "--landmarks")) landmarks = v;
@@ -100,7 +102,7 @@ int main(int argc, char** argv) {
         if (!corner_set) o.corner_quads = quads_set ? o.quads : nv;
         std::printf("preset quick: aniso-ref %.2f, %d fills, %d quads\n", to.aniso_ref, o.fit_sizes + 1, o.quads);
     }
-    if (gpu_counts || gpu_field || gpu_paths) {
+    if (gpu_counts || gpu_field || gpu_paths || gpu_relax) {
 #ifdef CHISEL_LAYOUT_GPU
         if (!glfwInit()) { std::fprintf(stderr, "glfwInit failed\n"); return 2; }
         glfwWindowHint(GLFW_CLIENT_API, GLFW_OPENGL_API);
@@ -127,8 +129,9 @@ int main(int argc, char** argv) {
         if (gpu_counts) o.count_solver = layout_gpu::solve_counts;
         if (gpu_field) to.field_solver = layout_gpu::solve_field;
         if (gpu_paths) to.loop_solver = layout_gpu::trace_loops;
-        std::printf("GPU (%s, %llu MB a buffer):%s%s%s\n", (const char*)glGetString(GL_RENDERER), (unsigned long long)(gpu::device_limits().max_storage_binding_size >> 20),
-                    gpu_field ? " field" : "", gpu_paths ? " loop searches" : "", gpu_counts ? " row counts" : "");
+        if (gpu_relax) o.relax_solver = layout_gpu::relax;
+        std::printf("GPU (%s, %llu MB a buffer):%s%s%s%s\n", (const char*)glGetString(GL_RENDERER), (unsigned long long)(gpu::device_limits().max_storage_binding_size >> 20),
+                    gpu_field ? " field" : "", gpu_paths ? " loop searches" : "", gpu_counts ? " row counts" : "", gpu_relax ? " relax" : "");
 #else
         std::fprintf(stderr, "--gpu-counts / --gpu-field: this build has no GPU (configure with -DCHISEL_GPU_BACKEND=gl)\n"); return 2;
 #endif
