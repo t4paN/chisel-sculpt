@@ -1007,6 +1007,19 @@ struct Layout {
         soft_miss.assign(size_t(nreg), 0.0);
         return true;
     }
+    // regions (the lower of each twin pair) whose sides don't map onto their mirror twin's: corners or nodes
+    // placed one-sided
+    std::vector<int> twin_mismatch(const Quant& q) {
+        const std::vector<int> atw = arc_twin_map(), rt_ = region_twins();
+        std::vector<int> odd;
+        auto sides_as = [&](int r, bool map) {
+            std::vector<std::vector<int>> o_;
+            for (const auto& sd : q.sides[size_t(r)]) { std::vector<int> v; for (const auto& e : sd) v.push_back(map ? atw[size_t(e.first)] : e.first); std::sort(v.begin(), v.end()); o_.push_back(v); }
+            std::sort(o_.begin(), o_.end()); return o_;
+        };
+        for (int r : q.order) if (rt_[size_t(r)] >= r && sides_as(r, true) != sides_as(rt_[size_t(r)], false)) odd.push_back(r);
+        return odd;
+    }
     bool quantize(double h, bool sym, double pair_price, Quant& q, double mis_w = -1.0) {
         if (mis_w < 0) mis_w = mis_w_fill;
         if (start_relay && relay_stage == 0 && warm_cnt.size() != arcs.size()) {
@@ -1023,7 +1036,12 @@ struct Layout {
         if (!patches(q)) return false;
         const int na = int(arcs.size());
         std::vector<double> tgt = arc_targets(h);
-        if (count_solver && relay_stage == 0 && diag_skip.empty() && len_mode != 0 && counts_elsewhere(h, sym, tgt, q)) return true;
+        // A region whose sides don't map onto its twin's leaves no mirrored answer: HiGHS proves that in a blink
+        // (below), the GPU swarm only after its whole schedule (~14 s a size-fit round on a 606k-vert chameleon,
+        // 2026-12-03). So the swarm sits that try out, and takes the unmirrored one the fallback below makes.
+        const std::vector<int> odd_twins = sym && !S.tw.empty() ? twin_mismatch(q) : std::vector<int>{};
+        if (count_solver && odd_twins.empty() && relay_stage == 0 && diag_skip.empty() && len_mode != 0 &&
+            counts_elsewhere(h, sym, tgt, q)) return true;
         Milp M;
         for (int a = 0; a < na; ++a) {                                          // n_a
             if (relay_stage == 2 && int(warm_cnt.size()) == na) M.var(0.0, std::max(1, warm_cnt[size_t(a)] - relay_win), warm_cnt[size_t(a)] + relay_win, true);
@@ -1156,13 +1174,7 @@ struct Layout {
             if (M.out_of_time) { std::printf("cell counts: no answer in time\n"); return false; }
             if (sym && !S.tw.empty()) {
                 // say why: a region whose sides don't map onto its twin's (corners or nodes placed one-sided)
-                std::vector<int> atw = arc_twin_map(), rt_ = region_twins(), odd;
-                auto sides_as = [&](int r, bool map) {
-                    std::vector<std::vector<int>> o_;
-                    for (const auto& sd : q.sides[size_t(r)]) { std::vector<int> v; for (const auto& e : sd) v.push_back(map ? atw[size_t(e.first)] : e.first); std::sort(v.begin(), v.end()); o_.push_back(v); }
-                    std::sort(o_.begin(), o_.end()); return o_;
-                };
-                for (int r : q.order) if (rt_[size_t(r)] >= r && sides_as(r, true) != sides_as(rt_[size_t(r)], false)) odd.push_back(r);
+                const std::vector<int>& odd = odd_twins; const std::vector<int> rt_ = region_twins();
                 if (!odd.empty() || pair_price >= 0) {
                     std::printf("cell counts: no mirrored answer, solving unmirrored (%zu regions don't mirror their twin's sides:", odd.size());
                     for (size_t i = 0; i < odd.size() && i < 6; ++i) std::printf(" %d/%d", odd[i], rt_[size_t(odd[i])]);

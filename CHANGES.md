@@ -2,6 +2,9 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-03 — Patch layout: no GPU count try that can't succeed
+- When a region's sides don't map onto its mirror twin's, no mirrored answer exists; HiGHS proves it at once, the GPU swarm only after its whole schedule. The swarm now skips that try and takes the unmirrored one. 606k-vert chameleon: 86.2 -> 62.1 s, same output.
+
 ## 2026-12-03 — No redraws while a merge waits on the patch layout
 - While a merge only waits on the patch layout's thread, the main loop skips frames as it does when idle (input still draws; the merge finishes within 0.1 s of the thread). A subdivided chameleon (3.3M tris) drew 6634 frames during its merge, now 1706; layout 113.3 -> 111.7 s, same result.
 
