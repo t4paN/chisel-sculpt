@@ -10,6 +10,16 @@
 
 namespace layout_gpu {
 void attach(const gpu::Device& dev);
+#ifdef CHISEL_LAYOUT_GPU_APP
+// The app (native GL): the layout runs on a thread of its own, and a GL context is current on one thread at a
+// time, so it borrows a hidden window's context, not shared with the app's (nothing it does can reach the app's
+// GL state). app_context() on the main thread (GLFW makes windows there only), once is enough: false = no GPU.
+// app_begin() / app_end() on the layout's thread around the work; one thread at a time (a cancelled merge's
+// layout can still be running): app_begin() waits for it.
+bool app_context();
+bool app_begin();
+void app_end();
+#endif
 bool solve_counts(const patch_layout::CountProblem& p, std::vector<int>& cnt);
 bool trace_loops(const patch_layout::LoopGraph& g, const std::vector<int>& starts, std::vector<std::vector<int>>& loops);
 bool solve_field(const patch_layout::FieldSystem& A, const std::vector<std::complex<double>>& b,

@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -27,15 +28,25 @@ inline std::unordered_map<uintptr_t, Entry>& ledger() {
     static std::unordered_map<uintptr_t, Entry> m;
     return m;
 }
+// Patch layout's thread makes buffers too (layout_gpu.cpp), beside the app's
+inline std::mutex& ledger_mu() {
+    static std::mutex m;
+    return m;
+}
 inline void add(uintptr_t handle, uint64_t size, const char* file, int line) {
-    if (on() && handle) ledger()[handle] = { size, file, line };
+    if (!on() || !handle) return;
+    std::lock_guard<std::mutex> lk(ledger_mu());
+    ledger()[handle] = { size, file, line };
 }
 inline void remove(uintptr_t handle) {
-    if (on() && handle) ledger().erase(handle);
+    if (!on() || !handle) return;
+    std::lock_guard<std::mutex> lk(ledger_mu());
+    ledger().erase(handle);
 }
 // Live buffers summed per creating line, biggest first, lines under min_bytes folded.
 inline void dump(const char* tag, uint64_t min_bytes) {
     if (!on()) return;
+    std::lock_guard<std::mutex> lk(ledger_mu());
     struct Site { const char* file; int line; uint64_t bytes; int n; };
     std::vector<Site> sites;
     uint64_t total = 0;

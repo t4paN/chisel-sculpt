@@ -519,6 +519,13 @@ if(TARGET chisel-layout AND CHISEL_GPU_BACKEND STREQUAL "gl")
     endif()
     add_dependencies(chisel-layout chisel_shaders)
 endif()
+# The app's Patch layout (special project) runs the same GPU stages on its own thread, in a hidden window's
+# context (layout_gpu::app_begin). Native GL only: the web has no threads, the WebGPU backend's batching is one
+# thread's.
+if(CHISEL_GPU_BACKEND STREQUAL "gl" AND NOT EMSCRIPTEN)
+    target_sources(chisel PRIVATE src/layout_gpu.cpp)
+    target_compile_definitions(chisel PRIVATE CHISEL_LAYOUT_GPU_APP=1)
+endif()
 
 option(CHISEL_DEBUG_MULTIRES "Run post-projection cascade-to-L_max truth check" OFF)
 if(CHISEL_DEBUG_MULTIRES)

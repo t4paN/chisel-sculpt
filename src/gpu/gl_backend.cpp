@@ -52,7 +52,9 @@ DeviceLimits device_limits() { return g_device_limits; }
 
 // ---- Dispatch size guard + the 1D-past-the-limit fold (see gpu.h). Same code in
 // both backends; only the raw dispatch below it differs. ----
-static uint32_t g_dispatch_refusals = 0;
+// Scratch that holds GL names is per thread (thread_local here and below): Patch layout's thread runs a GL
+// context of its own (layout_gpu.cpp), and a name from the app's context means nothing in it.
+static thread_local uint32_t g_dispatch_refusals = 0;
 uint32_t dispatch_refusals() { return g_dispatch_refusals; }
 
 bool grid_1d(uint32_t groups, uint32_t& gx, uint32_t& gy) {
@@ -336,8 +338,8 @@ void read_buffer(Device&, const Buffer& src, uint64_t offset, uint64_t size, voi
     constexpr uint64_t kDirectMax = 64ull << 10;
     constexpr uint64_t kChunk     = 64ull << 20;   // bounds the staging buffer
     if (size > kDirectMax && src.handle) {
-        static GLuint   staging     = 0;
-        static uint64_t staging_cap = 0;
+        static thread_local GLuint   staging     = 0;   // a GL name: per context, so per thread
+        static thread_local uint64_t staging_cap = 0;
         const uint64_t want = size < kChunk ? size : kChunk;
         if (staging_cap < want) {
             if (!staging) glGenBuffers(1, &staging);
@@ -814,15 +816,15 @@ struct GlTicket {
     uint32_t flip_rows = 0;
     size_t   row_bytes = 0;
 };
-std::unordered_map<uint32_t, GlTicket> g_gl_tickets;
-uint32_t g_gl_next_ticket = 1;
+thread_local std::unordered_map<uint32_t, GlTicket> g_gl_tickets;   // per thread: see g_dispatch_refusals
+thread_local uint32_t g_gl_next_ticket = 1;
 
 // Staging buffers are recycled: dabs kick a read every few milliseconds, and a fresh
 // glBufferData per read would allocate driver memory in the stroke loop. The pool is
 // bounded in bytes so one whole-mesh read (pen-up fallback, 120 MB at L10) is not
 // kept alive forever.
 struct Staging { GLuint buf; uint64_t cap; };
-std::vector<Staging> g_gl_staging_pool;
+thread_local std::vector<Staging> g_gl_staging_pool;
 constexpr uint64_t kStagingPoolBytes = 256ull << 20;
 
 Staging staging_acquire(uint64_t size) {

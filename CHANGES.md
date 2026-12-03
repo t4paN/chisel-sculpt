@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-03 — Patch layout: the app runs its GPU stages
+- Native GL: the cross field, the trace's loop searches and the row counts run on the GPU from the layout's own thread, in a hidden window's GL context of its own (not shared with the app's). HiGHS stays the fallback for the counts; `CHISEL_LAYOUT_CPU=1` keeps it all on the CPU.
+- GL backend scratch that holds GL names (staging buffers, read tickets) is per thread; the `CHISEL_GPU_MEM` ledger takes a lock.
+- Meathead: Patch layout 22.9 -> 6.5 s. The web and the native WebGPU build stay on the CPU (no threads; one thread's upload batching).
+
 ## 2026-12-03 — Patch layout: the trace's clean-up checks only what a dropped path merges
 - The clean-up tries dropping each path (1332 on the chameleon); each try copied the whole layout state (~2 ms) and then walked every face to find the merged patches (~2.4 ms). It now reads the labeller's own arrays, notes only the patches beside the path, and checks only the patches flooded afresh.
 - Same decisions: traced layouts byte-identical on six models. Chameleon R384 clean-up ~6.2 -> ~1.3 s, trace 17.6 -> 12.4 s (with the GPU field and loop searches).

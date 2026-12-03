@@ -23,6 +23,12 @@
 
 #include "gpu_shaders_generated.h"
 
+#ifdef CHISEL_LAYOUT_GPU_APP
+#include <glad/glad.h>
+#include <GLFW/glfw3.h>
+#include <mutex>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -485,6 +491,41 @@ void dispatch(gpu::ComputePipeline& p, gpu::BindGroup& bg, uint32_t threads) {
 } // namespace
 
 void attach(const gpu::Device& dev) { g_dev = dev; g_on = true; }
+
+#ifdef CHISEL_LAYOUT_GPU_APP
+namespace {
+GLFWwindow* g_ctx = nullptr;     // made once, kept: its context outlives every layout
+bool g_ctx_tried = false;
+std::mutex g_ctx_mu;             // held from app_begin() to app_end()
+}
+bool app_context() {
+    if (g_ctx || g_ctx_tried) return g_ctx != nullptr;
+    g_ctx_tried = true;
+    glfwDefaultWindowHints();    // not the app window's (X11 class, debug context ...)
+    glfwWindowHint(GLFW_CLIENT_API, GLFW_OPENGL_API);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
+    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+    glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+    g_ctx = glfwCreateWindow(64, 64, "chisel-layout", nullptr, nullptr);   // the app's context stays current
+    glfwDefaultWindowHints();
+    if (!g_ctx) std::printf("[patch-layout] no GL 4.3 context for the GPU stages: CPU only\n");
+    return g_ctx != nullptr;
+}
+bool app_begin() {
+    if (!g_ctx) return false;
+    g_ctx_mu.lock();
+    glfwMakeContextCurrent(g_ctx);
+    attach(gpu::gl_device());    // the device limits are the app's: same GPU
+    return true;
+}
+void app_end() {
+    glFinish();
+    glfwMakeContextCurrent(nullptr);
+    g_on = false;
+    g_ctx_mu.unlock();
+}
+#endif
 
 bool solve_counts(const CountProblem& P, std::vector<int>& cnt_out) {
     if (!g_on) return false;
