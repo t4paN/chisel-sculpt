@@ -1,0 +1,1050 @@
+// layout_gpu.cpp — Patch layout on the GPU (2026-12-03): row counts (below) and the cross field solve (end).
+//
+// A whole cell more (or fewer) along a "wire" — a run of quads from one 3-/5-sided patch to another,
+// straight across each quad — keeps every 4-sided patch's facing sides equal. So every answer is a sum
+// of wires, and the search moves wires, never single arcs:
+//   catalogue (CPU)   every wire, mirror-merged, with the 3-/5-sided patches whose border parity it flips
+//   1 grow    (GPU)   a swarm of copies (simulated annealing) adds and removes wires from zero; the spoke
+//                     and odd-border prices ramp up as it cools
+//   2 charges (GPU)   each odd-bordered patch left is a charge. Bellman-Ford, one thread per (charge, node),
+//                     finds the cheapest wire chain from every charge to every other; the CPU pairs them
+//                     all up (greedy, then 2-opt swaps) and applies the chains
+//   3 descent (GPU)   every closed chain of 2-3 wires through every 3/5 patch priced at once; the CPU takes the
+//                     best ones that don't overlap, again until nothing pays. "mend": longer loops for spoke breaks
+//   4 polish  (GPU)   parallel tempering: copies at a ladder of temperatures, swapped now and then; moves =
+//                     wire chains that close on themselves ("worms": no new charges) or one wire by 2 cells
+//   7 cycles  (GPU)   short cold polish + descent from the best so far, kept when lower
+// The answer goes back to patch_layout.cpp, which checks every rule again and falls back to HiGHS.
+//
+// Mirror: a wire and its mirror image move together (once if they're the same wire). The charges are then
+// mirror orbits; a wire that flips just one orbit (from a patch on the mirror line, or across the line to its
+// own twin) links that orbit to "ground", which takes any number of them.
+#include "layout_gpu.h"
+
+#include "gpu_shaders_generated.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <vector>
+
+namespace layout_gpu {
+namespace {
+
+using patch_layout::CountProblem;
+constexpr uint32_t NONE = 0xFFFFFFFFu;
+
+gpu::Device g_dev;
+bool g_on = false;
+
+// std140 Params: the block of count_swarm / count_charges / count_brute (.comp and .wgsl)
+struct Params {
+    uint32_t na, ng, nw, no;            // arcs, 3-/5-sided patches, wires, charge nodes (ground = no)
+    uint32_t nrep, mode, moves, seed;   // replicas, 0 grow / 1 polish, moves per dispatch, dispatch seed
+    float    Q, Pspk, ratio, Lp;        // odd-border price, spoke-miss price, spoke ratio, price per cell below 1
+    float    worm_p, tscale;            // share of worm moves, temperature scale
+    uint32_t off_adj_own, pad0;         // adjacency entry -> its node (brute force over every node)
+    uint32_t off_arc_ng, off_arc_side, off_ng_side, off_ng_arcs;
+    uint32_t off_w_off, off_w_ent, off_w_ng_off, off_w_ng;
+    uint32_t off_w_uv, off_adj_off, off_adj, worm_max;
+    uint32_t flags, kbits, lo_hard, lin;
+    uint32_t nsrc, nnode, node_t, maxdeg;   // charges: sources, nodes; brute: its node (NONE: all; then nsrc =
+                                            // adjacency entries), widest adjacency
+};
+static_assert(sizeof(Params) % 16 == 0, "std140 block");
+constexpr uint32_t kNeedEven = 1u, kNeedSpokes = 2u, kRoundBest = 4u;
+constexpr int kRep = 16;                // u32 words per replica: E, bestE, T, rng, odd, bad, low, acc, found
+
+double pw(double d) {                   // chords of d^2 through 0 1 2 3 5 8 13 20, slope 50 past 20 (= HiGHS model)
+    static const double B[] = {0, 1, 2, 3, 5, 8, 13, 20};
+    for (int i = 0; i < 7; ++i) if (d <= B[i + 1]) return B[i] * B[i] + (B[i] + B[i + 1]) * (d - B[i]);
+    return 400.0 + 50.0 * (d - 20.0);
+}
+
+struct Tab {
+    const CountProblem* P = nullptr;
+    int na = 0, nreg = 0, ng = 0, no = 0;
+    bool sym = false;
+    std::vector<int> ngid, ngreg, orb;          // patch -> 3/5 id; 3/5 id -> patch; 3/5 id -> charge node
+    std::vector<std::array<int, 2>> side;       // arc -> its side index in regs[0], regs[1]
+};
+
+struct Pen { double Q = 0, Pspk = 0, Lp = 0; };
+
+double arc_cost(const Tab& T, int a, int n, const Pen& pp) {
+    const CountProblem& P = *T.P;
+    const double d = std::fabs(double(n) - P.t[size_t(a)]);
+    double c = P.lin ? P.w[size_t(a)] * d : P.w[size_t(a)] * pw(d);
+    if (n < 1) c += pp.Lp * double(1 - n);
+    return c;
+}
+// a 3-/5-sided patch: Q if its border is odd, + Pspk x how far its (half, when odd) spokes miss the rules
+double ng_pen(const Tab& T, int g, const std::vector<int>& cnt, const Pen& pp, bool& odd, bool& bad) {
+    const auto& sides = T.P->sides[size_t(T.ngreg[size_t(g)])];
+    const int n = int(sides.size());
+    long S[5] = {0, 0, 0, 0, 0}, sum = 0;
+    for (int i = 0; i < n; ++i) { for (int a : sides[size_t(i)]) S[i] += cnt[size_t(a)]; sum += S[i]; }
+    odd = (sum & 1) != 0;
+    const double Th = 0.5 * double(sum);
+    double lo = 1e30, hi = -1e30;
+    for (int k = 0; k < n; ++k) {
+        const double sp = n == 3 ? Th - double(S[k]) : Th - double(S[(k + 2) % 5]) - double(S[(k + 3) % 5]);
+        lo = std::min(lo, sp); hi = std::max(hi, sp);
+    }
+    const double miss = std::max(0.0, 1.0 - lo) + std::max(0.0, hi - T.P->spoke_ratio * std::max(lo, 1.0));
+    bad = miss > 0.0;
+    return (odd ? pp.Q : 0.0) + pp.Pspk * miss;
+}
+struct Stat { double E = 0, len = 0; int odd = 0, bad = 0, low = 0; };
+Stat energy(const Tab& T, const std::vector<int>& cnt, const Pen& pp) {
+    Stat s;
+    for (int a = 0; a < T.na; ++a) {
+        const double c = arc_cost(T, a, cnt[size_t(a)], Pen{});
+        s.len += c; s.E += arc_cost(T, a, cnt[size_t(a)], pp); s.low += cnt[size_t(a)] < 1;
+    }
+    for (int g = 0; g < T.ng; ++g) {
+        bool o, b; s.E += ng_pen(T, g, cnt, pp, o, b);
+        s.odd += o; s.bad += !o && b;
+    }
+    return s;
+}
+
+struct Wire { std::vector<std::pair<int, int>> ent; int u = -1, v = -1; std::vector<int> ngs; };
+
+bool build_tables(const CountProblem& P, Tab& T) {
+    T.P = &P; T.na = P.na; T.nreg = int(P.sides.size());
+    T.sym = !P.atw.empty();
+    T.ngid.assign(size_t(T.nreg), -1);
+    for (int r = 0; r < T.nreg; ++r) {
+        const size_t n = P.sides[size_t(r)].size();
+        if (n == 3 || n == 5) { T.ngid[size_t(r)] = T.ng++; T.ngreg.push_back(r); }
+    }
+    T.side.assign(size_t(T.na), {-1, -1});
+    for (int r = 0; r < T.nreg; ++r)
+        for (size_t i = 0; i < P.sides[size_t(r)].size(); ++i)
+            for (int a : P.sides[size_t(r)][i]) {
+                const auto& rg = P.regs[size_t(a)];
+                if (rg[0] == rg[1]) { std::printf("   [gpu-counts] arc %d has patch %d on both sides: not handled\n", a, r); return false; }
+                T.side[size_t(a)][rg[0] == r ? 0 : 1] = int(i);
+            }
+    for (int a = 0; a < T.na; ++a) {
+        const auto& rg = P.regs[size_t(a)];
+        for (int k = 0; k < 2; ++k) {
+            const size_t n = P.sides[size_t(rg[size_t(k)])].size();
+            if (T.side[size_t(a)][size_t(k)] < 0 || (n != 3 && n != 4 && n != 5)) {
+                std::printf("   [gpu-counts] arc %d isn't on a usable patch: not handled\n", a); return false;
+            }
+        }
+    }
+    // charge nodes: one per 3/5 patch, or per mirror orbit
+    std::vector<int> node_of_reg(size_t(T.nreg), -1);
+    T.orb.assign(size_t(T.ng), -1);
+    for (int g = 0; g < T.ng; ++g) {
+        const int r = T.ngreg[size_t(g)];
+        int rep = r;
+        if (T.sym) {
+            const int tr = P.rt[size_t(r)];
+            if (tr < 0 || T.ngid[size_t(tr)] < 0) { std::printf("   [gpu-counts] patch %d has no mirror twin: not handled\n", r); return false; }
+            rep = std::min(r, tr);
+        }
+        if (node_of_reg[size_t(rep)] < 0) node_of_reg[size_t(rep)] = T.no++;
+        T.orb[size_t(g)] = node_of_reg[size_t(rep)];
+    }
+    if (T.sym) for (int a = 0; a < T.na; ++a) if (P.atw[size_t(a)] < 0) { std::printf("   [gpu-counts] arc %d has no mirror twin: not handled\n", a); return false; }
+    return true;
+}
+
+// every wire: from each 3/5 patch's arcs, straight across quads (every branch where a side holds several
+// arcs, up to kBranch per start) to the next 3/5 patch; then rings of quads no wire crossed
+void build_wires(const Tab& T, std::vector<Wire>& W, int& nodes, std::vector<std::vector<std::pair<int, int>>>& adj) {
+    const CountProblem& P = *T.P;
+    const int na = T.na;
+    auto enter_k = [&](int e, int from) { return P.regs[size_t(e)][0] == from ? 1 : 0; };
+    const int kBranch = 4, kLen = std::max(64, 2 * na);
+    std::vector<std::vector<int>> raw;
+    std::vector<char> covered(size_t(na), 0), onpath(size_t(2 * na), 0);
+    struct Fr { int a, k, i; };
+    for (int g = 0; g < T.ng; ++g) {
+        const int A = T.ngreg[size_t(g)];
+        for (const auto& sd : P.sides[size_t(A)]) for (int e0 : sd) {
+            int paths = 0;
+            std::vector<int> path{e0};
+            std::vector<Fr> st{{e0, enter_k(e0, A), 0}};
+            onpath[size_t(2 * e0 + st[0].k)] = 1;
+            while (!st.empty()) {
+                const size_t top = st.size() - 1;
+                const int a = st[top].a, k = st[top].k, B = P.regs[size_t(a)][size_t(k)];
+                bool pop = false;
+                if (T.ngid[size_t(B)] >= 0) {
+                    raw.push_back(path); ++paths;
+                    for (int x : path) covered[size_t(x)] = 1;
+                    pop = true;
+                } else if (paths >= kBranch || int(path.size()) >= kLen) {
+                    pop = true;
+                } else {
+                    const auto& opp = P.sides[size_t(B)][size_t((T.side[size_t(a)][size_t(k)] + 2) % 4)];
+                    if (st[top].i >= int(opp.size())) pop = true;
+                    else {
+                        const int e = opp[size_t(st[top].i++)], k2 = enter_k(e, B);
+                        if (!onpath[size_t(2 * e + k2)]) { onpath[size_t(2 * e + k2)] = 1; path.push_back(e); st.push_back({e, k2, 0}); }
+                    }
+                }
+                if (pop) { onpath[size_t(2 * a + k)] = 0; path.pop_back(); st.pop_back(); }
+            }
+        }
+    }
+    // An arc no wire crossed: on a closed strip of quads (round a limb, say), or past the branch cap. Search
+    // every branch from it both ways: to a 3/5 patch each way (a wire through it), or back into itself (a ring).
+    auto half = [&](int a0, int k0, std::vector<int>& out) -> int {   // 1 = reached a 3/5, 2 = ring, 0 = neither
+        std::vector<int> path;
+        std::vector<Fr> st{{a0, k0, 0}};
+        std::vector<char> seen(size_t(2 * na), 0);
+        seen[size_t(2 * a0 + k0)] = 1;
+        int found = 0;
+        while (!st.empty() && !found) {
+            const size_t top = st.size() - 1;
+            const int a = st[top].a, k = st[top].k, B = P.regs[size_t(a)][size_t(k)];
+            if (T.ngid[size_t(B)] >= 0) { found = 1; break; }
+            const auto& opp = P.sides[size_t(B)][size_t((T.side[size_t(a)][size_t(k)] + 2) % 4)];
+            if (st[top].i >= int(opp.size()) || int(path.size()) >= kLen) {
+                if (!path.empty()) path.pop_back();
+                st.pop_back(); continue;
+            }
+            const int e = opp[size_t(st[top].i++)], k2 = enter_k(e, B);
+            if (e == a0 && k2 == k0) { found = 2; break; }
+            if (seen[size_t(2 * e + k2)]) continue;
+            seen[size_t(2 * e + k2)] = 1; path.push_back(e); st.push_back({e, k2, 0});
+        }
+        out = path;
+        return found;
+    };
+    int rings = 0, extra = 0;
+    for (int a0 = 0; a0 < na; ++a0) {
+        if (covered[size_t(a0)]) continue;
+        std::vector<int> h0, h1;
+        const int f0 = half(a0, 0, h0);
+        std::vector<int> path;
+        if (f0 == 2) { path.push_back(a0); path.insert(path.end(), h0.begin(), h0.end()); ++rings; }
+        else if (f0 == 1 && half(a0, 1, h1) == 1) {
+            path.assign(h1.rbegin(), h1.rend()); path.push_back(a0); path.insert(path.end(), h0.begin(), h0.end()); ++extra;
+        } else continue;
+        raw.push_back(path);
+        for (int x : path) covered[size_t(x)] = 1;
+    }
+    // merge repeats, add the mirror image, drop duplicates; parity flips per charge node
+    std::map<std::vector<std::pair<int, int>>, int> seen;
+    nodes = T.no + (T.sym ? 1 : 0);
+    adj.assign(size_t(nodes), {});
+    std::vector<int> par(size_t(T.ng), 0);
+    for (const auto& p : raw) {
+        std::map<int, int> m;
+        for (int a : p) m[a] += 1;
+        std::vector<std::pair<int, int>> ent(m.begin(), m.end());
+        if (T.sym) {
+            std::map<int, int> mm;
+            for (const auto& e : ent) mm[P.atw[size_t(e.first)]] += e.second;
+            std::vector<std::pair<int, int>> ment(mm.begin(), mm.end());
+            if (ment != ent) { for (const auto& e : ment) m[e.first] += e.second; ent.assign(m.begin(), m.end()); }
+        }
+        if (seen.count(ent)) continue;
+        seen[ent] = int(W.size());
+        Wire w; w.ent = ent;
+        std::vector<int> touched;
+        for (const auto& e : ent)
+            for (int k = 0; k < 2; ++k) {
+                const int g = T.ngid[size_t(P.regs[size_t(e.first)][size_t(k)])];
+                if (g < 0) continue;
+                if (std::find(touched.begin(), touched.end(), g) == touched.end()) { touched.push_back(g); par[size_t(g)] = 0; }
+                par[size_t(g)] ^= e.second & 1;
+            }
+        std::vector<int> F;
+        for (int g : touched) if (par[size_t(g)] && std::find(F.begin(), F.end(), T.orb[size_t(g)]) == F.end()) F.push_back(T.orb[size_t(g)]);
+        if (F.size() == 1 && T.sym) { w.u = F[0]; w.v = T.no; }
+        else if (F.size() == 2) { w.u = F[0]; w.v = F[1]; }
+        w.ngs = touched;
+        if (w.u >= 0) {
+            adj[size_t(w.u)].push_back({int(W.size()), w.v});
+            adj[size_t(w.v)].push_back({int(W.size()), w.u});
+        }
+        W.push_back(std::move(w));
+    }
+    int nlink = 0, nneutral = 0, bare = 0;
+    for (const auto& w : W) (w.u >= 0 ? nlink : nneutral) += 1;
+    {
+        std::vector<char> hit(size_t(na), 0);
+        for (const auto& w : W) for (const auto& e : w.ent) hit[size_t(e.first)] = 1;
+        for (int a = 0; a < na; ++a) bare += !hit[size_t(a)];
+        if (bare) std::printf("   [gpu-counts] %d arcs on no wire\n", bare);
+    }
+    std::printf("   [gpu-counts] %zu wires (%d link two charge nodes, %d flip none; %d rings, %d for arcs the cap missed) from %zu walks; %d nodes\n",
+                W.size(), nlink, nneutral, rings, extra, raw.size(), nodes);
+}
+
+void apply(const Tab& T, const Wire& w, int sg, std::vector<int>& cnt) {
+    (void)T;
+    for (const auto& e : w.ent) cnt[size_t(e.first)] += sg * e.second;
+}
+// the move's price on the arcs alone; huge when an arc would drop below 1
+double wire_len_cost(const Tab& T, const Wire& w, int sg, const std::vector<int>& cnt) {
+    double c = 0;
+    for (const auto& e : w.ent) {
+        const int n0 = cnt[size_t(e.first)], n1 = n0 + sg * e.second;
+        if (n1 < 1) return 1e30;
+        c += arc_cost(T, e.first, n1, Pen{}) - arc_cost(T, e.first, n0, Pen{});
+    }
+    return c;
+}
+
+// the move's price on its arcs and on its 3/5 patches' spoke misses (odd borders not priced)
+double wire_cost_spk(const Tab& T, const Wire& w, int sg, std::vector<int>& cnt, double pspk) {
+    const double c = wire_len_cost(T, w, sg, cnt);
+    if (c >= 1e29) return c;
+    const Pen pp{0.0, pspk, 0.0};
+    double before = 0, after = 0; bool o, b;
+    for (int g : w.ngs) before += ng_pen(T, g, cnt, pp, o, b);
+    apply(T, w, sg, cnt);
+    for (int g : w.ngs) after += ng_pen(T, g, cnt, pp, o, b);
+    apply(T, w, -sg, cnt);
+    return c + after - before;
+}
+
+double env_d(const char* k, double d) { const char* v = std::getenv(k); return v ? std::atof(v) : d; }
+
+struct Gpu {
+    gpu::Buffer probI, probF, cnt, best, rep, params, wcost, dist, pred, flag, out;
+    gpu::ComputePipeline swarm, charges, brute;
+    gpu::BindGroup bg_swarm, bg_charges, bg_brute;
+    void release() {
+        gpu::release_bind_group(bg_swarm); gpu::release_bind_group(bg_charges); gpu::release_bind_group(bg_brute);
+        gpu::release_compute_pipeline(swarm); gpu::release_compute_pipeline(charges); gpu::release_compute_pipeline(brute);
+        for (gpu::Buffer* b : {&probI, &probF, &cnt, &best, &rep, &params, &wcost, &dist, &pred, &flag, &out})
+            if (b->size) gpu::release_buffer(*b);
+    }
+};
+
+void dispatch(gpu::ComputePipeline& p, gpu::BindGroup& bg, uint32_t threads) {
+    gpu::ComputeBatch b = gpu::begin_compute(g_dev);
+    gpu::dispatch_1d(b, p, bg, (threads + 63u) / 64u);
+    gpu::end_compute_pass(b);
+    gpu::submit(b);
+    // each dispatch its own GPU job: GL otherwise queues a few hundred of them as one, which ran past the
+    // kernel's 5 s job limit (xe "Timedout job", 2026-12-03) and would freeze the desktop for as long
+    gpu::flush(g_dev);
+}
+
+} // namespace
+
+void attach(const gpu::Device& dev) { g_dev = dev; g_on = true; }
+
+bool solve_counts(const CountProblem& P, std::vector<int>& cnt_out) {
+    if (!g_on) return false;
+    using Clock = std::chrono::steady_clock;
+    const auto t0 = Clock::now();
+    auto secs = [&]() { return std::chrono::duration<double>(Clock::now() - t0).count(); };
+    Tab T;
+    if (!build_tables(P, T)) return false;
+    std::vector<Wire> W;
+    std::vector<std::vector<std::pair<int, int>>> adj;
+    int nodes = 0;
+    build_wires(T, W, nodes, adj);
+    if (W.empty()) return false;
+    const int na = T.na, nw = int(W.size());
+    // An arc no wire reaches can never change. When a quad row loops back into its own patch (shark, quad 176,
+    // 2026-12-03), even facing sides force it to 0 cells: only a 3/5 pair in that patch (HiGHS's escape hatch,
+    // not modelled here) gets an answer. Likewise a start from HiGHS whose pairs left facing sides uneven.
+    {
+        std::vector<char> hit(size_t(na), 0);
+        for (const auto& w : W) for (const auto& e : w.ent) hit[size_t(e.first)] = 1;
+        int bare = 0, uneq = 0;
+        for (int a = 0; a < na; ++a) bare += !hit[size_t(a)];
+        if (int(P.start.size()) == na)
+            for (const auto& sides : P.sides) {
+                if (sides.size() != 4) continue;
+                long S[4] = {0, 0, 0, 0};
+                for (int i = 0; i < 4; ++i) for (int a : sides[size_t(i)]) S[i] += P.start[size_t(a)];
+                uneq += S[0] != S[2] || S[1] != S[3];
+            }
+        if (bare || uneq) {
+            std::printf("   [gpu-counts] %d arcs no wire reaches, %d quads left uneven by the start: needs 3/5 pairs, not tried\n", bare, uneq);
+            return false;
+        }
+    }
+
+    // ---- pack the problem for the kernels -------------------------------------------------------
+    Params pr{};
+    std::vector<uint32_t> I;
+    pr.off_arc_ng = uint32_t(I.size());
+    for (int a = 0; a < na; ++a) for (int k = 0; k < 2; ++k) {
+        const int g = T.ngid[size_t(P.regs[size_t(a)][size_t(k)])];
+        I.push_back(g < 0 ? NONE : uint32_t(g));
+    }
+    pr.off_arc_side = uint32_t(I.size());
+    for (int a = 0; a < na; ++a) for (int k = 0; k < 2; ++k) I.push_back(uint32_t(T.side[size_t(a)][size_t(k)]));
+    std::vector<uint32_t> ngside(size_t(8 * T.ng), 0), ngarcs;
+    for (int g = 0; g < T.ng; ++g) {
+        const auto& sides = P.sides[size_t(T.ngreg[size_t(g)])];
+        ngside[size_t(8 * g)] = uint32_t(sides.size());
+        for (size_t i = 0; i < sides.size(); ++i) {
+            ngside[size_t(8 * g) + 1 + i] = uint32_t(ngarcs.size());
+            for (int a : sides[i]) ngarcs.push_back(uint32_t(a));
+        }
+        ngside[size_t(8 * g) + 1 + sides.size()] = uint32_t(ngarcs.size());
+    }
+    pr.off_ng_side = uint32_t(I.size()); I.insert(I.end(), ngside.begin(), ngside.end());
+    pr.off_ng_arcs = uint32_t(I.size()); I.insert(I.end(), ngarcs.begin(), ngarcs.end());
+    std::vector<uint32_t> woff{0}, went, wngoff{0}, wng, wuv;
+    for (const auto& w : W) {
+        for (const auto& e : w.ent) { went.push_back(uint32_t(e.first)); went.push_back(uint32_t(e.second)); }
+        woff.push_back(uint32_t(went.size() / 2));
+        for (int g : w.ngs) wng.push_back(uint32_t(g));
+        wngoff.push_back(uint32_t(wng.size()));
+        wuv.push_back(w.u < 0 ? NONE : uint32_t(w.u)); wuv.push_back(w.v < 0 ? NONE : uint32_t(w.v));
+    }
+    pr.off_w_off = uint32_t(I.size()); I.insert(I.end(), woff.begin(), woff.end());
+    pr.off_w_ent = uint32_t(I.size()); I.insert(I.end(), went.begin(), went.end());
+    pr.off_w_ng_off = uint32_t(I.size()); I.insert(I.end(), wngoff.begin(), wngoff.end());
+    pr.off_w_ng = uint32_t(I.size()); I.insert(I.end(), wng.begin(), wng.end());
+    pr.off_w_uv = uint32_t(I.size()); I.insert(I.end(), wuv.begin(), wuv.end());
+    std::vector<uint32_t> aoff{0}, alist;
+    int maxdeg = 0;
+    for (const auto& l : adj) {
+        for (const auto& e : l) { alist.push_back(uint32_t(e.first)); alist.push_back(uint32_t(e.second)); }
+        aoff.push_back(uint32_t(alist.size() / 2));
+        maxdeg = std::max(maxdeg, int(l.size()));
+    }
+    pr.off_adj_off = uint32_t(I.size()); I.insert(I.end(), aoff.begin(), aoff.end());
+    pr.off_adj = uint32_t(I.size()); I.insert(I.end(), alist.begin(), alist.end());
+    pr.off_adj_own = uint32_t(I.size());
+    for (size_t v = 0; v < adj.size(); ++v) for (size_t i = 0; i < adj[v].size(); ++i) I.push_back(uint32_t(v));
+    const uint32_t nadj = uint32_t(alist.size() / 2);
+    I.push_back(0);
+    std::vector<float> F;
+    for (int a = 0; a < na; ++a) { F.push_back(float(P.t[size_t(a)])); F.push_back(float(P.w[size_t(a)])); }
+    pr.na = uint32_t(na); pr.ng = uint32_t(T.ng); pr.nw = uint32_t(nw);
+    pr.no = uint32_t(nodes);                 // worms start at any node, ground (mirrored) included
+    pr.ratio = float(P.spoke_ratio); pr.lin = P.lin ? 1u : 0u;
+    pr.worm_max = 8; pr.maxdeg = uint32_t(maxdeg);
+
+    const int R = std::max(64, int(env_d("CHISEL_CG_REPS", 2048)) / 64 * 64);
+    Gpu G;
+    G.probI = gpu::create_buffer(g_dev, I.data(), I.size() * 4, gpu::Usage::Storage);
+    G.probF = gpu::create_buffer(g_dev, F.data(), F.size() * 4, gpu::Usage::Storage);
+    G.cnt   = gpu::create_buffer(g_dev, nullptr, uint64_t(R) * uint64_t(na) * 4, gpu::Usage::Storage | gpu::Usage::CopySrc);
+    G.best  = gpu::create_buffer(g_dev, nullptr, uint64_t(R) * uint64_t(na) * 4, gpu::Usage::Storage | gpu::Usage::CopySrc);
+    G.rep   = gpu::create_buffer(g_dev, nullptr, uint64_t(R) * kRep * 4, gpu::Usage::Storage | gpu::Usage::CopySrc);
+    G.params = gpu::create_buffer(g_dev, nullptr, sizeof(Params), gpu::Usage::Uniform);
+    {
+        gpu::BindEntry le[] = {{40, gpu::Bind::StorageRead, G.probI.size}, {41, gpu::Bind::StorageRead, G.probF.size},
+                               {42, gpu::Bind::StorageReadWrite, G.cnt.size}, {43, gpu::Bind::StorageReadWrite, G.best.size},
+                               {44, gpu::Bind::StorageReadWrite, G.rep.size}, {63, gpu::Bind::Uniform, sizeof(Params)}};
+        G.swarm = gpu::create_compute_pipeline(g_dev, gpu::embedded_shader("count_swarm"), le, 6);
+        gpu::BindBufferEntry be[] = {{40, &G.probI, G.probI.size}, {41, &G.probF, G.probF.size}, {42, &G.cnt, G.cnt.size},
+                                     {43, &G.best, G.best.size}, {44, &G.rep, G.rep.size}, {63, &G.params, sizeof(Params)}};
+        if (G.swarm.handle) G.bg_swarm = gpu::create_bind_group(g_dev, G.swarm, be, 6);
+    }
+    if (!G.swarm.handle) { std::printf("   [gpu-counts] count_swarm didn't compile\n"); G.release(); return false; }
+    const uint32_t per = uint32_t(std::max(maxdeg, 1)) * 4u, brute_threads = std::max(nadj, 1u) * per;
+    {
+        G.out = gpu::create_buffer(g_dev, nullptr, uint64_t(brute_threads) * 16, gpu::Usage::Storage | gpu::Usage::CopySrc);
+        gpu::BindEntry le[] = {{40, gpu::Bind::StorageRead, G.probI.size}, {41, gpu::Bind::StorageRead, G.probF.size},
+                               {42, gpu::Bind::StorageReadWrite, G.cnt.size}, {49, gpu::Bind::StorageReadWrite, G.out.size},
+                               {63, gpu::Bind::Uniform, sizeof(Params)}};
+        G.brute = gpu::create_compute_pipeline(g_dev, gpu::embedded_shader("count_brute"), le, 5);
+        if (!G.brute.handle) { std::printf("   [gpu-counts] count_brute didn't compile\n"); G.release(); return false; }
+        gpu::BindBufferEntry be[] = {{40, &G.probI, G.probI.size}, {41, &G.probF, G.probF.size}, {42, &G.cnt, G.cnt.size},
+                                     {49, &G.out, G.out.size}, {63, &G.params, sizeof(Params)}};
+        G.bg_brute = gpu::create_bind_group(g_dev, G.brute, be, 5);
+    }
+    auto set_params = [&]() { gpu::write_buffer(g_dev, G.params, 0, &pr, sizeof(Params)); };
+
+    // Bellman-Ford over the charge nodes (count_charges): one row per source (its node, starting price),
+    // each wire at its cheaper sign's price; dist / pred come back per (source, node)
+    const int N = nodes, Cmax = std::max(nodes, 2 * maxdeg + 2);
+    std::vector<float> wc(static_cast<size_t>(nw)), dist;
+    std::vector<int> wsg(static_cast<size_t>(nw), 1);
+    std::vector<uint32_t> pred;
+    {
+        G.wcost = gpu::create_buffer(g_dev, nullptr, size_t(nw) * 4, gpu::Usage::Storage);
+        G.dist = gpu::create_buffer(g_dev, nullptr, size_t(Cmax) * size_t(N) * 4, gpu::Usage::Storage | gpu::Usage::CopySrc);
+        G.pred = gpu::create_buffer(g_dev, nullptr, size_t(Cmax) * size_t(N) * 4, gpu::Usage::Storage | gpu::Usage::CopySrc);
+        uint32_t zero = 0;
+        G.flag = gpu::create_buffer(g_dev, &zero, 4, gpu::Usage::Storage | gpu::Usage::CopySrc);
+        gpu::BindEntry le[] = {{40, gpu::Bind::StorageRead, G.probI.size}, {45, gpu::Bind::StorageRead, G.wcost.size},
+                               {46, gpu::Bind::StorageReadWrite, G.dist.size}, {47, gpu::Bind::StorageReadWrite, G.pred.size},
+                               {48, gpu::Bind::StorageReadWrite, 4}, {63, gpu::Bind::Uniform, sizeof(Params)}};
+        G.charges = gpu::create_compute_pipeline(g_dev, gpu::embedded_shader("count_charges"), le, 6);
+        if (!G.charges.handle) { std::printf("   [gpu-counts] count_charges didn't compile\n"); G.release(); return false; }
+        gpu::BindBufferEntry be[] = {{40, &G.probI, G.probI.size}, {45, &G.wcost, G.wcost.size}, {46, &G.dist, G.dist.size},
+                                     {47, &G.pred, G.pred.size}, {48, &G.flag, 4}, {63, &G.params, sizeof(Params)}};
+        G.bg_charges = gpu::create_bind_group(g_dev, G.charges, be, 6);
+    }
+    std::vector<int> x(size_t(na), 0);
+    auto price_wires = [&](double pspk) {
+        for (int w = 0; w < nw; ++w) {
+            const double cp = wire_cost_spk(T, W[size_t(w)], 1, x, pspk), cm = wire_cost_spk(T, W[size_t(w)], -1, x, pspk);
+            wsg[size_t(w)] = cp <= cm ? 1 : -1;
+            wc[size_t(w)] = float(std::min(1e20, std::max(std::min(cp, cm), 0.0) + 0.01));
+        }
+        gpu::write_buffer(g_dev, G.wcost, 0, wc.data(), wc.size() * 4);
+    };
+    auto bf = [&](const std::vector<std::pair<int, float>>& src) {
+        const int C = int(src.size());
+        dist.assign(size_t(C) * size_t(N), 3.0e38f);
+        pred.assign(size_t(C) * size_t(N), NONE);
+        for (int c = 0; c < C; ++c) dist[size_t(c) * size_t(N) + size_t(src[size_t(c)].first)] = src[size_t(c)].second;
+        gpu::write_buffer(g_dev, G.dist, 0, dist.data(), dist.size() * 4);
+        gpu::write_buffer(g_dev, G.pred, 0, pred.data(), pred.size() * 4);
+        pr.nsrc = uint32_t(C); pr.nnode = uint32_t(N);
+        gpu::write_buffer(g_dev, G.params, 0, &pr, sizeof(Params));
+        uint32_t zero = 0;
+        int it = 0;
+        for (; it < 4 * N + 8; ++it) {
+            dispatch(G.charges, G.bg_charges, uint32_t(C * N));
+            if (it % 8 == 7) {
+                uint32_t fl = 0; gpu::read_buffer(g_dev, G.flag, 0, 4, &fl);
+                if (!fl) break;
+                gpu::write_buffer(g_dev, G.flag, 0, &zero, 4);
+            }
+        }
+        gpu::read_buffer(g_dev, G.dist, 0, dist.size() * 4, dist.data());
+        gpu::read_buffer(g_dev, G.pred, 0, pred.size() * 4, pred.data());
+        return it;
+    };
+    // the wires from source c's node back to node v (cheaper sign each); false if v isn't reachable
+    auto path_to = [&](int c, int from, int v, std::vector<std::pair<int, int>>& out) {
+        for (int guard = 0; v != from; ++guard) {
+            const uint32_t pj = pred[size_t(c) * size_t(N) + size_t(v)];
+            if (pj == NONE || guard > 4 * N) return false;
+            const int w = int(alist[2 * size_t(pj)]);
+            out.push_back({w, wsg[size_t(w)]});
+            v = int(alist[2 * size_t(pj) + 1]);
+        }
+        return true;
+    };
+    const bool warm = int(P.start.size()) == na;
+    if (warm) x = P.start;
+    uint32_t seed = 1;
+    std::vector<uint32_t> rep(size_t(R) * kRep);
+    auto fbits = [](float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; };
+    auto bitsf = [](uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; };
+    // every replica starts from x at its rung of the temperature ladder
+    auto start_swarm = [&](const Pen& pp, double tlo, double thi, bool keep_x) {
+        std::vector<int> all(size_t(R) * size_t(na));
+        for (int r = 0; r < R; ++r) std::copy(x.begin(), x.end(), all.begin() + ptrdiff_t(size_t(r) * size_t(na)));
+        gpu::write_buffer(g_dev, G.cnt, 0, all.data(), all.size() * 4);
+        gpu::write_buffer(g_dev, G.best, 0, all.data(), all.size() * 4);
+        const Stat s = energy(T, x, pp);
+        for (int r = 0; r < R; ++r) {
+            uint32_t* q = &rep[size_t(r) * kRep];
+            std::fill(q, q + kRep, 0u);
+            q[0] = fbits(float(s.E));
+            q[1] = fbits(keep_x ? float(s.E) : 3.0e38f);
+            q[2] = fbits(float(tlo * std::pow(thi / tlo, R > 1 ? double(r) / double(R - 1) : 0.0)));
+            q[3] = 0x9E3779B9u * uint32_t(r + 1) ^ 0x85EBCA6Bu;
+            q[4] = uint32_t(s.odd); q[5] = uint32_t(s.bad); q[6] = uint32_t(s.low);
+            q[8] = keep_x ? 1u : 0u;
+        }
+        gpu::write_buffer(g_dev, G.rep, 0, rep.data(), rep.size() * 4);
+    };
+    // the replica whose best is lowest; false if none found one
+    auto take_best = [&](std::vector<int>& out) {
+        gpu::read_buffer(g_dev, G.rep, 0, rep.size() * 4, rep.data());
+        int br = -1; float be = 3.0e38f;
+        for (int r = 0; r < R; ++r) if (rep[size_t(r) * kRep + 8] && bitsf(rep[size_t(r) * kRep + 1]) < be) { be = bitsf(rep[size_t(r) * kRep + 1]); br = r; }
+        if (br < 0) return false;
+        out.resize(size_t(na));
+        gpu::read_buffer(g_dev, G.best, uint64_t(br) * uint64_t(na) * 4, uint64_t(na) * 4, out.data());
+        return true;
+    };
+    const int moves = int(env_d("CHISEL_CG_MOVES", 400));
+
+    if (warm) {
+        const Stat s = energy(T, x, Pen{});
+        int uneq = 0;       // 4-sided patches whose facing sides differ: no wire move can mend those
+        for (const auto& sides : P.sides) {
+            if (sides.size() != 4) continue;
+            long S[4] = {0, 0, 0, 0};
+            for (int i = 0; i < 4; ++i) for (int a : sides[size_t(i)]) S[i] += x[size_t(a)];
+            uneq += S[0] != S[2] || S[1] != S[3];
+        }
+        std::printf("   [gpu-counts] 0 start: length cost %.1f, %d odd-bordered, %d past a spoke rule, %d arcs < 1, %d quads uneven\n",
+                    s.len, s.odd, s.bad, s.low, uneq);
+    }
+    // ---- 1 grow -----------------------------------------------------------------------------------
+    if (!warm) {
+        const auto ts = Clock::now();
+        // spoke price ramps from P0 to P1 as it cools: early on the swarm finds the cheap lengths, by the end
+        // the shapes that keep the spoke rules (odd borders stay free: stage 2's job)
+        const Pen pp{0.0, env_d("CHISEL_CG_GROW_P", 0.5), 20.0};
+        const double P1 = env_d("CHISEL_CG_GROW_P1", 5.0);
+        const double Q1 = env_d("CHISEL_CG_GROW_Q1", 20.0), QK = env_d("CHISEL_CG_GROW_QK", 2.0);   // odd-border price ramp: Q1 f^QK
+        pr.Q = float(pp.Q); pr.Pspk = float(pp.Pspk); pr.Lp = float(pp.Lp);
+        pr.mode = 0; pr.moves = uint32_t(moves); pr.nrep = uint32_t(R); pr.flags = kRoundBest; pr.lo_hard = 0; pr.worm_p = 0;
+        start_swarm(pp, 0.05, 1.0, false);
+        const double scale = std::max(1.0, double(nw) / 300.0);       // more wires, more rounds
+        const int D = int(env_d("CHISEL_CG_GROW_D", 100) * scale);
+        const double T0 = env_d("CHISEL_CG_GROW_T0", 8.0), T1 = env_d("CHISEL_CG_GROW_T1", 0.02);
+        for (int d = 0; d < D; ++d) {
+            const double f = D > 1 ? double(d) / double(D - 1) : 1.0;
+            pr.tscale = float(T0 * std::pow(T1 / T0, f));
+            pr.kbits = f < 0.5 ? 4u : f < 0.8 ? 2u : 1u;
+            pr.Pspk = float(pp.Pspk * std::pow(std::max(P1, pp.Pspk) / pp.Pspk, f));
+            pr.Q = float(Q1 * std::pow(f, QK));
+            pr.seed = seed++;
+            set_params();
+            dispatch(G.swarm, G.bg_swarm, uint32_t(R));
+        }
+        if (!take_best(x)) {
+            float me = 3e38f; uint32_t ml = NONE, macc = 0;
+            for (int r = 0; r < R; ++r) { me = std::min(me, bitsf(rep[size_t(r) * kRep])); ml = std::min(ml, rep[size_t(r) * kRep + 6]); macc = std::max(macc, rep[size_t(r) * kRep + 7]); }
+            std::printf("   [gpu-counts] grow found nothing (lowest price %.1f, fewest arcs < 1: %u, most moves taken %u)\n", me, ml, macc);
+            G.release(); return false;
+        }
+        const Stat s = energy(T, x, Pen{});
+        std::printf("   [gpu-counts] 1 grow: length cost %.1f, %d odd-bordered, %d past a spoke rule, %.2f s\n",
+                    s.len, s.odd, s.bad, std::chrono::duration<double>(Clock::now() - ts).count());
+    }
+
+    // ---- 2 charges ---------------------------------------------------------------------------------
+    {
+        const auto ts = Clock::now();
+        std::vector<int> charged;                                   // charge nodes now odd
+        std::vector<char> isch(size_t(nodes), 0);
+        for (int g = 0; g < T.ng; ++g) {
+            bool o, b; ng_pen(T, g, x, Pen{}, o, b);
+            if (o && !isch[size_t(T.orb[size_t(g)])]) { isch[size_t(T.orb[size_t(g)])] = 1; charged.push_back(T.orb[size_t(g)]); }
+        }
+        if (!charged.empty()) {
+            const int C = int(charged.size());
+            price_wires(env_d("CHISEL_CG_CHARGE_P", 0.0));
+            std::vector<std::pair<int, float>> src;
+            for (int c : charged) src.push_back({c, 0.0f});
+            const int it = bf(src);
+            // pair them: greedy by price, then swap partners while it gets cheaper. Ground (mirrored) takes any.
+            const int GND = T.sym ? T.no : -1;
+            auto D = [&](int i, int j) -> double {      // i, j: indices into charged; j = -1: ground
+                const int node = j < 0 ? GND : charged[size_t(j)];
+                if (node < 0) return 1e30;
+                const float d = dist[size_t(i) * size_t(N) + size_t(node)];
+                return d >= 1e30f ? 1e30 : double(d);
+            };
+            std::vector<int> mate(size_t(C), -2);       // -2 unmatched, -1 ground
+            {
+                std::vector<std::tuple<double, int, int>> cand;
+                for (int i = 0; i < C; ++i) {
+                    for (int j = i + 1; j < C; ++j) cand.emplace_back(std::min(D(i, j), D(j, i)), i, j);
+                    if (GND >= 0) cand.emplace_back(D(i, -1), i, -1);
+                }
+                std::sort(cand.begin(), cand.end());
+                for (const auto& c : cand) {
+                    const int i = std::get<1>(c), j = std::get<2>(c);
+                    if (std::get<0>(c) >= 1e29 || mate[size_t(i)] != -2 || (j >= 0 && mate[size_t(j)] != -2)) continue;
+                    mate[size_t(i)] = j; if (j >= 0) mate[size_t(j)] = i;
+                }
+                auto pd = [&](int i, int j) -> double {     // price of pairing i with j (-1 = ground)
+                    if (i < 0 && j < 0) return 0.0;
+                    if (i < 0) return D(j, -1);
+                    if (j < 0) return D(i, -1);
+                    return std::min(D(i, j), D(j, i));
+                };
+                auto set = [&](int i, int j) { if (i >= 0) mate[size_t(i)] = j; if (j >= 0) mate[size_t(j)] = i; };
+                for (int round = 0; round < 50; ++round) {   // 2-opt: swap partners between two pairs while it pays
+                    bool any = false;
+                    for (int a = 0; a < C; ++a) for (int c = a + 1; c < C; ++c) {
+                        const int b = mate[size_t(a)], d = mate[size_t(c)];
+                        if (b == -2 || d == -2 || b == c) continue;
+                        const double cur = pd(a, b) + pd(c, d), o1 = pd(a, c) + pd(b, d), o2 = pd(a, d) + pd(b, c);
+                        if (o1 < cur - 1e-6 && o1 <= o2) { set(a, c); set(b, d); any = true; }
+                        else if (o2 < cur - 1e-6) { set(a, d); set(b, c); any = true; }
+                    }
+                    if (!any) break;
+                }
+            }
+            // apply each pair's chain (from the lower end's search, back along pred)
+            int chains = 0, wires_used = 0, unmatched = 0;
+            for (int i = 0; i < C; ++i) {
+                const int j = mate[size_t(i)];
+                if (j == -2) { ++unmatched; continue; }
+                if (j >= 0 && j < i) continue;
+                int src = i, dst = j < 0 ? GND : charged[size_t(j)];
+                if (j >= 0 && D(j, i) < D(i, j)) { src = j; dst = charged[size_t(i)]; }
+                (void)GND;
+                std::vector<std::pair<int, int>> ch;
+                if (!path_to(src, charged[size_t(src)], dst, ch)) continue;
+                for (const auto& e : ch) apply(T, W[size_t(e.first)], e.second, x);
+                wires_used += int(ch.size()); ++chains;
+            }
+            const Stat s = energy(T, x, Pen{});
+            std::printf("   [gpu-counts] 2 charges: %d odd nodes, Bellman-Ford %d rounds, %d chains (%d wires), %d unpaired;"
+                        " now length cost %.1f, %d odd-bordered, %d past a spoke rule, %.2f s\n",
+                        C, it, chains, wires_used, unmatched, s.len, s.odd, s.bad, std::chrono::duration<double>(Clock::now() - ts).count());
+        }
+    }
+
+    // ---- 3 descent: every closed chain of 2-3 wires through every node, priced at once on the GPU; the CPU
+    // applies the best ones that share no arc or 3/5 patch, and goes again until nothing pays ------------
+    const Pen hard{env_d("CHISEL_CG_Q", 1e4), env_d("CHISEL_CG_P", 50.0), 1e6};
+    std::vector<uint32_t> ob(size_t(brute_threads) * 4);
+    auto chain_of = [&](size_t i, std::vector<std::pair<int, int>>& ch) {
+        ch.clear();
+        for (int k = 1; k <= 3; ++k) {
+            const uint32_t c = ob[4 * i + size_t(k)];
+            if (c == NONE) continue;
+            ch.push_back({int(alist[2 * size_t(c & 0x7FFFFFFFu)]), (c >> 31) ? 1 : -1});
+        }
+    };
+    // firm: once there is a fully valid answer, nothing trades a spoke miss for length
+    const Pen firm{1e4, env_d("CHISEL_CG_FIRM_P", 1e3), 1e6};
+    auto descent = [&](const char* tag, const Pen& hard) {
+        const auto ts = Clock::now();
+        pr.Q = float(hard.Q); pr.Pspk = float(hard.Pspk); pr.Lp = float(hard.Lp);
+        pr.node_t = NONE; pr.nsrc = nadj;
+        set_params();
+        int rounds = 0, taken = 0;
+        std::vector<char> au(static_cast<size_t>(na)), gu(static_cast<size_t>(T.ng));
+        std::vector<std::pair<int, int>> ch;
+        for (; rounds < int(env_d("CHISEL_CG_DESC_ROUNDS", 200)); ++rounds) {
+            gpu::write_buffer(g_dev, G.cnt, 0, x.data(), size_t(na) * 4);
+            dispatch(G.brute, G.bg_brute, brute_threads);
+            gpu::read_buffer(g_dev, G.out, 0, ob.size() * 4, ob.data());
+            std::vector<std::pair<float, size_t>> cand;
+            for (size_t i = 0; i < brute_threads; ++i) { const float d = bitsf(ob[4 * i]); if (d < -1e-3f) cand.push_back({d, i}); }
+            if (cand.empty()) break;
+            std::sort(cand.begin(), cand.end());
+            std::fill(au.begin(), au.end(), 0); std::fill(gu.begin(), gu.end(), 0);
+            int n = 0;
+            for (const auto& c : cand) {
+                chain_of(c.second, ch);
+                bool clash = false;
+                for (const auto& e : ch) {
+                    for (const auto& en : W[size_t(e.first)].ent) clash |= au[size_t(en.first)] != 0;
+                    for (int g : W[size_t(e.first)].ngs) clash |= gu[size_t(g)] != 0;
+                }
+                if (clash) continue;
+                // price it again on the CPU (the GPU's sum is in floats)
+                std::vector<int> arcs_t, ngs_t;
+                for (const auto& e : ch) {
+                    for (const auto& en : W[size_t(e.first)].ent) arcs_t.push_back(en.first);
+                    for (int g : W[size_t(e.first)].ngs) ngs_t.push_back(g);
+                }
+                std::sort(arcs_t.begin(), arcs_t.end()); arcs_t.erase(std::unique(arcs_t.begin(), arcs_t.end()), arcs_t.end());
+                std::sort(ngs_t.begin(), ngs_t.end()); ngs_t.erase(std::unique(ngs_t.begin(), ngs_t.end()), ngs_t.end());
+                auto local = [&]() {
+                    double e = 0; bool o, b;
+                    for (int a : arcs_t) e += arc_cost(T, a, x[size_t(a)], hard);
+                    for (int g : ngs_t) e += ng_pen(T, g, x, hard, o, b);
+                    return e;
+                };
+                const double e0 = local();
+                for (const auto& e : ch) apply(T, W[size_t(e.first)], e.second, x);
+                bool low = false;
+                for (int a : arcs_t) low |= x[size_t(a)] < 1;
+                if (low || local() >= e0 - 1e-6) { for (auto it = ch.rbegin(); it != ch.rend(); ++it) apply(T, W[size_t(it->first)], -it->second, x); continue; }
+                for (int a : arcs_t) au[size_t(a)] = 1;
+                for (int g : ngs_t) gu[size_t(g)] = 1;
+                ++n;
+            }
+            taken += n;
+            if (!n) break;
+        }
+        const Stat s = energy(T, x, Pen{});
+        std::printf("   [gpu-counts] %s: %d rounds, %d chains; length cost %.1f, %d odd-bordered, %d past a spoke rule, %.2f s\n",
+                    tag, rounds, taken, s.len, s.odd, s.bad, std::chrono::duration<double>(Clock::now() - ts).count());
+    };
+    // ---- mend: a 3/5 patch still breaking its spoke rules gets the cheapest closed loop out of it and back:
+    // for every first wire (and sign), Bellman-Ford on the GPU from where it lands; every closing wire priced
+    // on top; the best few loops priced exactly on the CPU, the best one that pays taken ----------------------
+    auto mend = [&](const char* tag, const Pen& hard) {
+        const auto ts = Clock::now();
+        const double pspk = env_d("CHISEL_CG_MEND_P", 5.0);
+        std::vector<int> broken;
+        for (int g = 0; g < T.ng; ++g) {
+            bool o, b; ng_pen(T, g, x, Pen{}, o, b);
+            if (b && std::find(broken.begin(), broken.end(), T.orb[size_t(g)]) == broken.end()) broken.push_back(T.orb[size_t(g)]);
+        }
+        int fixed = 0;
+        for (int t : broken) {
+            bool still = false;
+            for (int g = 0; g < T.ng; ++g) if (T.orb[size_t(g)] == t) { bool o, b; ng_pen(T, g, x, Pen{}, o, b); still |= b; }
+            if (!still) continue;
+            price_wires(pspk);
+            std::vector<std::pair<int, float>> src;
+            std::vector<std::pair<int, int>> first;                 // (wire, sign) per source
+            for (const auto& e : adj[size_t(t)])
+                for (int sg : {1, -1}) {
+                    const double c = wire_cost_spk(T, W[size_t(e.first)], sg, x, pspk);
+                    if (c >= 1e29 || int(src.size()) >= Cmax) continue;
+                    src.push_back({e.second, float(std::max(c, 0.0) + 0.01)});
+                    first.push_back({e.first, sg});
+                }
+            if (src.empty()) continue;
+            bf(src);
+            std::vector<std::tuple<double, int, int, int, int>> cand;    // (price, source, closing wire, sign, its far node)
+            for (int c = 0; c < int(src.size()); ++c)
+                for (const auto& e : adj[size_t(t)]) {
+                    const float d = dist[size_t(c) * size_t(N) + size_t(e.second)];
+                    if (d >= 1e29f) continue;
+                    for (int sg : {1, -1}) {
+                        const double cc = wire_cost_spk(T, W[size_t(e.first)], sg, x, pspk);
+                        if (cc < 1e29) cand.emplace_back(double(d) + std::max(cc, 0.0), c, e.first, sg, e.second);
+                    }
+                }
+            // keep the loops whose two ends ease t itself (the middle doesn't touch it), cheapest first
+            std::vector<int> tg;
+            for (int g = 0; g < T.ng; ++g) if (T.orb[size_t(g)] == t) tg.push_back(g);
+            auto t_miss = [&]() { double m = 0; bool o, b; for (int g : tg) m += ng_pen(T, g, x, Pen{0.0, 1.0, 0.0}, o, b); return m; };
+            const double m0 = t_miss();
+            std::vector<std::tuple<double, int, int, int, int>> keep;
+            for (const auto& c : cand) {
+                const auto& f1 = first[size_t(std::get<1>(c))];
+                apply(T, W[size_t(f1.first)], f1.second, x); apply(T, W[size_t(std::get<2>(c))], std::get<3>(c), x);
+                const double m1 = t_miss();
+                apply(T, W[size_t(std::get<2>(c))], -std::get<3>(c), x); apply(T, W[size_t(f1.first)], -f1.second, x);
+                if (m1 < m0 - 1e-9) keep.push_back(c);
+            }
+            cand.swap(keep);
+            std::sort(cand.begin(), cand.end());
+            const double e0 = energy(T, x, hard).E;
+            double bestd = -1e-6; std::vector<std::pair<int, int>> bestch;
+            for (size_t i = 0; i < cand.size() && i < 64; ++i) {
+                const int c = std::get<1>(cand[i]);
+                std::vector<std::pair<int, int>> ch{first[size_t(c)]};
+                if (!path_to(c, src[size_t(c)].first, std::get<4>(cand[i]), ch)) continue;
+                ch.push_back({std::get<2>(cand[i]), std::get<3>(cand[i])});
+                bool low = false;
+                for (const auto& e : ch) apply(T, W[size_t(e.first)], e.second, x);
+                for (int a = 0; a < na && !low; ++a) low = x[size_t(a)] < 1;
+                const double d = low ? 1e30 : energy(T, x, hard).E - e0;
+                for (auto it = ch.rbegin(); it != ch.rend(); ++it) apply(T, W[size_t(it->first)], -it->second, x);
+                if (d < bestd) { bestd = d; bestch = ch; }
+            }
+            if (bestch.empty()) continue;
+            for (const auto& e : bestch) apply(T, W[size_t(e.first)], e.second, x);
+            ++fixed;
+        }
+        const Stat s = energy(T, x, Pen{});
+        std::printf("   [gpu-counts] %s: %zu broken nodes, %d loops taken; length cost %.1f, %d odd-bordered, %d past a spoke rule, %.2f s\n",
+                    tag, broken.size(), fixed, s.len, s.odd, s.bad, std::chrono::duration<double>(Clock::now() - ts).count());
+        return fixed;
+    };
+    auto valid = [&]() { const Stat q = energy(T, x, Pen{}); return q.odd == 0 && q.bad == 0 && q.low == 0; };
+    // mend one loop per broken patch per pass, priced firm (a loop that eases a spoke rule pays at any length)
+    auto mend_all = [&](const char* tag) {
+        for (int k = 0; k < int(env_d("CHISEL_CG_MEND_ROUNDS", 30)) && !valid(); ++k) if (!mend(tag, firm)) break;
+        if (valid()) descent(tag, firm);
+    };
+    // parallel tempering from x (kept as the best if it's already valid): D rounds, ladder tlo..thi
+    auto polish = [&](const char* tag, int D, double tlo, double thi) {
+        const auto ts = Clock::now();
+        const Pen pp{env_d("CHISEL_CG_PQ", 60.0), env_d("CHISEL_CG_PP", 30.0), 1e4};
+        pr.Q = float(pp.Q); pr.Pspk = float(pp.Pspk); pr.Lp = float(pp.Lp);
+        pr.mode = 1; pr.moves = uint32_t(moves); pr.nrep = uint32_t(R); pr.flags = kNeedEven | kNeedSpokes; pr.lo_hard = 1;
+        pr.worm_p = float(env_d("CHISEL_CG_WORM", 0.6)); pr.tscale = 1.0f; pr.kbits = 1;
+        start_swarm(pp, tlo, thi, valid());
+        int swaps = 0;
+        for (int d = 0; d < D; ++d) {
+            pr.seed = seed++;
+            set_params();
+            dispatch(G.swarm, G.bg_swarm, uint32_t(R));
+            // replica exchange between neighbouring rungs
+            gpu::read_buffer(g_dev, G.rep, 0, rep.size() * 4, rep.data());
+            std::vector<int> ord(static_cast<size_t>(R));
+            for (int r = 0; r < R; ++r) ord[size_t(r)] = r;
+            std::sort(ord.begin(), ord.end(), [&](int a, int b) { return bitsf(rep[size_t(a) * kRep + 2]) < bitsf(rep[size_t(b) * kRep + 2]); });
+            uint32_t h = 0x12345u + uint32_t(d) * 7919u;
+            for (int i = (d & 1); i + 1 < R; i += 2) {
+                uint32_t* A = &rep[size_t(ord[size_t(i)]) * kRep];
+                uint32_t* B = &rep[size_t(ord[size_t(i + 1)]) * kRep];
+                const double Ea = bitsf(A[0]), Eb = bitsf(B[0]), Ta = bitsf(A[2]), Tb = bitsf(B[2]);
+                const double lg = (Ea - Eb) * (1.0 / Ta - 1.0 / Tb);
+                h = h * 1664525u + 1013904223u;
+                if (lg >= 0 || double(h >> 8) / 16777216.0 < std::exp(lg)) { std::swap(A[2], B[2]); ++swaps; }
+            }
+            gpu::write_buffer(g_dev, G.rep, 0, rep.data(), rep.size() * 4);
+        }
+        std::vector<int> xb;
+        if (take_best(xb)) x = xb;
+        const Stat s = energy(T, x, Pen{});
+        std::printf("   [gpu-counts] %s: length cost %.1f, %d odd-bordered, %d past a spoke rule (%d rung swaps), %.2f s\n",
+                    tag, s.len, s.odd, s.bad, swaps, std::chrono::duration<double>(Clock::now() - ts).count());
+    };
+    const double scale = std::max(1.0, double(nw) / 300.0);
+
+    descent("3 descent", Pen{1e4, env_d("CHISEL_CG_P", 50.0), 1e6});
+    mend_all("3 mend");
+    // ---- 4 polish: parallel tempering from there, then descent once more ---------------------------
+    const int PD = int(env_d("CHISEL_CG_POLISH_D", 30) * scale);
+    if (PD > 0) {
+        polish("4 polish", PD, env_d("CHISEL_CG_TLO", 0.01), env_d("CHISEL_CG_THI", 3.0));
+        descent("5 descent", valid() ? firm : Pen{1e4, env_d("CHISEL_CG_P", 50.0), 1e6});
+    }
+    mend_all("6 mend");
+    // ---- 7 cycles: short cold polish from the best so far, descent, keep it if it's lower ----------
+    {
+        const int K = int(env_d("CHISEL_CG_CYCLES", 4));
+        const int CD = int(env_d("CHISEL_CG_CYCLE_D", 8) * scale);
+        for (int k = 0; k < K && valid(); ++k) {
+            const std::vector<int> keep = x;
+            const double e0 = energy(T, x, Pen{}).len;
+            polish("7 cycle", CD, env_d("CHISEL_CG_CTLO", 0.01), env_d("CHISEL_CG_CTHI", 0.5));
+            descent("7 descent", firm);
+            if (!valid() || energy(T, x, Pen{}).len > e0) x = keep;
+        }
+    }
+    G.release();
+    const Stat s = energy(T, x, Pen{});
+    std::printf("   [gpu-counts] done in %.2f s: length cost %.1f, %d odd-bordered, %d past a spoke rule, %d arcs < 1\n",
+                secs(), s.len, s.odd, s.bad, s.low);
+    if (s.odd || s.bad || s.low) return false;
+    cnt_out = x;
+    return true;
+}
+
+// ---- cross field ------------------------------------------------------------------------------------
+// Conjugate gradient in floats (field_spmv / field_step / field_sum / field_dir: the scalars stay on the GPU,
+// the CPU only looks at |r| every few steps), inside a refinement loop in doubles on the CPU: r = b - A x
+// exactly, the GPU solves A d = r to ~5 digits, x += d. Two or three rounds reach the CPU solve's 1e-10.
+// Floats alone would do for the layout (singularities identical down to 1e-5 on chameleon / meathead /
+// shark, one moves at 1e-4, 2026-12-03); the rounds keep the answer the CPU's.
+namespace {
+struct FieldParams { uint32_t nf, ng, mode, pad0; };   // std140: the block of the four field_* kernels
+}
+
+bool solve_field(const patch_layout::FieldSystem& A, const std::vector<std::complex<double>>& b,
+                 std::vector<std::complex<double>>& x, double tol, int& its) {
+    using cplx = std::complex<double>;
+    using Clock = std::chrono::steady_clock;
+    its = 0;
+    const int nf = A.nf;
+    if (!g_on || nf <= 0 || int(b.size()) != nf || int(A.nbr.size()) != 3 * nf) return false;
+    const auto t0 = Clock::now();
+    const uint32_t ng = (uint32_t(nf) + 255u) / 256u;
+    auto Ax = [&](const std::vector<cplx>& v, std::vector<cplx>& out) {      // the matrix, in doubles
+        out.resize(size_t(nf));
+        for (int f = 0; f < nf; ++f) {
+            cplx sm = A.diag[size_t(f)] * v[size_t(f)];
+            for (int k = 0; k < 3; ++k) sm -= A.coef[3 * size_t(f) + size_t(k)] * v[size_t(A.nbr[3 * size_t(f) + size_t(k)])];
+            out[size_t(f)] = sm;
+        }
+    };
+    auto norm2 = [](const std::vector<cplx>& v) { double t = 0; for (const cplx& c : v) t += std::norm(c); return std::sqrt(t); };
+
+    // the system, in floats
+    std::vector<float> cf(6 * size_t(nf)), dg(static_cast<size_t>(nf));
+    std::vector<uint32_t> nb(3 * size_t(nf));
+    for (size_t h = 0; h < 3 * size_t(nf); ++h) {
+        nb[h] = uint32_t(A.nbr[h]);
+        cf[2 * h] = float(A.coef[h].real()); cf[2 * h + 1] = float(A.coef[h].imag());
+    }
+    for (int f = 0; f < nf; ++f) dg[size_t(f)] = float(A.diag[size_t(f)]);
+    const uint64_t vb = uint64_t(nf) * 8;
+    gpu::Buffer Bn = gpu::create_buffer(g_dev, nb.data(), nb.size() * 4, gpu::Usage::Storage);
+    gpu::Buffer Bc = gpu::create_buffer(g_dev, cf.data(), cf.size() * 4, gpu::Usage::Storage);
+    gpu::Buffer Bd = gpu::create_buffer(g_dev, dg.data(), dg.size() * 4, gpu::Usage::Storage);
+    gpu::Buffer Bx = gpu::create_buffer(g_dev, nullptr, vb, gpu::Usage::Storage | gpu::Usage::CopySrc);
+    gpu::Buffer Br = gpu::create_buffer(g_dev, nullptr, vb, gpu::Usage::Storage);
+    gpu::Buffer Bz = gpu::create_buffer(g_dev, nullptr, vb, gpu::Usage::Storage);
+    gpu::Buffer Bp = gpu::create_buffer(g_dev, nullptr, vb, gpu::Usage::Storage);
+    gpu::Buffer Ba = gpu::create_buffer(g_dev, nullptr, vb, gpu::Usage::Storage);
+    gpu::Buffer Bs = gpu::create_buffer(g_dev, nullptr, uint64_t(ng) * 8, gpu::Usage::Storage);
+    gpu::Buffer Bk = gpu::create_buffer(g_dev, nullptr, 32, gpu::Usage::Storage | gpu::Usage::CopySrc);
+    gpu::Buffer Bu[3];
+    for (uint32_t m = 0; m < 3; ++m) {
+        const FieldParams fp{uint32_t(nf), ng, m, 0};
+        Bu[m] = gpu::create_buffer(g_dev, &fp, sizeof fp, gpu::Usage::Uniform);
+    }
+    using gpu::Bind;
+    const auto SR = Bind::StorageRead, SW = Bind::StorageReadWrite;
+    gpu::BindEntry l_mv[] = {{50, SR, Bn.size}, {51, SR, Bc.size}, {52, SR, Bd.size}, {56, SR, vb}, {57, SW, vb}, {58, SW, Bs.size}, {63, Bind::Uniform, sizeof(FieldParams)}};
+    gpu::BindEntry l_st[] = {{52, SR, Bd.size}, {53, SW, vb}, {54, SW, vb}, {55, SW, vb}, {56, SR, vb}, {57, SR, vb}, {58, SW, Bs.size}, {59, SR, 32}, {63, Bind::Uniform, sizeof(FieldParams)}};
+    gpu::BindEntry l_dr[] = {{55, SR, vb}, {56, SW, vb}, {59, SR, 32}, {63, Bind::Uniform, sizeof(FieldParams)}};
+    gpu::BindEntry l_sm[] = {{58, SR, Bs.size}, {59, SW, 32}, {63, Bind::Uniform, sizeof(FieldParams)}};
+    gpu::ComputePipeline k_mv = gpu::create_compute_pipeline(g_dev, gpu::embedded_shader("field_spmv"), l_mv, 7);
+    gpu::ComputePipeline k_st = gpu::create_compute_pipeline(g_dev, gpu::embedded_shader("field_step"), l_st, 9);
+    gpu::ComputePipeline k_dr = gpu::create_compute_pipeline(g_dev, gpu::embedded_shader("field_dir"), l_dr, 4);
+    gpu::ComputePipeline k_sm = gpu::create_compute_pipeline(g_dev, gpu::embedded_shader("field_sum"), l_sm, 3);
+    gpu::BindGroup g_mv{}, g_st{}, g_dr{}, g_sm[3]{};
+    const bool built = k_mv.handle && k_st.handle && k_dr.handle && k_sm.handle;
+    if (built) {
+        gpu::BindBufferEntry e_mv[] = {{50, &Bn, Bn.size}, {51, &Bc, Bc.size}, {52, &Bd, Bd.size}, {56, &Bp, vb}, {57, &Ba, vb}, {58, &Bs, Bs.size}, {63, &Bu[0], sizeof(FieldParams)}};
+        gpu::BindBufferEntry e_st[] = {{52, &Bd, Bd.size}, {53, &Bx, vb}, {54, &Br, vb}, {55, &Bz, vb}, {56, &Bp, vb}, {57, &Ba, vb}, {58, &Bs, Bs.size}, {59, &Bk, 32}, {63, &Bu[0], sizeof(FieldParams)}};
+        gpu::BindBufferEntry e_dr[] = {{55, &Bz, vb}, {56, &Bp, vb}, {59, &Bk, 32}, {63, &Bu[0], sizeof(FieldParams)}};
+        g_mv = gpu::create_bind_group(g_dev, k_mv, e_mv, 7);
+        g_st = gpu::create_bind_group(g_dev, k_st, e_st, 9);
+        g_dr = gpu::create_bind_group(g_dev, k_dr, e_dr, 4);
+        for (int m = 0; m < 3; ++m) {
+            gpu::BindBufferEntry e_sm[] = {{58, &Bs, Bs.size}, {59, &Bk, 32}, {63, &Bu[m], sizeof(FieldParams)}};
+            g_sm[m] = gpu::create_bind_group(g_dev, k_sm, e_sm, 3);
+        }
+    }
+    auto run = [&](gpu::ComputePipeline& k, gpu::BindGroup& g, uint32_t groups) {
+        gpu::ComputeBatch cb = gpu::begin_compute(g_dev);
+        gpu::dispatch_1d(cb, k, g, groups);
+        gpu::end_compute_pass(cb);
+        gpu::submit(cb);
+        gpu::flush(g_dev);
+    };
+    const double inner = env_d("CHISEL_FIELD_INNER", 1e-5);
+    const int max_inner = int(env_d("CHISEL_FIELD_MAX_STEPS", 4000)), check = 16;
+    x.assign(size_t(nf), cplx(0, 0));
+    const double bn = norm2(b);
+    double rel = bn > 0 ? 1.0 : 0.0;
+    int rounds = 0;
+    bool ok = built;
+    if (!built) std::printf("   [field] GPU: a field kernel didn't compile\n");
+    std::vector<cplx> r = b, Axv;
+    std::vector<float> rf(2 * size_t(nf)), df(2 * size_t(nf));
+    const std::vector<float> zero(2 * size_t(nf), 0.0f);
+    while (ok && rel > tol && rounds < 6) {
+        ++rounds;
+        // A d = r / |r| from d = 0, in floats
+        const double rn = norm2(r);
+        for (int f = 0; f < nf; ++f) { rf[2 * size_t(f)] = float(r[size_t(f)].real() / rn); rf[2 * size_t(f) + 1] = float(r[size_t(f)].imag() / rn); }
+        gpu::write_buffer(g_dev, Br, 0, rf.data(), vb);
+        gpu::write_buffer(g_dev, Bx, 0, zero.data(), vb);
+        gpu::write_buffer(g_dev, Bp, 0, zero.data(), vb);
+        const float sc0[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        gpu::write_buffer(g_dev, Bk, 0, sc0, 32);
+        run(k_st, g_st, ng);            // al = 0: z = r / diag, r.z
+        run(k_sm, g_sm[2], 1);
+        run(k_dr, g_dr, ng);            // be = 0: p = z
+        int k = 0;
+        for (; k < max_inner; ++k) {
+            run(k_mv, g_mv, ng);
+            run(k_sm, g_sm[0], 1);
+            run(k_st, g_st, ng);
+            run(k_sm, g_sm[1], 1);
+            if ((k + 1) % check == 0) {
+                float sc[8];
+                gpu::read_buffer(g_dev, Bk, 0, 32, sc);
+                if (!(sc[3] >= 0.0f)) { ok = false; break; }                    // NaN: give up
+                if (std::sqrt(double(sc[3])) < inner) { ++k; break; }
+            }
+            run(k_dr, g_dr, ng);
+        }
+        its += k;
+        if (!ok) break;
+        gpu::read_buffer(g_dev, Bx, 0, vb, df.data());
+        for (int f = 0; f < nf; ++f) x[size_t(f)] += rn * cplx(df[2 * size_t(f)], df[2 * size_t(f) + 1]);
+        Ax(x, Axv);
+        for (int f = 0; f < nf; ++f) r[size_t(f)] = b[size_t(f)] - Axv[size_t(f)];
+        const double rel2 = norm2(r) / bn;
+        if (rel2 > 0.5 * rel) { rel = rel2; break; }                             // floats ran out: stop refining
+        rel = rel2;
+    }
+    gpu::release_bind_group(g_mv); gpu::release_bind_group(g_st); gpu::release_bind_group(g_dr);
+    for (auto& g : g_sm) gpu::release_bind_group(g);
+    for (gpu::ComputePipeline* k : {&k_mv, &k_st, &k_dr, &k_sm}) if (k->handle) gpu::release_compute_pipeline(*k);
+    for (gpu::Buffer* B : {&Bn, &Bc, &Bd, &Bx, &Br, &Bz, &Bp, &Ba, &Bs, &Bk, &Bu[0], &Bu[1], &Bu[2]}) if (B->size) gpu::release_buffer(*B);
+    std::printf("   [field] GPU: %d steps in %d rounds, residual %.1e, %.2f s\n", its, rounds, rel,
+                std::chrono::duration<double>(Clock::now() - t0).count());
+    // the layout only needs ~1e-5 (see above); past 1e-6 it's the CPU's job
+    return ok && rel < std::max(tol, 1e-6);
+}
+
+} // namespace layout_gpu

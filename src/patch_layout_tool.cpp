@@ -14,6 +14,15 @@
 // lengths, pole pairs off, relax moving borders too, counts solved to within 2%. Orc / male head ~5-15 s.
 #include "patch_layout.h"
 
+#ifdef CHISEL_LAYOUT_GPU
+// --gpu-counts 1: row counts from the GPU swarm (layout_gpu.cpp) in a hidden GL window, HiGHS as fallback
+// --gpu-field 1: the cross field's linear solve on the GPU (same window), the CPU as fallback
+#include <glad/glad.h>
+#define GLFW_INCLUDE_NONE
+#include <GLFW/glfw3.h>
+#include "layout_gpu.h"
+#endif
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -33,7 +42,7 @@ int main(int argc, char** argv) {
     std::string patches;   // --patches FILE: each quad's patch (region) id, one per line, OBJ face order
     patch_layout::GraphOptions go;
     patch_layout::TraceOptions to;
-    bool quick = false, quads_set = false, corner_set = false;
+    bool quick = false, quads_set = false, corner_set = false, gpu_counts = false, gpu_field = false;
     for (int i = 3; i + 1 < argc; i += 2) {
         if (std::strcmp(argv[i], "--preset")) continue;
         if (std::strcmp(argv[i + 1], "quick")) { std::fprintf(stderr, "unknown preset %s (known: quick)\n", argv[i + 1]); return 2; }
@@ -59,6 +68,8 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(k, "--mip-gap")) o.mip_gap = std::atof(v);
         else if (!std::strcmp(k, "--fit-time")) o.fit_time = std::atof(v);
         else if (!std::strcmp(k, "--start-relay")) o.start_relay = std::atoi(v) != 0;
+        else if (!std::strcmp(k, "--gpu-counts")) gpu_counts = std::atoi(v) != 0;
+        else if (!std::strcmp(k, "--gpu-field")) gpu_field = std::atoi(v) != 0;
         else if (!std::strcmp(k, "--relax-all")) o.relax_all = std::atoi(v) != 0;
         else if (!std::strcmp(k, "--out")) out = v;
         else if (!std::strcmp(k, "--landmarks")) landmarks = v;
@@ -86,6 +97,26 @@ int main(int argc, char** argv) {
         if (!quads_set) o.quads = nv;
         if (!corner_set) o.corner_quads = quads_set ? o.quads : nv;
         std::printf("preset quick: aniso-ref %.2f, %d fills, %d quads\n", to.aniso_ref, o.fit_sizes + 1, o.quads);
+    }
+    if (gpu_counts || gpu_field) {
+#ifdef CHISEL_LAYOUT_GPU
+        if (!glfwInit()) { std::fprintf(stderr, "glfwInit failed\n"); return 2; }
+        glfwWindowHint(GLFW_CLIENT_API, GLFW_OPENGL_API);
+        glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
+        glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
+        glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+        glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+        GLFWwindow* win = glfwCreateWindow(64, 64, "chisel-layout", nullptr, nullptr);
+        if (!win) { std::fprintf(stderr, "no GL 4.3 window\n"); return 2; }
+        glfwMakeContextCurrent(win);
+        if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress)) { std::fprintf(stderr, "glad failed\n"); return 2; }
+        layout_gpu::attach(gpu::gl_device());
+        if (gpu_counts) o.count_solver = layout_gpu::solve_counts;
+        if (gpu_field) to.field_solver = layout_gpu::solve_field;
+        std::printf("GPU (%s):%s%s\n", (const char*)glGetString(GL_RENDERER), gpu_field ? " field" : "", gpu_counts ? " row counts" : "");
+#else
+        std::fprintf(stderr, "--gpu-counts / --gpu-field: this build has no GPU (configure with -DCHISEL_GPU_BACKEND=gl)\n"); return 2;
+#endif
     }
     if (!std::strcmp(argv[2], "auto")) {
         std::vector<std::vector<double>> lines;

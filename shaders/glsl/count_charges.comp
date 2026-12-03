@@ -1,0 +1,46 @@
+// count_charges.comp — GLSL 430 sibling of shaders/wgsl/count_charges.wgsl.
+// Patch layout row counts (layout_gpu.cpp), stage 2. Charges = 3-/5-sided patches (or mirror orbits) whose
+// border is odd; wires link them. One invocation per (charge c, node v): Bellman-Ford, pulling the cheapest
+// "dist to a neighbour + that wire's price" over v's wires. Run until no thread lowers anything (flag).
+#version 430
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 40) readonly buffer ProbI { uint pi[]; };
+layout(std430, binding = 45) readonly buffer WCost { float wcost[]; };
+layout(std430, binding = 46) buffer Dist { float dist[]; };
+layout(std430, binding = 47) buffer Pred { uint pred[]; };     // v's adjacency entry the best path came in by
+layout(std430, binding = 48) buffer Flag { uint flag[]; };
+
+layout(std140, binding = 63) uniform Params {
+    uint na; uint ng; uint nw; uint no;
+    uint nrep; uint mode; uint moves; uint seed;
+    float Q; float Pspk; float ratio; float Lp;
+    float worm_p; float tscale; uint off_adj_own; uint pad0;
+    uint off_arc_ng; uint off_arc_side; uint off_ng_side; uint off_ng_arcs;
+    uint off_w_off; uint off_w_ent; uint off_w_ng_off; uint off_w_ng;
+    uint off_w_uv; uint off_adj_off; uint off_adj; uint worm_max;
+    uint flags; uint kbits; uint lo_hard; uint lin;
+    uint nsrc; uint nnode; uint node_t; uint maxdeg;
+} P;
+
+void main() {
+    uint id = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u;
+    if (id >= P.nsrc * P.nnode) return;
+    uint c = id / P.nnode;
+    uint v = id % P.nnode;
+    float d = dist[id];
+    uint pj = 0xFFFFFFFFu;
+    uint a0 = pi[P.off_adj_off + v];
+    uint a1 = pi[P.off_adj_off + v + 1u];
+    for (uint j = a0; j < a1; j++) {
+        uint w = pi[P.off_adj + 2u * j];
+        uint u = pi[P.off_adj + 2u * j + 1u];
+        float du = dist[c * P.nnode + u] + wcost[w];
+        if (du < d - 1e-4) { d = du; pj = j; }
+    }
+    if (pj != 0xFFFFFFFFu) {
+        dist[id] = d;
+        pred[id] = pj;
+        flag[0] = 1u;
+    }
+}

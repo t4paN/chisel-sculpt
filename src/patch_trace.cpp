@@ -446,7 +446,24 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
     std::vector<double> dg(static_cast<size_t>(nf));
     for (int f = 0; f < nf; ++f) dg[size_t(f)] = o.lam * wgt[size_t(f)] - o.field_shift * lam1;
     std::vector<cplx> U;
-    cg(dg, rhs, U, 1e-10, cg_it, rel);
+    bool on_gpu = false;
+    if (o.field_solver) {               // the same system on the GPU (layout_gpu.cpp); the CPU below if it gives up
+        FieldSystem A;
+        A.nf = nf; A.nbr.resize(size_t(nh)); A.coef.resize(size_t(nh)); A.diag.resize(size_t(nf));
+        for (int h = 0; h < nh; ++h) { A.nbr[size_t(h)] = HF[size_t(TW[size_t(h)])]; A.coef[size_t(h)] = std::conj(R4[size_t(h)]); }
+        for (int f = 0; f < nf; ++f) A.diag[size_t(f)] = 3.0 + dg[size_t(f)];
+        on_gpu = o.field_solver(A, rhs, U, 1e-10, cg_it);
+        if (on_gpu) {
+            double bn = 0, rn = 0;
+            for (int f = 0; f < nf; ++f) {
+                cplx sm = A.diag[size_t(f)] * U[size_t(f)];
+                for (int k = 0; k < 3; ++k) sm -= A.coef[3 * size_t(f) + size_t(k)] * U[size_t(A.nbr[3 * size_t(f) + size_t(k)])];
+                rn += std::norm(rhs[size_t(f)] - sm); bn += std::norm(rhs[size_t(f)]);
+            }
+            rel = bn > 0 ? std::sqrt(rn / bn) : 0.0;
+        }
+    }
+    if (!on_gpu) cg(dg, rhs, U, 1e-10, cg_it, rel);
     for (auto& u : U) u /= (std::abs(u) + 1e-30);
     // singularities: matched jumps round each vertex + its angle defect
     std::vector<double> Js(size_t(nv), 0.0);

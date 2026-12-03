@@ -1,0 +1,245 @@
+// count_swarm.comp — GLSL 430 sibling of shaders/wgsl/count_swarm.wgsl.
+// Patch layout row counts (layout_gpu.cpp). One invocation = one replica of the answer: P.moves Metropolis
+// moves on its own copy of the counts, at its own temperature. A move adds or removes a "wire" (a run of
+// quads from one 3-/5-sided patch to another, already mirror-merged), which keeps every 4-sided patch's
+// facing sides equal; mode 1 also chains wires into a "worm" that closes on itself, so no 3-/5-sided
+// patch's border turns odd. Price = arc lengths vs targets + odd borders (Q) + spoke-rule misses (Pspk).
+#version 430
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 40) readonly buffer ProbI { uint pi[]; };
+layout(std430, binding = 41) readonly buffer ProbF { float pf[]; };   // per arc: target, weight
+layout(std430, binding = 42) buffer Cnt  { int cnt[]; };              // replica r's counts at r * na
+layout(std430, binding = 43) buffer Best { int best[]; };
+layout(std430, binding = 44) buffer Rep  { uint rep[]; };             // 16 words per replica
+
+layout(std140, binding = 63) uniform Params {
+    uint na; uint ng; uint nw; uint no;
+    uint nrep; uint mode; uint moves; uint seed;
+    float Q; float Pspk; float ratio; float Lp;
+    float worm_p; float tscale; uint off_adj_own; uint pad0;
+    uint off_arc_ng; uint off_arc_side; uint off_ng_side; uint off_ng_arcs;
+    uint off_w_off; uint off_w_ent; uint off_w_ng_off; uint off_w_ng;
+    uint off_w_uv; uint off_adj_off; uint off_adj; uint worm_max;
+    uint flags; uint kbits; uint lo_hard; uint lin;
+    uint nsrc; uint nnode; uint node_t; uint maxdeg;
+} P;
+
+const uint NONE = 0xFFFFFFFFu;
+
+uint rs;
+uint rnd() {
+    rs = rs * 747796405u + 2891336453u;
+    uint w = ((rs >> ((rs >> 28u) + 4u)) ^ rs) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+float rndf() { return float(rnd() >> 8u) * (1.0 / 16777216.0); }
+
+// chords of d^2 through 0 1 2 3 5 8 13 20, slope 50 past 20: the HiGHS model's length price
+float pw(float d) {
+    if (d <= 1.0) return d;
+    if (d <= 2.0) return 1.0 + 3.0 * (d - 1.0);
+    if (d <= 3.0) return 4.0 + 5.0 * (d - 2.0);
+    if (d <= 5.0) return 9.0 + 8.0 * (d - 3.0);
+    if (d <= 8.0) return 25.0 + 13.0 * (d - 5.0);
+    if (d <= 13.0) return 64.0 + 21.0 * (d - 8.0);
+    if (d <= 20.0) return 169.0 + 33.0 * (d - 13.0);
+    return 400.0 + 50.0 * (d - 20.0);
+}
+
+float arc_cost(uint a, int n) {
+    float d = abs(float(n) - pf[2u * a]);
+    float c = P.lin != 0u ? pf[2u * a + 1u] * d : pf[2u * a + 1u] * pw(d);
+    if (n < 1) c += P.Lp * float(1 - n);
+    return c;
+}
+
+// 3-/5-sided patch g in the replica at base: Q if its border is odd, + Pspk x how far its (half, when odd)
+// spokes miss ">= 1 and within ratio"; odd and bad out
+float ng_pen(uint g, uint base, out uint odd, out uint bad) {
+    uint o = P.off_ng_side + g * 8u;
+    uint n = pi[o];
+    int S[5] = int[5](0, 0, 0, 0, 0);
+    int sum = 0;
+    for (uint i = 0u; i < n; i++) {
+        uint j0 = pi[o + 1u + i];
+        uint j1 = pi[o + 2u + i];
+        int s = 0;
+        for (uint j = j0; j < j1; j++) s += cnt[base + pi[P.off_ng_arcs + j]];
+        S[i] = s;
+        sum += s;
+    }
+    odd = uint(sum & 1);
+    float th = 0.5 * float(sum);
+    float lo = 1e30;
+    float hi = -1e30;
+    for (uint k = 0u; k < n; k++) {
+        float sp = th - float(S[k]);
+        if (n == 5u) sp = th - float(S[(k + 2u) % 5u]) - float(S[(k + 3u) % 5u]);
+        lo = min(lo, sp);
+        hi = max(hi, sp);
+    }
+    float miss = max(0.0, 1.0 - lo) + max(0.0, hi - P.ratio * max(lo, 1.0));
+    bad = 0u;
+    if (miss > 0.0) bad = 1u;
+    float pen = P.Pspk * miss;
+    if (odd != 0u) pen += P.Q;
+    return pen;
+}
+
+// adds sg x wire w to the replica's counts. check: refuse (nothing changed, false) if an arc would drop
+// below lo_hard; an undo passes check = false. dE / dO / dB / dL: change in price, odd borders, spoke
+// misses, arcs below 1.
+bool apply_wire(uint w, int sg, uint base, bool check, out float dE, out int dO, out int dB, out int dL) {
+    dE = 0.0; dO = 0; dB = 0; dL = 0;
+    uint e0 = pi[P.off_w_off + w];
+    uint e1 = pi[P.off_w_off + w + 1u];
+    if (check) {
+        for (uint e = e0; e < e1; e++) {
+            uint a = pi[P.off_w_ent + 2u * e];
+            int c = int(pi[P.off_w_ent + 2u * e + 1u]);
+            if (cnt[base + a] + sg * c < int(P.lo_hard)) return false;
+        }
+    }
+    uint g0 = pi[P.off_w_ng_off + w];
+    uint g1 = pi[P.off_w_ng_off + w + 1u];
+    float pb = 0.0;
+    int ob = 0;
+    int bb = 0;
+    for (uint j = g0; j < g1; j++) {
+        uint od; uint bd;
+        pb += ng_pen(pi[P.off_w_ng + j], base, od, bd);
+        ob += int(od);
+        bb += int(bd);
+    }
+    float da = 0.0;
+    int dl = 0;
+    for (uint e = e0; e < e1; e++) {
+        uint a = pi[P.off_w_ent + 2u * e];
+        int c = int(pi[P.off_w_ent + 2u * e + 1u]);
+        int n0 = cnt[base + a];
+        int n1 = n0 + sg * c;
+        da += arc_cost(a, n1) - arc_cost(a, n0);
+        dl += int(n1 < 1) - int(n0 < 1);
+        cnt[base + a] = n1;
+    }
+    float pa = 0.0;
+    int oa = 0;
+    int ba = 0;
+    for (uint j = g0; j < g1; j++) {
+        uint od; uint bd;
+        pa += ng_pen(pi[P.off_w_ng + j], base, od, bd);
+        oa += int(od);
+        ba += int(bd);
+    }
+    dE = da + pa - pb;
+    dO = oa - ob;
+    dB = ba - bb;
+    dL = dl;
+    return true;
+}
+
+void main() {
+    uint r = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u;
+    if (r >= P.nrep) return;
+    uint base = r * P.na;
+    uint rb = r * 16u;
+    // price re-totalled every round: the prices may have changed since (grow ramps the spoke price up),
+    // and float sums drift
+    float E = 0.0;
+    int nodd = 0;
+    int nbad = 0;
+    int nlow = 0;
+    for (uint a = 0u; a < P.na; a++) {
+        int n = cnt[base + a];
+        E += arc_cost(a, n);
+        nlow += int(n < 1);
+    }
+    for (uint g = 0u; g < P.ng; g++) {
+        uint od; uint bd;
+        E += ng_pen(g, base, od, bd);
+        nodd += int(od);
+        nbad += int(bd);
+    }
+    float bestE = uintBitsToFloat(rep[rb + 1u]);
+    if ((P.flags & 4u) != 0u) { bestE = 3.0e38; rep[rb + 8u] = 0u; }     // best of this round only
+    float T = max(uintBitsToFloat(rep[rb + 2u]) * P.tscale, 1e-6);
+    rs = rep[rb + 3u] ^ (P.seed * 2654435761u);
+    uint acc = rep[rb + 7u];
+    float dE; int dO; int dB; int dL;
+    float ux; int u0_; int u1_; int u2_;
+    for (uint m = 0u; m < P.moves; m++) {
+        bool worm = P.mode == 1u && rndf() < P.worm_p;
+        if (!worm) {
+            uint w = rnd() % P.nw;
+            int k = 1;
+            if (P.mode == 0u) k = 1 << (rnd() % P.kbits);
+            else if (pi[P.off_w_uv + 2u * w] != NONE) k = 2;      // a wire that flips borders moves by 2
+            int sg = k;
+            if ((rnd() & 1u) != 0u) sg = -k;
+            if (!apply_wire(w, sg, base, true, dE, dO, dB, dL)) continue;
+            if (dE <= 0.0 || rndf() < exp(-dE / T)) {
+                E += dE; nodd += dO; nbad += dB; nlow += dL; acc++;
+            } else {
+                apply_wire(w, -sg, base, false, ux, u0_, u1_, u2_);
+            }
+        } else {
+            uint start = rnd() % P.no;
+            uint head = start;
+            uint lw[8];
+            int ls[8];
+            uint nl = 0u;
+            float tot = 0.0;
+            int tO = 0; int tB = 0; int tL = 0;
+            bool fail = false;
+            uint wmax = min(P.worm_max, 8u);
+            for (uint s = 0u; s < wmax; s++) {
+                uint a0 = pi[P.off_adj_off + head];
+                uint a1 = pi[P.off_adj_off + head + 1u];
+                if (a1 == a0) { fail = true; break; }
+                uint j = a0 + rnd() % (a1 - a0);
+                if (s > 0u && rndf() < 0.7) {          // step home when the head can
+                    uint nm = 0u;
+                    for (uint q = a0; q < a1; q++) if (pi[P.off_adj + 2u * q + 1u] == start) nm++;
+                    if (nm > 0u) {
+                        uint pick = rnd() % nm;
+                        for (uint q = a0; q < a1; q++) {
+                            if (pi[P.off_adj + 2u * q + 1u] == start) {
+                                if (pick == 0u) { j = q; break; }
+                                pick--;
+                            }
+                        }
+                    }
+                }
+                uint w = pi[P.off_adj + 2u * j];
+                uint v = pi[P.off_adj + 2u * j + 1u];
+                int sg = 1;
+                if ((rnd() & 1u) != 0u) sg = -1;
+                if (!apply_wire(w, sg, base, true, dE, dO, dB, dL)) { fail = true; break; }
+                lw[nl] = w; ls[nl] = sg; nl++;
+                tot += dE; tO += dO; tB += dB; tL += dL;
+                head = v;
+                if (head == start) break;
+            }
+            bool ok = !fail && (head == start || tO < 0) && (tot <= 0.0 || rndf() < exp(-tot / T));
+            if (ok) {
+                E += tot; nodd += tO; nbad += tB; nlow += tL; acc++;
+            } else {
+                for (int i = int(nl) - 1; i >= 0; i--) apply_wire(lw[i], -ls[i], base, false, ux, u0_, u1_, u2_);
+            }
+        }
+    }
+    bool feas = nlow == 0 && ((P.flags & 1u) == 0u || nodd == 0) && ((P.flags & 2u) == 0u || nbad == 0);
+    if (feas && E < bestE) {
+        bestE = E;
+        for (uint a = 0u; a < P.na; a++) best[base + a] = cnt[base + a];
+        rep[rb + 8u] = 1u;
+    }
+    rep[rb] = floatBitsToUint(E);
+    rep[rb + 1u] = floatBitsToUint(bestE);
+    rep[rb + 3u] = rs;
+    rep[rb + 4u] = uint(nodd);
+    rep[rb + 5u] = uint(nbad);
+    rep[rb + 6u] = uint(nlow);
+    rep[rb + 7u] = acc;
+}

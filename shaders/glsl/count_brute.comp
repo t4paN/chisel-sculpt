@@ -1,0 +1,194 @@
+// count_brute.comp — GLSL 430 sibling of shaders/wgsl/count_brute.wgsl.
+// Patch layout row counts (layout_gpu.cpp): the descent passes. Node t = a 3-/5-sided patch (or mirror orbit),
+// one given or every one at once. Every closed chain of 2 or 3 wires out of t and back (t -> v1 -> t, t -> v1 -> v2
+// -> t), each wire +1 or -1 cell, priced on one copy of the counts without changing it. One invocation per
+// (first wire, second wire, their two signs); it tries every closing third wire itself. Out per invocation:
+// the best price change and the chain (adjacency entries, top bit = +1), or +inf.
+#version 430
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 40) readonly buffer ProbI { uint pi[]; };
+layout(std430, binding = 41) readonly buffer ProbF { float pf[]; };
+layout(std430, binding = 42) buffer Cnt { int cnt[]; };          // the one answer, at 0
+layout(std430, binding = 49) buffer Out { uint outb[]; };
+
+layout(std140, binding = 63) uniform Params {
+    uint na; uint ng; uint nw; uint no;
+    uint nrep; uint mode; uint moves; uint seed;
+    float Q; float Pspk; float ratio; float Lp;
+    float worm_p; float tscale; uint off_adj_own; uint pad0;
+    uint off_arc_ng; uint off_arc_side; uint off_ng_side; uint off_ng_arcs;
+    uint off_w_off; uint off_w_ent; uint off_w_ng_off; uint off_w_ng;
+    uint off_w_uv; uint off_adj_off; uint off_adj; uint worm_max;
+    uint flags; uint kbits; uint lo_hard; uint lin;
+    uint nsrc; uint nnode; uint node_t; uint maxdeg;
+} P;
+
+const uint NONE = 0xFFFFFFFFu;
+const uint KA = 256u;     // arcs one chain may touch
+const uint KG = 24u;      // 3-/5-sided patches one chain may touch
+
+uint la[KA];
+int ld[KA];
+uint nl;
+uint lg[KG];
+int dS[KG * 5u];
+uint ngt;
+
+// chords of d^2 through 0 1 2 3 5 8 13 20, slope 50 past 20: the HiGHS model's length price
+float pw(float d) {
+    if (d <= 1.0) return d;
+    if (d <= 2.0) return 1.0 + 3.0 * (d - 1.0);
+    if (d <= 3.0) return 4.0 + 5.0 * (d - 2.0);
+    if (d <= 5.0) return 9.0 + 8.0 * (d - 3.0);
+    if (d <= 8.0) return 25.0 + 13.0 * (d - 5.0);
+    if (d <= 13.0) return 64.0 + 21.0 * (d - 8.0);
+    if (d <= 20.0) return 169.0 + 33.0 * (d - 13.0);
+    return 400.0 + 50.0 * (d - 20.0);
+}
+
+float arc_cost(uint a, int n) {
+    float d = abs(float(n) - pf[2u * a]);
+    float c = P.lin != 0u ? pf[2u * a + 1u] * d : pf[2u * a + 1u] * pw(d);
+    if (n < 1) c += P.Lp * float(1 - n);
+    return c;
+}
+
+// adds sg x wire w to the chain's arc changes; false if the chain touches too many arcs
+bool add_wire(uint w, int sg) {
+    uint e0 = pi[P.off_w_off + w];
+    uint e1 = pi[P.off_w_off + w + 1u];
+    for (uint e = e0; e < e1; e++) {
+        uint a = pi[P.off_w_ent + 2u * e];
+        int c = int(pi[P.off_w_ent + 2u * e + 1u]);
+        uint i = 0u;
+        for (; i < nl; i++) if (la[i] == a) break;
+        if (i == nl) {
+            if (nl >= KA) return false;
+            la[nl] = a; ld[nl] = 0; nl++;
+        }
+        ld[i] += sg * c;
+    }
+    return true;
+}
+
+// price of 3-/5-sided patch g with its side sums changed by dS[gi * 5 ..]
+float ng_pen2(uint g, uint gi, bool after) {
+    uint o = P.off_ng_side + g * 8u;
+    uint n = pi[o];
+    int S[5] = int[5](0, 0, 0, 0, 0);
+    int sum = 0;
+    for (uint i = 0u; i < n; i++) {
+        uint j0 = pi[o + 1u + i];
+        uint j1 = pi[o + 2u + i];
+        int s = 0;
+        for (uint j = j0; j < j1; j++) s += cnt[pi[P.off_ng_arcs + j]];
+        if (after) s += dS[gi * 5u + i];
+        S[i] = s;
+        sum += s;
+    }
+    float th = 0.5 * float(sum);
+    float lo = 1e30;
+    float hi = -1e30;
+    for (uint k = 0u; k < n; k++) {
+        float sp = th - float(S[k]);
+        if (n == 5u) sp = th - float(S[(k + 2u) % 5u]) - float(S[(k + 3u) % 5u]);
+        lo = min(lo, sp);
+        hi = max(hi, sp);
+    }
+    float pen = P.Pspk * (max(0.0, 1.0 - lo) + max(0.0, hi - P.ratio * max(lo, 1.0)));
+    if ((sum & 1) != 0) pen += P.Q;
+    return pen;
+}
+
+// the chain's price change; ok = false if an arc would drop below 1 or it touches too much
+float eval_chain(out bool ok) {
+    ok = true;
+    float da = 0.0;
+    ngt = 0u;
+    for (uint i = 0u; i < nl; i++) {
+        if (ld[i] == 0) continue;
+        uint a = la[i];
+        int n0 = cnt[a];
+        int n1 = n0 + ld[i];
+        if (n1 < 1) { ok = false; return 0.0; }
+        da += arc_cost(a, n1) - arc_cost(a, n0);
+        for (uint k = 0u; k < 2u; k++) {
+            uint g = pi[P.off_arc_ng + 2u * a + k];
+            if (g == NONE) continue;
+            uint gi = 0u;
+            for (; gi < ngt; gi++) if (lg[gi] == g) break;
+            if (gi == ngt) {
+                if (ngt >= KG) { ok = false; return 0.0; }
+                lg[ngt] = g;
+                for (uint q = 0u; q < 5u; q++) dS[ngt * 5u + q] = 0;
+                ngt++;
+            }
+            dS[gi * 5u + pi[P.off_arc_side + 2u * a + k]] += ld[i];
+        }
+    }
+    float dp = 0.0;
+    for (uint gi = 0u; gi < ngt; gi++) dp += ng_pen2(lg[gi], gi, true) - ng_pen2(lg[gi], gi, false);
+    return da + dp;
+}
+
+void main() {
+    uint id = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u;
+    uint per = P.maxdeg * 4u;
+    uint t = P.node_t;
+    uint j1;
+    if (t != NONE) {                          // one node's chains
+        uint t0 = pi[P.off_adj_off + t];
+        uint t1 = pi[P.off_adj_off + t + 1u];
+        if (id >= (t1 - t0) * per) return;
+        j1 = t0 + id / per;
+    } else {                                  // every node's: nsrc = adjacency entries
+        if (id >= P.nsrc * per) return;
+        j1 = id / per;
+        t = pi[P.off_adj_own + j1];
+    }
+    outb[id * 4u] = floatBitsToUint(1e30);
+    outb[id * 4u + 1u] = NONE;
+    outb[id * 4u + 2u] = NONE;
+    outb[id * 4u + 3u] = NONE;
+    uint rem = id % per;
+    uint i2 = rem / 4u;
+    uint sb = rem % 4u;
+    uint w1 = pi[P.off_adj + 2u * j1];
+    uint v1 = pi[P.off_adj + 2u * j1 + 1u];
+    uint b0 = pi[P.off_adj_off + v1];
+    uint b1 = pi[P.off_adj_off + v1 + 1u];
+    if (i2 >= b1 - b0) return;
+    uint j2 = b0 + i2;
+    uint w2 = pi[P.off_adj + 2u * j2];
+    uint v2 = pi[P.off_adj + 2u * j2 + 1u];
+    int s1 = (sb & 1u) != 0u ? 1 : -1;
+    int s2 = (sb & 2u) != 0u ? 1 : -1;
+    float bestv = 1e30;
+    uint bj3 = NONE;
+    bool ok;
+    if (v2 == t) {
+        nl = 0u;
+        if (add_wire(w1, s1) && add_wire(w2, s2)) {
+            float v = eval_chain(ok);
+            if (ok && v < bestv) { bestv = v; bj3 = NONE; }
+        }
+    }
+    uint c0 = pi[P.off_adj_off + v2];
+    uint c1 = pi[P.off_adj_off + v2 + 1u];
+    for (uint j3 = c0; j3 < c1; j3++) {
+        if (pi[P.off_adj + 2u * j3 + 1u] != t) continue;
+        uint w3 = pi[P.off_adj + 2u * j3];
+        for (int s3 = -1; s3 <= 1; s3 += 2) {
+            nl = 0u;
+            if (!add_wire(w1, s1) || !add_wire(w2, s2) || !add_wire(w3, s3)) continue;
+            float v = eval_chain(ok);
+            if (ok && v < bestv) { bestv = v; bj3 = j3 | (s3 > 0 ? 0x80000000u : 0u); }
+        }
+    }
+    if (bestv >= 1e29) return;
+    outb[id * 4u] = floatBitsToUint(bestv);
+    outb[id * 4u + 1u] = j1 | (s1 > 0 ? 0x80000000u : 0u);
+    outb[id * 4u + 2u] = j2 | (s2 > 0 ? 0x80000000u : 0u);
+    outb[id * 4u + 3u] = bj3;
+}

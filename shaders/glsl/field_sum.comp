@@ -1,0 +1,57 @@
+// field_sum.comp — GLSL 430 sibling of shaders/wgsl/field_sum.wgsl.
+// Patch layout cross field (layout_gpu.cpp): adds up the workgroups' shares and does the conjugate-gradient
+// scalar step on the GPU, so the CPU never waits on it. One workgroup. sc = rz, al, be, rr, pAp.
+//   mode 0 (after field_spmv): pAp; al = rz / pAp
+//   mode 1 (after field_step): rr = |r|^2; be = rz' / rz; rz = rz'
+//   mode 2 (the first field_step, al = 0): rr; rz; be = 0
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 58) readonly buffer Part { float part[]; };
+layout(std430, binding = 59) buffer Sc { float sc[]; };
+
+layout(std140, binding = 63) uniform Params { uint nf; uint ng; uint mode; uint pad0; } P;
+
+shared float red1[256];
+shared float red2[256];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    float t1 = 0.0;
+    float t2 = 0.0;
+    for (uint i = lid; i < P.ng; i += 256u) {
+        if (P.mode == 0u) {
+            t1 += part[i];
+        } else {
+            t1 += part[2u * i];
+            t2 += part[2u * i + 1u];
+        }
+    }
+    red1[lid] = t1;
+    red2[lid] = t2;
+    memoryBarrierShared();
+    barrier();
+    for (uint w = 128u; w > 0u; w >>= 1u) {
+        if (lid < w) {
+            red1[lid] += red1[lid + w];
+            red2[lid] += red2[lid + w];
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+    if (lid != 0u) return;
+    float s1 = red1[0];
+    float s2 = red2[0];
+    if (P.mode == 0u) {
+        sc[4] = s1;
+        sc[1] = s1 != 0.0 ? sc[0] / s1 : 0.0;
+    } else if (P.mode == 1u) {
+        sc[3] = s1;
+        sc[2] = sc[0] != 0.0 ? s2 / sc[0] : 0.0;
+        sc[0] = s2;
+    } else {
+        sc[3] = s1;
+        sc[0] = s2;
+        sc[2] = 0.0;
+    }
+}

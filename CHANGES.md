@@ -2,6 +2,14 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-03 — Patch layout: row counts and cross field on the GPU (dev tool only)
+- `chisel-layout ... --gpu-counts 1`: the row counts come from the GPU. Every move adds or removes one row of quads between two 3/5-sided patches, so 4-sided patches stay even by construction; a swarm of 2048 copies, charge pairing for odd borders (Bellman-Ford on the GPU), then every short loop of rows priced at once. Whole layout: meathead 21.0 -> 9.8 s, goggs R180 13.6 -> 9.1 s, chameleon R384 92.5 -> 35.6 s, same poles; chameleon a little less even (spread 0.40 vs 0.37).
+- HiGHS still solves layouts the rows can't: when a quad row loops back into its own patch only a 3/5 pair inside that quad works (shark head); the GPU spots it up front and hands over.
+- `--gpu-field 1`: the cross field's solve runs on the GPU in floats, refined in doubles on the CPU; chameleon 6.8 -> 0.75 s, traced layouts byte-identical on four heads.
+- GL ran a few hundred dispatches as one GPU job, past the driver's 5 s limit, and later kernels silently did nothing; each dispatch is now its own job.
+- Row counts: each size-fit round starts from the previous round's answer again (lost in daac568; meathead round 2 16 -> ~3 s), and the solver summary says when the first answer came.
+- Not in the app yet.
+
 ## 2026-12-03 — Merge: no holes at the top level; Patch layout fixes one bad patch on the spot
 - Merge: a sculpt shown at its top level is splatted as a lower level's cage, and a cage bulges out past the surface at every tip. The grid was sized to the surface, so tips were cut at its wall and the merge came out with holes (shark head: fin tips, 8-20 open edges, every pattern). The grid holds the cage now; the log says how far it poked out (shark: 10.7% of the size, so cells about 11% coarser there).
 - Patch layout (dev-only): a ring patch round a thin tip that no cut could open swallows the tip it wraps and becomes one disc. Before, that one patch threw the whole layout away (shark, R180).

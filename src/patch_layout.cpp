@@ -208,6 +208,7 @@ struct Milp {
             std::mutex mx; std::condition_variable cv;
             std::vector<double> best_x; double best_obj = 1e300; int best_copy = -1; unsigned ver = 0;
             Clock::time_point t0 = Clock::now(), t_best = Clock::now();
+            double t_first = -1;    // when the race found its first answer (a start handed in doesn't count)
             std::atomic<bool> stop{false};
             int done = 0; bool proven = false, infeasible = false;
             bool own = false;   // an answer the race found, better than the start it was handed
@@ -251,6 +252,7 @@ struct Milp {
                         if (out->objective_function_value < r.best_obj - 1e-9 * std::max(1.0, std::fabs(r.best_obj)) && !out->mip_solution.empty()) {
                             r.best_obj = out->objective_function_value; r.best_x = out->mip_solution; r.best_copy = c_.seed;
                             c_.seen = ++r.ver; r.t_best = Clock::now(); r.own = true;
+                            if (r.t_first < 0) r.t_first = std::chrono::duration<double>(r.t_best - r.t0).count();
                         }
                     } else if (type == kCallbackMipUserSolution) {          // another copy did better: take its answer
                         if (r.ver != c_.seen && r.best_obj < c_.my_best && !r.best_x.empty()) {
@@ -310,9 +312,13 @@ struct Milp {
         if (w < 0) return false;
         const Copy& W = copies[size_t(w)];
         const double gap_now = W.obj != 0 ? std::max(0.0, (W.obj - dual) / std::fabs(W.obj)) : 0.0;
+        char first[32];
+        if (!start_x.empty()) std::snprintf(first, sizeof first, "handed in");
+        else if (R.t_first >= 0) std::snprintf(first, sizeof first, "%.1f s", R.t_first);
+        else std::snprintf(first, sizeof first, "none");
         if (P > 1)
-            std::printf("   [counts] %d solver copies raced: best answer from copy %d, stopped at %.1f s (gap %.2g%%)\n",
-                        P, R.best_copy >= 0 ? R.best_copy : w, since(R.t0), 100.0 * gap_now);
+            std::printf("   [counts] %d solver copies raced: best answer from copy %d, stopped at %.1f s (gap %.2g%%; first answer %s)\n",
+                        P, R.best_copy >= 0 ? R.best_copy : w, since(R.t0), 100.0 * gap_now, first);
         else if (W.st == HighsModelStatus::kTimeLimit)
             std::printf("   [counts] solver hit its %.0f s limit: best answer found so far kept (gap %.2g%%)\n",
                         time_limit, 100.0 * gap_now);
@@ -920,6 +926,7 @@ struct Layout {
     double mip_gap  = 1e-4;                        // quantize: stop when this close to the best possible
     double mip_time = 60.0;                        // quantize: seconds the solve may take (best found so far kept)
     std::vector<int> warm_cnt;                     // quantize: the last answer's counts, a start for the next
+    CountSolver count_solver = nullptr;            // quantize: tried before HiGHS (layout_gpu.cpp)
     double mis_w_fill = 0.3;                       // price per cell of a facing-sides miss (pairs)
     // Round 1 has no earlier answer to start from, and finding any answer at all is its slow part: the spokes
     // of 3-/5-sided patches must be whole, i.e. each such patch's border even, and that parity puzzle took 8 of
@@ -929,6 +936,77 @@ struct Layout {
     bool start_relay = false;
     int  relay_stage = 0, relay_win = 1;           // 1 = spokes fractional, 2 = counts held within relay_win of warm_cnt
     static constexpr double kPairLastResort = 50.0;    // price of a 3/5 pair when nothing else fits
+    // Row counts from count_solver (the GPU swarm), checked here against every rule before they're used; on any
+    // miss the HiGHS solve runs as before. Its answer scores by the same cost, printed so the two compare.
+    bool counts_elsewhere(double h, bool sym, const std::vector<double>& tgt, Quant& q) {
+        (void)h;
+        const auto t0 = std::chrono::steady_clock::now();
+        const int na = int(arcs.size());
+        CountProblem P;
+        P.na = na; P.t = tgt; P.lin = false; P.spoke_ratio = spoke_ratio;
+        P.w.resize(size_t(na));
+        for (int a = 0; a < na; ++a) P.w[size_t(a)] = len_mode == 2 ? 1.0 / std::max(tgt[size_t(a)], 1.0) : 1.0;
+        P.regs.resize(size_t(na));
+        for (int a = 0; a < na; ++a) P.regs[size_t(a)] = {arcs[size_t(a)].regs[0], arcs[size_t(a)].regs[1]};
+        P.sides.assign(size_t(nreg), {});
+        for (int r : q.order) for (const auto& sd : q.sides[size_t(r)]) {
+            P.sides[size_t(r)].emplace_back();
+            for (const auto& e : sd) P.sides[size_t(r)].back().push_back(e.first);
+        }
+        if (sym && !S.tw.empty()) { P.atw = arc_twin_map(); P.rt = region_twins(); }
+        if (int(warm_cnt.size()) == na) P.start = warm_cnt;
+        std::vector<int> cnt;
+        if (!count_solver(P, cnt) || int(cnt.size()) != na) {
+            std::printf("   [counts] GPU swarm gave no answer: HiGHS solves it\n");
+            return false;
+        }
+        // every rule, as the HiGHS model has it
+        int bad = 0, b_low = 0, b_twin = 0, b_quad = 0, b_odd = 0, b_spoke = 0;
+        for (int a = 0; a < na; ++a) b_low += cnt[size_t(a)] < 1;
+        if (!P.atw.empty()) for (int a = 0; a < na; ++a) b_twin += P.atw[size_t(a)] >= 0 && cnt[size_t(a)] != cnt[size_t(P.atw[size_t(a)])];
+        bad = b_low + b_twin;
+        std::map<int, std::vector<int>> spokes;
+        for (int r : q.order) {
+            const auto& sides = q.sides[size_t(r)];
+            const int n = int(sides.size());
+            std::vector<long> Sd(size_t(n), 0); long T = 0;
+            for (int i = 0; i < n; ++i) { for (const auto& e : sides[size_t(i)]) Sd[size_t(i)] += cnt[size_t(e.first)]; T += Sd[size_t(i)]; }
+            if (n == 4) {
+                if (Sd[0] != Sd[2] || Sd[1] != Sd[3]) { ++bad; ++b_quad; }
+                continue;
+            }
+            if (T & 1) { ++bad; ++b_odd; continue; }
+            T /= 2;
+            std::vector<int> sp(static_cast<size_t>(n));
+            for (int i = 0; i < n; ++i)
+                sp[size_t(i)] = int(n == 3 ? T - Sd[size_t(i)] : T - Sd[size_t((i + 2) % 5)] - Sd[size_t((i + 3) % 5)]);
+            const int lo = *std::min_element(sp.begin(), sp.end()), hi = *std::max_element(sp.begin(), sp.end());
+            if (lo < 1 || double(hi) > spoke_ratio * double(lo)) { ++bad; ++b_spoke; continue; }
+            // spokes[i] sits between sides i-1 and i+1 (side_i = s_{i-1} + s_{i+1}), as the HiGHS model's
+            spokes[r] = sp;
+        }
+        if (bad) {
+            std::printf("   [counts] GPU swarm's answer breaks %d rules (arcs < 1 %d, twins %d, quads %d, odd %d, spokes %d): HiGHS solves it\n",
+                        bad, b_low, b_twin, b_quad, b_odd, b_spoke);
+            return false;
+        }
+        static const double B[] = {0, 1, 2, 3, 5, 8, 13, 20};
+        double score = 0;
+        for (int a = 0; a < na; ++a) {
+            const double d = std::fabs(cnt[size_t(a)] - tgt[size_t(a)]);
+            double c = 400.0 + 50.0 * (d - 20.0);
+            for (int i = 0; i < 7; ++i) if (d <= B[i + 1]) { c = B[i] * B[i] + (B[i] + B[i + 1]) * (d - B[i]); break; }
+            score += P.w[size_t(a)] * c;
+        }
+        std::printf("   [counts] GPU swarm: score %.1f, %.1f s\n", score,
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        q.cnt = cnt;
+        warm_cnt = cnt;
+        q.spokes = spokes;
+        mismatched.clear();
+        soft_miss.assign(size_t(nreg), 0.0);
+        return true;
+    }
     bool quantize(double h, bool sym, double pair_price, Quant& q, double mis_w = -1.0) {
         if (mis_w < 0) mis_w = mis_w_fill;
         if (start_relay && relay_stage == 0 && warm_cnt.size() != arcs.size()) {
@@ -945,6 +1023,7 @@ struct Layout {
         if (!patches(q)) return false;
         const int na = int(arcs.size());
         std::vector<double> tgt = arc_targets(h);
+        if (count_solver && relay_stage == 0 && diag_skip.empty() && len_mode != 0 && counts_elsewhere(h, sym, tgt, q)) return true;
         Milp M;
         for (int a = 0; a < na; ++a) {                                          // n_a
             if (relay_stage == 2 && int(warm_cnt.size()) == na) M.var(0.0, std::max(1, warm_cnt[size_t(a)] - relay_win), warm_cnt[size_t(a)] + relay_win, true);
@@ -1103,6 +1182,9 @@ struct Layout {
         }
         q.cnt.resize(size_t(na));
         for (int a = 0; a < na; ++a) q.cnt[size_t(a)] = int(std::lround(x[size_t(a)]));
+        // the next solve's start (the size-fit round after this one); daac568 lost this line, and every round
+        // after the first searched cold again: meathead round 2 16 s -> 2.6 s with it (2026-12-03)
+        if (relay_stage == 0) warm_cnt = q.cnt;
         q.spokes.clear();
         for (const auto& kv : qoff) {
             std::vector<int> s;
@@ -3562,7 +3644,7 @@ bool build(const Graph& g, const Options& o, Result& out) {
     Surf S; S.init(g);
     Layout C(S);
     C.self_sym_pairs = o.self_sym_pairs; C.spoke_ratio = o.spoke_ratio; C.mis_w_fill = o.mis_w; C.len_mode = o.len_mode; C.mip_gap = o.mip_gap;
-    C.start_relay = o.start_relay;
+    C.start_relay = o.start_relay; C.count_solver = o.count_solver;
     for (size_t i = 0; i + 2 < g.lm_pts.size(); i += 3) C.lm.push_back({g.lm_pts[i], g.lm_pts[i + 1], g.lm_pts[i + 2]});
     if (!C.lm.empty()) C.lm_tree.build(C.lm.data(), int(C.lm.size()));
     for (const auto& a : g.arcs) { Arc A; A.path.assign(a.path.begin(), a.path.end()); A.landmark = a.landmark; C.arcs.push_back(A); }

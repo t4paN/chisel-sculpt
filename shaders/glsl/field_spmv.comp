@@ -1,0 +1,45 @@
+// field_spmv.comp — GLSL 430 sibling of shaders/wgsl/field_spmv.wgsl.
+// Patch layout cross field (layout_gpu.cpp), the conjugate-gradient solve's matrix product: Ap = A p, one
+// thread per face, (A p)_f = diag_f p_f - sum_k coef_{3f+k} p_{nbr_{3f+k}} (complex numbers as vec2), and
+// each workgroup's share of Re(conj(p) . Ap) for field_sum.
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 50) readonly buffer Nbr { uint nbr[]; };
+layout(std430, binding = 51) readonly buffer Coef { vec2 coef[]; };
+layout(std430, binding = 52) readonly buffer Diag { float diag[]; };
+layout(std430, binding = 56) readonly buffer Pv { vec2 p[]; };
+layout(std430, binding = 57) buffer Apv { vec2 Ap[]; };
+layout(std430, binding = 58) buffer Part { float part[]; };
+
+layout(std140, binding = 63) uniform Params { uint nf; uint ng; uint mode; uint pad0; } P;
+
+shared float red[256];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint wgid = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint f = wgid * 256u + lid;
+    float t = 0.0;
+    if (f < P.nf) {
+        vec2 pf = p[f];
+        vec2 s = diag[f] * pf;
+        for (uint k = 0u; k < 3u; k++) {
+            vec2 c = coef[3u * f + k];
+            vec2 q = p[nbr[3u * f + k]];
+            s -= vec2(c.x * q.x - c.y * q.y, c.x * q.y + c.y * q.x);
+        }
+        Ap[f] = s;
+        t = pf.x * s.x + pf.y * s.y;
+    }
+    // every thread reaches the barriers, the ones past the last face with 0
+    red[lid] = t;
+    memoryBarrierShared();
+    barrier();
+    for (uint w = 128u; w > 0u; w >>= 1u) {
+        if (lid < w) red[lid] += red[lid + w];
+        memoryBarrierShared();
+        barrier();
+    }
+    if (lid == 0u && wgid < P.ng) part[wgid] = red[0];
+}

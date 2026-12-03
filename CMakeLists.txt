@@ -507,6 +507,19 @@ if(CHISEL_GPU_BACKEND STREQUAL "gl")
     endif()
 endif()
 
+# chisel-layout --gpu-counts 1 / --gpu-field 1: Patch layout row counts / cross field on the GPU (layout_gpu.cpp) through the GL
+# backend in a hidden window. GL builds only.
+if(TARGET chisel-layout AND CHISEL_GPU_BACKEND STREQUAL "gl")
+    target_sources(chisel-layout PRIVATE src/layout_gpu.cpp src/gpu/gl_backend.cpp)
+    target_include_directories(chisel-layout PRIVATE ${CHISEL_GENERATED_DIR})
+    target_compile_definitions(chisel-layout PRIVATE CHISEL_BACKEND_GL CHISEL_LAYOUT_GPU=1)
+    target_link_libraries(chisel-layout PRIVATE glad OpenGL::GL glfw)
+    if(UNIX AND NOT WIN32)
+        target_link_libraries(chisel-layout PRIVATE m dl)
+    endif()
+    add_dependencies(chisel-layout chisel_shaders)
+endif()
+
 option(CHISEL_DEBUG_MULTIRES "Run post-projection cascade-to-L_max truth check" OFF)
 if(CHISEL_DEBUG_MULTIRES)
     target_compile_definitions(chisel PRIVATE CHISEL_DEBUG_MULTIRES)

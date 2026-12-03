@@ -18,6 +18,8 @@
 //
 // The solver is HiGHS (external/highs). Without it (CHISEL_HAS_HIGHS unset, the web
 // default) build() reports failure and does nothing.
+#include <array>
+#include <complex>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -36,7 +38,24 @@ struct Graph {
     std::vector<double> lm_pts;    // xyz samples along the landmark lines (both halves)
 };
 
+// The row-count problem handed to another solver (layout_gpu.cpp: a swarm on the GPU). Each 4-sided patch:
+// facing sides equal; each 3-/5-sided one: border even, spokes >= 1 and within spoke_ratio; every arc >= 1;
+// mirrored arcs equal. Cost per arc: w * (chords of d^2 through 0 1 2 3 5 8 13 20) with d = |n - t| (lin: w * d),
+// the same as the HiGHS solve, so the two scores compare. An answer is checked again on return.
+struct CountProblem {
+    int na = 0;
+    std::vector<double> t, w;                          // per arc: target cells, cost weight
+    bool lin = false;
+    std::vector<std::array<int, 2>> regs;              // per arc: its two patches
+    std::vector<std::vector<std::vector<int>>> sides;  // per patch: its sides, each a list of arcs (empty = none)
+    std::vector<int> atw, rt;                          // mirror twins of arcs / patches; empty = not mirrored
+    double spoke_ratio = 10.0;
+    std::vector<int> start;                            // a valid answer to start from (the round before), or empty
+};
+using CountSolver = bool (*)(const CountProblem&, std::vector<int>& cnt);
+
 struct Options {
+    CountSolver count_solver = nullptr;   // set: row counts from it first (HiGHS when it gives up)
     int    quads        = 4300;    // target quad count
     int    corner_quads = 68700;   // density corners are picked at (same layout at every count)
     double pole_price   = 0.6;
@@ -107,6 +126,18 @@ bool save_obj_quads(const std::string& path, const Result& r);
 // field-aligned paths traced in rounds and cleaned up until every patch is a disc with 3..max_sides
 // sides, no inward turn, even facing sides and its singularity in the middle. Fills out.arcs (V/F =
 // the input) and lists each patch's corners as (vert, face) pairs for Options::corners.
+// The cross field's linear system (patch_trace.cpp), for a solver elsewhere (layout_gpu.cpp): row f reads
+// diag[f] x_f - sum_k coef[3f+k] x[nbr[3f+k]] = b_f, k over the face's 3 neighbours. Hermitian positive definite.
+struct FieldSystem {
+    int nf = 0;
+    std::vector<int> nbr;
+    std::vector<std::complex<double>> coef;
+    std::vector<double> diag;
+};
+// x from scratch to relative residual tol; its = steps taken; false = no answer (the CPU solves it)
+using FieldSolver = bool (*)(const FieldSystem&, const std::vector<std::complex<double>>& b,
+                             std::vector<std::complex<double>>& x, double tol, int& its);
+
 struct TraceOptions {
     double lam       = 0.01;   // curvature pull vs smoothness
     double field_shift = 0.0;  // 0..<1: towards the smoothest field where nothing pulls (spreads singularities)
@@ -123,6 +154,7 @@ struct TraceOptions {
     double min_cells = 9;      // ...patches under this many cells merge away in the clean-up
     double iso       = 1.7;    // 4 sides: real area vs side lengths' product outside [1/iso, iso] splits
     std::string dump_prefix;   // dev: PREFIX-graph.txt / -corners.txt / -labels.txt / -sing.txt
+    FieldSolver field_solver = nullptr;   // set: the field's linear solve there first (the CPU when it gives up)
 };
 bool trace_layout(const std::vector<double>& V, const std::vector<int32_t>& F, const TraceOptions& o,
                   Graph& out, std::vector<std::pair<int, int>>& corners);

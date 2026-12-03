@@ -1,0 +1,54 @@
+// field_step.comp — GLSL 430 sibling of shaders/wgsl/field_step.wgsl.
+// Patch layout cross field (layout_gpu.cpp), the conjugate-gradient step: x += al p, r -= al Ap, z = r / diag
+// (Jacobi), al from field_sum; each workgroup's share of |r|^2 and Re(conj(r) . z). With al = 0 it is the
+// solve's first z.
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 52) readonly buffer Diag { float diag[]; };
+layout(std430, binding = 53) buffer Xv { vec2 x[]; };
+layout(std430, binding = 54) buffer Rv { vec2 r[]; };
+layout(std430, binding = 55) buffer Zv { vec2 z[]; };
+layout(std430, binding = 56) readonly buffer Pv { vec2 p[]; };
+layout(std430, binding = 57) readonly buffer Apv { vec2 Ap[]; };
+layout(std430, binding = 58) buffer Part { float part[]; };
+layout(std430, binding = 59) readonly buffer Sc { float sc[]; };    // rz, al, be, rr, pAp
+
+layout(std140, binding = 63) uniform Params { uint nf; uint ng; uint mode; uint pad0; } P;
+
+shared float red1[256];
+shared float red2[256];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint wgid = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint f = wgid * 256u + lid;
+    float t1 = 0.0;
+    float t2 = 0.0;
+    if (f < P.nf) {
+        float al = sc[1];
+        x[f] += al * p[f];
+        vec2 rr = r[f] - al * Ap[f];
+        r[f] = rr;
+        vec2 zz = rr / diag[f];
+        z[f] = zz;
+        t1 = rr.x * rr.x + rr.y * rr.y;
+        t2 = rr.x * zz.x + rr.y * zz.y;
+    }
+    red1[lid] = t1;
+    red2[lid] = t2;
+    memoryBarrierShared();
+    barrier();
+    for (uint w = 128u; w > 0u; w >>= 1u) {
+        if (lid < w) {
+            red1[lid] += red1[lid + w];
+            red2[lid] += red2[lid + w];
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+    if (lid == 0u && wgid < P.ng) {
+        part[2u * wgid] = red1[0];
+        part[2u * wgid + 1u] = red2[0];
+    }
+}

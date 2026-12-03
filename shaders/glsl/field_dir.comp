@@ -1,0 +1,16 @@
+// field_dir.comp — GLSL 430 sibling of shaders/wgsl/field_dir.wgsl.
+// Patch layout cross field (layout_gpu.cpp), the conjugate-gradient direction: p = z + be p, be from field_sum.
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 55) readonly buffer Zv { vec2 z[]; };
+layout(std430, binding = 56) buffer Pv { vec2 p[]; };
+layout(std430, binding = 59) readonly buffer Sc { float sc[]; };    // rz, al, be, rr, pAp
+
+layout(std140, binding = 63) uniform Params { uint nf; uint ng; uint mode; uint pad0; } P;
+
+void main() {
+    uint f = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 256u;
+    if (f >= P.nf) return;
+    p[f] = z[f] + sc[2] * p[f];
+}
