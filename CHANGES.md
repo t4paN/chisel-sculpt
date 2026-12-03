@@ -2,6 +2,10 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-03 — Patch layout: the trace's clean-up checks only what a dropped path merges
+- The clean-up tries dropping each path (1332 on the chameleon); each try copied the whole layout state (~2 ms) and then walked every face to find the merged patches (~2.4 ms). It now reads the labeller's own arrays, notes only the patches beside the path, and checks only the patches flooded afresh.
+- Same decisions: traced layouts byte-identical on six models. Chameleon R384 clean-up ~6.2 -> ~1.3 s, trace 17.6 -> 12.4 s (with the GPU field and loop searches).
+
 ## 2026-12-03 — Patch layout: the trace's loop searches on the GPU (dev tool only)
 - `chisel-layout ... --gpu-paths 1`: the loops round's ~60 shortest field loops run as one GPU search (path_* kernels): one shared work list, nearest-first in bands, pruned at each search's best loop, loops walked home on the GPU.
 - Each workgroup reserves its work-list slots with one atomic; one global counter hit by every push made the first version slower than the CPU (4 ms a round).

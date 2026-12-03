@@ -825,10 +825,13 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
         a_pe[size_t(e)] = top.first; a_pk[size_t(e)] = top.second;
         if (ml.size() < 2) a_multi.erase(it);
     };
-    auto analyse = [&]() {
+    // a_new: the patches the last update_labels() flooded afresh (new numbering); empty when nothing changed
+    std::vector<int> a_new;
+    auto update_labels = [&]() {
         std::vector<int> ids; ids.reserve(paths.size());
         for (const auto& kv : paths) ids.push_back(kv.first);
-        if (!(a_have && ids == a_ids)) for (bool full = !a_have;; full = true) {
+        if (a_have && ids == a_ids) { a_new.clear(); return; }
+        for (bool full = !a_have;; full = true) {
             s_fresh = false;
             std::vector<int> grow, keep;          // faces to re-flood (ascending); old patches kept whole
             if (!full) {
@@ -913,9 +916,14 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
                 }
                 ninfo[size_t(i)] = patch_info(hs, nvp, int(nfc[size_t(i)].size()), area, std::move(sp[size_t(i)]));
             }
+            a_new.clear();
+            for (int i = 0; i < n; ++i) if (isnew[size_t(i)]) a_new.push_back(i);
             a_faces = std::move(nfc); a_info = std::move(ninfo); a_ids = ids; a_have = true;
             break;
         }
+    };
+    auto analyse = [&]() {
+        update_labels();
         if (!s_fresh) {
             s_snap.lab.p = std::make_shared<std::vector<int>>(a_lab); s_snap.pe.p = std::make_shared<std::vector<int>>(a_pe);
             s_snap.info.p = std::make_shared<std::vector<PInfo>>(a_info); s_fresh = true;
@@ -1157,29 +1165,51 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
     };
     int removed = 0;
     {
-        State S0 = analyse();
+        // Works on update_labels()' own arrays, not State copies: a State per candidate copied the labels, the
+        // edge owners and every patch's info (~2 ms each), and the old check then walked every face to find the
+        // merged patches (~2.4 ms): 6 s of the chameleon's 1332 candidates (2026-12-03). Only the patches beside
+        // the dropped paths can merge, so only their faces and flags are noted before, and only the patches
+        // flooded afresh are checked after. Same decisions as before.
+        struct Flags { bool valid, geom, vm, size, small; };
+        std::vector<int> oldlab(size_t(nf), -1), oldst(size_t(nf), 0);
+        int ost = 0;
+        std::unordered_map<int, Flags> oldf;
         std::vector<int> ids; for (const auto& kv : paths) ids.push_back(kv.first);
         for (auto it = ids.rbegin(); it != ids.rend(); ++it) {
             if (!paths.count(*it)) continue;
+            update_labels();                                   // a refused drop put its paths back: catch up
             const auto grp = twin_group(*it);
+            // the patches either side of the paths going, before
+            ++ost; oldf.clear();
+            for (int g : grp)
+                for (int h : a_he.at(g))
+                    for (int f : {HF[size_t(h)], HF[size_t(TW[size_t(h)])]}) {
+                        const int r = a_lab[size_t(f)];
+                        if (oldf.count(r)) continue;
+                        const PInfo& oi = a_info[size_t(r)];
+                        oldf[r] = Flags{oi.valid, oi.geom, oi.vm, oi.size, oi.small};
+                        for (int ff : a_faces[size_t(r)]) { oldlab[size_t(ff)] = r; oldst[size_t(ff)] = ost; }
+                    }
             std::map<int, Path> keep; for (int g : grp) { keep[g] = paths.at(g); paths.erase(g); }
-            State S1 = analyse();
-            const size_t n1 = S1.info.size();
-            std::vector<int> first(n1, -1); std::vector<uint8_t> multi(n1, 0), ag(n1, 1), av(n1, 1), as(n1, 1), asm_(n1, 1);
-            for (int f = 0; f < nf; ++f) {
-                const int r = S1.lab[size_t(f)], o0 = S0.lab[size_t(f)];
-                if (first[size_t(r)] < 0) first[size_t(r)] = o0; else if (first[size_t(r)] != o0) multi[size_t(r)] = 1;
-                const PInfo& oi = S0.info[size_t(o0)];
-                ag[size_t(r)] &= oi.geom; av[size_t(r)] &= oi.vm; as[size_t(r)] &= oi.size; asm_[size_t(r)] &= oi.small;
-            }
+            update_labels();
             bool good = true;
-            for (size_t r = 0; r < n1 && good; ++r) {
-                if (!multi[r]) continue;
-                const PInfo& s = S1.info[r];
-                if (!s.valid) good = false;
-                else if ((ag[r] && !s.geom) || (av[r] && !s.vm) || (as[r] && !s.size) || (asm_[r] && !s.small)) good = false;
+            for (int r : a_new) {
+                const auto& fs = a_faces[size_t(r)];
+                if (fs.empty() || oldst[size_t(fs[0])] != ost) continue;     // not beside the paths (a full pass)
+                const int first = oldlab[size_t(fs[0])];
+                bool multi = false, ag = true, av = true, as = true, asm_ = true;
+                for (int f : fs) {
+                    if (oldst[size_t(f)] != ost) continue;
+                    const int o0 = oldlab[size_t(f)];
+                    if (o0 != first) multi = true;
+                    const Flags& fl = oldf[o0];
+                    ag &= fl.geom; av &= fl.vm; as &= fl.size; asm_ &= fl.small;
+                }
+                if (!multi) continue;
+                const PInfo& si = a_info[size_t(r)];
+                if (!si.valid || (ag && !si.geom) || (av && !si.vm) || (as && !si.size) || (asm_ && !si.small)) { good = false; break; }
             }
-            if (good) { S0 = std::move(S1); removed += int(grp.size()); }
+            if (good) removed += int(grp.size());
             else for (auto& kv : keep) paths[kv.first] = kv.second;
         }
     }
