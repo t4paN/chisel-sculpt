@@ -2,6 +2,10 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-03 — Patch layout: dinohead's row counts back on the GPU
+- An arc whose row reaches a 3/5 patch one way and closes into a ring the other way now takes that ring as its wire; it sat on no wire, so the GPU count gave up and the whole thing went to HiGHS. A pass of its own after the usual ones, so layouts that never needed it come out byte for byte the same.
+- Dinohead R128, no mirror: merge 25.5 -> 3.0 s, 126 poles either way, spread 0.23-0.24 -> 0.25. Shark still goes to HiGHS: its facing sides really can't all match.
+
 ## 2026-12-03 — Patch layout: flattening 6x faster, lighter set-up and repairs
 - Flattening a patch: the solve's factor backs off in small steps and the calmer one carries into the stretch rounds (a 15k-point patch ran 13k rounds, now ~3k); each neighbour is read once from one flat list; the biggest patches start first. 606k chameleon: 3.0 -> 0.5 s a fill.
 - Adding border nodes where a patch has too few no longer re-labels every face after each split (a split moves no border): 1.9 -> 0.2 s.

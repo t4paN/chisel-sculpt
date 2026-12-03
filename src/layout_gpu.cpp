@@ -243,6 +243,19 @@ void build_wires(const Tab& T, std::vector<Wire>& W, int& nodes, std::vector<std
         raw.push_back(path);
         for (int x : path) covered[size_t(x)] = 1;
     }
+    // Still on no wire: a ring the other way round. One way a branch can reach a 3/5 patch while the other
+    // closes on itself; needing a 3/5 both ways left dinohead's three arcs on no wire, so its whole count went
+    // to HiGHS (R128 m0, 18 s; 2026-12-03). A pass of its own, after the rest: taken in the loop above, these
+    // rings came first and changed the wires of layouts that never needed them.
+    for (int a0 = 0; a0 < na; ++a0) {
+        if (covered[size_t(a0)]) continue;
+        std::vector<int> h1;
+        if (half(a0, 1, h1) != 2) continue;
+        std::vector<int> path{a0};
+        path.insert(path.end(), h1.begin(), h1.end()); ++rings;
+        raw.push_back(path);
+        for (int x : path) covered[size_t(x)] = 1;
+    }
     // merge repeats, add the mirror image, drop duplicates; parity flips per charge node
     std::map<std::vector<std::pair<int, int>>, int> seen;
     nodes = T.no + (T.sym ? 1 : 0);
