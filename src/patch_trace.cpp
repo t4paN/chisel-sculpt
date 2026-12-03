@@ -421,7 +421,7 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
     // Threaded: each step's loops run over 64 fixed slices of the faces and the sums are added slice by
     // slice in order, so the answer doesn't depend on the thread count. 1.2M faces: 29 s on one core
     // (chameleon at R384, 2026-12-02).
-    constexpr int NCH = 64;
+    static constexpr int NCH = 64;      // static: MSVC wants a plain local captured before a lambda may size an array with it
     auto slice = [&](int c, int& f0, int& f1) { f0 = int(int64_t(nf) * c / NCH); f1 = int(int64_t(nf) * (c + 1) / NCH); };
     auto cg = [&](const std::vector<double>& dg, const std::vector<cplx>& b, std::vector<cplx>& x, double tol, int& its, double& rel) {
         std::vector<cplx> r(b), zz(static_cast<size_t>(nf)), pp(static_cast<size_t>(nf)), Ap(static_cast<size_t>(nf));
