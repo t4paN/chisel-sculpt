@@ -2,20 +2,22 @@
 // graph and writes the quad mesh. Dev tool for the M3 port: its "[stage]" lines are the
 // ones flowshading/m3-highs/stages.py prints for the Python prototype.
 //   chisel-layout MESH.obj GRAPH.txt|auto [--quads N] [--corner-quads N] [--pair-price P]
-//                 [--min-region C] [--relax N] [--fit-sizes N] [--out OUT.obj]
+//                 [--relax N] [--fit-sizes N] [--out OUT.obj]
 //                 [--landmarks LINES.txt] [--graph-out G.txt] [--graph-only 1] [--dump PREFIX]
 // GRAPH "auto" builds the layout graph in C++ (its "[gstage]" lines match
-// flowshading/m3-highs/graph_ref.py) instead of reading one exported from Python.
+// flowshading/m3-highs/graph_ref.py) instead of reading one exported from Python. A graph lays out
+// only with its corners given (--quad-corners 1 / --corners FILE): its own corner pick went with HiGHS.
 // GRAPH "trace" traces it from a cross field (trace_layout; flowshading/qw_layout.py) and takes its
 // corners as given: [--lam L] [--seeds N] [--b2b N] [--max-area A] [--min-cells C] [--iso I]
 // [--trace-dump PREFIX] (PREFIX-graph.txt / -corners.txt / -labels.txt / -sing.txt).
 // --preset quick: the traced layout's best settings so far in one word (anywhere on the line; flags
 // given with it still win): curvature pull 0.5, 2 fills, one quad per mesh vertex, squared row
-// lengths, pole pairs off, relax moving borders too, counts solved to within 2%. Orc / male head ~5-15 s.
+// lengths, pole pairs off, relax moving borders too. Orc / male head ~5-15 s.
 #include "patch_layout.h"
 
 #ifdef CHISEL_LAYOUT_GPU
-// --gpu-counts 1: row counts from the GPU swarm (layout_gpu.cpp) in a hidden GL window, HiGHS as fallback
+// --gpu-counts 1: row counts from the GPU swarm (layout_gpu.cpp) in a hidden GL window; the only count solver, so
+//   on by default (--gpu-counts 0 refuses)
 // --gpu-field 1: the cross field's linear solve on the GPU (same window), the CPU as fallback
 // --gpu-paths 1: the loops round's searches on the GPU; --gpu-relax 1: the fills' relax rounds on the GPU
 #include <glad/glad.h>
@@ -33,7 +35,7 @@
 int main(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr, "usage: %s MESH.obj GRAPH.txt [--quads N] [--corner-quads N] [--pair-price P]"
-                             " [--min-region C] [--relax N] [--fit-sizes N] [--out OUT.obj]"
+                             " [--relax N] [--fit-sizes N] [--out OUT.obj]"
                              " [--landmarks F] [--patches P.txt] [--graph-out G.txt] [--graph-only 1] [--dump PREFIX]  (GRAPH = auto: build it)\n"
                              "       %s MESH.obj trace --preset quick [--out OUT.obj]\n", argv[0], argv[0]);
         return 2;
@@ -45,14 +47,14 @@ int main(int argc, char** argv) {
     patch_layout::GraphOptions go;
     patch_layout::TraceOptions to;
     bool quick = false, quads_set = false, corner_set = false, gpu_counts = false, gpu_field = false, gpu_paths = false, gpu_relax = false;
+#ifdef CHISEL_LAYOUT_GPU
+    gpu_counts = true;
+#endif
     for (int i = 3; i + 1 < argc; i += 2) {
         if (std::strcmp(argv[i], "--preset")) continue;
         if (std::strcmp(argv[i + 1], "quick")) { std::fprintf(stderr, "unknown preset %s (known: quick)\n", argv[i + 1]); return 2; }
         quick = true;
         to.aniso_ref = 0.5; o.fit_sizes = 1; o.mis_w = 20; o.pair_price = 0; o.len_mode = 2; o.relax_all = true; o.relax = 300;
-        o.mip_gap = 0.02;   // row counts within 2% of the best: same layouts, ~4x faster than 0.01% (goggs R180 61 s -> 13 s)
-        o.start_relay = false;  // fractional-spokes start: goggs R180 10.7 -> 4.1 s, but over 17 models 382 s on vs 295 off (meathead
-                                // 64 vs 20 s); worst cases matter more (2026-12-02)
     }
     for (int i = 3; i + 1 < argc; i += 2) {
         const char* k = argv[i]; const char* v = argv[i + 1];
@@ -61,16 +63,12 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(k, "--corner-quads")) { o.corner_quads = std::atoi(v); corner_set = true; }
         else if (!std::strcmp(k, "--pair-price")) o.pair_price = std::atof(v);
         else if (!std::strcmp(k, "--midline-span")) o.midline_span = std::atof(v);
-        else if (!std::strcmp(k, "--min-region")) o.min_region = std::atof(v);
         else if (!std::strcmp(k, "--relax")) o.relax = std::atoi(v);
         else if (!std::strcmp(k, "--fit-sizes")) o.fit_sizes = std::atoi(v);
         else if (!std::strcmp(k, "--quad-corners")) o.quad_corners = std::atoi(v) != 0;
         else if (!std::strcmp(k, "--corners")) o.corners_file = v;
         else if (!std::strcmp(k, "--mis-w")) o.mis_w = std::atof(v);
         else if (!std::strcmp(k, "--len")) o.len_mode = std::atoi(v);
-        else if (!std::strcmp(k, "--mip-gap")) o.mip_gap = std::atof(v);
-        else if (!std::strcmp(k, "--fit-time")) o.fit_time = std::atof(v);
-        else if (!std::strcmp(k, "--start-relay")) o.start_relay = std::atoi(v) != 0;
         else if (!std::strcmp(k, "--gpu-counts")) gpu_counts = std::atoi(v) != 0;
         else if (!std::strcmp(k, "--gpu-field")) gpu_field = std::atoi(v) != 0;
         else if (!std::strcmp(k, "--gpu-paths")) gpu_paths = std::atoi(v) != 0;

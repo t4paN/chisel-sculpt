@@ -25,14 +25,8 @@
 #include <unordered_set>
 #include <utility>
 
-#include <condition_variable>
-#include <mutex>
 #ifndef __EMSCRIPTEN__
 #include <thread>
-#endif
-
-#ifdef CHISEL_HAS_HIGHS
-#include "Highs.h"
 #endif
 
 namespace patch_layout {
@@ -152,182 +146,6 @@ struct KdTree {
         if (!nd.empty()) q(0, x, best, bd);
         if (dist) *dist = std::sqrt(bd);
         return best;
-    }
-};
-
-// ---- the solver ---------------------------------------------------------------------
-// Rows are given sparse; duplicate columns are summed and zeros dropped, like the
-// prototype's dense rows going through csr_matrix.
-struct Milp {
-    mutable bool out_of_time = false;   // the last solve stopped at its time limit with no answer at all
-    std::vector<double> c, lb, ub;
-    std::vector<char>   integ;
-    std::vector<double> rlo, rhi, val;
-    std::vector<int>    start{0}, idx;
-    int var(double cost, double l, double u, bool integer) {
-        c.push_back(cost); lb.push_back(l); ub.push_back(u); integ.push_back(integer ? 1 : 0);
-        return int(c.size()) - 1;
-    }
-    void row(std::vector<std::pair<int, double>> co, double lo, double hi) {
-        std::sort(co.begin(), co.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-        for (size_t i = 0; i < co.size();) {
-            size_t j = i; double s = 0;
-            while (j < co.size() && co[j].first == co[i].first) s += co[j++].second;
-            if (s != 0.0) { idx.push_back(co[i].first); val.push_back(s); }
-            i = j;
-        }
-        start.push_back(int(idx.size())); rlo.push_back(lo); rhi.push_back(hi);
-    }
-    int nrows() const { return int(rlo.size()); }
-    // true when a feasible answer came back (optimal or best found within the limit)
-    // hint: (column, value) pairs of a known answer (the last size-fit round's counts); the solver
-    // completes it and starts from there
-    // Big count problems: several solver copies with different random seeds race, handing each other their
-    // answers. On the chameleon (684 patches) whether one copy found ANY answer in 60 s was a coin toss per seed
-    // (3 of 6 found none, 2026-12-02), and one that did then spent the rest of its minute proving that answer
-    // without changing it. Copy 0 runs alone first: a solve done within kRaceAfter is exactly as before.
-    static constexpr double kRaceAfter = 5.0;
-    bool solve(std::vector<double>& x, double gap, double time_limit,
-               const std::vector<std::pair<int, double>>* hint = nullptr) const {
-#ifdef CHISEL_HAS_HIGHS
-        HighsLp lp;
-        int n = int(c.size()), m = nrows();
-        lp.num_col_ = n; lp.num_row_ = m; lp.sense_ = ObjSense::kMinimize;
-        lp.col_cost_ = c; lp.col_lower_ = lb; lp.col_upper_ = ub;
-        lp.integrality_.resize(size_t(n));
-        for (int i = 0; i < n; ++i) lp.integrality_[size_t(i)] = integ[size_t(i)] ? HighsVarType::kInteger : HighsVarType::kContinuous;
-        lp.row_lower_ = rlo; lp.row_upper_ = rhi;
-        lp.a_matrix_.format_ = MatrixFormat::kRowwise;
-        lp.a_matrix_.num_col_ = n; lp.a_matrix_.num_row_ = m;
-        lp.a_matrix_.start_.assign(start.begin(), start.end());   // NOT push_back: it starts as {0}
-        lp.a_matrix_.index_.assign(idx.begin(), idx.end());
-        lp.a_matrix_.value_ = val;
-        using Clock = std::chrono::steady_clock;
-        auto since = [](Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); };
-        struct Race {
-            std::mutex mx; std::condition_variable cv;
-            std::vector<double> best_x; double best_obj = 1e300; int best_copy = -1; unsigned ver = 0;
-            Clock::time_point t0 = Clock::now(), t_best = Clock::now();
-            double t_first = -1;    // when the race found its first answer (a start handed in doesn't count)
-            std::atomic<bool> stop{false};
-            int done = 0; bool proven = false, infeasible = false;
-            bool own = false;   // an answer the race found, better than the start it was handed
-        } R;
-        // A warm solve's start (last round's counts, made for another cell size) is completed here once: the
-        // arcs pinned, the rest is then a formality. Its score is the bar: only a better answer starts the
-        // "no better answer for a while" clock, else the race stopped on the start itself and the size-fit
-        // round changed nothing (chameleon, 2026-12-02).
-        std::vector<double> start_x;
-        if (hint && !hint->empty()) {
-            HighsLp l0 = lp;
-            for (const auto& e : *hint) { l0.col_lower_[size_t(e.first)] = e.second; l0.col_upper_[size_t(e.first)] = e.second; }
-            Highs h0;
-            h0.setOptionValue("output_flag", false); h0.setOptionValue("threads", 1); h0.setOptionValue("time_limit", 10.0);
-            if (h0.passModel(l0) != HighsStatus::kError) {
-                h0.run();
-                if (h0.getInfo().primal_solution_status == kSolutionStatusFeasible) {
-                    start_x = h0.getSolution().col_value; R.best_x = start_x; R.best_obj = h0.getInfo().objective_function_value;
-                }
-            }
-        }
-        struct Copy {
-            int seed = 0; Race* R = nullptr; unsigned seen = 0; double my_best = 1e300;
-            bool ok = false; std::vector<double> x; double obj = 1e300, dual = -1e300;
-            HighsModelStatus st = HighsModelStatus::kNotset;
-        };
-        auto run_copy = [&](Copy& C) {
-            Highs hs;
-            hs.setOptionValue("output_flag", false);
-            hs.setOptionValue("threads", 1);
-            hs.setOptionValue("time_limit", std::max(1.0, time_limit - since(R.t0)));
-            hs.setOptionValue("mip_rel_gap", gap);
-            if (C.seed) hs.setOptionValue("random_seed", C.seed);
-            if (hs.passModel(lp) != HighsStatus::kError) {
-                hs.setCallback([](int type, const std::string&, const HighsCallbackOutput* out, HighsCallbackInput* in, void* ud) {
-                    Copy& c_ = *static_cast<Copy*>(ud); Race& r = *c_.R;
-                    if (type == kCallbackMipInterrupt) { if (r.stop.load()) in->user_interrupt = true; return; }
-                    std::lock_guard<std::mutex> lk(r.mx);
-                    if (type == kCallbackMipImprovingSolution) {
-                        c_.my_best = std::min(c_.my_best, out->objective_function_value);
-                        if (out->objective_function_value < r.best_obj - 1e-9 * std::max(1.0, std::fabs(r.best_obj)) && !out->mip_solution.empty()) {
-                            r.best_obj = out->objective_function_value; r.best_x = out->mip_solution; r.best_copy = c_.seed;
-                            c_.seen = ++r.ver; r.t_best = Clock::now(); r.own = true;
-                            if (r.t_first < 0) r.t_first = std::chrono::duration<double>(r.t_best - r.t0).count();
-                        }
-                    } else if (type == kCallbackMipUserSolution) {          // another copy did better: take its answer
-                        if (r.ver != c_.seen && r.best_obj < c_.my_best && !r.best_x.empty()) {
-                            in->user_solution = r.best_x; in->user_has_solution = true; c_.my_best = r.best_obj;
-                        }
-                        c_.seen = r.ver;
-                    }
-                }, &C);
-                hs.startCallback(kCallbackMipInterrupt); hs.startCallback(kCallbackMipImprovingSolution); hs.startCallback(kCallbackMipUserSolution);
-                if (!start_x.empty()) { HighsSolution sol; sol.col_value = start_x; sol.value_valid = true; hs.setSolution(sol); }
-                hs.run();
-                C.st = hs.getModelStatus();
-                C.ok = hs.getInfo().primal_solution_status == kSolutionStatusFeasible;
-                if (C.ok) { C.x = hs.getSolution().col_value; C.obj = hs.getInfo().objective_function_value; C.dual = hs.getInfo().mip_dual_bound; }
-            }
-            std::lock_guard<std::mutex> lk(R.mx);
-            ++R.done;
-            if (C.st == HighsModelStatus::kOptimal) R.proven = true;     // within the gap: nobody needs to search on
-            if (C.st == HighsModelStatus::kInfeasible) R.infeasible = true;
-            R.cv.notify_all();
-        };
-        int P = 1;
-        std::vector<Copy> copies(8);
-        for (int k = 0; k < 8; ++k) { copies[size_t(k)].seed = k; copies[size_t(k)].R = &R; }
-#ifndef __EMSCRIPTEN__
-        const int hw = int(std::max(1u, std::thread::hardware_concurrency()));
-        const int maxP = std::max(1, std::min(8, hw / 3));
-        std::vector<std::thread> th;
-        th.emplace_back(run_copy, std::ref(copies[0]));
-        {
-            std::unique_lock<std::mutex> lk(R.mx);
-            R.cv.wait_for(lk, std::chrono::duration<double>(kRaceAfter), [&] { return R.done > 0; });
-            if (R.done == 0 && maxP > 1)
-                for (P = 1; P < maxP; ++P) th.emplace_back(run_copy, std::ref(copies[size_t(P)]));
-            // stop everyone once one copy is within the gap, the problem has no answer, or the best answer
-            // has stood for a while (half the time it took to find, at least 8 s)
-            while (R.done < P) {
-                R.cv.wait_for(lk, std::chrono::milliseconds(200));
-                const double stall = std::max(8.0, 0.5 * std::chrono::duration<double>(R.t_best - R.t0).count());
-                if (R.proven || R.infeasible || (R.own && P > 1 && since(R.t_best) > stall)) R.stop = true;
-            }
-        }
-        for (auto& t : th) t.join();
-#else
-        run_copy(copies[0]);
-#endif
-        int w = -1; double dual = -1e300;
-        for (int k = 0; k < P; ++k) {
-            const Copy& C = copies[size_t(k)];
-            if (C.ok) dual = std::max(dual, C.dual);
-            if (C.ok && (w < 0 || C.obj < copies[size_t(w)].obj - 1e-9 * std::max(1.0, std::fabs(C.obj)))) w = k;
-        }
-        bool any_time = false;
-        for (int k = 0; k < P; ++k) any_time |= copies[size_t(k)].st == HighsModelStatus::kTimeLimit || copies[size_t(k)].st == HighsModelStatus::kInterrupt;
-        out_of_time = w < 0 && any_time && !R.infeasible;
-        if (out_of_time) std::printf("   [counts] solver hit its %.0f s limit without any answer%s\n", time_limit, P > 1 ? " (any copy)" : "");
-        if (w < 0) return false;
-        const Copy& W = copies[size_t(w)];
-        const double gap_now = W.obj != 0 ? std::max(0.0, (W.obj - dual) / std::fabs(W.obj)) : 0.0;
-        char first[32];
-        if (!start_x.empty()) std::snprintf(first, sizeof first, "handed in");
-        else if (R.t_first >= 0) std::snprintf(first, sizeof first, "%.1f s", R.t_first);
-        else std::snprintf(first, sizeof first, "none");
-        if (P > 1)
-            std::printf("   [counts] %d solver copies raced: best answer from copy %d, stopped at %.1f s (gap %.2g%%; first answer %s)\n",
-                        P, R.best_copy >= 0 ? R.best_copy : w, since(R.t0), 100.0 * gap_now, first);
-        else if (W.st == HighsModelStatus::kTimeLimit)
-            std::printf("   [counts] solver hit its %.0f s limit: best answer found so far kept (gap %.2g%%)\n",
-                        time_limit, 100.0 * gap_now);
-        x = W.x;
-        return true;
-#else
-        (void)x; (void)gap; (void)time_limit; (void)hint;
-        return false;
-#endif
     }
 };
 
@@ -611,12 +429,6 @@ struct Layout {
     bool   self_sym_pairs = true;
     double spoke_ratio = 10.0;
     int    gen = 0;                                // bumped by every refresh (graph building caches)
-    std::set<int> diag_skip;                       // DIAG (temporary): regions whose cell rules quantize leaves out
-    // soft_w > 0: facing sides (and a 3-/5-sided region's spoke sums) may miss by whole cells
-    // at soft_w per cell, so a layout with no exact answer still scores; soft_miss = cells
-    // missed per region in the last soft solve
-    double soft_w = 0.0;
-    std::vector<double> soft_miss;
 
     explicit Layout(const Surf& s) : S(s) {}
 
@@ -781,38 +593,6 @@ struct Layout {
             arcs.push_back(na);
             return;
         }
-    }
-
-    int merge_small(double min_area) {
-        int n = 0;
-        for (int it = 0; it < 50; ++it) {
-            std::vector<double> ra = region_area();
-            std::vector<int> ord(static_cast<size_t>(nreg)); std::iota(ord.begin(), ord.end(), 0);
-            std::sort(ord.begin(), ord.end(), [&](int a, int b) { return ra[size_t(a)] < ra[size_t(b)]; });
-            bool done = false;
-            for (int r : ord) {
-                if (ra[size_t(r)] >= min_area) break;
-                std::map<int, double> share;
-                for (const auto& a : arcs) {
-                    if ((a.regs[0] == r || a.regs[1] == r) && a.regs[0] != a.regs[1] && !a.landmark)
-                        share[a.regs[0] == r ? a.regs[1] : a.regs[0]] += a.len;
-                }
-                if (share.empty()) continue;
-                int nb = -1; double bs = -1;
-                for (const auto& kv : share) {              // ascending q: ties keep the smaller one
-                    double s = std::nearbyint(kv.second * 1e6) / 1e6;
-                    if (s > bs) { bs = s; nb = kv.first; }
-                }
-                std::vector<Arc> keep;
-                for (auto& a : arcs) {
-                    bool pair_ = (a.regs[0] == r && a.regs[1] == nb) || (a.regs[0] == nb && a.regs[1] == r);
-                    if (!pair_) keep.push_back(a);
-                }
-                arcs.swap(keep); refresh(); ++n; done = true; break;
-            }
-            if (!done) break;
-        }
-        return n;
     }
 
     int enough_nodes() {
@@ -1121,18 +901,6 @@ struct Layout {
         return out;
     }
     // sector -> mirror twin sector; -1 = none
-    std::vector<int> sector_twins() const {
-        std::vector<int> out(sec.size(), -1);
-        if (S.tw.empty()) return out;
-        std::unordered_map<uint64_t, int> byout;
-        for (size_t i = 0; i < sec.size(); ++i) byout[dkey(sec[i].node, sec[i].u_out)] = int(i);
-        for (size_t i = 0; i < sec.size(); ++i) {
-            auto it = byout.find(dkey(S.tw[size_t(sec[i].node)], S.tw[size_t(sec[i].u_in)]));
-            if (it != byout.end()) out[i] = it->second;
-        }
-        return out;
-    }
-
     // each region as its 3-5 sides, each a list of (arc, reversed) in walking order
     bool patches(Quant& q) const {
         q.order.clear(); q.sides.assign(size_t(nreg), {});
@@ -1159,29 +927,20 @@ struct Layout {
     // whole cell counts per arc (and spokes of 3-/5-sided regions); pair_price < 0: facing
     // sides of a four-sided region equal, else they may differ at that price
     int    len_mode = 0;                           // quantize length term, see there
-    double mip_gap  = 1e-4;                        // quantize: stop when this close to the best possible
-    double mip_time = 60.0;                        // quantize: seconds the solve may take (best found so far kept)
     std::vector<int> warm_cnt;                     // quantize: the last answer's counts, a start for the next
-    CountSolver count_solver = nullptr;            // quantize: tried before HiGHS (layout_gpu.cpp)
+    CountSolver count_solver = nullptr;            // quantize: the row counts (layout_gpu.cpp, the GPU)
     RelaxSolver relax_solver = nullptr;            // fill: the relax rounds there first (layout_gpu.cpp)
     double mis_w_fill = 0.3;                       // price per cell of a facing-sides miss (pairs)
-    // Round 1 has no earlier answer to start from, and finding any answer at all is its slow part: the spokes
-    // of 3-/5-sided patches must be whole, i.e. each such patch's border even, and that parity puzzle took 8 of
-    // 10.7 s on goggs R180 (2026-12-02). start_relay: solve with fractional spokes first (fast), re-solve the
-    // real rules with every count held within 1 (then 2) of that, and hand the result to the full solve as its
-    // start. The full solve still proves its gap, so the answer is as good as before: R180 round 1 4.1 s.
-    bool start_relay = false;
-    int  relay_stage = 0, relay_win = 1;           // 1 = spokes fractional, 2 = counts held within relay_win of warm_cnt
     static constexpr double kPairLastResort = 50.0;    // price of a 3/5 pair when nothing else fits
-    // Row counts from count_solver (the GPU swarm), checked here against every rule before they're used; on any
-    // miss the HiGHS solve runs as before. Its answer scores by the same cost, printed so the two compare.
-    // pair_price >= 0 (the last-resort round): 4-sided patches may take a 3/5 pair, as in the HiGHS model below
+    // Row counts from count_solver (the GPU swarm), checked here against every rule before they're used; a miss
+    // means no answer at this rung (quantize then tries the next). pair_price >= 0 (the last-resort round):
+    // 4-sided patches may take a 3/5 pair.
     bool counts_elsewhere(double h, bool sym, const std::vector<double>& tgt, Quant& q, double pair_price, double mis_w) {
         (void)h;
         const auto t0 = std::chrono::steady_clock::now();
         const int na = int(arcs.size());
         CountProblem P;
-        P.na = na; P.t = tgt; P.lin = false; P.spoke_ratio = spoke_ratio;
+        P.na = na; P.t = tgt; P.lin = len_mode == 0; P.spoke_ratio = spoke_ratio;
         P.w.resize(size_t(na));
         for (int a = 0; a < na; ++a) P.w[size_t(a)] = len_mode == 2 ? 1.0 / std::max(tgt[size_t(a)], 1.0) : 1.0;
         P.regs.resize(size_t(na));
@@ -1202,10 +961,10 @@ struct Layout {
         }
         std::vector<int> cnt;
         if (!count_solver(P, cnt) || int(cnt.size()) != na) {
-            std::printf("   [counts] GPU swarm gave no answer: HiGHS solves it\n");
+            std::printf("   [counts] GPU swarm gave no answer: next rung\n");
             return false;
         }
-        // every rule, as the HiGHS model has it
+        // every rule
         int bad = 0, b_low = 0, b_twin = 0, b_quad = 0, b_odd = 0, b_spoke = 0;
         for (int a = 0; a < na; ++a) b_low += cnt[size_t(a)] < 1;
         if (!P.atw.empty()) for (int a = 0; a < na; ++a) b_twin += P.atw[size_t(a)] >= 0 && cnt[size_t(a)] != cnt[size_t(P.atw[size_t(a)])];
@@ -1219,7 +978,7 @@ struct Layout {
             for (int i = 0; i < n; ++i) { for (const auto& e : sides[size_t(i)]) Sd[size_t(i)] += cnt[size_t(e.first)]; T += Sd[size_t(i)]; }
             if (n == 4) {
                 if (Sd[0] != Sd[2] || Sd[1] != Sd[3]) {
-                    // a 3/5 pair: allowed here, border even, every side over the difference (the HiGHS rows)
+                    // a 3/5 pair: allowed here, border even, every side over the difference
                     const long ad = std::labs(Sd[0] - Sd[2]) + std::labs(Sd[1] - Sd[3]);
                     const long mn = std::min(std::min(Sd[0], Sd[1]), std::min(Sd[2], Sd[3]));
                     if (pair_price >= 0 && P.pair_ok[size_t(r)] && !(T & 1) && mn >= ad + 1) { pairs.push_back(r); pair_cost += pair_price + mis_w * double(ad); }
@@ -1234,11 +993,11 @@ struct Layout {
                 sp[size_t(i)] = int(n == 3 ? T - Sd[size_t(i)] : T - Sd[size_t((i + 2) % 5)] - Sd[size_t((i + 3) % 5)]);
             const int lo = *std::min_element(sp.begin(), sp.end()), hi = *std::max_element(sp.begin(), sp.end());
             if (lo < 1 || double(hi) > spoke_ratio * double(lo)) { ++bad; ++b_spoke; continue; }
-            // spokes[i] sits between sides i-1 and i+1 (side_i = s_{i-1} + s_{i+1}), as the HiGHS model's
+            // spokes[i] sits between sides i-1 and i+1 (side_i = s_{i-1} + s_{i+1})
             spokes[r] = sp;
         }
         if (bad) {
-            std::printf("   [counts] GPU swarm's answer breaks %d rules (arcs < 1 %d, twins %d, quads %d, odd %d, spokes %d): HiGHS solves it\n",
+            std::printf("   [counts] GPU swarm's answer breaks %d rules (arcs < 1 %d, twins %d, quads %d, odd %d, spokes %d): next rung\n",
                         bad, b_low, b_twin, b_quad, b_odd, b_spoke);
             return false;
         }
@@ -1248,7 +1007,7 @@ struct Layout {
             const double d = std::fabs(cnt[size_t(a)] - tgt[size_t(a)]);
             double c = 400.0 + 50.0 * (d - 20.0);
             for (int i = 0; i < 7; ++i) if (d <= B[i + 1]) { c = B[i] * B[i] + (B[i] + B[i + 1]) * (d - B[i]); break; }
-            score += P.w[size_t(a)] * c;
+            score += P.w[size_t(a)] * (P.lin ? d : c);
         }
         if (!pairs.empty()) {
             std::printf("   [counts] GPU swarm: %zu patches took a 3/5 pair (price %.1f):", pairs.size(), pair_cost);
@@ -1262,7 +1021,6 @@ struct Layout {
         warm_cnt = cnt;
         q.spokes = spokes;
         mismatched = pairs;
-        soft_miss.assign(size_t(nreg), 0.0);
         return true;
     }
     // regions (the lower of each twin pair) whose sides don't map onto their mirror twin's: corners or nodes
@@ -1278,269 +1036,38 @@ struct Layout {
         for (int r : q.order) if (rt_[size_t(r)] >= r && sides_as(r, true) != sides_as(rt_[size_t(r)], false)) odd.push_back(r);
         return odd;
     }
+    // No answer at this rung: the next one. Mirrored -> unmirrored when patches don't map onto their twins' (or pairs
+    // are already allowed); equal facing sides -> 3/5 pairs (last resort). On the GPU swarm's word: a proof in the
+    // usual case (an arc no wire reaches can't change: wolfie's fur flap, Benchy; 2026-12-03), a strong hint
+    // otherwise. (Until 2026-12-04 HiGHS proved each "no answer" first: same rungs, same layouts on 33 app runs.)
+    bool next_rung(double h, bool sym, double pair_price, Quant& q, double mis_w, const std::vector<int>& odd) {
+        if (sym && !S.tw.empty() && (!odd.empty() || pair_price >= 0)) {
+            // say why: a region whose sides don't map onto its twin's (corners or nodes placed one-sided)
+            const std::vector<int> rt_ = region_twins();
+            std::printf("cell counts: no mirrored answer, solving unmirrored (%zu regions don't mirror their twin's sides:", odd.size());
+            for (size_t i = 0; i < odd.size() && i < 6; ++i) std::printf(" %d/%d", odd[i], rt_[size_t(odd[i])]);
+            std::printf(")\n");
+            return quantize(h, false, pair_price, q, mis_w);
+        }
+        // facing sides can't all match (a corner one node off: sharkface's fin-tip ring, 2026-12-02): let a
+        // 4-sided patch take a 3/5 pole pair where it must, priced so it's only where it must
+        if (pair_price < 0) {
+            std::printf("cell counts: facing sides can't all match, allowing 3/5 pairs\n");
+            const bool ok = quantize(h, sym, kPairLastResort, q, mis_w);
+            if (ok) std::printf("cell counts: %zu patches took a 3/5 pair\n", mismatched.size());
+            return ok;
+        }
+        std::printf("cell count solve failed\n"); return false;
+    }
     bool quantize(double h, bool sym, double pair_price, Quant& q, double mis_w = -1.0) {
         if (mis_w < 0) mis_w = mis_w_fill;
-        if (start_relay && relay_stage == 0 && warm_cnt.size() != arcs.size()) {
-            const double g = mip_gap;
-            relay_stage = 1; bool ok = quantize(h, sym, pair_price, q, mis_w);
-            if (ok) {
-                relay_stage = 2; mip_gap = std::max(g, 0.05);       // only a start: the full solve below closes the gap
-                for (relay_win = 1; relay_win <= 2; ++relay_win) if ((ok = quantize(h, sym, pair_price, q, mis_w))) break;
-                mip_gap = g; relay_win = 1;
-            }
-            relay_stage = 0;
-            if (!ok) warm_cnt.clear();                               // no start: the full solve searches as before
-        }
         if (!patches(q)) return false;
-        const int na = int(arcs.size());
-        std::vector<double> tgt = arc_targets(h);
-        // A region whose sides don't map onto its twin's leaves no mirrored answer: HiGHS proves that in a blink
-        // (below), the GPU swarm only after its whole schedule (~14 s a size-fit round on a 606k-vert chameleon,
-        // 2026-12-03). So the swarm sits that try out, and takes the unmirrored one the fallback below makes.
+        const std::vector<double> tgt = arc_targets(h);
         const std::vector<int> odd_twins = sym && !S.tw.empty() ? twin_mismatch(q) : std::vector<int>{};
-        if (count_solver && odd_twins.empty() && relay_stage == 0 && diag_skip.empty() && len_mode != 0 &&
-            counts_elsewhere(h, sym, tgt, q, pair_price, mis_w)) return true;
-        Milp M;
-        for (int a = 0; a < na; ++a) {                                          // n_a
-            if (relay_stage == 2 && int(warm_cnt.size()) == na) M.var(0.0, std::max(1, warm_cnt[size_t(a)] - relay_win), warm_cnt[size_t(a)] + relay_win, true);
-            else M.var(0.0, 1, kInf, true);
-        }
-        // length term per arc: len_mode 0 = |n - t|, 1 = (n - t)^2 (paper), 2 = (n - t)^2 / t (a short side
-        // off by 2 cells costs more than a long one). Squared spreads a chain's error over many arcs; the
-        // L1 term let a few arcs take it all (cell sizes 0.2x..3x the median on the orc, 2026-12-02).
-        for (int a = 0; a < na; ++a) M.var(len_mode == 0 ? 1.0 : 0.0, 0, kInf, false);   // |n - t| (len_mode 0)
-        std::map<int, int> qoff;
-        for (int r : q.order) {
-            size_t n = q.sides[size_t(r)].size();
-            if (n == 4) continue;
-            qoff[r] = int(M.c.size());
-            for (size_t i = 0; i < n; ++i) M.var(0.0, 1, kInf, relay_stage != 1);   // spokes
-        }
-        std::vector<int> rt;
-        if (pair_price >= 0) rt = region_twins();
-        std::map<int, int> moff;
-        const double BIG = 400.0;
-        for (int r : q.order) {
-            if (pair_price < 0 || q.sides[size_t(r)].size() != 4 || banned.count(r)) continue;
-            if (!rt.empty() && rt[size_t(r)] == r && !self_sym_pairs) continue;
-            int o = int(M.c.size()); moff[r] = o;
-            M.var(pair_price, 0, 1, true);                                       // m: pair taken
-            for (int k = 0; k < 4; ++k) M.var(0.0, 0, 0, false);                 // unused slots
-            M.var(0.0, -BIG, kInf, true);                                        // k: parity
-            M.var(mis_w, 0, kInf, false); M.var(mis_w, 0, kInf, false);          // u1, u2 >= |d|
-            M.var(0.0, 0, kInf, false);                                          // spare
-        }
-        using Co = std::vector<std::pair<int, double>>;
-        std::vector<std::pair<int, int>> soft_vars;     // (region, slack var)
-        auto side_co = [&](const Side& sd, double s) { Co c; for (const auto& e : sd) c.push_back({e.first, s}); return c; };
-        auto cat = [](Co a, const Co& b) { a.insert(a.end(), b.begin(), b.end()); return a; };
-        for (int r : q.order) {
-            if (diag_skip.count(r)) continue;
-            const auto& sides = q.sides[size_t(r)];
-            size_t n = sides.size();
-            if (n == 4) {
-                Co D[2];
-                for (int k = 0; k < 2; ++k) D[k] = cat(side_co(sides[size_t(k)], 1), side_co(sides[size_t(k + 2)], -1));
-                auto it = moff.find(r);
-                if (it == moff.end()) {
-                    for (int k = 0; k < 2; ++k) {
-                        std::map<int, double> s; for (auto& e : D[k]) s[e.first] += e.second;
-                        bool any = false; for (auto& e : s) any |= e.second != 0.0;
-                        if (!any) continue;
-                        if (soft_w > 0) {
-                            int sp = M.var(soft_w, 0, kInf, false), sn = M.var(soft_w, 0, kInf, false);
-                            soft_vars.push_back({r, sp}); soft_vars.push_back({r, sn});
-                            M.row(cat(D[k], {{sp, -1}, {sn, 1}}), 0, 0);
-                        } else M.row(D[k], 0, 0);
-                    }
-                    continue;
-                }
-                int o = it->second, m_ = o, k_ = o + 5, u[2] = {o + 6, o + 7};
-                auto neg = [](Co c) { for (auto& e : c) e.second = -e.second; return c; };
-                for (int k = 0; k < 2; ++k) {
-                    M.row(cat(D[k], {{m_, -BIG}}), -kInf, 0); M.row(cat(neg(D[k]), {{m_, -BIG}}), -kInf, 0);    // d = 0 unless m
-                    M.row(cat(D[k], {{u[k], -1}}), -kInf, 0); M.row(cat(neg(D[k]), {{u[k], -1}}), -kInf, 0);    // u >= |d|
-                }
-                M.row(cat(cat(D[0], D[1]), {{k_, -2}}), 0, 0);                                                 // d1 + d2 even
-                for (const auto& sd : sides)                    // turning rows need room: mismatch below every side
-                    M.row(cat(side_co(sd, -1), {{u[0], 1}, {u[1], 1}, {m_, BIG}}), -kInf, BIG - 1);
-            } else {
-                int o = qoff[r];
-                for (size_t i = 0; i < n; ++i) {
-                    Co c = cat(side_co(sides[i], 1), {{o + int((i + n - 1) % n), -1}, {o + int((i + 1) % n), -1}});
-                    if (soft_w > 0) {
-                        int sp = M.var(soft_w, 0, kInf, false), sn = M.var(soft_w, 0, kInf, false);
-                        soft_vars.push_back({r, sp}); soft_vars.push_back({r, sn});
-                        c.push_back({sp, -1}); c.push_back({sn, 1});
-                    }
-                    M.row(c, 0, 0);
-                }
-            }
-        }
-        for (const auto& kv : qoff) {
-            size_t n = q.sides[size_t(kv.first)].size();
-            for (size_t i = 0; i < n; ++i)
-                for (size_t j = 0; j < n; ++j)
-                    if (i != j) M.row({{kv.second + int(i), spoke_ratio}, {kv.second + int(j), -1}}, 0, kInf);
-        }
-        for (int a = 0; a < na; ++a) {
-            if (len_mode == 0) {
-                M.row({{a, 1}, {na + a, -1}}, -kInf, tgt[size_t(a)]);
-                M.row({{a, -1}, {na + a, -1}}, -kInf, -tgt[size_t(a)]);
-                continue;
-            }
-            // d^2 through breakpoints 0 1 2 3 5 8 13 20 (exact there; slope 50 beyond, the old 20..30 chord), as stepped segments:
-            // n - t = sum(up) - sum(down), each segment priced by its slope; convex, so the solve fills them in
-            // order. Same cost as chord rows (max of chords) but columns, not 16 rows per arc: 23 s -> ? s a solve
-            // on the orc (2026-12-02).
-            static const int B[] = {0, 1, 2, 3, 5, 8, 13, 20};
-            const double wa = len_mode == 2 ? 1.0 / std::max(tgt[size_t(a)], 1.0) : 1.0;
-            Co row{{a, 1.0}};
-            for (size_t b = 0; b < sizeof B / sizeof B[0]; ++b) {
-                const bool last = b + 1 == sizeof B / sizeof B[0];
-                const double w = last ? kInf : double(B[b + 1] - B[b]);
-                const double slope = double(B[b] + (last ? 30 : B[b + 1]));
-                const int up = M.var(wa * slope, 0, w, false), dn = M.var(wa * slope, 0, w, false);
-                row.push_back({up, -1.0}); row.push_back({dn, 1.0});
-            }
-            M.row(row, tgt[size_t(a)], tgt[size_t(a)]);
-        }
-        if (sym && !S.tw.empty()) {
-            std::vector<int> atw = arc_twin_map();
-            for (int a = 0; a < na; ++a) if (atw[size_t(a)] > a) M.row({{a, 1}, {atw[size_t(a)], -1}}, 0, 0);
-            // a 3-/5-sided region that is its own mirror image: mirrored spokes equal
-            std::vector<int> rt_ = region_twins();
-            for (const auto& kv : qoff) {
-                int r = kv.first; if (rt_[size_t(r)] != r) continue;
-                const auto& sides = q.sides[size_t(r)];
-                std::unordered_map<int, int> side_of;
-                for (size_t i = 0; i < sides.size(); ++i) for (const auto& e : sides[i]) side_of[e.first] = int(i);
-                for (size_t i = 0; i < sides.size(); ++i) {
-                    auto it = side_of.find(atw[size_t(sides[i][0].first)]);
-                    if (it != side_of.end() && it->second > int(i))
-                        M.row({{kv.second + int(i), 1}, {kv.second + it->second, -1}}, 0, 0);
-                }
-            }
-        }
-        std::vector<double> x;
-        std::vector<std::pair<int, double>> hint;
-        if (int(warm_cnt.size()) == na) for (int a = 0; a < na; ++a) hint.push_back({a, double(warm_cnt[size_t(a)])});
-        if (!M.solve(x, mip_gap, mip_time, &hint)) {
-            if (!diag_skip.empty() || relay_stage) return false;
-            // out of time is not "no answer": the fallbacks below would each run out of time too (chameleon at
-            // R320, 2026-12-02: 4 x 60 s and the plain merge kept)
-            if (M.out_of_time) { std::printf("cell counts: no answer in time\n"); return false; }
-            if (sym && !S.tw.empty()) {
-                // say why: a region whose sides don't map onto its twin's (corners or nodes placed one-sided)
-                const std::vector<int>& odd = odd_twins; const std::vector<int> rt_ = region_twins();
-                if (!odd.empty() || pair_price >= 0) {
-                    std::printf("cell counts: no mirrored answer, solving unmirrored (%zu regions don't mirror their twin's sides:", odd.size());
-                    for (size_t i = 0; i < odd.size() && i < 6; ++i) std::printf(" %d/%d", odd[i], rt_[size_t(odd[i])]);
-                    std::printf(")\n");
-                    return quantize(h, false, pair_price, q, mis_w);
-                }
-            }
-            // facing sides can't all match (a corner one node off: sharkface's fin-tip ring, 2026-12-02): let a
-            // 4-sided patch take a 3/5 pole pair where it must, priced so it's only where it must
-            if (pair_price < 0) {
-                std::printf("cell counts: facing sides can't all match, allowing 3/5 pairs\n");
-                const bool ok = quantize(h, sym, kPairLastResort, q, mis_w);
-                if (ok) std::printf("cell counts: %zu patches took a 3/5 pair\n", mismatched.size());
-                return ok;
-            }
-            std::printf("cell count solve failed\n"); return false;
-        }
-        q.cnt.resize(size_t(na));
-        for (int a = 0; a < na; ++a) q.cnt[size_t(a)] = int(std::lround(x[size_t(a)]));
-        // the next solve's start (the size-fit round after this one); daac568 lost this line, and every round
-        // after the first searched cold again: meathead round 2 16 s -> 2.6 s with it (2026-12-03)
-        if (relay_stage == 0) warm_cnt = q.cnt;
-        q.spokes.clear();
-        for (const auto& kv : qoff) {
-            std::vector<int> s;
-            for (size_t i = 0; i < q.sides[size_t(kv.first)].size(); ++i) s.push_back(int(std::lround(x[size_t(kv.second) + i])));
-            q.spokes[kv.first] = s;
-        }
-        mismatched.clear();
-        for (const auto& kv : moff) if (x[size_t(kv.second)] > 0.5) mismatched.push_back(kv.first);
-        soft_miss.assign(size_t(nreg), 0.0);
-        for (const auto& sv : soft_vars) soft_miss[size_t(sv.first)] += std::round(x[size_t(sv.second)]);
-        return true;
+        if (odd_twins.empty() && counts_elsewhere(h, sym, tgt, q, pair_price, mis_w)) return true;
+        return next_rung(h, sym, pair_price, q, mis_w, odd_twins);
     }
 
-    // ---- corners: which sectors are corners (1 quad) and which run straight (2) ------
-    bool solve_corners_fast(double pole_price, bool sym, double h, double mid_price, double round_min,
-                            double round_max, double short_price) {
-        const int ns = int(sec.size()), nn = int(nodes.size());
-        std::vector<int> regs;
-        for (int r = 0; r < nreg; ++r) if (!loops[size_t(r)].empty()) regs.push_back(r);
-        const int nr = int(regs.size());
-        std::map<int, int> rix; for (int q = 0; q < nr; ++q) rix[regs[size_t(q)]] = q;
-        std::vector<double> tgt = arc_targets(h);
-        struct Short { int p, n; double price; };
-        std::vector<Short> shorts;
-        for (int r : loop_order) {
-            const auto& ll = loops[size_t(r)];
-            if (ll.size() != 1) { std::printf("region %d still has a hole\n", r); return false; }
-            const auto& loop = ll[0];
-            for (size_t t = 0; t < loop.size(); ++t) {
-                int p = loop[t], n_ = loop[(t + 1) % loop.size()];
-                int a = sec[size_t(p)].out_a;
-                if (p != n_ && tgt[size_t(a)] < 2.0) shorts.push_back({p, n_, short_price * (2.0 - tgt[size_t(a)])});
-            }
-        }
-        Milp M;
-        const int ox = 0, op = ns, oz = ns + nn, oy = ns + nn + 3 * nr;
-        for (int i = 0; i < ns; ++i) {
-            double a = sec[size_t(i)].ang;
-            M.var(((a - 90.0) / 90.0) * ((a - 90.0) / 90.0) - ((a - 180.0) / 90.0) * ((a - 180.0) / 90.0), 0, 1, true);
-        }
-        for (int i = 0; i < nn; ++i) M.var(pole_price, 0, 1, true);
-        std::vector<double> ra = region_area(), per(size_t(nreg), 0.0);
-        for (const auto& a : arcs) { per[size_t(a.regs[0])] += a.len; per[size_t(a.regs[1])] += a.len; }
-        roundness.assign(size_t(nreg), 0.0);
-        for (int r = 0; r < nreg; ++r) roundness[size_t(r)] = 4.0 * std::sqrt(ra[size_t(r)]) / std::max(per[size_t(r)], 1e-9);
-        ngon_ok.clear();
-        for (int q = 0; q < nr; ++q) {
-            int r = regs[size_t(q)];
-            bool ok = !(roundness[size_t(r)] < round_min || roundness[size_t(r)] > round_max || ra[size_t(r)] < 16 * h * h);
-            M.var(mid_price, 0, ok ? 1 : 0, true); M.var(0.0, 0, 1, true); M.var(mid_price, 0, ok ? 1 : 0, true);
-            if (ok) ngon_ok.insert(r);
-        }
-        for (const auto& s : shorts) M.var(s.price, 0, 1, true);
-        for (int r : loop_order) {
-            int q = rix[r];
-            M.row({{oz + 3 * q, 1}, {oz + 3 * q + 1, 1}, {oz + 3 * q + 2, 1}}, 1, 1);
-            std::vector<std::pair<int, double>> co;
-            for (int i : loops[size_t(r)][0]) co.push_back({ox + i, 1});
-            for (int t = 0; t < 3; ++t) co.push_back({oz + 3 * q + t, -double(3 + t)});
-            M.row(co, 0, 0);
-        }
-        for (int qn = 0; qn < nn; ++qn) {
-            const auto& ss = node_sec[nodes[size_t(qn)]];
-            double base = 2.0 * double(ss.size());
-            std::vector<std::pair<int, double>> c1, c2;
-            for (int i : ss) { c1.push_back({ox + i, -1}); c2.push_back({ox + i, 1}); }
-            c1.push_back({op + qn, -12}); c2.push_back({op + qn, -12});
-            M.row(c1, -kInf, 4 - base); M.row(c2, -kInf, base - 4);
-        }
-        for (size_t j = 0; j < shorts.size(); ++j)
-            M.row({{oy + int(j), 1}, {ox + shorts[j].p, -1}, {ox + shorts[j].n, -1}}, -1, kInf);
-        if (sym && !S.tw.empty()) {
-            std::vector<int> tw = sector_twins();
-            for (int i = 0; i < ns; ++i) if (tw[size_t(i)] > i) M.row({{ox + i, 1}, {ox + tw[size_t(i)], -1}}, 0, 0);
-        }
-        std::vector<double> x;
-        if (!M.solve(x, 0.02, 60.0)) { std::printf("corner solve failed\n"); return false; }
-        for (int i = 0; i < ns; ++i) sec[size_t(i)].k = x[size_t(ox + i)] > 0.5 ? 1 : 2;
-        return true;
-    }
-
-    double strain(int i) const {
-        double a = sec[size_t(i)].ang;
-        double d = sec[size_t(i)].k == 1 ? (a - 90.0) / 90.0 : (a - 180.0) / 90.0;
-        return d * d;
-    }
     int corners_of(int r) const {
         int n = 0; for (int i : loops[size_t(r)][0]) n += sec[size_t(i)].k == 1; return n;
     }
@@ -1550,163 +1077,6 @@ struct Layout {
         return n;
     }
 
-    // local search: slide a corner (and its twin) along its region's border, keep it when the
-    // whole layout scores better by the real cell counts
-    // pair_price: used only when the starting layout has no answer with every patch's facing
-    // sides equal (then nothing scores and the repair can't move): layouts are scored with
-    // 3/5 pairs allowed instead, each pair counted as its two poles.
-    double improve_corners(double h, double pole_price, double len_w, int max_eval, bool sym, double mid_price,
-                           double pair_price = -1.0) {
-        auto t0 = std::chrono::steady_clock::now();
-        std::vector<double> tgt = arc_targets(h);
-        std::vector<int> twin;
-        if (sym && !S.tw.empty()) twin = sector_twins();
-        std::vector<double> dev(arcs.size(), 0.0);
-        double use_pp = -1.0, miss = 0.0;
-        // scores layout L (this one, or a worker's copy that differs only in which sectors are corners)
-        auto score_on = [&](Layout& L, std::vector<double>& dv, double& ms) -> double {
-            Quant q;
-            if (!L.quantize(h, sym, use_pp, q)) return kInf;
-            ms = 0; for (double m : L.soft_miss) ms += m;
-            dv.resize(L.arcs.size());
-            double mis = 0;
-            for (size_t a = 0; a < L.arcs.size(); ++a) { dv[a] = std::fabs(q.cnt[a] - tgt[a]); mis += dv[a]; }
-            double poles = L.node_poles();
-            int odd = 0; for (int r : L.loop_order) odd += L.corners_of(r) != 4;
-            poles += mid_price * odd / std::max(pole_price, 1e-9);
-            if (use_pp > 0) poles += 2.0 * double(L.mismatched.size());
-            double st = 0; for (int i = 0; i < int(L.sec.size()); ++i) st += L.strain(i);
-            return st + pole_price * poles + len_w * mis + L.soft_w * ms;
-        };
-        auto score = [&](std::vector<double>& dv) -> double { return score_on(*this, dv, miss); };
-        double best = score(dev); int n_eval = 1, n_mov = 0;
-        if (best == kInf && pair_price > 0) {         // slow: scores with 3/5 pairs (kept for comparison)
-            std::printf("corner repair: no answer with equal facing sides, scoring with 3/5 pairs allowed\n");
-            use_pp = pair_price; best = score(dev); n_eval++;
-        }
-        if (best == kInf) {
-            // No answer with every patch's facing sides equal: let sides miss at a steep price per
-            // cell, so the repair has something to push down. Layouts with an exact answer never
-            // get here and score as before.
-            soft_w = 10.0; best = score(dev); n_eval++;
-            std::printf("corner repair: no answer with equal facing sides; soft sides, %g cells off\n", miss);
-        }
-        std::vector<double> rsoft = soft_miss;
-        double mis0 = 0; for (double d : dev) mis0 += d;
-        std::printf("corner repair: start score %.2f, misfit %.1f\n", best, mis0); std::fflush(stdout);
-        std::vector<int> sec_reg(sec.size(), -1);
-        for (int r : loop_order) for (int i : loops[size_t(r)][0]) sec_reg[size_t(i)] = r;
-        // workers: copies of this layout, each scores one candidate move at a time
-#ifdef __EMSCRIPTEN__
-        const int nw = 1;
-#else
-        const int nw = int(std::min(std::max(1u, std::thread::hardware_concurrency()), 16u));
-#endif
-        std::vector<Layout> W(size_t(nw), *this);
-        using Move = std::vector<std::pair<int, int>>;
-        auto moves = [&](int r) {
-            const auto& loop = loops[size_t(r)][0]; int m = int(loop.size());
-            std::vector<Move> out;
-            bool ng = ngon_ok.count(r) > 0;
-            for (int t = 0; t < m; ++t) {
-                int i = loop[size_t(t)];
-                if (sec[size_t(i)].k != 1) continue;
-                for (int d : {-1, 1, -2, 2}) {
-                    int j = loop[size_t(((t + d) % m + m) % m)];
-                    if (sec[size_t(j)].k != 1 && j != i) out.push_back({{i, 2}, {j, 1}});
-                }
-                if (ng) out.push_back({{i, 2}});
-            }
-            if (ng) for (int i : loop) if (sec[size_t(i)].k != 1) out.push_back({{i, 1}});
-            return out;
-        };
-        auto valid = [&](const std::set<int>& touched) {
-            for (int r : touched) {
-                int nk = corners_of(r);
-                if (nk != 4 && !(ngon_ok.count(r) && (nk == 3 || nk == 5))) return false;
-            }
-            return true;
-        };
-        bool improved = true;
-        while (improved && n_eval < max_eval) {
-            improved = false;
-            // regions ranked by how badly their sides miss their targets (ties: first seen)
-            std::vector<std::pair<int, double>> rmis; std::map<int, size_t> at;
-            for (size_t ai = 0; ai < arcs.size(); ++ai)
-                for (int r : arcs[ai].regs) {
-                    auto it = at.find(r);
-                    if (it == at.end()) { at[r] = rmis.size(); rmis.push_back({r, dev[ai]}); }
-                    else rmis[it->second].second += dev[ai];
-                }
-            if (soft_w > 0)                                // missed sides first
-                for (auto& rm : rmis) if (size_t(rm.first) < rsoft.size()) rm.second += 1000.0 * rsoft[size_t(rm.first)];
-            std::stable_sort(rmis.begin(), rmis.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
-            for (const auto& rm : rmis) {
-                if (rm.second < 1.0 || improved) break;
-                // the region's valid moves, each with its twin's
-                std::vector<Move> cands;
-                for (Move mv : moves(rm.first)) {
-                    for (size_t q = 0, n0 = mv.size(); q < n0; ++q) {
-                        int x = mv[q].first;
-                        if (twin.empty() || twin[size_t(x)] < 0 || twin[size_t(x)] == x) continue;
-                        bool there = false; for (const auto& e : mv) there |= e.first == twin[size_t(x)];
-                        if (!there) mv.push_back({twin[size_t(x)], mv[q].second});
-                    }
-                    Move old; for (const auto& e : mv) old.push_back({e.first, sec[size_t(e.first)].k});
-                    for (const auto& e : mv) sec[size_t(e.first)].k = e.second;
-                    std::set<int> touched; for (const auto& e : mv) touched.insert(sec_reg[size_t(e.first)]);
-                    bool ok = valid(touched);
-                    for (const auto& e : old) sec[size_t(e.first)].k = e.second;
-                    if (ok) cands.push_back(mv);
-                }
-                // scored a batch at a time on the workers; the first improving move in order wins,
-                // the same pick a one-by-one search makes
-                for (size_t c0 = 0; c0 < cands.size() && !improved; c0 += size_t(nw)) {
-                    const size_t c1 = std::min(cands.size(), c0 + size_t(nw));
-                    std::vector<double> scs(c1 - c0, kInf), mss(c1 - c0, 0.0);
-                    std::vector<std::vector<double>> dvs(c1 - c0), sms(c1 - c0);
-                    auto job = [&](size_t w) {
-                        Layout& L = W[w];
-                        for (size_t i = 0; i < sec.size(); ++i) L.sec[i].k = sec[i].k;
-                        L.soft_w = soft_w;
-                        for (const auto& e : cands[c0 + w]) L.sec[size_t(e.first)].k = e.second;
-                        scs[w] = score_on(L, dvs[w], mss[w]);
-                        sms[w] = L.soft_miss;
-                    };
-#ifdef __EMSCRIPTEN__
-                    for (size_t w = 0; w < c1 - c0; ++w) job(w);
-#else
-                    std::vector<std::thread> pool;
-                    for (size_t w = 0; w < c1 - c0; ++w) pool.emplace_back(job, w);
-                    for (auto& th : pool) th.join();
-#endif
-                    n_eval += int(c1 - c0);
-                    size_t hit = c1 - c0;
-                    for (size_t w = 0; w < c1 - c0; ++w) if (scs[w] < best - 1e-6) { hit = w; break; }
-                    if (hit == c1 - c0) continue;
-                    for (const auto& e : cands[c0 + hit]) sec[size_t(e.first)].k = e.second;
-                    double sc = scs[hit]; std::vector<double> dv = dvs[hit];
-                    miss = mss[hit]; soft_miss = sms[hit];
-                    {
-                        best = sc; dev = dv; rsoft = soft_miss; improved = true; ++n_mov;
-                        if (soft_w > 0 && miss == 0) {      // exact again: back to the faster hard scoring
-                            soft_w = 0.0; rsoft.assign(rsoft.size(), 0.0);
-                            std::vector<double> d2; double b2 = score(d2); ++n_eval;
-                            if (b2 < kInf) { best = b2; dev = d2; std::printf("corner repair: facing sides all fit after %d moves\n", n_mov); }
-                            else soft_w = 10.0;
-                        }
-                    }
-                }
-            }
-        }
-        double mis = 0; for (double d : dev) mis += d;
-        double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        double left = 0; for (double m : rsoft) left += m;
-        if (soft_w > 0) std::printf("corner repair: %g cells still off between facing sides (3/5 pairs take them)\n", left);
-        soft_w = 0.0;
-        std::printf("corner repair: %d moves, %d layouts scored, score %.2f, misfit %.1f, %.1f s\n", n_mov, n_eval, best, mis, secs);
-        return best;
-    }
 };
 
 // ---- chords.py: fill a four-sided patch with any side counts (sum even) ----------------
@@ -4000,17 +3370,22 @@ bool save_graph_text(const std::string& path, const Graph& g) {
 
 // ---- the whole pipeline ---------------------------------------------------------------
 bool build(const Graph& g, const Options& o, Result& out) {
-#ifndef CHISEL_HAS_HIGHS
-    (void)g; (void)o; (void)out;
-    std::printf("[layout] built without HiGHS (CHISEL_WITH_HIGHS=OFF): no patch layout\n");
-    return false;
-#else
+    // The row counts come from count_solver (the GPU), and corners must be given (the traced layout): the graph
+    // layout's own corner pick + repair were HiGHS solves, removed with it on 2026-12-04.
+    if (!o.count_solver) {
+        std::printf("[layout] no count solver: the row counts need the GPU (layout_gpu.cpp)\n");
+        return false;
+    }
+    if (!o.quad_corners && o.corners_file.empty() && o.corners.empty()) {
+        std::printf("[layout] no corners given: the graph layout's corner pick went with HiGHS (trace, --quad-corners 1 or --corners FILE)\n");
+        return false;
+    }
     auto T0 = std::chrono::steady_clock::now();
     auto secs = [&]() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - T0).count(); };
     Surf S; S.init(g);
     Layout C(S);
-    C.self_sym_pairs = o.self_sym_pairs; C.spoke_ratio = o.spoke_ratio; C.mis_w_fill = o.mis_w; C.len_mode = o.len_mode; C.mip_gap = o.mip_gap;
-    C.start_relay = o.start_relay; C.count_solver = o.count_solver; C.relax_solver = o.relax_solver;
+    C.self_sym_pairs = o.self_sym_pairs; C.spoke_ratio = o.spoke_ratio; C.mis_w_fill = o.mis_w; C.len_mode = o.len_mode;
+    C.count_solver = o.count_solver; C.relax_solver = o.relax_solver;
     for (size_t i = 0; i + 2 < g.lm_pts.size(); i += 3) C.lm.push_back({g.lm_pts[i], g.lm_pts[i + 1], g.lm_pts[i + 2]});
     if (!C.lm.empty()) C.lm_tree.build(C.lm.data(), int(C.lm.size()));
     for (const auto& a : g.arcs) { Arc A; A.path.assign(a.path.begin(), a.path.end()); A.landmark = a.landmark; C.arcs.push_back(A); }
@@ -4028,8 +3403,6 @@ bool build(const Graph& g, const Options& o, Result& out) {
     };
     C.refresh(); graph_line();
     const bool use_list = !o.corners_file.empty() || !o.corners.empty();   // corners listed as (vert, face)
-    const bool given_corners = o.quad_corners || use_list;
-    if (o.min_region > 0 && !given_corners) { std::printf("[merge_small] %d\n", C.merge_small(o.min_region * S.area / o.corner_quads)); graph_line(); }
     {
         int en = C.enough_nodes();
         std::printf("[enough_nodes] %d\n", en); graph_line();
@@ -4043,7 +3416,7 @@ bool build(const Graph& g, const Options& o, Result& out) {
                     *std::min_element(tg.begin(), tg.end()), *std::max_element(tg.begin(), tg.end()));
     }
     double tc = secs();
-    if (given_corners) {
+    {
         // quad_corners: corner = the sector's region owns one quad at the node (straight = 2, inward = 3+)
         // corners_file: listed (vert, face) pairs; the sector is a corner when its region holds the face
         int inward = 0;
@@ -4077,41 +3450,8 @@ bool build(const Graph& g, const Options& o, Result& out) {
         std::printf("[quad corners] poles %d, inward corners %d, regions by corners {", C.node_poles(), inward);
         for (const auto& kv : types) std::printf(" %d: %d", kv.first, kv.second);
         std::printf(" }\n"); std::fflush(stdout);
-    } else {
-    if (!C.solve_corners_fast(o.pole_price, o.sym, hc, o.mid_price, o.round_min, o.round_max, o.short_price)) return false;
-    {
-        int nc = 0; double st = 0;
-        for (int i = 0; i < int(C.sec.size()); ++i) { nc += C.sec[size_t(i)].k == 1; st += C.strain(i); }
-        std::vector<int> types; for (int r : C.loop_order) types.push_back(C.corners_of(r));
-        std::sort(types.begin(), types.end());
-        std::printf("[fast corners] corners %d poles %d strain %.4f types", nc, C.node_poles(), st);
-        for (int t : types) std::printf(" %d", t);
-        std::printf(" %.2f s\n", secs() - tc); std::fflush(stdout);
-    }
-    // The pairs fallback (last argument) works but scores ~10x slower: minutes on the merged
-    // smiley at R128. Off until the repair gets a time budget / cheaper pair scoring.
-    C.improve_corners(hc, o.pole_price, o.len_w, o.max_eval, o.sym, o.mid_price, -1.0);
     }
     if (o.sym && o.midline_span > 0) C.break_midline_wires(h, o.midline_span);
-    if (std::getenv("CHISEL_LAYOUT_DIAG")) {          // DIAG (temporary): which region's rules make the counts impossible
-        const double ppd = o.pair_price > 0 ? o.pair_price : -1.0;
-        for (int r : C.loop_order) {
-            C.diag_skip = {r}; Quant q;
-            if (!C.quantize(h, false, ppd, q)) continue;
-            V3 c; int nf = 0;
-            for (size_t f = 0; f < S.F.size(); ++f) if (C.reg[f] == r) { c = c + S.V[size_t(S.F[f][0])]; nf++; }
-            c = c * (1.0 / std::max(nf, 1));
-            std::printf("[diag] without region %d's rules the counts solve: %d corners, %zu sides, at (%+.2f %+.2f %+.2f)\n",
-                        r, C.corners_of(r), q.sides[size_t(r)].size(), c.x, c.y, c.z);
-            for (const auto& sd : q.sides[size_t(r)]) {
-                std::printf("[diag]    side:");
-                for (const auto& e : sd) std::printf(" arc%d(%s, other region %d)", e.first, e.second ? "rev" : "fwd",
-                                                     C.arcs[size_t(e.first)].regs[0] == r ? C.arcs[size_t(e.first)].regs[1] : C.arcs[size_t(e.first)].regs[0]);
-                std::printf("\n");
-            }
-        }
-        C.diag_skip.clear();
-    }
     std::printf("corner solve: %.1f s (fast)\n", secs() - tc);
     {
         std::map<int, int> val; int poles = 0;
@@ -4133,7 +3473,6 @@ bool build(const Graph& g, const Options& o, Result& out) {
     // to keep the LAST round: orc 2026-12-01 kept spread 2.01 over 1.26.
     double fsc = kInf; Filled fbest; std::vector<int> f_split; std::set<int> f_banned; bool have_fb = false;
     for (int it = 0; it <= o.fit_sizes; ++it) {
-        C.mip_time = it == 0 ? 60.0 : o.fit_time;
         Filled r2;
         if (!fill(C, hh, o.relax, o.sym, o.area_w, pp, r2, true, o.relax_all)) break;
         res = r2; have_res = true;
@@ -4350,7 +3689,6 @@ bool build(const Graph& g, const Options& o, Result& out) {
         if (flipped) std::printf("[layout] %zu quad(s) were wound backwards: turned round\n", flipped);
     }
     return true;
-#endif
 }
 
 } // namespace patch_layout

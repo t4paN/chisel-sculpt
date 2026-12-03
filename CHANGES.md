@@ -2,6 +2,12 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-04 — Patch layout without HiGHS (removed)
+- The vendored HiGHS solver is gone: the GPU count solver does the row counts alone. Where HiGHS used to prove "no answer" before the next try (mirrored -> unmirrored, then 3/5 pairs), the same ladder now runs on the GPU's word; that word was already a proof in every case seen (an arc no wire reaches can't change).
+- 33 app runs (30 sculpts, R128, mirror on and off) give byte for byte the same result as the HiGHS build, same times: 30 laid out, 3 failed the trace in both. Orc and goggs on the command line too. The native app shrinks 15.9 -> 8.8 MB; 655 files leave the repo.
+- Gone with it: the old graph layout's own corner pick and corner repair (both HiGHS solves), sliver merging, the DIAG block and their settings; `CHISEL_PATCH_LAYOUT=graph` and `CHISEL_LAYOUT_CPU` in the app. A graph still builds and lays out with its corners given.
+- Patch layout needs the GPU (native GL builds); elsewhere it says so up front and keeps the plain merge. `chisel-layout` is built with GL builds only and turns the GPU counts on by itself.
+
 ## 2026-12-03 — Patch layout: 3/5 pole pairs on the GPU
 - When facing sides can't all match (a quad row that loops back into its own patch), the GPU count now places the 3/5 pairs itself: the 4-sided patches on those rows become pair candidates, priced as HiGHS prices them (a fixed price, plus one per cell the sides differ, border even, every side wider than the difference). These sculpts no longer go to HiGHS.
 - In the decimal solve a pair's difference is priced per cell, not squared: squared, it spread a fifth of a cell over every patch on the row and rounding put the pair wherever the scraps added up (wolfie, first size-fit round: 1013 -> 990, HiGHS 961).

@@ -326,38 +326,8 @@ endif()
 add_dependencies(chisel chisel_shaders chisel_fonts)
 target_link_libraries(chisel PRIVATE mikktspace)
 
-# HiGHS (vendored, MIT): mixed-integer solver for Quad flow's patch layout (whole row
-# counts per patch side). Off on the web until that ships: it adds ~0.8 MB gzip to the
-# wasm even at -Oz. See external/highs/CHISEL-VENDORED.md.
-if(EMSCRIPTEN)
-    option(CHISEL_WITH_HIGHS "Link the HiGHS solver (Quad flow patch layout)" OFF)
-else()
-    option(CHISEL_WITH_HIGHS "Link the HiGHS solver (Quad flow patch layout)" ON)
-endif()
-if(CHISEL_WITH_HIGHS)
-    foreach(_opt BUILD_SHARED_LIBS BUILD_TESTING BUILD_CXX_EXE BUILD_EXAMPLES
-                 BUILD_SHARED_EXTRAS_LIB ZLIB HIPO FORTRAN CSHARP)
-        set(${_opt} OFF CACHE BOOL "" FORCE)
-    endforeach()
-    add_subdirectory(external/highs EXCLUDE_FROM_ALL)
-    if(EMSCRIPTEN)
-        target_compile_options(highs PRIVATE -Oz)
-        target_compile_options(highs_extras PRIVATE -Oz)
-        # The 64 KB default stack overflows inside the simplex.
-        target_link_options(chisel PRIVATE -sSTACK_SIZE=1MB)
-    endif()
-    target_link_libraries(chisel PRIVATE highs)
-    target_compile_definitions(chisel PRIVATE CHISEL_HAS_HIGHS=1)
-    # Headless dev tool: patch layout on an OBJ + exported graph (checked against the
-    # Python prototype, flowshading/m3-highs/).
-    if(NOT EMSCRIPTEN)
-        add_executable(chisel-layout src/patch_layout_tool.cpp src/patch_layout.cpp src/patch_trace.cpp)
-        target_include_directories(chisel-layout PRIVATE include)
-        target_compile_definitions(chisel-layout PRIVATE CHISEL_HAS_HIGHS=1)
-        find_package(Threads REQUIRED)
-        target_link_libraries(chisel-layout PRIVATE highs Threads::Threads)
-    endif()
-endif()
+# Patch layout's row counts run on the GPU only (layout_gpu.cpp). Until 2026-12-04 the vendored
+# HiGHS solver (MILP) backed them up and picked the old graph layout's corners; removed then.
 
 # Emscripten web build: emdawnwebgpu port + emulated GLFW (compile+link), ASYNCIFY
 # for the event-loop-yielding async readbacks, memory growth, and an .html shell.
@@ -507,9 +477,14 @@ if(CHISEL_GPU_BACKEND STREQUAL "gl")
     endif()
 endif()
 
-# chisel-layout --gpu-counts 1 / --gpu-field 1: Patch layout row counts / cross field on the GPU (layout_gpu.cpp) through the GL
-# backend in a hidden window. GL builds only.
-if(TARGET chisel-layout AND CHISEL_GPU_BACKEND STREQUAL "gl")
+# chisel-layout: headless dev tool, patch layout on an OBJ (traced, or an exported graph checked against the Python
+# prototype, flowshading/m3-highs/). Row counts / cross field / loop searches / relax on the GPU (layout_gpu.cpp)
+# through the GL backend in a hidden window: GL builds only, as the row counts have no CPU solver.
+if(CHISEL_GPU_BACKEND STREQUAL "gl" AND NOT EMSCRIPTEN)
+    add_executable(chisel-layout src/patch_layout_tool.cpp src/patch_layout.cpp src/patch_trace.cpp)
+    target_include_directories(chisel-layout PRIVATE include)
+    find_package(Threads REQUIRED)
+    target_link_libraries(chisel-layout PRIVATE Threads::Threads)
     target_sources(chisel-layout PRIVATE src/layout_gpu.cpp src/gpu/gl_backend.cpp)
     target_include_directories(chisel-layout PRIVATE ${CHISEL_GENERATED_DIR})
     target_compile_definitions(chisel-layout PRIVATE CHISEL_BACKEND_GL CHISEL_LAYOUT_GPU=1)

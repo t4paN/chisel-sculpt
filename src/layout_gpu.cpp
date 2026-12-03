@@ -14,7 +14,8 @@
 //   4 polish  (GPU)   parallel tempering: copies at a ladder of temperatures, swapped now and then; moves =
 //                     wire chains that close on themselves ("worms": no new charges) or one wire by 2 cells
 //   7 cycles  (GPU)   short cold polish + descent from the best so far, kept when lower
-// The answer goes back to patch_layout.cpp, which checks every rule again and falls back to HiGHS.
+// The answer goes back to patch_layout.cpp, which checks every rule again; on a miss it tries the next rung (pairs,
+// unmirrored). The only count solver since 2026-12-04 (HiGHS, the MILP it was checked against, was removed).
 //
 // Mirror: a wire and its mirror image move together (once if they're the same wire). The charges are then
 // mirror orbits; a wire that flips just one orbit (from a patch on the mirror line, or across the line to its

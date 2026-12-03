@@ -8,16 +8,16 @@
 //
 // Pipeline (each stage mirrors a layout.py function of the same name):
 //   refresh        regions, smoothed arc shapes, nodes, the sectors round each node
-//   merge_small    sliver regions join a neighbour
 //   enough_nodes   every region gets at least four border nodes
-//   corners        fast corner pick (small MILP) + local repair scored by real cell counts
-//   quantize       whole cell counts per arc (MILP; 3/5 pole pairs allowed at a price)
+//   corners        given: the traced layout's (or the quads' of a quad-mesh input)
+//   quantize       whole cell counts per arc (Options::count_solver; 3/5 pole pairs allowed at a price)
 //   fill           each patch as a grid / middle-pole n-gon / row pattern, Coons-mapped
 //   relax          area-weighted smoothing on the sculpt, re-mirrored every round
 //   size fit       rows re-counted per region until cell sizes even out; best round kept
 //
-// The solver is HiGHS (external/highs). Without it (CHISEL_HAS_HIGHS unset, the web
-// default) build() reports failure and does nothing.
+// Row counts: Options::count_solver (layout_gpu.cpp, the GPU swarm), required. Until 2026-12-04 HiGHS (a MILP
+// solver) backed it up and picked the graph layout's corners (merge_small, fast pick + repair); both went with it,
+// so build() needs given corners. The graph itself (build_graph, Flow lines as borders) still builds.
 #include <array>
 #include <complex>
 #include <cstdint>
@@ -41,7 +41,7 @@ struct Graph {
 // The row-count problem handed to another solver (layout_gpu.cpp: a swarm on the GPU). Each 4-sided patch:
 // facing sides equal; each 3-/5-sided one: border even, spokes >= 1 and within spoke_ratio; every arc >= 1;
 // mirrored arcs equal. Cost per arc: w * (chords of d^2 through 0 1 2 3 5 8 13 20) with d = |n - t| (lin: w * d),
-// the same as the HiGHS solve, so the two scores compare. An answer is checked again on return.
+// (the cost the HiGHS solve used, before 2026-12-04). An answer is checked again on return.
 struct CountProblem {
     int na = 0;
     std::vector<double> t, w;                          // per arc: target cells, cost weight
@@ -53,7 +53,7 @@ struct CountProblem {
     std::vector<int> start;                            // a valid answer to start from (the round before), or empty
     // 3/5 pairs (the last-resort round, when facing sides can't all match): a 4-sided patch with pair_ok may have
     // unequal facing sides, priced pair_price + pair_w x (|d1| + |d2|), its border even and every side over
-    // |d1| + |d2|, as the HiGHS model has it. pair_price < 0: none.
+    // |d1| + |d2|. pair_price < 0: none.
     double pair_price = -1.0, pair_w = 0.0;
     std::vector<char> pair_ok;                         // per patch
 };
@@ -78,30 +78,19 @@ struct RelaxProblem {
 using RelaxSolver = bool (*)(const RelaxProblem&, std::vector<double>& X, std::vector<int>& pf, std::vector<double>& pb);
 
 struct Options {
-    CountSolver count_solver = nullptr;   // set: row counts from it first (HiGHS when it gives up)
+    CountSolver count_solver = nullptr;   // the row counts (required)
     RelaxSolver relax_solver = nullptr;   // set: the fills' relax rounds there first (the CPU when it gives up)
     int    quads        = 4300;    // target quad count
-    int    corner_quads = 68700;   // density corners are picked at (same layout at every count)
-    double pole_price   = 0.6;
-    double mid_price    = 1.0;     // pole in the middle of a 3-/5-sided region
-    double round_min    = 0.8;     // only regions this round may take a middle pole
-    double round_max    = 1.25;
-    double short_price  = 1.0;     // fast pick: a side shorter than two cells
-    double len_w        = 0.15;    // repair: weight of cell-count misfit
+    int    corner_quads = 68700;   // density the arc targets print at (corners are given now)
     double spoke_ratio  = 10.0;
     double mis_w        = 0.3;     // price per cell a pair's facing sides differ (the paper: ~100x the length term)
     bool   relax_all    = false;   // relax moves border points + corners too (no landmark lines to keep)
     int    len_mode     = 0;       // row counts vs target: 0 = |n - t|, 1 = (n - t)^2, 2 = (n - t)^2 / t
-    double mip_gap      = 1e-4;    // row-count solve stops this close to the best possible (relative)
-    bool   start_relay  = false;   // first row-count solve starts from a fractional-spokes answer (~2.5x faster on traced layouts)
     double pair_price   = 2.0;     // facing sides may differ (one 3/5 pair); <= 0 = never
-    double min_region   = 40.0;    // regions under this many cells (at corner_quads) merge; 0 = off
     bool   self_sym_pairs = true;  // regions crossing the mirror line may take pairs
     int    fit_sizes    = 4;       // size-fit rounds after the first fill
-    double fit_time     = 60.0;    // seconds each size-fit round's row-count solve may take (the first gets 60)
     int    relax        = 300;
     double area_w       = 1.0;     // 0 = plain smoothing, 1 = pull towards bigger neighbour cells
-    int    max_eval     = 3000;    // repair: layouts scored at most
     bool   sym          = true;    // keep the layout mirrored when the sculpt is
     double midline_span = 4.0;     // a wire of mirror-line patches whose rungs want counts this far apart gets poles on the line; 0 = off
     // Traced layouts (flowshading/trace_layout.py): the surface is a quad mesh as tris, faces

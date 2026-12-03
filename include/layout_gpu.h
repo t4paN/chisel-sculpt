@@ -1,5 +1,5 @@
 #pragma once
-// Patch layout on the GPU (layout_gpu.cpp): the row counts (a swarm search instead of the HiGHS solve), the
+// Patch layout on the GPU (layout_gpu.cpp): the row counts (a swarm search; the only count solver), the
 // cross field's linear solve, the loops round's searches and the fills' relax. attach() once with a device whose
 // context is current on the calling thread (GL: this thread for good); solve_counts() is then a
 // patch_layout::CountSolver, solve_field() a FieldSolver, trace_loops() a LoopSolver, relax() a RelaxSolver.

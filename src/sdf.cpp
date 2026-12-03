@@ -4668,33 +4668,35 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
 // sit only where a patch layout puts them. The layout is traced (patch_trace.cpp: a cross
 // field along the curvature, patch borders traced along it) with chisel-layout's
 // "--preset quick" settings; its poles were 3-7x fewer than Crests' on four test sculpts.
-// The older layout (patch_layout.cpp: islands by shape and facing, drawn Flow lines as
-// borders) stays reachable with CHISEL_PATCH_LAYOUT=graph; the traced one ignores Flow lines.
-// Same density as the merge: one quad per merge vert. Needs HiGHS (native builds) for the
-// fill, else the plain merge is kept with a note.
-// Native GL: the cross field, the trace's loop searches and the row counts run on the GPU
-// (layout_gpu.cpp, in a context of the layout thread's own), HiGHS only where the counts give
-// up (3/5 pole pairs). gpu = false, or CHISEL_LAYOUT_CPU=1: all CPU.
+// Drawn Flow lines are ignored (the older graph layout that used them as borders picked its
+// corners with HiGHS, removed 2026-12-04). Same density as the merge: one quad per merge vert.
+// Native GL: the cross field, the trace's loop searches, the row counts and the relax run on
+// the GPU (layout_gpu.cpp, in a context of the layout thread's own). The row counts run there
+// only, so without that context (WebGPU backend, the web) it's the plain merge with a note.
 static bool patch_layout_remesh(Mesh& m, const std::vector<FlowLine>& lines, std::string& note, bool gpu) {
     const auto t0 = std::chrono::steady_clock::now();
 #ifdef CHISEL_LAYOUT_GPU_APP
     struct Hold { bool on = false; ~Hold() { if (on) layout_gpu::app_end(); } } hold;
     hold.on = gpu && layout_gpu::app_begin();
+    const bool gpu_ok = hold.on;
 #else
     (void)gpu;
+    const bool gpu_ok = false;
 #endif
+    if (!gpu_ok) {      // say so now, not after the trace
+        note = "Patch layout needs the GPU (native GL builds): kept the plain merge";
+        std::printf("[patch-layout] %s\n", note.c_str());
+        return false;
+    }
     const uint32_t nv = m.vertex_count();
     patch_layout::Graph g;
     std::vector<double> V(size_t(nv) * 3);
     for (uint32_t v = 0; v < nv; v++) { V[3*v] = m.pos_x[v]; V[3*v+1] = m.pos_y[v]; V[3*v+2] = m.pos_z[v]; }
     std::vector<int32_t> F(m.indices.begin(), m.indices.end());
-    std::vector<std::vector<double>> L;
-    for (const FlowLine& fl : lines) {
-        if (fl.pts.size() < 2) continue;
-        L.emplace_back();
-        for (const Vec3& p : fl.pts) { L.back().push_back(p.x); L.back().push_back(p.y); L.back().push_back(p.z); }
-    }
-    std::printf("[patch-layout] %u verts, %zu landmark line(s)\n", nv, L.size());
+    size_t drawn = 0;
+    for (const FlowLine& fl : lines) drawn += fl.pts.size() >= 2;
+    std::printf("[patch-layout] %u verts\n", nv);
+    if (drawn) std::printf("[patch-layout] traced layout: the %zu drawn Flow line(s) are ignored\n", drawn);
     // Dev: CHISEL_LAYOUT_IN_DUMP=path.obj saves the surface the layout gets, so chisel-layout
     // can iterate on it without the app (orc tuning, 2026-12-01).
     if (const char* dp = std::getenv("CHISEL_LAYOUT_IN_DUMP")) {
@@ -4703,37 +4705,23 @@ static bool patch_layout_remesh(Mesh& m, const std::vector<FlowLine>& lines, std
     patch_layout::Options o;
     o.quads = (int)std::max<uint32_t>(nv, 500u);
     o.corner_quads = o.quads;
-    const char* lay = std::getenv("CHISEL_PATCH_LAYOUT");
-    if (lay && !std::strcmp(lay, "graph")) {
-        if (!patch_layout::build_graph(V, F, L, patch_layout::GraphOptions{}, g)) {
-            note = "Patch layout couldn't read this surface: kept the plain merge";
-            return false;
-        }
-    } else {
-        if (!L.empty()) std::printf("[patch-layout] traced layout: the %zu drawn Flow line(s) are ignored\n", L.size());
-        patch_layout::TraceOptions to;
-        to.aniso_ref = 0.5;   // curvature pulls by how one-way it is: ridges steer, round areas don't
+    patch_layout::TraceOptions to;
+    to.aniso_ref = 0.5;   // curvature pulls by how one-way it is: ridges steer, round areas don't
 #ifdef CHISEL_LAYOUT_GPU_APP
-        if (hold.on) {
-            to.field_solver = layout_gpu::solve_field; to.loop_solver = layout_gpu::trace_loops;
-            o.count_solver = layout_gpu::solve_counts; o.relax_solver = layout_gpu::relax;
-            std::printf("[patch-layout] GPU: cross field, loop searches, row counts (HiGHS where they give up), relax\n");
-        }
+    to.field_solver = layout_gpu::solve_field; to.loop_solver = layout_gpu::trace_loops;
+    o.count_solver = layout_gpu::solve_counts; o.relax_solver = layout_gpu::relax;
+    std::printf("[patch-layout] GPU: cross field, loop searches, row counts, relax\n");
 #endif
-        if (!patch_layout::trace_layout(V, F, to, g, o.corners)) {
-            note = "Patch layout couldn't trace this surface (it must be closed): kept the plain merge";
-            return false;
-        }
-        // = chisel-layout --preset quick: 2 fills, squared row lengths, steep price on
-        // unequal facing sides instead of 3/5 pole pairs, relax moves borders too.
-        o.fit_sizes = 1; o.mis_w = 20; o.pair_price = 0; o.len_mode = 2; o.relax_all = true; o.relax = 300;
-        o.mip_gap = 0.02;   // row counts within 2% of the best: same layouts, ~4x faster than 0.01% (goggs R180 61 s -> 13 s)
-        o.start_relay = false;  // fractional-spokes start: goggs R180 10.7 -> 4.1 s, but over 17 models 382 s on vs 295 off (meathead
-                                // 64 vs 20 s); worst cases matter more (2026-12-02)
+    if (!patch_layout::trace_layout(V, F, to, g, o.corners)) {
+        note = "Patch layout couldn't trace this surface (it must be closed): kept the plain merge";
+        return false;
     }
+    // = chisel-layout --preset quick: 2 fills, squared row lengths, steep price on
+    // unequal facing sides instead of 3/5 pole pairs, relax moves borders too.
+    o.fit_sizes = 1; o.mis_w = 20; o.pair_price = 0; o.len_mode = 2; o.relax_all = true; o.relax = 300;
     patch_layout::Result r;
     if (!patch_layout::build(g, o, r)) {
-        note = "Patch layout couldn't lay this model (or this build has no solver): kept the plain merge";
+        note = "Patch layout couldn't lay this model: kept the plain merge";
         return false;
     }
     // Each quad (a b c d) goes in as tris (a b c) + (a c d); their shared a-c is the hidden
@@ -6828,7 +6816,7 @@ VoxelMergeStatus voxel_merge_tick(Scene& scene, ComputeState& cs,
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pole_t0).count());
         if (j.pat.pattern == (int)SdfPattern::PatchLayout) {
 #ifdef __EMSCRIPTEN__
-            std::string note;                  // no threads on the web (and no solver: fails fast)
+            std::string note;                  // no threads on the web, no GPU count: refuses at once
             if (!patch_layout_remesh(welded, j.flow_lines, note, false)) j.res.note = note;
 #else
             auto run = std::make_shared<LayoutRun>();
@@ -6836,8 +6824,7 @@ VoxelMergeStatus voxel_merge_tick(Scene& scene, ComputeState& cs,
             run->lines = std::move(j.flow_lines);
             bool gpu = false;
 #ifdef CHISEL_LAYOUT_GPU_APP
-            const char* cpu = std::getenv("CHISEL_LAYOUT_CPU");
-            gpu = !(cpu && *cpu == '1') && layout_gpu::app_context();   // here: the main thread makes windows
+            gpu = layout_gpu::app_context();   // here: the main thread makes windows
 #endif
             std::thread([run, gpu]() {
                 run->ok = patch_layout_remesh(run->m, run->lines, run->note, gpu);
