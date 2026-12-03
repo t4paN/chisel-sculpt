@@ -1,0 +1,39 @@
+// path_args.comp — GLSL 430 sibling of shaders/wgsl/path_args.wgsl.
+// Patch layout loop searches (layout_gpu.cpp): the trace's shortest field loops, many searches at once. G packs
+// the field graph (CSR starts, link ends, middle nodes, weights as float bits, blocked nodes as a bitset, link
+// starts, each search's start node, its closing links); per search k and node v, dist[k * nn + v] holds float bits.
+// Between rounds, one thread: the list just filled becomes the current one (piles swap), its size sizes the next
+// round's dispatch (args, read by dispatch_indirect: no trip to the CPU), and the threshold moves to the nearest
+// entry on it + delta, so the search runs nearest-first in delta-wide bands like Dijkstra in steps.
+#version 430
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 44) buffer Sb { uint st[]; };
+layout(std430, binding = 45) buffer Ab { uint args[]; };
+
+layout(std140, binding = 63) uniform Params {
+    uint nn; uint nl; uint K; uint cap;
+    uint off_start; uint off_dst; uint off_mid; uint off_w;
+    uint off_blk; uint off_src; uint off_srcn; uint off_cl;
+    uint maxlen; float delta; uint mode; uint pad0;
+} P;
+
+const uint NONE = 0xFFFFFFFFu;
+const uint INF = 0x7F800000u;     // +inf as bits; distances are >= 0, so their bits order like the floats
+
+void main() {
+    if (gl_GlobalInvocationID.x != 0u) { return; }
+    uint n = min(st[3], P.cap);
+    uint b = st[0];
+    st[0] = st[2];
+    st[2] = b;
+    st[1] = n;
+    st[3] = 0u;
+    st[4] = st[4] + 1u;
+    uint mp = st[7];
+    if (mp != INF) { st[6] = floatBitsToUint(uintBitsToFloat(mp) + P.delta); }
+    st[7] = INF;
+    args[0] = min((n + 255u) / 256u, 65535u);
+    args[1] = 1u;
+    args[2] = 1u;
+}

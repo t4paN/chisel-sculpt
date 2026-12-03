@@ -2,6 +2,12 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-03 — Patch layout: the trace's loop searches on the GPU (dev tool only)
+- `chisel-layout ... --gpu-paths 1`: the loops round's ~60 shortest field loops run as one GPU search (path_* kernels): one shared work list, nearest-first in bands, pruned at each search's best loop, loops walked home on the GPU.
+- Each workgroup reserves its work-list slots with one atomic; one global counter hit by every push made the first version slower than the CPU (4 ms a round).
+- Chameleon R384: searches 3.08 s (8 CPU threads) -> 0.81 s, trace 19.9 -> 17.5 s; small heads ~3x faster at this step. Traced layouts byte-identical on six models.
+- The command-line tool now reads the GL driver's buffer limits, as the app does.
+
 ## 2026-12-03 — Patch layout: GPU row counts start from decimals (dev tool only)
 - The counts are solved as decimals first (wire amounts, spoke rules as steep walls, L-BFGS on the CPU in ~1 s), then snapped to whole numbers in passes; quads stay even by construction. Replaces the swarm's "grow" start, and runs in every size-fit round.
 - The decimals hold spokes >= 2 (and >= 1.5, raced) and longest/shortest <= 8: rounding right on the rule's own edge left thin patches one cell over, past what any repair loop could fix.

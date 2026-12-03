@@ -137,6 +137,15 @@ struct FieldSystem {
 // x from scratch to relative residual tol; its = steps taken; false = no answer (the CPU solves it)
 using FieldSolver = bool (*)(const FieldSystem&, const std::vector<std::complex<double>>& b,
                              std::vector<std::complex<double>>& x, double tol, int& its);
+// The trace's field graph as it stands for the loops round (CSR: links start[n] .. start[n + 1] leave node n),
+// for a solver that finds each start's shortest closed loop elsewhere (the GPU, layout_gpu.cpp)
+struct LoopGraph {
+    int nn = 0, nl = 0;
+    const int* start = nullptr; const int* src = nullptr; const int* dst = nullptr; const int* mid = nullptr;
+    const double* w = nullptr; const uint8_t* blocked = nullptr;
+};
+// loops[i]: start i's loop as links, the closing one last (empty: none); false = no answer (the CPU searches)
+using LoopSolver = bool (*)(const LoopGraph&, const std::vector<int>& starts, std::vector<std::vector<int>>& loops);
 
 struct TraceOptions {
     double lam       = 0.01;   // curvature pull vs smoothness
@@ -155,6 +164,7 @@ struct TraceOptions {
     double iso       = 1.7;    // 4 sides: real area vs side lengths' product outside [1/iso, iso] splits
     std::string dump_prefix;   // dev: PREFIX-graph.txt / -corners.txt / -labels.txt / -sing.txt
     FieldSolver field_solver = nullptr;   // set: the field's linear solve there first (the CPU when it gives up)
+    LoopSolver loop_solver = nullptr;     // set: the loops round's searches there first (likewise)
 };
 bool trace_layout(const std::vector<double>& V, const std::vector<int32_t>& F, const TraceOptions& o,
                   Graph& out, std::vector<std::pair<int, int>>& corners);

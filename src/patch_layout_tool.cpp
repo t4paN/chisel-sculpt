@@ -23,6 +23,7 @@
 #include "layout_gpu.h"
 #endif
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -42,7 +43,7 @@ int main(int argc, char** argv) {
     std::string patches;   // --patches FILE: each quad's patch (region) id, one per line, OBJ face order
     patch_layout::GraphOptions go;
     patch_layout::TraceOptions to;
-    bool quick = false, quads_set = false, corner_set = false, gpu_counts = false, gpu_field = false;
+    bool quick = false, quads_set = false, corner_set = false, gpu_counts = false, gpu_field = false, gpu_paths = false;
     for (int i = 3; i + 1 < argc; i += 2) {
         if (std::strcmp(argv[i], "--preset")) continue;
         if (std::strcmp(argv[i + 1], "quick")) { std::fprintf(stderr, "unknown preset %s (known: quick)\n", argv[i + 1]); return 2; }
@@ -70,6 +71,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(k, "--start-relay")) o.start_relay = std::atoi(v) != 0;
         else if (!std::strcmp(k, "--gpu-counts")) gpu_counts = std::atoi(v) != 0;
         else if (!std::strcmp(k, "--gpu-field")) gpu_field = std::atoi(v) != 0;
+        else if (!std::strcmp(k, "--gpu-paths")) gpu_paths = std::atoi(v) != 0;
         else if (!std::strcmp(k, "--relax-all")) o.relax_all = std::atoi(v) != 0;
         else if (!std::strcmp(k, "--out")) out = v;
         else if (!std::strcmp(k, "--landmarks")) landmarks = v;
@@ -98,7 +100,7 @@ int main(int argc, char** argv) {
         if (!corner_set) o.corner_quads = quads_set ? o.quads : nv;
         std::printf("preset quick: aniso-ref %.2f, %d fills, %d quads\n", to.aniso_ref, o.fit_sizes + 1, o.quads);
     }
-    if (gpu_counts || gpu_field) {
+    if (gpu_counts || gpu_field || gpu_paths) {
 #ifdef CHISEL_LAYOUT_GPU
         if (!glfwInit()) { std::fprintf(stderr, "glfwInit failed\n"); return 2; }
         glfwWindowHint(GLFW_CLIENT_API, GLFW_OPENGL_API);
@@ -110,10 +112,23 @@ int main(int argc, char** argv) {
         if (!win) { std::fprintf(stderr, "no GL 4.3 window\n"); return 2; }
         glfwMakeContextCurrent(win);
         if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress)) { std::fprintf(stderr, "glad failed\n"); return 2; }
+        {   // the app's limits query (main.cpp): the loop searches size their batches by them
+            GLint64 ssbo_max = GLint64(128ll << 20);
+            glGetInteger64v(GL_MAX_SHADER_STORAGE_BLOCK_SIZE, &ssbo_max);
+            gpu::DeviceLimits dl;
+            dl.max_buffer_size = uint64_t(ssbo_max); dl.max_storage_binding_size = uint64_t(ssbo_max);
+            GLint gx = 65535, gy = 65535;
+            glGetIntegeri_v(GL_MAX_COMPUTE_WORK_GROUP_COUNT, 0, &gx);
+            glGetIntegeri_v(GL_MAX_COMPUTE_WORK_GROUP_COUNT, 1, &gy);
+            dl.max_workgroups_per_dim = uint32_t(std::min(gx, gy));
+            gpu::set_device_limits(dl);
+        }
         layout_gpu::attach(gpu::gl_device());
         if (gpu_counts) o.count_solver = layout_gpu::solve_counts;
         if (gpu_field) to.field_solver = layout_gpu::solve_field;
-        std::printf("GPU (%s):%s%s\n", (const char*)glGetString(GL_RENDERER), gpu_field ? " field" : "", gpu_counts ? " row counts" : "");
+        if (gpu_paths) to.loop_solver = layout_gpu::trace_loops;
+        std::printf("GPU (%s, %llu MB a buffer):%s%s%s\n", (const char*)glGetString(GL_RENDERER), (unsigned long long)(gpu::device_limits().max_storage_binding_size >> 20),
+                    gpu_field ? " field" : "", gpu_paths ? " loop searches" : "", gpu_counts ? " row counts" : "");
 #else
         std::fprintf(stderr, "--gpu-counts / --gpu-field: this build has no GPU (configure with -DCHISEL_GPU_BACKEND=gl)\n"); return 2;
 #endif

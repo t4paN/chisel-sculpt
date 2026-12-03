@@ -1,0 +1,98 @@
+// path_relax.comp — GLSL 430 sibling of shaders/wgsl/path_relax.wgsl.
+// Patch layout loop searches (layout_gpu.cpp): the trace's shortest field loops, many searches at once. G packs
+// the field graph (CSR starts, link ends, middle nodes, weights as float bits, blocked nodes as a bitset, link
+// starts, each search's start node, its closing links); per search k and node v, dist[k * nn + v] holds float bits.
+// One round over the current work list (st[0] base, st[1] count, in front[]): an entry at or past its search's
+// best loop is dropped; one at or past the threshold T waits (back on the list); the rest pass their distance on
+// along every link. A node whose distance drops goes on the next list (st[2] base, st[3] count) once, by stamp.
+// A link back into the search's start closes a loop: st[8 + k] keeps the cheapest. Distances only ever drop, so
+// a stale read just costs a redundant round, never a wrong answer.
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 40) readonly buffer Gb { uint G[]; };
+layout(std430, binding = 41) buffer Db { uint dist[]; };
+layout(std430, binding = 42) buffer Qb { uint inq[]; };
+layout(std430, binding = 43) buffer Fb { uint front[]; };
+layout(std430, binding = 44) buffer Sb { uint st[]; };
+
+layout(std140, binding = 63) uniform Params {
+    uint nn; uint nl; uint K; uint cap;
+    uint off_start; uint off_dst; uint off_mid; uint off_w;
+    uint off_blk; uint off_src; uint off_srcn; uint off_cl;
+    uint maxlen; float delta; uint mode; uint pad0;
+} P;
+
+const uint NONE = 0xFFFFFFFFu;
+const uint INF = 0x7F800000u;     // +inf as bits; distances are >= 0, so their bits order like the floats
+
+// Each thread gathers its pushes (a node's links + itself, <= 16; layout_gpu.cpp checks the out-degree), the
+// workgroup sums them in shared memory, and ONE atomic per workgroup reserves their slots: one global counter
+// bumped by every push serialised the whole round (4 ms a round on the chameleon, 2026-12-03). Hot words
+// (each search's best, the distances) are read plainly: a stale value only costs a redundant push.
+const uint MAXP = 16u;
+shared uint s_cnt;
+shared uint s_min;
+shared uint s_base;
+
+bool blocked(uint v) { return ((G[P.off_blk + (v >> 5u)] >> (v & 31u)) & 1u) != 0u; }
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint total = gl_NumWorkGroups.x * 256u;
+    uint base = st[0];
+    uint n = st[1];
+    uint nb = st[2];
+    uint stamp = st[4] + 1u;
+    float T = uintBitsToFloat(st[6]);
+    for (uint i0 = gl_WorkGroupID.x * 256u; i0 < n; i0 += total) {
+        if (lid == 0u) { s_cnt = 0u; s_min = INF; }
+        memoryBarrierShared();
+        barrier();
+        uint pl[MAXP];
+        uint np = 0u;
+        uint mymin = INF;
+        uint i = i0 + lid;
+        if (i < n) {
+            uint id = front[base + i];
+            uint k = id / P.nn;
+            uint u = id - k * P.nn;
+            uint dub = dist[id];
+            if (dub < st[8u + k]) {
+                float du = uintBitsToFloat(dub);
+                if (du >= T) {
+                    if (atomicExchange(inq[id], stamp) != stamp) { pl[np] = id; np++; mymin = min(mymin, dub); }
+                } else {
+                    uint s = G[P.off_srcn + k];
+                    uint e1 = G[P.off_start + u + 1u];
+                    for (uint e = G[P.off_start + u]; e < e1; e++) {
+                        uint v = G[P.off_dst + e];
+                        if (blocked(v)) { continue; }
+                        uint m = G[P.off_mid + e];
+                        if (m != NONE && blocked(m)) { continue; }
+                        uint ndb = floatBitsToUint(du + uintBitsToFloat(G[P.off_w + e]));
+                        if (v == s) { atomicMin(st[8u + k], ndb); continue; }
+                        if (ndb >= st[8u + k]) { continue; }
+                        uint vid = k * P.nn + v;
+                        uint old = atomicMin(dist[vid], ndb);
+                        if (ndb < old && np < MAXP) {
+                            if (atomicExchange(inq[vid], stamp) != stamp) { pl[np] = vid; np++; mymin = min(mymin, ndb); }
+                        }
+                    }
+                }
+            }
+        }
+        uint off = 0u;
+        if (np > 0u) { off = atomicAdd(s_cnt, np); atomicMin(s_min, mymin); }
+        memoryBarrierShared();
+        barrier();
+        if (lid == 0u && s_cnt > 0u) { s_base = atomicAdd(st[3], s_cnt); atomicMin(st[7], s_min); }
+        memoryBarrierShared();
+        barrier();
+        for (uint j = 0u; j < np; j++) {
+            uint slot = s_base + off + j;
+            if (slot < P.cap) { front[nb + slot] = pl[j]; } else { atomicMax(st[5], 1u); }
+        }
+        barrier();
+    }
+}

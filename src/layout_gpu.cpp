@@ -1121,6 +1121,182 @@ bool solve_counts(const CountProblem& P, std::vector<int>& cnt_out) {
     return true;
 }
 
+// ---- loop searches ---------------------------------------------------------------------------------
+// The trace's loops round: from each seed (a field node), the shortest closed loop back to it, all at once. CPU:
+// one Dijkstra per seed over the whole field graph, ~60 of them, 3.1 s on the chameleon on 8 threads (the web
+// build has one). GPU: every search's work list in one pile (path_relax), nearest-first in delta-wide bands
+// (path_args moves the band, no trip to the CPU), pruned at each search's best loop so far as Dijkstra stops
+// there; once settled, the predecessor links are read back off the exact float sums (path_pred) and each loop is
+// walked home on the GPU (path_walk). Floats, not doubles: two loops within ~1e-6 of each other can come out the
+// other way round, which is a different but equally short loop.
+namespace {
+struct PathParams {
+    uint32_t nn, nl, K, cap, off_start, off_dst, off_mid, off_w, off_blk, off_src, off_srcn, off_cl, maxlen;
+    float delta;
+    uint32_t mode, pad0;
+};
+static_assert(sizeof(PathParams) == 64, "std140 block");
+}
+
+bool trace_loops(const patch_layout::LoopGraph& g, const std::vector<int>& starts, std::vector<std::vector<int>>& loops) {
+    using Clock = std::chrono::steady_clock;
+    const auto t0 = Clock::now();
+    loops.assign(starts.size(), {});
+    if (!g_on || starts.empty() || g.nn <= 0 || g.nl <= 0) return false;
+    const uint32_t nn = uint32_t(g.nn), nl = uint32_t(g.nl);
+    const uint64_t lim = gpu::device_limits().max_storage_binding_size;
+    constexpr uint32_t kMaxLen = 1u << 16;
+    // searches per batch: dist and the stamps are K x nn words each; K x nl must fit a u32 (path_pred's index)
+    const uint64_t per = uint64_t(nn) * 4;
+    uint32_t Kmax = uint32_t(std::min<uint64_t>({uint64_t(starts.size()), lim / per, (uint64_t(env_d("CHISEL_PATHS_MB", 1536)) << 20) / (2 * per),
+                                                  0xFFFFFFFFull / std::max<uint64_t>(nl, nn)}));
+    if (Kmax == 0) { std::printf("   [loops] GPU: one search's arrays don't fit a buffer (%llu MB)\n", (unsigned long long)(lim >> 20)); return false; }
+    // the graph, packed: starts, ends, middles, weights, blocked bits, link starts; then per batch the seeds and
+    // their closing links (written per batch at the tail)
+    std::vector<uint32_t> G;
+    PathParams pp{};
+    pp.nn = nn; pp.nl = nl; pp.maxlen = kMaxLen;
+    int maxdeg = 0;
+    for (uint32_t n = 0; n < nn; ++n) maxdeg = std::max(maxdeg, g.start[n + 1] - g.start[n]);
+    if (maxdeg > 15) { std::printf("   [loops] GPU: a node with %d links (path_relax gathers <= 16 pushes a thread)\n", maxdeg); return false; }
+    pp.off_start = uint32_t(G.size()); for (uint32_t n = 0; n <= nn; ++n) G.push_back(uint32_t(g.start[n]));
+    pp.off_dst = uint32_t(G.size()); for (uint32_t e = 0; e < nl; ++e) G.push_back(uint32_t(g.dst[e]));
+    pp.off_mid = uint32_t(G.size()); for (uint32_t e = 0; e < nl; ++e) G.push_back(g.mid[e] < 0 ? NONE : uint32_t(g.mid[e]));
+    double wsum = 0;
+    pp.off_w = uint32_t(G.size());
+    for (uint32_t e = 0; e < nl; ++e) { const float w = float(g.w[e]); uint32_t b; std::memcpy(&b, &w, 4); G.push_back(b); wsum += g.w[e]; }
+    pp.off_blk = uint32_t(G.size());
+    G.resize(G.size() + (nn + 31) / 32, 0u);
+    for (uint32_t n = 0; n < nn; ++n) if (g.blocked[n]) G[pp.off_blk + n / 32] |= 1u << (n % 32);
+    pp.off_src = uint32_t(G.size()); for (uint32_t e = 0; e < nl; ++e) G.push_back(uint32_t(g.src[e]));
+    const uint32_t tail = uint32_t(G.size());
+    // closing links into each seed, found once
+    std::vector<int> seed_of(nn, -1);
+    for (size_t j = 0; j < starts.size(); ++j) seed_of[size_t(starts[j])] = int(j);
+    std::vector<std::vector<uint32_t>> closing(starts.size());
+    for (uint32_t e = 0; e < nl; ++e) { const int j = seed_of[size_t(g.dst[e])]; if (j >= 0) closing[size_t(j)].push_back(e); }
+    if (uint64_t(tail) * 4 + 4 * 4096 > lim) { std::printf("   [loops] GPU: the graph doesn't fit a buffer (%llu MB)\n", (unsigned long long)(lim >> 20)); return false; }
+    // mean link weight x 4: the band. Narrower = closer to Dijkstra's order (fewer nodes passed on twice), more rounds
+    pp.delta = float(env_d("CHISEL_PATHS_DELTA", 4.0) * wsum / double(nl));
+
+    const uint32_t K0 = std::min<uint32_t>(Kmax, uint32_t(starts.size()));
+    const uint32_t cap = uint32_t(std::min<uint64_t>({uint64_t(K0) * nn, uint64_t(1) << 23, lim / 8}));
+    gpu::Buffer Bg = gpu::create_buffer(g_dev, nullptr, (uint64_t(tail) + 2 * K0 + 2 + 4096) * 4, gpu::Usage::Storage);
+    gpu::write_buffer(g_dev, Bg, 0, G.data(), uint64_t(tail) * 4);
+    gpu::Buffer Bd = gpu::create_buffer(g_dev, nullptr, uint64_t(K0) * per, gpu::Usage::Storage | gpu::Usage::CopySrc);
+    gpu::Buffer Bq = gpu::create_buffer(g_dev, nullptr, uint64_t(K0) * per, gpu::Usage::Storage | gpu::Usage::CopySrc);
+    gpu::Buffer Bf = gpu::create_buffer(g_dev, nullptr, uint64_t(cap) * 8, gpu::Usage::Storage);
+    gpu::Buffer Bs = gpu::create_buffer(g_dev, nullptr, (8 + uint64_t(K0)) * 4, gpu::Usage::Storage | gpu::Usage::CopySrc);
+    gpu::Buffer Ba = gpu::create_buffer(g_dev, nullptr, 16, gpu::Usage::Storage | gpu::Usage::Indirect);
+    gpu::Buffer Bo = gpu::create_buffer(g_dev, nullptr, uint64_t(K0) * (kMaxLen + 1) * 4, gpu::Usage::Storage | gpu::Usage::CopySrc);
+    gpu::Buffer Bu[2];
+    for (auto& b : Bu) b = gpu::create_buffer(g_dev, nullptr, sizeof(PathParams), gpu::Usage::Uniform);
+    using gpu::Bind;
+    const auto SR = Bind::StorageRead, SW = Bind::StorageReadWrite, UB = Bind::Uniform;
+    const uint64_t PS = sizeof(PathParams);
+    gpu::BindEntry l_in[] = {{40, SR, Bg.size}, {41, SW, Bd.size}, {42, SW, Bq.size}, {63, UB, PS}};
+    gpu::BindEntry l_rx[] = {{40, SR, Bg.size}, {41, SW, Bd.size}, {42, SW, Bq.size}, {43, SW, Bf.size}, {44, SW, Bs.size}, {63, UB, PS}};
+    gpu::BindEntry l_ar[] = {{44, SW, Bs.size}, {45, SW, Ba.size}, {63, UB, PS}};
+    gpu::BindEntry l_pr[] = {{40, SR, Bg.size}, {41, SR, Bd.size}, {42, SW, Bq.size}, {63, UB, PS}};
+    gpu::BindEntry l_wk[] = {{40, SR, Bg.size}, {41, SR, Bd.size}, {42, SR, Bq.size}, {44, SR, Bs.size}, {46, SW, Bo.size}, {63, UB, PS}};
+    gpu::ComputePipeline k_in = gpu::create_compute_pipeline(g_dev, gpu::embedded_shader("path_init"), l_in, 4);
+    gpu::ComputePipeline k_rx = gpu::create_compute_pipeline(g_dev, gpu::embedded_shader("path_relax"), l_rx, 6);
+    gpu::ComputePipeline k_ar = gpu::create_compute_pipeline(g_dev, gpu::embedded_shader("path_args"), l_ar, 3);
+    gpu::ComputePipeline k_pr = gpu::create_compute_pipeline(g_dev, gpu::embedded_shader("path_pred"), l_pr, 4);
+    gpu::ComputePipeline k_wk = gpu::create_compute_pipeline(g_dev, gpu::embedded_shader("path_walk"), l_wk, 6);
+    gpu::BindGroup g_in[2]{}, g_rx{}, g_ar{}, g_pr{}, g_wk{};
+    const bool built = k_in.handle && k_rx.handle && k_ar.handle && k_pr.handle && k_wk.handle;
+    if (built) {
+        for (int m = 0; m < 2; ++m) {
+            gpu::BindBufferEntry e[] = {{40, &Bg, Bg.size}, {41, &Bd, Bd.size}, {42, &Bq, Bq.size}, {63, &Bu[m], PS}};
+            g_in[m] = gpu::create_bind_group(g_dev, k_in, e, 4);
+        }
+        gpu::BindBufferEntry e_rx[] = {{40, &Bg, Bg.size}, {41, &Bd, Bd.size}, {42, &Bq, Bq.size}, {43, &Bf, Bf.size}, {44, &Bs, Bs.size}, {63, &Bu[0], PS}};
+        gpu::BindBufferEntry e_ar[] = {{44, &Bs, Bs.size}, {45, &Ba, Ba.size}, {63, &Bu[0], PS}};
+        gpu::BindBufferEntry e_pr[] = {{40, &Bg, Bg.size}, {41, &Bd, Bd.size}, {42, &Bq, Bq.size}, {63, &Bu[0], PS}};
+        gpu::BindBufferEntry e_wk[] = {{40, &Bg, Bg.size}, {41, &Bd, Bd.size}, {42, &Bq, Bq.size}, {44, &Bs, Bs.size}, {46, &Bo, Bo.size}, {63, &Bu[0], PS}};
+        g_rx = gpu::create_bind_group(g_dev, k_rx, e_rx, 6);
+        g_ar = gpu::create_bind_group(g_dev, k_ar, e_ar, 3);
+        g_pr = gpu::create_bind_group(g_dev, k_pr, e_pr, 4);
+        g_wk = gpu::create_bind_group(g_dev, k_wk, e_wk, 6);
+    } else std::printf("   [loops] GPU: a path kernel didn't compile\n");
+    const uint32_t maxg = std::min<uint32_t>(65535u, gpu::device_limits().max_workgroups_per_dim);
+    auto groups = [&](uint64_t n, uint32_t wg) { return uint32_t(std::max<uint64_t>(1, std::min<uint64_t>((n + wg - 1) / wg, maxg))); };
+    auto one = [&](gpu::ComputePipeline& k, gpu::BindGroup& b, uint32_t gx) {
+        gpu::ComputeBatch cb = gpu::begin_compute(g_dev);
+        gpu::dispatch(cb, k, b, gx);
+        gpu::end_compute_pass(cb); gpu::submit(cb); gpu::flush(g_dev);
+    };
+    bool ok = built;
+    uint64_t rounds_all = 0;
+    const int chunk = 32, max_rounds = int(env_d("CHISEL_PATHS_ROUNDS", 200000));
+    for (size_t b0 = 0; ok && b0 < starts.size(); b0 += K0) {
+        const uint32_t K = uint32_t(std::min<size_t>(K0, starts.size() - b0));
+        // this batch's seeds and closing links, at the tail of the graph buffer
+        std::vector<uint32_t> T;
+        pp.K = K; pp.cap = cap;
+        pp.off_srcn = tail; for (uint32_t k = 0; k < K; ++k) T.push_back(uint32_t(starts[b0 + k]));
+        pp.off_cl = tail + K;
+        std::vector<uint32_t> off{0}, cl;
+        for (uint32_t k = 0; k < K; ++k) { for (uint32_t e : closing[b0 + k]) cl.push_back(e); off.push_back(uint32_t(cl.size())); }
+        T.insert(T.end(), off.begin(), off.end()); T.insert(T.end(), cl.begin(), cl.end());
+        if ((uint64_t(tail) + T.size()) * 4 > Bg.size) { ok = false; break; }
+        gpu::write_buffer(g_dev, Bg, uint64_t(tail) * 4, T.data(), T.size() * 4);
+        for (uint32_t m = 0; m < 2; ++m) { PathParams q = pp; q.mode = m; gpu::write_buffer(g_dev, Bu[m], 0, &q, PS); }
+        one(k_in, g_in[0], groups(uint64_t(K) * nn, 256));
+        // the seeds are the first work list; threshold = one band
+        std::vector<uint32_t> f0(K);
+        for (uint32_t k = 0; k < K; ++k) f0[k] = k * nn + uint32_t(starts[b0 + k]);
+        gpu::write_buffer(g_dev, Bf, 0, f0.data(), uint64_t(K) * 4);
+        std::vector<uint32_t> st(8 + K, 0);
+        const uint32_t INF = 0x7F800000u;
+        st[0] = 0; st[1] = K; st[2] = cap; st[3] = 0; st[4] = 0; st[5] = 0;
+        std::memcpy(&st[6], &pp.delta, 4); st[7] = INF;
+        for (uint32_t k = 0; k < K; ++k) st[8 + k] = INF;
+        gpu::write_buffer(g_dev, Bs, 0, st.data(), st.size() * 4);
+        const uint32_t a0[4] = {groups(K, 256), 1, 1, 0};
+        gpu::write_buffer(g_dev, Ba, 0, a0, 16);
+        int r = 0;
+        for (; r < max_rounds; r += chunk) {
+            gpu::ComputeBatch cb = gpu::begin_compute(g_dev);
+            for (int i = 0; i < chunk; ++i) {
+                gpu::dispatch_indirect(cb, k_rx, g_rx, Ba, 0);
+                gpu::dispatch(cb, k_ar, g_ar, 1);
+            }
+            gpu::end_compute_pass(cb); gpu::submit(cb); gpu::flush(g_dev);
+            uint32_t s6[6];
+            gpu::read_buffer(g_dev, Bs, 0, 24, s6);
+            if (s6[5]) { std::printf("   [loops] GPU: the work list overflowed (%u entries)\n", cap); ok = false; break; }
+            if (s6[1] == 0) break;
+        }
+        if (!ok) break;
+        if (r >= max_rounds) { std::printf("   [loops] GPU: no end after %d rounds\n", r); ok = false; break; }
+        rounds_all += uint64_t(r + chunk);
+        one(k_in, g_in[1], groups(uint64_t(K) * nn, 256));              // predecessors = none
+        one(k_pr, g_pr, groups(uint64_t(K) * nl, 256));
+        one(k_wk, g_wk, groups(K, 64));
+        std::vector<uint32_t> cnt(K);
+        gpu::read_buffer(g_dev, Bo, uint64_t(K) * kMaxLen * 4, uint64_t(K) * 4, cnt.data());
+        for (uint32_t k = 0; k < K; ++k) {
+            if (!cnt[k]) continue;
+            std::vector<uint32_t> L(cnt[k]);
+            gpu::read_buffer(g_dev, Bo, uint64_t(k) * kMaxLen * 4, uint64_t(cnt[k]) * 4, L.data());
+            std::vector<int>& out = loops[b0 + k];
+            for (uint32_t i = cnt[k] - 1; i >= 1; --i) out.push_back(int(L[i]));   // walked backwards
+            out.push_back(int(L[0]));                                                 // the closing link last
+        }
+    }
+    for (auto& b : g_in) gpu::release_bind_group(b);
+    gpu::release_bind_group(g_rx); gpu::release_bind_group(g_ar); gpu::release_bind_group(g_pr); gpu::release_bind_group(g_wk);
+    for (gpu::ComputePipeline* k : {&k_in, &k_rx, &k_ar, &k_pr, &k_wk}) if (k->handle) gpu::release_compute_pipeline(*k);
+    for (gpu::Buffer* B : {&Bg, &Bd, &Bq, &Bf, &Bs, &Ba, &Bo, &Bu[0], &Bu[1]}) if (B->size) gpu::release_buffer(*B);
+    int found = 0;
+    for (const auto& l : loops) found += !l.empty();
+    std::printf("   [loops] GPU: %zu searches in %zu batch(es), ~%llu rounds, %d loops, %.2f s\n", starts.size(),
+                (starts.size() + K0 - 1) / K0, (unsigned long long)rounds_all, found, std::chrono::duration<double>(Clock::now() - t0).count());
+    return ok;
+}
+
 // ---- cross field ------------------------------------------------------------------------------------
 // Conjugate gradient in floats (field_spmv / field_step / field_sum / field_dir: the scalars stay on the GPU,
 // the CPU only looks at |r| every few steps), inside a refinement loop in doubles on the CPU: r = b - A x

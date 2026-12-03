@@ -11,6 +11,7 @@
 namespace layout_gpu {
 void attach(const gpu::Device& dev);
 bool solve_counts(const patch_layout::CountProblem& p, std::vector<int>& cnt);
+bool trace_loops(const patch_layout::LoopGraph& g, const std::vector<int>& starts, std::vector<std::vector<int>>& loops);
 bool solve_field(const patch_layout::FieldSystem& A, const std::vector<std::complex<double>>& b,
                  std::vector<std::complex<double>>& x, double tol, int& its);
 }

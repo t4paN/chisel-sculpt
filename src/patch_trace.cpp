@@ -1045,7 +1045,35 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
         std::vector<Path> cands; std::vector<std::pair<int, bool>> jobs;
         for (int v : seeds(half, o.seeds))
             for (int dd = 0; dd < 2; ++dd) jobs.push_back({4 * v + dd, true});
-        for (auto& p : trace_many(jobs, blocked0, none)) if (p) cands.push_back(*p);
+        std::vector<std::optional<Path>> got;
+        if (o.loop_solver) {        // the same searches on the GPU (layout_gpu.cpp); the CPU below if it gives up
+            LoopGraph lg;
+            lg.nn = NN; lg.nl = int(gdst.size());
+            lg.start = gstart.data(); lg.src = gsrc.data(); lg.dst = gdst.data(); lg.mid = gmid.data(); lg.w = gw.data();
+            lg.blocked = blocked0.data();
+            std::vector<int> st;
+            for (const auto& j : jobs) st.push_back(j.first);
+            std::vector<std::vector<int>> lk;
+            if (o.loop_solver(lg, st, lk) && lk.size() == jobs.size()) {
+                got.resize(jobs.size());
+                for (size_t j = 0; j < jobs.size(); ++j) {
+                    const std::vector<int>& L = lk[j];
+                    if (L.empty()) continue;
+                    // as trace_ts builds it: cost up to the closing link, nodes from the start, no vertex twice
+                    Path p; p.closed = true; p.cost = 0;
+                    for (size_t i = 0; i + 1 < L.size(); ++i) p.cost += gw[size_t(L[i])];
+                    p.nodes.push_back(jobs[j].first);
+                    for (int e : L) { if (gmid[size_t(e)] >= 0) p.nodes.push_back(gmid[size_t(e)]); p.nodes.push_back(gdst[size_t(e)]); }
+                    p.nodes.pop_back();
+                    ++vstamp_n;
+                    bool twice = false;
+                    for (int nd : p.nodes) { if (vstamp[size_t(nd / 4)] == vstamp_n) { twice = true; break; } vstamp[size_t(nd / 4)] = vstamp_n; }
+                    if (!twice) got[j] = std::move(p);
+                }
+            }
+        }
+        if (got.empty()) got = trace_many(jobs, blocked0, none);
+        for (auto& p : got) if (p) cands.push_back(*p);
         run_round(cands, "loops");
     }
 

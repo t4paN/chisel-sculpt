@@ -1,0 +1,43 @@
+// path_pred.comp — GLSL 430 sibling of shaders/wgsl/path_pred.wgsl.
+// Patch layout loop searches (layout_gpu.cpp): the trace's shortest field loops, many searches at once. G packs
+// the field graph (CSR starts, link ends, middle nodes, weights as float bits, blocked nodes as a bitset, link
+// starts, each search's start node, its closing links); per search k and node v, dist[k * nn + v] holds float bits.
+// After the searches settle: every (search, link) whose end's distance is exactly its start's + the link's weight
+// (the same float sum the search made) offers itself as that node's way in; the lowest link id wins, so the
+// answer doesn't depend on thread timing.
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 40) readonly buffer Gb { uint G[]; };
+layout(std430, binding = 41) readonly buffer Db { uint dist[]; };
+layout(std430, binding = 42) buffer Qb { uint pred[]; };
+
+layout(std140, binding = 63) uniform Params {
+    uint nn; uint nl; uint K; uint cap;
+    uint off_start; uint off_dst; uint off_mid; uint off_w;
+    uint off_blk; uint off_src; uint off_srcn; uint off_cl;
+    uint maxlen; float delta; uint mode; uint pad0;
+} P;
+
+const uint NONE = 0xFFFFFFFFu;
+const uint INF = 0x7F800000u;     // +inf as bits; distances are >= 0, so their bits order like the floats
+
+bool blocked(uint v) { return ((G[P.off_blk + (v >> 5u)] >> (v & 31u)) & 1u) != 0u; }
+
+void main() {
+    uint total = gl_NumWorkGroups.x * 256u;
+    uint n = P.K * P.nl;
+    for (uint i = gl_GlobalInvocationID.x; i < n; i += total) {
+        uint k = i / P.nl;
+        uint e = i - k * P.nl;
+        uint v = G[P.off_dst + e];
+        if (v == G[P.off_srcn + k]) { continue; }
+        uint dub = dist[k * P.nn + G[P.off_src + e]];
+        if (dub >= INF) { continue; }
+        if (blocked(v)) { continue; }
+        uint m = G[P.off_mid + e];
+        if (m != NONE && blocked(m)) { continue; }
+        uint ndb = floatBitsToUint(uintBitsToFloat(dub) + uintBitsToFloat(G[P.off_w + e]));
+        if (ndb == dist[k * P.nn + v]) { atomicMin(pred[k * P.nn + v], e); }
+    }
+}
