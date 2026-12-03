@@ -98,6 +98,7 @@ struct Options {
     double area_w       = 1.0;     // 0 = plain smoothing, 1 = pull towards bigger neighbour cells
     int    max_eval     = 3000;    // repair: layouts scored at most
     bool   sym          = true;    // keep the layout mirrored when the sculpt is
+    double midline_span = 4.0;     // a wire of mirror-line patches whose rungs want counts this far apart gets poles on the line; 0 = off
     // Traced layouts (flowshading/trace_layout.py): the surface is a quad mesh as tris, faces
     // 2k and 2k+1 = quad k, and a patch's corners are where it owns just one quad. Corners are
     // taken as given (no corner pick, no repair, no sliver merge).

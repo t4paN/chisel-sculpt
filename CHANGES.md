@@ -2,6 +2,10 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-03 — Patch layout: poles on the mirror line where a strip changes width
+- A strip of patches along the mirror line took one row count end to end, so where it wants 3 cells at one end and 70 at the other the cells squash and stretch. Up to four poles now go on the line where its width changes, each making one patch five-sided; a steep change over a short patch is shared out as the count solve would.
+- Mirrored dinohead R128: spread 0.38 -> 0.17, cells over twice the median 6.2% -> 0.1%, poles 104 -> 112; the other 14 sculpts the same or a little better, no slower.
+
 ## 2026-12-03 — Patch layout: dinohead's row counts back on the GPU
 - An arc whose row reaches a 3/5 patch one way and closes into a ring the other way now takes that ring as its wire; it sat on no wire, so the GPU count gave up and the whole thing went to HiGHS. A pass of its own after the usual ones, so layouts that never needed it come out byte for byte the same.
 - Dinohead R128, no mirror: merge 25.5 -> 3.0 s, 126 poles either way, spread 0.23-0.24 -> 0.25. Shark still goes to HiGHS: its facing sides really can't all match.

@@ -60,6 +60,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(k, "--quads")) { o.quads = std::atoi(v); quads_set = true; }
         else if (!std::strcmp(k, "--corner-quads")) { o.corner_quads = std::atoi(v); corner_set = true; }
         else if (!std::strcmp(k, "--pair-price")) o.pair_price = std::atof(v);
+        else if (!std::strcmp(k, "--midline-span")) o.midline_span = std::atof(v);
         else if (!std::strcmp(k, "--min-region")) o.min_region = std::atof(v);
         else if (!std::strcmp(k, "--relax")) o.relax = std::atoi(v);
         else if (!std::strcmp(k, "--fit-sizes")) o.fit_sizes = std::atoi(v);

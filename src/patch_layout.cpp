@@ -852,6 +852,228 @@ struct Layout {
         return n;
     }
 
+    // A wire of mirror-line patches (each crosses x = 0, four-sided, its two rungs across the line facing each
+    // other) gives every rung one row count. When the rungs want very different counts (dinohead R128,
+    // 2026-12-03: 2.6 to 73 cells round a ring of them, all made 16) the snout squeezes and the skull stretches,
+    // and neither count solver can help: they only choose counts. A pole on the mirror line ends the wire: the
+    // patch beside a wide rung takes that rung's midline point as a fifth corner, so the rung on its other side
+    // may be narrower. Its spokes then need wide - narrow >= 2, narrow >= 2 and its long sides over half the
+    // difference, all within spoke_ratio: breaks go only where the wanted counts already allow that. A ring needs
+    // two (one where it narrows, one where it widens), a chain one; more while a piece still spans > span_max.
+    // Returns the poles put on the line (0: nothing spans more than span_max).
+    int break_midline_wires(double h, double span_max) {
+        if (S.tw.empty()) return 0;
+        Quant q;
+        if (!patches(q)) return 0;
+        const std::vector<int> atw = arc_twin_map(), rt = region_twins();
+        const std::vector<double> tgt = arc_targets(h);
+        auto arcset = [](const Side& sd) { std::set<int> as; for (const auto& e : sd) as.insert(e.first); return as; };
+        auto self_side = [&](const Side& sd) {
+            const std::set<int> as = arcset(sd);
+            for (int a : as) if (atw[size_t(a)] < 0 || !as.count(atw[size_t(a)])) return false;
+            return true;
+        };
+        auto side_t = [&](const Side& sd) { double t = 0; for (const auto& e : sd) t += tgt[size_t(e.first)]; return t; };
+        // the point where a rung side crosses x = 0: (vertex, true) inside an arc, to split there; (node, false)
+        // where two twin arcs meet; (-1, _) none
+        auto mid_spot = [&](const Side& sd) -> std::pair<int, bool> {
+            const size_t n = sd.size();
+            if (n & 1) {
+                const int a = sd[n / 2].first;
+                if (atw[size_t(a)] != a) return {-1, false};
+                const auto& p = arcs[size_t(a)].path;
+                int best = -1;
+                for (int j = 1; j + 1 < int(p.size()); ++j)
+                    if (S.tw[size_t(p[size_t(j)])] == p[size_t(j)] &&
+                        (best < 0 || std::abs(2 * j - int(p.size()) + 1) < std::abs(2 * best - int(p.size()) + 1))) best = j;
+                return {best < 0 ? -1 : p[size_t(best)], true};
+            }
+            const auto& e = sd[n / 2 - 1];
+            const auto& p = arcs[size_t(e.first)].path;
+            const int v = e.second ? p.front() : p.back();
+            return {S.tw[size_t(v)] == v ? v : -1, false};
+        };
+        struct Strip { int r, s[2]; int nb[2] = {-1, -1}, nbs[2] = {-1, -1}; };   // rung sides; across each: strip, its side
+        std::vector<Strip> st; std::vector<int> strip_of(size_t(nreg), -1);
+        for (int r : q.order) {
+            const auto& sides = q.sides[size_t(r)];
+            if (sides.size() != 4 || rt[size_t(r)] != r) continue;
+            for (int i = 0; i < 2; ++i)
+                if (self_side(sides[size_t(i)]) && self_side(sides[size_t(i + 2)])) {
+                    strip_of[size_t(r)] = int(st.size()); st.push_back({r, {i, i + 2}}); break;
+                }
+        }
+        for (auto& P : st)
+            for (int j = 0; j < 2; ++j) {
+                const Side& sd = q.sides[size_t(P.r)][size_t(P.s[j])];
+                int r2 = -1; bool one = true;
+                for (const auto& e : sd) {
+                    const auto& A = arcs[size_t(e.first)];
+                    const int o = A.regs[0] == P.r ? A.regs[1] : A.regs[0];
+                    if (r2 >= 0 && o != r2) one = false;
+                    r2 = o;
+                }
+                if (!one || r2 < 0 || r2 == P.r || strip_of[size_t(r2)] < 0) continue;
+                const Strip& Q = st[size_t(strip_of[size_t(r2)])];
+                for (int j2 = 0; j2 < 2; ++j2)
+                    if (arcset(q.sides[size_t(r2)][size_t(Q.s[j2])]) == arcset(sd)) { P.nb[j] = strip_of[size_t(r2)]; P.nbs[j] = j2; }
+            }
+        // walk each wire: patches in order, rungs between them (chain: m patches, m + 1 rungs; ring: m and m)
+        std::vector<char> seen(st.size(), 0);
+        struct Put { int node; bool split; int reg; };
+        std::vector<Put> puts;
+        int wires = 0; double wlo = kInf, whi = 0;
+        for (int pass = 0; pass < 2; ++pass)                 // chains from their open ends first, then rings
+            for (size_t k0 = 0; k0 < st.size(); ++k0) {
+                if (seen[k0]) continue;
+                int jin = -1;
+                if (pass == 0) { for (int j = 0; j < 2; ++j) if (st[k0].nb[j] < 0) jin = j; if (jin < 0) continue; }
+                else jin = 0;
+                std::vector<int> pk, pin;                    // strips, the side each is entered by
+                for (int k = int(k0), j = jin; k >= 0 && !seen[size_t(k)];) {
+                    seen[size_t(k)] = 1; pk.push_back(k); pin.push_back(j);
+                    const int jo = 1 - j, nk = st[size_t(k)].nb[jo];
+                    j = nk >= 0 ? st[size_t(k)].nbs[jo] : -1;
+                    k = nk;
+                }
+                const bool ring = pass == 1;
+                const int m = int(pk.size());
+                const int nr = ring ? m : m + 1;
+                std::vector<const Side*> rung(static_cast<size_t>(nr));
+                for (int i = 0; i < m; ++i) rung[size_t(i)] = &q.sides[size_t(st[size_t(pk[size_t(i)])].r)][size_t(st[size_t(pk[size_t(i)])].s[pin[size_t(i)]])];
+                if (!ring) rung[size_t(m)] = &q.sides[size_t(st[size_t(pk[size_t(m - 1)])].r)][size_t(st[size_t(pk[size_t(m - 1)])].s[1 - pin[size_t(m - 1)]])];
+                std::vector<double> L(static_cast<size_t>(nr));
+                double lo = kInf, hi = 0;
+                for (int i = 0; i < nr; ++i) {
+                    const double t = std::max(side_t(*rung[size_t(i)]), 0.5);
+                    L[size_t(i)] = std::log(t); lo = std::min(lo, t); hi = std::max(hi, t);
+                }
+                if (hi < span_max * lo || m < (ring ? 2 : 1)) continue;
+                ++wires; wlo = std::min(wlo, lo); whi = std::max(whi, hi);
+                // patch b sits between rung b and rung b + 1 (mod nr on a ring); pieces = runs of rungs between breaks
+                auto pieces = [&](const std::vector<int>& B) {
+                    std::vector<std::vector<int>> out;
+                    if (!ring) {
+                        int a = 0;
+                        for (int b : B) { out.emplace_back(); for (int i = a; i <= b; ++i) out.back().push_back(i); a = b + 1; }
+                        out.emplace_back(); for (int i = a; i < nr; ++i) out.back().push_back(i);
+                    } else {
+                        for (size_t z = 0; z < B.size(); ++z) {
+                            const int a = B[z] + 1, e = B[(z + 1) % B.size()] + (z + 1 == B.size() ? nr : 0);
+                            out.emplace_back(); for (int i = a; i <= e; ++i) out.back().push_back(i % nr);
+                        }
+                    }
+                    return out;
+                };
+                // Cost of breaks B (sorted): how far each rung's wanted count is from its piece's count, in logs, plus
+                // a price per pole. A piece's count starts at its rungs' geometric mean; a break's 5-sided patch then
+                // holds the two counts beside it apart by at least 2 cells and s / 11 spokes, at most 2 (s - 1) (s =
+                // its long sides' wanted count), so a steep jump over a short patch is squeezed, as the count solve
+                // would. kInf when that can't settle within the spokes rule or the wide rung has no midline point.
+                auto score = [&](const std::vector<int>& B, std::vector<Put>* out) {
+                    if (ring ? B.size() < 2 : B.empty()) {
+                        double g = 0; for (double l : L) g += l;
+                        g /= double(nr);
+                        double c = 0; for (double l : L) c += (l - g) * (l - g);
+                        return c;
+                    }
+                    const auto pc = pieces(B);
+                    const int np = int(pc.size());
+                    std::vector<int> piece_of(static_cast<size_t>(nr), -1);
+                    std::vector<double> cz(static_cast<size_t>(np)), nz(static_cast<size_t>(np));
+                    for (int z = 0; z < np; ++z) {
+                        double g = 0;
+                        for (int i : pc[size_t(z)]) { piece_of[size_t(i)] = z; g += L[size_t(i)]; }
+                        nz[size_t(z)] = double(pc[size_t(z)].size()); cz[size_t(z)] = std::exp(g / nz[size_t(z)]);
+                    }
+                    struct Br { int za, zb; double s; };
+                    std::vector<Br> br;
+                    for (int b : B) {
+                        const Strip& P = st[size_t(pk[size_t(b)])];
+                        const auto& sides = q.sides[size_t(P.r)];
+                        const int s0 = (P.s[0] + 1) % 4;
+                        br.push_back({piece_of[size_t(b)], piece_of[size_t((b + 1) % nr)],
+                                      0.5 * (side_t(sides[size_t(s0)]) + side_t(sides[size_t((s0 + 2) % 4)]))});
+                        if (2.0 * (br.back().s - 1.0) < 2.0 * std::max(1.0, br.back().s / 11.0)) return kInf;
+                    }
+                    for (int it = 0; it < 200; ++it) {
+                        double moved = 0;
+                        for (const auto& x : br) {
+                            const int w = cz[size_t(x.za)] >= cz[size_t(x.zb)] ? x.za : x.zb, n = w == x.za ? x.zb : x.za;
+                            const double diff = cz[size_t(w)] - cz[size_t(n)];
+                            const double lo = 2.0 * std::max(1.0, x.s / 11.0), hi = 2.0 * (x.s - 1.0);
+                            const double fix = diff > hi ? diff - hi : (diff < lo ? diff - lo : 0.0);   // > 0: pull together
+                            if (fix == 0.0) continue;
+                            const double tw = nz[size_t(w)] + nz[size_t(n)];
+                            cz[size_t(w)] -= fix * nz[size_t(n)] / tw; cz[size_t(n)] += fix * nz[size_t(w)] / tw;
+                            moved = std::max(moved, std::fabs(fix));
+                        }
+                        if (moved < 1e-3) break;
+                    }
+                    double c = 0;
+                    for (int i = 0; i < nr; ++i) {
+                        const double cc = cz[size_t(piece_of[size_t(i)])];
+                        if (!(cc >= 2.0)) return kInf;
+                        const double e = L[size_t(i)] - std::log(cc);
+                        c += e * e;
+                    }
+                    std::vector<int> wides;   // two breaks on one rung would leave its midline point with 2 edges
+                    for (size_t z = 0; z < B.size(); ++z) {
+                        const auto& x = br[z];
+                        const double cw = std::max(cz[size_t(x.za)], cz[size_t(x.zb)]), cn = std::min(cz[size_t(x.za)], cz[size_t(x.zb)]);
+                        const double d = 0.5 * (cw - cn), n2 = 0.5 * cn, ms = x.s - d;
+                        const double mn = std::min(d, std::min(n2, ms)), mx = std::max(d, std::max(n2, ms));
+                        if (mn < 0.95 || mx > 1.05 * spoke_ratio * mn) return kInf;
+                        const int b = B[z], wide = cz[size_t(x.za)] >= cz[size_t(x.zb)] ? b : (b + 1) % nr;
+                        if (std::find(wides.begin(), wides.end(), wide) != wides.end()) return kInf;
+                        wides.push_back(wide);
+                        const auto sp = mid_spot(*rung[size_t(wide)]);
+                        if (sp.first < 0) return kInf;
+                        if (out) out->push_back({sp.first, sp.second, st[size_t(pk[size_t(b)])].r});
+                    }
+                    return c + 1.0 * double(B.size());       // a pole pair's price, in the same log units
+                };
+                // every set of up to 4 breaks (3 or 2 on long wires), the cheapest wins
+                const double c0 = score({}, nullptr);
+                double c = kInf; std::vector<int> B, cur;
+                long budget = 300000;
+                std::function<void(int, int)> pick = [&](int from, int left) {
+                    if (budget <= 0) return;
+                    if (!cur.empty() && (!ring || cur.size() >= 2)) {
+                        --budget;
+                        const double v = score(cur, nullptr);
+                        if (v < c) { c = v; B = cur; }
+                    }
+                    if (left == 0) return;
+                    for (int b = from; b < m; ++b) { cur.push_back(b); pick(b + 1, left - 1); cur.pop_back(); }
+                };
+                int kmax = 4;
+                auto choose = [](int n, int k) { double v = 1; for (int i = 0; i < k; ++i) v = v * double(n - i) / double(i + 1); return v; };
+                while (kmax > 2 && choose(m, kmax) > 250000.0) --kmax;
+                pick(0, kmax);
+                if (!(c < 0.7 * c0)) B.clear();
+                if (B.empty() || !(c < kInf)) continue;
+                score(B, &puts);
+            }
+        if (puts.empty()) {
+            if (wires) std::printf("[midline] %d wire(s) along the mirror line want rungs %.0f..%.0f cells: no pole fits\n", wires, wlo, whi);
+            return 0;
+        }
+        // split where needed, then keep every sector's corner choice: sectors are found again by (node, way out)
+        std::unordered_map<uint64_t, int> kk;
+        for (const auto& sc : sec) kk[dkey(sc.node, sc.u_out)] = sc.k;
+        for (const auto& pt : puts) if (pt.split) split_arc_at(pt.node);
+        refresh();
+        for (auto& sc : sec) { auto it = kk.find(dkey(sc.node, sc.u_out)); sc.k = it != kk.end() ? it->second : 2; }
+        int put = 0;
+        for (const auto& pt : puts)
+            for (int i : node_sec[pt.node])
+                if (sec[size_t(i)].reg == pt.reg && sec[size_t(i)].k != 1) { sec[size_t(i)].k = 1; ngon_ok.insert(pt.reg); ++put; }
+        std::printf("[midline] %d wire(s) along the mirror line want rungs %.0f..%.0f cells: %d pole(s) put on the line\n",
+                    wires, wlo, whi, put);
+        return put;
+    }
+
     // wanted cells per arc: length over cell size, raised next to bowls and bumps
     std::vector<double> arc_targets(double h) const {
         std::vector<double> ra = region_area(), per(size_t(nreg), 0.0), f(static_cast<size_t>(nreg));
@@ -3849,6 +4071,7 @@ bool build(const Graph& g, const Options& o, Result& out) {
     // smiley at R128. Off until the repair gets a time budget / cheaper pair scoring.
     C.improve_corners(hc, o.pole_price, o.len_w, o.max_eval, o.sym, o.mid_price, -1.0);
     }
+    if (o.sym && o.midline_span > 0) C.break_midline_wires(h, o.midline_span);
     if (std::getenv("CHISEL_LAYOUT_DIAG")) {          // DIAG (temporary): which region's rules make the counts impossible
         const double ppd = o.pair_price > 0 ? o.pair_price : -1.0;
         for (int r : C.loop_order) {
