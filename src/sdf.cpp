@@ -179,7 +179,8 @@ uint32_t gather_soup(const Scene& scene,
 // coarsened (the caller then uses the gathered soup for everything, as before).
 #if !defined(__EMSCRIPTEN__)
 static bool gather_coarse_soup(const Scene& scene, bool subtract, int R,
-                               std::vector<float>& pos, std::vector<uint32_t>& idx) {
+                               std::vector<float>& pos, std::vector<uint32_t>& idx,
+                               size_t& additive_floats) {
     const uint64_t target = 4ull * (uint64_t)R * (uint64_t)R;
     bool any = false;
     auto add = [&](const MeshEntity* e, bool cutter) {
@@ -225,6 +226,7 @@ static bool gather_coarse_soup(const Scene& scene, bool subtract, int R,
         }
     };
     for (uint32_t id : scene.selected_ids()) add(scene.find_entity(id), false);
+    additive_floats = pos.size();
     if (subtract) {
         for (const auto& up : scene.entities()) {
             if (!up || !up->alive || up->preview) continue;
@@ -234,7 +236,7 @@ static bool gather_coarse_soup(const Scene& scene, bool subtract, int R,
             if (!selected) add(up.get(), true);
         }
     }
-    if (!any) { pos.clear(); idx.clear(); }
+    if (!any) { pos.clear(); idx.clear(); additive_floats = 0; }
     return any;
 }
 #endif
@@ -5851,10 +5853,11 @@ VoxelMergeJob* voxel_merge_begin(Scene& scene, ComputeState& cs,
     // gather_coarse_soup), else the gathered one. pos/idx stay the full soup.
     std::vector<float>    coarse_pos;
     std::vector<uint32_t> coarse_idx;
+    size_t coarse_additive = 0;
 #if !defined(__EMSCRIPTEN__)
     gather_coarse_soup(scene, subtract,
                        std::max(16, std::min(resolution, voxel_merge_max_resolution())),
-                       coarse_pos, coarse_idx);
+                       coarse_pos, coarse_idx, coarse_additive);
 #endif
     const bool coarse = !coarse_idx.empty();
     const std::vector<float>&    gpos = coarse ? coarse_pos : job->pos;
@@ -5873,6 +5876,24 @@ VoxelMergeJob* voxel_merge_begin(Scene& scene, ComputeState& cs,
         lo.x = std::min(lo.x, pos[i  ]); hi.x = std::max(hi.x, pos[i  ]);
         lo.y = std::min(lo.y, pos[i+1]); hi.y = std::max(hi.y, pos[i+1]);
         lo.z = std::min(lo.z, pos[i+2]); hi.z = std::max(hi.z, pos[i+2]);
+    }
+    // The coarse soup is a lower level's cage, and a cage bulges OUT past the surface it
+    // subdivides into at every tip (sharkface's fin, 2026-12-03: sliced off at the grid wall,
+    // 8-20 open edges, plain merge and every pattern alike). The grid must hold it too.
+    if (coarse) {
+        const Vec3 lo0 = lo, hi0 = hi;
+        for (size_t i = 0; i < coarse_additive; i += 3) {
+            lo.x = std::min(lo.x, coarse_pos[i  ]); hi.x = std::max(hi.x, coarse_pos[i  ]);
+            lo.y = std::min(lo.y, coarse_pos[i+1]); hi.y = std::max(hi.y, coarse_pos[i+1]);
+            lo.z = std::min(lo.z, coarse_pos[i+2]); hi.z = std::max(hi.z, coarse_pos[i+2]);
+        }
+        const float out = std::max(std::max(std::max(lo0.x - lo.x, hi.x - hi0.x), std::max(lo0.y - lo.y, hi.y - hi0.y)),
+                                   std::max(lo0.z - lo.z, hi.z - hi0.z));
+        if (out > 0.0f) {
+            const float ext0 = std::max(hi0.x - lo0.x, std::max(hi0.y - lo0.y, hi0.z - lo0.z));
+            std::printf("[sdf] coarse soup pokes %.1f%% of the size past the model: grid grown to hold it\n",
+                        100.0 * out / std::max(ext0, 1e-12f));
+        }
     }
     // Mirror mode symmetrises about the app's mirror plane (world x=0): widen the
     // x window to [-X, +X] so the kept +x half spans the whole result.

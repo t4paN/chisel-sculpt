@@ -2,6 +2,13 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-03 — Merge: no holes at the top level; Patch layout fixes one bad patch on the spot
+- Merge: a sculpt shown at its top level is splatted as a lower level's cage, and a cage bulges out past the surface at every tip. The grid was sized to the surface, so tips were cut at its wall and the merge came out with holes (shark head: fin tips, 8-20 open edges, every pattern). The grid holds the cage now; the log says how far it poked out (shark: 10.7% of the size, so cells about 11% coarser there).
+- Patch layout (dev-only): a ring patch round a thin tip that no cut could open swallows the tip it wraps and becomes one disc. Before, that one patch threw the whole layout away (shark, R180).
+- Patch layout (dev-only): a patch with more than five sides drops its flattest corners until five are left (any count; six only before). An 8-sided patch threw the whole layout away.
+- Shark head, no mirror: R180 lays out (80.9k quads, 188 poles; was refused); R128 at the top level lays out (110 poles; was holes). Smoothed shark, Curvature merge then Patch layout at R384: 417k quads, 408 poles, spread 0.28, 158 s.
+- The same merge run twice can end on slightly different quad counts since the solver race (the winning copy depends on timing); patches and poles come out the same.
+
 ## 2026-12-02 — Quad flow: Patch layout on big merges, all cores (dev-only)
 - Merge: a marching-cubes edge whose corner sits exactly on the surface put several vertices on one point; the weld fused them and left holes, so big merges (chameleon R384, shark R256) came out not watertight and Patch layout refused them. The crossing is kept off the corners now (both shader twins); the merge log counts triangles the weld collapsed.
 - Trace: the cross field is solved on up to 16 threads (sums in fixed slices, so any thread count gives the same answer); 2.3M faces 40 s to 15 s.

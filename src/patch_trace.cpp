@@ -1329,6 +1329,63 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
         }
         if (!fixed) break;
     }
+    // a ring no cut could open (round a thin tip: sharkface's fin at R180, 2026-12-03) swallows the smaller
+    // side it wraps, so ring + tip are one disc; the corner fixes below give it 3..5 sides. One bad patch
+    // used to throw the whole layout away. The paths on that side go, with their mirror twins; none can
+    // reach past the ring without cutting it, and a ring that has one is left alone (as is a big side).
+    {
+        std::set<int> skip;                                   // rings left alone, by their lowest face
+        for (int guard = 0; guard < 16; ++guard) {
+            const State S = analyse();
+            int r = -1, f_lo = -1;
+            std::vector<uint8_t> seen(S.info.size(), 0);
+            for (int f = 0; f < nf && r < 0; ++f) {
+                const int l = S.lab[size_t(f)];
+                if (seen[size_t(l)]) continue;
+                seen[size_t(l)] = 1;
+                if (S.info[size_t(l)].why == "not a disc (euler 0)" && !skip.count(f)) { r = l; f_lo = f; }
+            }
+            if (r < 0) break;
+            std::vector<int> side(size_t(nf), -1), stk; std::vector<double> sarea;   // -2 = the ring
+            for (int f = 0; f < nf; ++f) if (S.lab[size_t(f)] == r) side[size_t(f)] = -2;
+            for (int f0 = 0; f0 < nf; ++f0) {
+                if (side[size_t(f0)] != -1) continue;
+                const int c = int(sarea.size()); sarea.push_back(0.0);
+                side[size_t(f0)] = c; stk.assign(1, f0);
+                while (!stk.empty()) {
+                    const int f = stk.back(); stk.pop_back(); sarea[size_t(c)] += FAR[size_t(f)];
+                    for (int k = 0; k < 3; ++k) {
+                        const int g = HF[size_t(TW[size_t(3 * f + k)])];
+                        if (side[size_t(g)] == -1) { side[size_t(g)] = c; stk.push_back(g); }
+                    }
+                }
+            }
+            const int sm = sarea.size() == 2 && sarea[1] < sarea[0] ? 1 : 0;
+            if (sarea.size() != 2 || sarea[size_t(sm)] > o.max_area * TOTA) {
+                std::printf("   [ring] patch %d left alone (%zu sides off it, smaller %.1f%% of the surface)\n", r, sarea.size(),
+                            sarea.empty() ? 0.0 : 100.0 * sarea[size_t(sm)] / TOTA);
+                skip.insert(f_lo); continue;
+            }
+            std::vector<uint8_t> inE(size_t(NE), 0);
+            for (int f = 0; f < nf; ++f) if (side[size_t(f)] == sm) for (int k = 0; k < 3; ++k) inE[size_t(EID[size_t(3 * f + k)])] = 1;
+            std::set<int> drop; bool leaks = false;
+            for (const auto& kv : a_he) {
+                bool any = false, all = true;
+                for (int h : kv.second) { const bool i = inE[size_t(EID[size_t(h)])]; any = any || i; all = all && i; }
+                if (!any) continue;
+                if (!all) { leaks = true; break; }
+                drop.insert(kv.first);
+            }
+            if (leaks || drop.empty()) {
+                std::printf("   [ring] patch %d left alone (%s)\n", r, leaks ? "a path runs out past it" : "nothing inside to drop");
+                skip.insert(f_lo); continue;
+            }
+            if (SYM) { const std::set<int> d0 = drop; for (int id : d0) for (int g : twin_group(id)) drop.insert(g); }
+            for (int id : drop) paths.erase(id);
+            std::printf("   [ring] patch %d swallows the tip it wraps (%.2f%% of the surface): %zu paths dropped\n", r,
+                        100.0 * sarea[size_t(sm)] / TOTA, drop.size());
+        }
+    }
 
     State S = analyse();
     const int np_ = int(S.info.size());
@@ -1414,12 +1471,13 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
             st.n = int(cs.size()); st.valid = true; st.why.clear();
         }
     }
-    // too many sides for the fill (a 6-sided patch round a 5-pole pair the paths couldn't split): drop the
-    // flattest corner (on the mirror line when there is one, else the flattest mirrored pair); the node
-    // there becomes a pole of the patches next door
+    // too many sides for the fill (a 6-sided patch round a 5-pole pair the paths couldn't split; an 8-sided
+    // one on the mirror line of a smoothed sharkface, 2026-12-03): drop the flattest corners until 5 are left
+    // (on the mirror line when there is one, else the flattest mirrored pair); each node dropped becomes a
+    // pole of the patches next door. One such patch used to throw the whole layout away.
     for (int r = 0; r < np_; ++r) {
         PInfo& st = S.info.mut(size_t(r));
-        if (st.valid || !st.has_loop || st.n != o.max_sides + 1) continue;
+        if (st.valid || !st.has_loop || st.n <= o.max_sides) continue;
         if (SYM && px[size_t(r)] < -1e-3) { mirror_after.push_back(r); continue; }
         const int m = int(st.loop.size());
         auto turn = [&](int q) {                // bend of the border at corner q, over two edges each way
@@ -1428,22 +1486,35 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
             const P3 a = unit(V[size_t(c)] - V[size_t(b0)]), b = unit(V[size_t(f0)] - V[size_t(c)]);
             return std::acos(std::max(-1.0, std::min(1.0, dot(a, b))));
         };
-        std::vector<int> drop;
         const bool self_twin = SYM && std::abs(px[size_t(r)]) <= 1e-3;
-        int flat = -1;
-        for (int q : st.cq) {
-            if (self_twin && !SEAM[size_t(HB[size_t(st.loop[size_t(q)])])]) continue;
-            if (flat < 0 || turn(q) < turn(flat)) flat = q;
+        std::vector<int> cs = st.cq;
+        auto on_seam = [&](int q) { return SEAM[size_t(HB[size_t(st.loop[size_t(q)])])] != 0; };
+        auto twin_q = [&](int q) {
+            const int tv = TWV[size_t(HB[size_t(st.loop[size_t(q)])])];
+            for (int x : cs) if (x != q && HB[size_t(st.loop[size_t(x)])] == tv) return x;
+            return -1;
+        };
+        while (int(cs.size()) > o.max_sides) {
+            std::vector<int> drop;
+            if (!self_twin) {
+                int flat = -1;
+                for (int q : cs) if (flat < 0 || turn(q) < turn(flat)) flat = q;
+                drop = {flat};
+            } else {                            // its own twin: one on the mirror line, or a mirrored pair
+                int fs = -1, fp = -1;
+                for (int q : cs) {
+                    if (on_seam(q)) { if (fs < 0 || turn(q) < turn(fs)) fs = q; }
+                    else if (twin_q(q) >= 0 && (fp < 0 || turn(q) < turn(fp))) fp = q;
+                }
+                const int over = int(cs.size()) - o.max_sides;
+                if (fs >= 0 && (over == 1 || fp < 0)) drop = {fs};
+                else if (fp >= 0 && int(cs.size()) >= 5) drop = {fp, twin_q(fp)};
+                else if (fs >= 0) drop = {fs};
+            }
+            if (drop.empty()) break;
+            cs.erase(std::remove_if(cs.begin(), cs.end(), [&](int q) { return std::count(drop.begin(), drop.end(), q) > 0; }), cs.end());
         }
-        if (flat >= 0) drop.push_back(flat);
-        else if (self_twin) {                   // no corner on the mirror line: drop the flattest mirrored pair
-            for (int q : st.cq) if (flat < 0 || turn(q) < turn(flat)) flat = q;
-            const int tv = TWV[size_t(HB[size_t(st.loop[size_t(flat)])])];
-            for (int q : st.cq) if (q != flat && HB[size_t(st.loop[size_t(q)])] == tv) drop = {flat, q};
-        }
-        if (drop.empty()) continue;
-        std::vector<int> cs;
-        for (int q : st.cq) if (!std::count(drop.begin(), drop.end(), q)) cs.push_back(q);
+        if (int(cs.size()) > o.max_sides || int(cs.size()) < 3) continue;
         std::printf("   [too many sides] patch %d: %d -> %zu sides\n", r, st.n, cs.size());
         st.corners.clear();
         for (int q : cs) st.corners.push_back({HB[size_t(st.loop[size_t(q)])], HF[size_t(st.loop[size_t(q)])]});
