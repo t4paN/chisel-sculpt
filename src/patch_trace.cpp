@@ -27,6 +27,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
+#include <cstring>
+#include <deque>
 #include <iterator>
 #include <limits>
 #include <map>
@@ -37,6 +39,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #ifndef __EMSCRIPTEN__
@@ -245,10 +248,281 @@ int orient_faces(std::vector<int32_t>& F, Pool& pool) {
     return total;
 }
 
+// Tiny tunnels (2026-12-04): the merge's marching cubes can bridge two surfaces a voxel or two apart, leaving a
+// handle a few edges round. No patch round one can be a disc, so the whole layout failed (gogginz-new1_007,
+// spiderfacemf, thefloater: 3 of 18 fresh sculpts; no retried trace helped). Each is found as a ball of up to
+// kRings edge rings round a vertex that stops being a disc, cut out, and its border loops capped with fans,
+// kept only when that lowers the genus: a ball round a thin limb separates the surface when cut (left alone), and
+// holes wider than the ball are real (left alone). A mirrored surface closes a tunnel with its twin (one region
+// when they touch, as on the mirror line), so the trace still finds every vertex's twin. F must be wound
+// consistently (orient_faces first). Returns the number of cuts; only then are F rewritten and Vout filled
+// (V plus the cap centres, unused vertices dropped).
+int close_tiny_tunnels(const std::vector<double>& V, std::vector<int32_t>& F, std::vector<double>& Vout) {
+    constexpr int kRings = 6;
+    const auto T0 = std::chrono::steady_clock::now();
+    int nv = int(V.size() / 3);
+    std::vector<double> X = V;                                  // V plus cap centres
+    std::vector<char> dead(F.size() / 3, 0);                    // faces cut out
+    // genus of a closed surface: (2 * shells - euler) / 2
+    auto genus = [&]() {
+        const int nf = int(F.size() / 3);
+        std::vector<int> par(static_cast<size_t>(nv)); std::iota(par.begin(), par.end(), 0);
+        auto find = [&](int x) { while (par[size_t(x)] != x) x = par[size_t(x)] = par[size_t(par[size_t(x)])]; return x; };
+        std::vector<char> used(size_t(nv), 0); int nfl = 0;
+        for (int f = 0; f < nf; ++f) {
+            if (dead[size_t(f)]) continue;
+            ++nfl;
+            const int a = F[3 * size_t(f)], b = F[3 * size_t(f) + 1], c = F[3 * size_t(f) + 2];
+            used[size_t(a)] = used[size_t(b)] = used[size_t(c)] = 1;
+            par[size_t(find(a))] = find(b); par[size_t(find(b))] = find(c);
+        }
+        int nvu = 0, shells = 0;
+        for (int v = 0; v < nv; ++v) if (used[size_t(v)]) { ++nvu; shells += find(v) == v; }
+        const int euler = nvu - 3 * nfl / 2 + nfl;
+        return std::make_pair((2 * shells - euler) / 2, shells);
+    };
+    const auto g0 = genus();
+    if (g0.first <= 0) return 0;
+    // mirror twins by exact position (the merge reflects the +x half, so twins are bit-exact); -0 counts as 0
+    std::vector<int> tw(size_t(nv), -1);
+    {
+        auto key = [&](double x, double y, double z) {
+            uint64_t h = 1469598103934665603ull;
+            for (double d : {x + 0.0, y + 0.0, z + 0.0}) { uint64_t u; std::memcpy(&u, &d, 8); h = (h ^ u) * 1099511628211ull; }
+            return h;
+        };
+        std::unordered_map<uint64_t, int> at; at.reserve(size_t(nv));
+        for (int v = 0; v < nv; ++v) at[key(X[3 * size_t(v)], X[3 * size_t(v) + 1], X[3 * size_t(v) + 2])] = v;
+        int hit = 0;
+        for (int v = 0; v < nv; ++v) {
+            auto it = at.find(key(-X[3 * size_t(v)], X[3 * size_t(v) + 1], X[3 * size_t(v) + 2]));
+            if (it != at.end()) { tw[size_t(v)] = it->second; ++hit; }
+        }
+        if (hit < nv) tw.assign(size_t(nv), -1);                // not mirrored (every vertex needs its twin)
+    }
+    const bool sym = nv > 0 && tw[0] >= 0;
+    int cuts = 0, g = g0.first;
+    std::vector<int> vf_start, vf, dist(size_t(nv), -1), touched;
+    auto build_vf = [&]() {
+        const int nf = int(F.size() / 3);
+        vf_start.assign(size_t(nv) + 1, 0);
+        for (int f = 0; f < nf; ++f) if (!dead[size_t(f)]) for (int k = 0; k < 3; ++k) vf_start[size_t(F[3 * size_t(f) + size_t(k)]) + 1]++;
+        for (int v = 0; v < nv; ++v) vf_start[size_t(v) + 1] += vf_start[size_t(v)];
+        vf.assign(size_t(vf_start[size_t(nv)]), 0);
+        std::vector<int> fl(vf_start.begin(), vf_start.end() - 1);
+        for (int f = 0; f < nf; ++f) if (!dead[size_t(f)]) for (int k = 0; k < 3; ++k) vf[size_t(fl[size_t(F[3 * size_t(f) + size_t(k)])]++)] = f;
+    };
+    auto face_of = [&](int a, int b, int c) {                   // the live face on these three vertices, or -1
+        if (a < 0 || b < 0 || c < 0) return -1;                 // a cap centre: no twin known
+        for (int j = vf_start[size_t(a)]; j < vf_start[size_t(a) + 1]; ++j) {
+            const int f = vf[size_t(j)]; int m = 0;
+            for (int k = 0; k < 3; ++k) { const int x = F[3 * size_t(f) + size_t(k)]; m += x == a || x == b || x == c; }
+            if (m == 3) return f;
+        }
+        return -1;
+    };
+    // cut out these faces and cap each border loop with a fan, if every border vertex has one border edge out,
+    // the surface stays in one piece per shell, and the genus drops; else change nothing
+    int ring_k = 0;                                             // the ball's rings, for the log
+    auto try_close = [&](const std::vector<int>& R) -> bool {
+        std::unordered_set<int> in(R.begin(), R.end());
+        std::unordered_map<int, int> nxt;                       // border half-edge of a kept face: start -> end
+        std::vector<std::pair<int, int>> outer;                 // (border vertex, the kept face on that border edge)
+        for (int f : R)
+            for (int k = 0; k < 3; ++k) {
+                const int a = F[3 * size_t(f) + size_t(k)], b = F[3 * size_t(f) + size_t((k + 1) % 3)];
+                const int o = [&] {                             // the kept face running b -> a
+                    for (int j = vf_start[size_t(b)]; j < vf_start[size_t(b) + 1]; ++j) {
+                        const int h = vf[size_t(j)];
+                        if (in.count(h)) continue;
+                        for (int m = 0; m < 3; ++m)
+                            if (F[3 * size_t(h) + size_t(m)] == b && F[3 * size_t(h) + size_t((m + 1) % 3)] == a) return h;
+                    }
+                    return -1;
+                }();
+                if (o < 0) continue;                            // inside the region
+                if (nxt.count(b)) return false;                 // two border edges out of one vertex: a pinch
+                nxt[b] = a; outer.push_back({b, o});
+            }
+        if (nxt.empty()) return false;
+        std::vector<std::vector<int>> loops;
+        std::unordered_set<int> seen;
+        for (const auto& kv : nxt) {
+            if (seen.count(kv.first)) continue;
+            std::vector<int> lp; int v = kv.first;
+            while (!seen.count(v)) { seen.insert(v); lp.push_back(v); auto it = nxt.find(v); if (it == nxt.end()) return false; v = it->second; }
+            if (v != kv.first || lp.size() < 3) return false;
+            loops.push_back(lp);
+        }
+        std::set<std::pair<int, int>> e; std::unordered_set<int> rv;
+        for (int f : R)
+            for (int k = 0; k < 3; ++k) {
+                const int a = F[3 * size_t(f) + size_t(k)], b = F[3 * size_t(f) + size_t((k + 1) % 3)];
+                e.insert({std::min(a, b), std::max(a, b)}); rv.insert(a);
+            }
+        const int euler_r = int(rv.size()) - int(e.size()) + int(R.size());
+        const int gain = int(loops.size()) - euler_r;           // euler gained by the cut + caps = 2 x genus lost
+        if (gain <= 0 || (gain & 1)) return false;
+        // still one piece? Searches out from every loop at once over the kept faces, joined where they meet. One
+        // that runs dry while loops are still apart has cut a piece off (a thin limb's tip): stopping there costs
+        // that piece only, where a whole-surface count per try took 3.4 s on gogginz (2026-12-04)
+        {
+            const int L = int(loops.size());
+            std::unordered_map<int, int> loop_of;
+            for (int i = 0; i < L; ++i) for (int v : loops[size_t(i)]) loop_of[v] = i;
+            std::vector<int> up(static_cast<size_t>(L)); std::iota(up.begin(), up.end(), 0);
+            auto fr = [&](int x) { while (up[size_t(x)] != x) x = up[size_t(x)] = up[size_t(up[size_t(x)])]; return x; };
+            std::vector<long> act(size_t(L), 0); int roots = L;
+            std::unordered_map<int, int> fl; std::deque<int> q;
+            auto join = [&](int a, int b) { a = fr(a); b = fr(b); if (a == b) return; up[size_t(b)] = a; act[size_t(a)] += act[size_t(b)]; --roots; };
+            for (const auto& bo : outer) {
+                const int li = loop_of[bo.first];
+                auto it = fl.find(bo.second);
+                if (it == fl.end()) { fl[bo.second] = li; q.push_back(bo.second); ++act[size_t(li)]; }
+                else join(it->second, li);
+            }
+            bool cut_off = false;
+            while (!q.empty() && roots > 1 && !cut_off) {
+                const int f = q.front(); q.pop_front();
+                const int r = fr(fl[f]); --act[size_t(r)];
+                for (int k = 0; k < 3; ++k) {
+                    const int a = F[3 * size_t(f) + size_t(k)], b = F[3 * size_t(f) + size_t((k + 1) % 3)];
+                    int nb = -1;
+                    for (int j = vf_start[size_t(b)]; j < vf_start[size_t(b) + 1] && nb < 0; ++j) {
+                        const int h = vf[size_t(j)];
+                        if (in.count(h)) continue;
+                        for (int m = 0; m < 3; ++m)
+                            if (F[3 * size_t(h) + size_t(m)] == b && F[3 * size_t(h) + size_t((m + 1) % 3)] == a) { nb = h; break; }
+                    }
+                    if (nb < 0) continue;
+                    auto it = fl.find(nb);
+                    if (it == fl.end()) { const int rr = fr(r); fl[nb] = rr; q.push_back(nb); ++act[size_t(rr)]; }
+                    else join(r, it->second);
+                }
+                if (roots > 1 && act[size_t(fr(r))] == 0) cut_off = true;
+            }
+            if (cut_off || roots > 1) return false;
+        }
+        for (int f : R) dead[size_t(f)] = 1;
+        for (const auto& lp : loops) {
+            double c[3] = {0, 0, 0};
+            for (int v : lp) for (int d = 0; d < 3; ++d) c[d] += X[3 * size_t(v) + size_t(d)];
+            const int cv = nv++;
+            for (int d = 0; d < 3; ++d) X.push_back(c[d] / double(lp.size()));
+            for (int v : lp) { F.push_back(nxt[v]); F.push_back(v); F.push_back(cv); }   // a kept face runs v -> nxt[v]: the cap the other way
+            dead.resize(F.size() / 3, 0);
+        }
+        tw.resize(size_t(nv), -1); dist.resize(size_t(nv), -1);
+        g -= gain / 2;
+        {   // where, for the log (the region's middle, +x half when mirrored)
+            double c[3] = {0, 0, 0}; int n = 0;
+            for (int f : R) for (int m = 0; m < 3; ++m) {
+                const int v = F[3 * size_t(f) + size_t(m)];
+                if (sym && X[3 * size_t(v)] < 0) continue;
+                for (int d = 0; d < 3; ++d) c[d] += X[3 * size_t(v) + size_t(d)];
+                ++n;
+            }
+            if (n) std::printf("[trace]   tunnel %d edge rings across at (%+.2f %+.2f %+.2f)\n", ring_k, c[0] / n, c[1] / n, c[2] / n);
+        }
+        return true;
+    };
+    build_vf();
+    std::vector<char> tried(size_t(nv), 0);   // in a region that was no tunnel (a thin limb): no seed again
+    // each ball's faces and vertices carry its stamp (hash sets here were 3.4 s on gogginz, 2026-12-04)
+    std::vector<int> fst(F.size() / 3, 0), vst(size_t(nv), 0), ring, nr, R;
+    int stamp = 0;
+    auto across = [&](int a, int b) {                           // the live face running b -> a, or -1
+        for (int j = vf_start[size_t(b)]; j < vf_start[size_t(b) + 1]; ++j) {
+            const int h = vf[size_t(j)];
+            for (int m = 0; m < 3; ++m)
+                if (F[3 * size_t(h) + size_t(m)] == b && F[3 * size_t(h) + size_t((m + 1) % 3)] == a) return h;
+        }
+        return -1;
+    };
+    // no scan again from the start after a cut: closing a tunnel can't open one elsewhere
+    for (int s = 0; s < nv && g > 0; ++s) {
+        if (vf_start[size_t(s) + 1] == vf_start[size_t(s)]) continue;      // cut out already
+        if (s < int(tried.size()) && tried[size_t(s)]) continue;
+        if (sym && X[3 * size_t(s)] < 0) continue;                         // the +x twin finds it
+        // grow the ball ring by ring; faces join when all three corners are in; euler kept as they join
+        for (int v : touched) dist[size_t(v)] = -1;
+        touched.assign(1, s); dist[size_t(s)] = 0;
+        ++stamp; ring.assign(1, s); R.clear();
+        int nvr = 0, ner = 0;
+        bool found = false;
+        for (int k = 1; k <= kRings && !found; ++k) {
+            nr.clear();
+            for (int u : ring)
+                for (int j = vf_start[size_t(u)]; j < vf_start[size_t(u) + 1]; ++j)
+                    for (int m = 0; m < 3; ++m) {
+                        const int w = F[3 * size_t(vf[size_t(j)]) + size_t(m)];
+                        if (dist[size_t(w)] < 0) { dist[size_t(w)] = k; touched.push_back(w); nr.push_back(w); }
+                    }
+            ring.swap(nr);
+            for (int u : ring)
+                for (int j = vf_start[size_t(u)]; j < vf_start[size_t(u) + 1]; ++j) {
+                    const int f = vf[size_t(j)];
+                    if (fst[size_t(f)] == stamp) continue;
+                    bool all = true;
+                    for (int m = 0; m < 3; ++m) all = all && dist[size_t(F[3 * size_t(f) + size_t(m)])] >= 0;
+                    if (!all) continue;
+                    fst[size_t(f)] = stamp; R.push_back(f);
+                    for (int m = 0; m < 3; ++m) {
+                        const int a = F[3 * size_t(f) + size_t(m)], b = F[3 * size_t(f) + size_t((m + 1) % 3)];
+                        if (vst[size_t(a)] != stamp) { vst[size_t(a)] = stamp; ++nvr; }
+                        const int o = across(a, b);
+                        if (o < 0 || fst[size_t(o)] != stamp) ++ner;     // not shared with a face already in
+                    }
+                }
+            ring_k = k;
+            if (R.empty() || nvr - ner + int(R.size()) == 1) continue;     // still a disc
+            found = true;
+        }
+        if (!found) continue;
+        if (sym) {                                                          // the twin region too
+            const size_t n0 = R.size();
+            bool ok = true;
+            for (size_t i = 0; i < n0 && ok; ++i) {
+                const int f = R[i];
+                const int t = face_of(tw[size_t(F[3 * size_t(f)])], tw[size_t(F[3 * size_t(f) + 1])], tw[size_t(F[3 * size_t(f) + 2])]);
+                if (t < 0) ok = false;
+                else if (fst[size_t(t)] != stamp) { fst[size_t(t)] = stamp; R.push_back(t); }
+            }
+            if (!ok) continue;
+        }
+        if (!try_close(R)) {
+            for (int f : R) for (int m = 0; m < 3; ++m) { const int v = F[3 * size_t(f) + size_t(m)]; if (v < int(tried.size())) tried[size_t(v)] = 1; }
+            continue;
+        }
+        ++cuts;
+        build_vf();
+        fst.resize(F.size() / 3, 0); vst.resize(size_t(nv), 0);
+    }
+    if (!cuts) return 0;
+    // drop the cut-out faces and the vertices nothing uses any more
+    std::vector<int32_t> F2; std::vector<int> remap(size_t(nv), -1); Vout.clear();
+    for (size_t f = 0; f < F.size() / 3; ++f) {
+        if (dead[f]) continue;
+        for (int k = 0; k < 3; ++k) {
+            int& r = remap[size_t(F[3 * f + size_t(k)])];
+            if (r < 0) { r = int(Vout.size() / 3); for (int d = 0; d < 3; ++d) Vout.push_back(X[3 * size_t(F[3 * f + size_t(k)]) + size_t(d)]); }
+            F2.push_back(r);
+        }
+    }
+    F.swap(F2);
+    nv = int(Vout.size() / 3); dead.assign(F.size() / 3, 0);
+    g = genus().first;                                          // counted again on the result, not trusted from the sums
+    std::printf("[trace] closed %d tiny tunnel(s)%s: genus %d -> %d [%.2f s]\n", cuts, sym ? " (with their mirror twins)" : "", g0.first, g,
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - T0).count());
+    return cuts;
+}
+
 } // namespace
 
-bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_in, const TraceOptions& o,
-                  Graph& out, std::vector<std::pair<int, int>>& corners_out) {
+// One trace. broken = patches still breaking a validity rule after the clean-up (the fill can't use those).
+static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t>& Fd_in, const TraceOptions& o,
+                       Graph& out, std::vector<std::pair<int, int>>& corners_out, int& broken) {
+    broken = 0;
     const auto T0 = std::chrono::steady_clock::now();
     auto secs = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - T0).count(); };
 #ifdef __EMSCRIPTEN__
@@ -256,8 +530,8 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
 #else
     Pool pool(int(std::min(std::max(1u, std::thread::hardware_concurrency()), 16u)));
 #endif
-    std::vector<int32_t> Fd = Fd_in;           // out.F carries this copy, so the fill sees the same winding
-    if (const int nfl = orient_faces(Fd, pool); nfl > 0) std::printf("[trace] %d faces were wound against their neighbours: flipped\n", nfl);
+    const std::vector<int32_t>& Fd = Fd_in;    // wound consistently and tunnels closed by trace_layout; out.F carries it
+    const std::vector<double>& Vd = Vin;
     const int nv = int(Vd.size() / 3), nf = int(Fd.size() / 3), nh = 3 * nf;
     std::vector<P3> V(static_cast<size_t>(nv));
     for (int i = 0; i < nv; ++i) V[size_t(i)] = {Vd[3 * size_t(i)], Vd[3 * size_t(i) + 1], Vd[3 * size_t(i) + 2]};
@@ -1807,6 +2081,7 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
         for (int f = 0; f < nf; ++f) if (S.lab[size_t(f)] == r) { c = c + fv(f, 0) + fv(f, 1) + fv(f, 2); k += 3; }
         c = c * (1.0 / std::max(1, k));
         std::printf("   [invalid after clean-up] patch %d: %s, %d faces at (%+.2f %+.2f %+.2f)\n", r, st.why.c_str(), pcnt[size_t(r)], c.x, c.y, c.z);
+        ++broken;
     }
     {
         std::map<int, int> ns; int nbad = 0, g = 0, vm = 0, sz = 0, sm = 0; double amax = 0;
@@ -1875,6 +2150,48 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
     }
     std::printf("[out] %zu arcs, %d nodes, %zu corners [%.1f s]\n", out.arcs.size(), nnodes, corners_out.size(), secs());
     std::fflush(stdout);
+    return true;
+}
+
+// A patch left broken after the clean-up used to throw the whole layout away. Some are just unlucky: dinohead's
+// mirror-line patch with an inward turn (grid +0.3%, 2026-12-04) survived 114 repair cuts, but 3 of 5 traces with
+// other seeds or curvature pull came out clean (spread 0.19-0.20, the unnudged run 0.17). So a broken trace is
+// traced again with those, and the first clean one kept; none clean: the first, as before (the fill refuses it).
+// Wolfie at +0.3% (a midline patch round two islands, inward turns at the ears) wanted less pull, or 24/40 seeds.
+// 20 seeds stays first: the models it rescued keep their layout.
+bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_in, const TraceOptions& o,
+                  Graph& out, std::vector<std::pair<int, int>>& corners_out) {
+    std::vector<int32_t> F = Fd_in;            // out.F carries this copy, so the fill sees the same winding
+    {
+#ifdef __EMSCRIPTEN__
+        Pool pool(1);
+#else
+        Pool pool(int(std::min(std::max(1u, std::thread::hardware_concurrency()), 16u)));
+#endif
+        if (const int nfl = orient_faces(F, pool); nfl > 0) std::printf("[trace] %d faces were wound against their neighbours: flipped\n", nfl);
+    }
+    std::vector<double> Vclosed;               // the input with its tiny tunnels closed (out.V carries it); empty: none
+    close_tiny_tunnels(Vd, F, Vclosed);
+    const std::vector<double>& V = Vclosed.empty() ? Vd : Vclosed;
+    int broken = 0;
+    if (!trace_once(V, F, o, out, corners_out, broken)) return false;
+    if (!broken) return true;
+    struct Alt { int seeds; double lam_k; };
+    static const Alt alts[] = {{20, 1.0}, {0, 0.8}, {34, 1.0}, {24, 1.0}, {0, 1.2}};     // 0 seeds: as given
+    for (const Alt& a : alts) {
+        TraceOptions o2 = o;
+        if (a.seeds) o2.seeds = a.seeds;
+        o2.lam = o.lam * a.lam_k;
+        o2.dump_prefix.clear();
+        std::printf("[trace] %d patch(es) still broken: tracing again with %d seeds, curvature pull %g\n", broken, o2.seeds, o2.lam);
+        Graph g2; std::vector<std::pair<int, int>> c2; int b2 = 0;
+        if (trace_once(V, F, o2, g2, c2, b2) && b2 == 0) {
+            std::printf("[trace] clean on the retry\n");
+            out = std::move(g2); corners_out = std::move(c2);
+            return true;
+        }
+    }
+    std::printf("[trace] no retry came out clean: keeping the first trace\n");
     return true;
 }
 

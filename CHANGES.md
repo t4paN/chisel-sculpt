@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-04 — Patch layout: tiny tunnels closed, broken traces retried
+- Tunnels a voxel or two across (the merge bridging two surfaces that nearly touch) are cut out and capped before the trace, together with their mirror twins; real holes, straps and thin limbs are left alone. Only surfaces with handles pay for the search (gogginz 0.7 s, most nothing).
+- A trace that still leaves a broken patch is traced again with other seeds or curvature pull (up to 5 tries), and the first clean one is kept.
+- 33 app runs: the 30 that laid out are byte for byte the same, the 3 that failed now lay out. 30 grid nudges (dinohead, wolfie, shark) and 20 sculpts not tried before all lay out.
+
 ## 2026-12-04 — Patch layout without HiGHS (removed)
 - The vendored HiGHS solver is gone: the GPU count solver does the row counts alone. Where HiGHS used to prove "no answer" before the next try (mirrored -> unmirrored, then 3/5 pairs), the same ladder now runs on the GPU's word; that word was already a proof in every case seen (an arc no wire reaches can't change).
 - 33 app runs (30 sculpts, R128, mirror on and off) give byte for byte the same result as the HiGHS build, same times: 30 laid out, 3 failed the trace in both. Orc and goggs on the command line too. The native app shrinks 15.9 -> 8.8 MB; 655 files leave the repo.
