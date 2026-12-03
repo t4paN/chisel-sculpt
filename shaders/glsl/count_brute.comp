@@ -3,7 +3,9 @@
 // one given or every one at once. Every closed chain of 2 or 3 wires out of t and back (t -> v1 -> t, t -> v1 -> v2
 // -> t), each wire +1 or -1 cell, priced on one copy of the counts without changing it. One invocation per
 // (first wire, second wire, their two signs); it tries every closing third wire itself. Out per invocation:
-// the best price change and the chain (adjacency entries, top bit = +1), or +inf.
+// the best price change and the chain (adjacency entries, top bit = +1), or +inf. One that lowers the price also
+// goes on a short list (5 words: invocation, then its 4), so the CPU reads a few thousand of those instead of the
+// whole table (12 MB a round on a 606k chameleon); only when the list overflows does it read the table.
 #version 430
 layout(local_size_x = 64) in;
 
@@ -11,6 +13,7 @@ layout(std430, binding = 40) readonly buffer ProbI { uint pi[]; };
 layout(std430, binding = 41) readonly buffer ProbF { float pf[]; };
 layout(std430, binding = 42) buffer Cnt { int cnt[]; };          // the one answer, at 0
 layout(std430, binding = 49) buffer Out { uint outb[]; };
+layout(std430, binding = 50) buffer List { uint ln; uint le[]; };   // count (reset to 0 before each dispatch), entries
 
 layout(std140, binding = 63) uniform Params {
     uint na; uint ng; uint nw; uint no;
@@ -187,8 +190,20 @@ void main() {
         }
     }
     if (bestv >= 1e29) return;
+    uint o1 = j1 | (s1 > 0 ? 0x80000000u : 0u);
+    uint o2 = j2 | (s2 > 0 ? 0x80000000u : 0u);
     outb[id * 4u] = floatBitsToUint(bestv);
-    outb[id * 4u + 1u] = j1 | (s1 > 0 ? 0x80000000u : 0u);
-    outb[id * 4u + 2u] = j2 | (s2 > 0 ? 0x80000000u : 0u);
+    outb[id * 4u + 1u] = o1;
+    outb[id * 4u + 2u] = o2;
     outb[id * 4u + 3u] = bj3;
+    if (bestv < -1e-3) {                      // the CPU's test for "pays", in the same float
+        uint k = atomicAdd(ln, 1u);
+        if (5u * k + 5u <= uint(le.length())) {
+            le[5u * k] = id;
+            le[5u * k + 1u] = floatBitsToUint(bestv);
+            le[5u * k + 2u] = o1;
+            le[5u * k + 3u] = o2;
+            le[5u * k + 4u] = bj3;
+        }
+    }
 }

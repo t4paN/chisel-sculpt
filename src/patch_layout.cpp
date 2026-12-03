@@ -398,23 +398,28 @@ struct Surf {
         if (dmax < 1e-3) tw = tw_;
         face_of.reserve(nf);
         for (size_t f = 0; f < nf; ++f) face_of[tri_key(F[f][0], F[f][1], F[f][2])] = int(f);
+        // these two only read the maps, one face each: all cores
         fn.resize(nf); fadj.assign(nf, {-1, -1, -1});
-        for (size_t f = 0; f < nf; ++f) {
-            const auto& t = F[f];
-            V3 c = cross(V[size_t(t[1])] - V[size_t(t[0])], V[size_t(t[2])] - V[size_t(t[0])]);
-            fn[f] = c * (1.0 / (norm(c) + 1e-30));
-            for (int k = 0; k < 3; ++k) {
-                const auto& e = ed.at(ekey(t[size_t((k + 1) % 3)], t[size_t((k + 2) % 3)]));
-                fadj[f][size_t(k)] = e[0] == int(f) ? e[1] : e[0];
+        par_for(int(nf), [&](int a, int b) {
+            for (size_t f = size_t(a); f < size_t(b); ++f) {
+                const auto& t = F[f];
+                V3 c = cross(V[size_t(t[1])] - V[size_t(t[0])], V[size_t(t[2])] - V[size_t(t[0])]);
+                fn[f] = c * (1.0 / (norm(c) + 1e-30));
+                for (int k = 0; k < 3; ++k) {
+                    const auto& e = ed.at(ekey(t[size_t((k + 1) % 3)], t[size_t((k + 2) % 3)]));
+                    fadj[f][size_t(k)] = e[0] == int(f) ? e[1] : e[0];
+                }
             }
-        }
+        });
         if (!tw.empty()) {
             ftw.assign(nf, -1);
-            for (size_t f = 0; f < nf; ++f) {
-                const auto& t = F[f];
-                auto it = face_of.find(tri_key(tw[size_t(t[0])], tw[size_t(t[1])], tw[size_t(t[2])]));
-                if (it != face_of.end()) ftw[f] = it->second;
-            }
+            par_for(int(nf), [&](int a, int b) {
+                for (size_t f = size_t(a); f < size_t(b); ++f) {
+                    const auto& t = F[f];
+                    auto it = face_of.find(tri_key(tw[size_t(t[0])], tw[size_t(t[1])], tw[size_t(t[2])]));
+                    if (it != face_of.end()) ftw[f] = it->second;
+                }
+            });
         }
     }
     V3 at(const SP& p) const {
@@ -592,6 +597,7 @@ struct Layout {
     std::unordered_map<uint64_t, int> aedge;
     int nreg = 0;
     std::vector<int> reg;
+    std::vector<uint64_t> reg_keys;                // the arc edges reg was labelled with, sorted
     std::vector<char> onarc;
     std::vector<int> nodes;
     std::vector<Sector> sec;
@@ -641,22 +647,30 @@ struct Layout {
             const auto& p = arcs[i].path;
             for (size_t k = 0; k + 1 < p.size(); ++k) aedge[ekey(p[k], p[k + 1])] = int(i);
         }
-        // faces joined across every non-arc edge; labelled in order of their first face
-        std::vector<int> par(nf); std::iota(par.begin(), par.end(), 0);
-        std::function<int(int)> find = [&](int x) {
-            while (par[size_t(x)] != x) { par[size_t(x)] = par[size_t(par[size_t(x)])]; x = par[size_t(x)]; }
-            return x;
-        };
-        for (const auto& kv : S.ed) {
-            if (kv.second[1] < 0 || aedge.count(kv.first)) continue;
-            int a = find(kv.second[0]), b = find(kv.second[1]);
-            if (a != b) par[size_t(std::max(a, b))] = std::min(a, b);
-        }
-        reg.assign(nf, -1); std::vector<int> lab(nf, -1); nreg = 0;
-        for (size_t f = 0; f < nf; ++f) {
-            int r = find(int(f));
-            if (lab[size_t(r)] < 0) lab[size_t(r)] = nreg++;
-            reg[f] = lab[size_t(r)];
+        // faces joined across every non-arc edge; labelled in order of their first face. The labels depend on
+        // the set of arc edges alone, so when that hasn't changed (arcs only split at a point: enough_nodes'
+        // 20 splits re-labelled 1.2M faces each, 1.9 s on a 606k chameleon, 2026-12-03) they stand.
+        std::vector<uint64_t> keys; keys.reserve(aedge.size());
+        for (const auto& kv : aedge) keys.push_back(kv.first);
+        std::sort(keys.begin(), keys.end());
+        if (keys != reg_keys || reg.size() != nf) {
+            reg_keys.swap(keys);
+            std::vector<int> par(nf); std::iota(par.begin(), par.end(), 0);
+            std::function<int(int)> find = [&](int x) {
+                while (par[size_t(x)] != x) { par[size_t(x)] = par[size_t(par[size_t(x)])]; x = par[size_t(x)]; }
+                return x;
+            };
+            for (const auto& kv : S.ed) {
+                if (kv.second[1] < 0 || aedge.count(kv.first)) continue;
+                int a = find(kv.second[0]), b = find(kv.second[1]);
+                if (a != b) par[size_t(std::max(a, b))] = std::min(a, b);
+            }
+            reg.assign(nf, -1); std::vector<int> lab(nf, -1); nreg = 0;
+            for (size_t f = 0; f < nf; ++f) {
+                int r = find(int(f));
+                if (lab[size_t(r)] < 0) lab[size_t(r)] = nreg++;
+                reg[f] = lab[size_t(r)];
+            }
         }
         onarc.assign(S.V.size(), 0);
         for (auto& a : arcs) {
@@ -1808,7 +1822,19 @@ struct Chart {
         // a vertex off the loop must have all its triangles in the patch (else there's another border)
         for (size_t i = 0; i < n; ++i)
             if (!fixed[i] && nfaces[i] != S.vf_start[size_t(gv[i]) + 1] - S.vf_start[size_t(gv[i])]) return false;
-        std::vector<std::vector<std::pair<int, double>>> nb(n);
+        // Neighbour weights, flat, one entry per neighbour: each of an edge's two triangles adds its share, merged
+        // here, so a solve round reads every neighbour once and in one run of memory (was a list per vertex with
+        // each neighbour in it twice). iw: 1 / the vertex's weight total (0: it can't move).
+        std::vector<int> nbo(n + 1, 0), nbi, at;
+        std::vector<double> nbw, iw(n, 0.0);
+        for (const auto& t : lt)
+            for (int c = 0; c < 3; ++c) if (!fixed[size_t(t[size_t(c)])]) nbo[size_t(t[size_t(c)]) + 1] += 2;
+        for (size_t i = 0; i < n; ++i) nbo[i + 1] += nbo[i];
+        nbi.assign(size_t(nbo[n]), -1); nbw.assign(size_t(nbo[n]), 0.0); at.assign(nbo.begin(), nbo.end() - 1);
+        auto add = [&](int i, int j, double w) {
+            for (int k = nbo[size_t(i)]; k < at[size_t(i)]; ++k) if (nbi[size_t(k)] == j) { nbw[size_t(k)] += w; return; }
+            nbi[size_t(at[size_t(i)])] = j; nbw[size_t(at[size_t(i)])] = w; at[size_t(i)]++;
+        };
         for (const auto& t : lt)
             for (int c = 0; c < 3; ++c) {
                 int i = t[size_t(c)], j = t[size_t((c + 1) % 3)], k = t[size_t((c + 2) % 3)];
@@ -1819,26 +1845,53 @@ struct Chart {
                 if (!(la > 0 && lb > 0)) continue;
                 double den = la * lb + dot(a, b), th = den > 1e-300 ? norm(cross(a, b)) / den : 1e6;   // tan(angle / 2)
                 th = std::min(th, 1e6);
-                nb[size_t(i)].push_back({j, th / la}); nb[size_t(i)].push_back({k, th / lb});
+                add(i, j, th / la); add(i, k, th / lb);
             }
+        {
+            int o = 0;
+            for (size_t i = 0; i < n; ++i) {
+                const int a = nbo[i], b = at[i];
+                nbo[i] = o;
+                for (int k = a; k < b; ++k) { nbi[size_t(o)] = nbi[size_t(k)]; nbw[size_t(o)] = nbw[size_t(k)]; ++o; }
+            }
+            nbo[n] = o; nbi.resize(size_t(o)); nbw.resize(size_t(o));
+        }
+        auto totals = [&]() {
+            for (size_t i = 0; i < n; ++i) {
+                double w = 0;
+                for (int k = nbo[i]; k < nbo[i + 1]; ++k) w += nbw[size_t(k)];
+                iw[i] = w > 0 ? 1.0 / w : 0.0;
+            }
+        };
+        totals();
         std::vector<int> inner;
         for (size_t i = 0; i < n; ++i) if (!fixed[i]) { inner.push_back(int(i)); uv[i] = cen; }
         // SOR; the factor is the textbook best for a grid this many points across
         std::vector<V2> start;
+        // The factor backs off in small steps and the calmer one is kept for the stretch rounds: halving its excess
+        // threw 1.97 down to 1.48, and every stretch round blew up from 1.97 again first (one 15k-point patch on a
+        // 606k chameleon ran 13k rounds, 3 s a fill; small steps settle in ~3k, 2026-12-03).
+        double om_keep = 0;
         auto solve = [&]() {
             const double D = std::max(2.0, std::sqrt(double(inner.size())) * 1.5);
             double om = 2.0 / (1.0 + std::sin(kPi / D)), last = kInf, best = kInf;
+            if (om_keep > 0) om = std::min(om, om_keep);
             start.resize(inner.size());
             for (size_t k = 0; k < inner.size(); ++k) start[k] = uv[size_t(inner[k])];
             for (int it = 0; it < 20000; ++it, ++iters) {
                 double md = 0;
                 for (int i : inner) {
-                    V2 s{0, 0}; double w = 0;
-                    for (const auto& e : nb[size_t(i)]) { s = s + uv[size_t(e.first)] * e.second; w += e.second; }
+                    const double w = iw[size_t(i)];
                     if (!(w > 0)) continue;
-                    V2 d = s * (1.0 / w) - uv[size_t(i)];
-                    uv[size_t(i)] = uv[size_t(i)] + d * om;
-                    md = std::max(md, std::fabs(d.x) + std::fabs(d.y));
+                    double sx = 0, sy = 0;
+                    for (int k = nbo[size_t(i)], k1 = nbo[size_t(i) + 1]; k < k1; ++k) {
+                        const V2& u = uv[size_t(nbi[size_t(k)])];
+                        sx += u.x * nbw[size_t(k)]; sy += u.y * nbw[size_t(k)];
+                    }
+                    V2& x = uv[size_t(i)];
+                    const double dx = sx * w - x.x, dy = sy * w - x.y;
+                    x.x += dx * om; x.y += dy * om;
+                    md = std::max(md, std::fabs(dx) + std::fabs(dy));
                 }
                 if (md < 1e-9) break;
                 // Blowing up: the weights aren't symmetric, so the factor can be too much for them, and the
@@ -1847,13 +1900,13 @@ struct Chart {
                 // calmer; at 1 (plain Gauss-Seidel) positive weights always settle.
                 if (!std::isfinite(md) || md > 100.0 * best) {
                     if (om <= 1.0) return false;
-                    om = om < 1.05 ? 1.0 : 1.0 + 0.5 * (om - 1.0);
+                    om = om < 1.05 ? 1.0 : 1.0 + 0.9 * (om - 1.0); om_keep = om;
                     for (size_t k = 0; k < inner.size(); ++k) uv[size_t(inner[k])] = start[k];
                     last = best = kInf;
                     continue;
                 }
                 best = std::min(best, md);
-                if (it > 50 && md > last * 1.5 && om > 1.05) om = 1.0 + 0.5 * (om - 1.0);   // not settling: calmer
+                if (it > 50 && md > last * 1.5 && om > 1.05) { om = 1.0 + 0.9 * (om - 1.0); om_keep = om; }   // not settling: calmer
                 last = md;
             }
             return true;
@@ -1900,11 +1953,12 @@ struct Chart {
             };
             stretch0 = stretch1 = stretch();
             for (int round = 0; round < 8; ++round) {
-                std::vector<V2> keep_uv = uv; auto keep_nb = nb;
-                for (int i : inner) for (auto& e : nb[size_t(i)]) e.second /= std::max(1e-3, sv[size_t(e.first)]);
-                if (!solve()) { uv = keep_uv; nb = keep_nb; break; }
+                std::vector<V2> keep_uv = uv; std::vector<double> keep_w = nbw, keep_iw = iw;
+                for (int i : inner) for (int k = nbo[size_t(i)]; k < nbo[size_t(i) + 1]; ++k) nbw[size_t(k)] /= std::max(1e-3, sv[size_t(nbi[size_t(k)])]);
+                totals();
+                if (!solve()) { uv = keep_uv; nbw = keep_w; iw = keep_iw; break; }
                 double s = stretch();
-                if (!(s < stretch1 * 0.995)) { uv = keep_uv; nb = keep_nb; break; }
+                if (!(s < stretch1 * 0.995)) { uv = keep_uv; nbw = keep_w; iw = keep_iw; break; }
                 stretch1 = s;
             }
         }
@@ -1990,8 +2044,11 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
         // every patch flattened onto its domain; a border vertex sits where its share of the side's
         // cells puts it, so border point i of a side lands exactly on domain point i / n
         std::vector<Chart> charts(size_t(L.nreg));
-        par_each(int(q.order.size()), [&](int oi) {
-            const int r = q.order[size_t(oi)];
+        // biggest first: a giant patch picked up last would leave every other thread idle while it ran
+        std::vector<int> big(q.order);
+        std::stable_sort(big.begin(), big.end(), [&](int a, int b) { return regf[size_t(a)].size() > regf[size_t(b)].size(); });
+        par_each(int(big.size()), [&](int oi) {
+            const int r = big[size_t(oi)];
             const auto& sides = q.sides[size_t(r)];
             const int n = int(sides.size());
             if (n < 3) return;

@@ -374,9 +374,11 @@ struct Dec {
         }
         gy.assign(W.size(), 0.0);
         for (size_t w = 0; w < W.size(); ++w) {
+            f += eps * y[w] * y[w];
+            if (fixed && (*fixed)[w]) continue;         // snapped: its slope is 0 (most of them, late in a snap)
             double s = 2.0 * eps * y[w];
             for (const auto& e : W[w].ent) s += e.second * gx[size_t(e.first)];
-            gy[w] = fixed && (*fixed)[w] ? 0.0 : s; f += eps * y[w] * y[w];
+            gy[w] = s;
         }
         if (len) *len = L;
         return f;
@@ -490,13 +492,13 @@ std::vector<int> snap(Dec& D, std::vector<double> y, int& passes, int& its) {
 }
 
 struct Gpu {
-    gpu::Buffer probI, probF, cnt, best, rep, sides, params, wcost, dist, pred, flag, out;
+    gpu::Buffer probI, probF, cnt, best, rep, sides, params, wcost, dist, pred, flag, out, list;
     gpu::ComputePipeline swarm, charges, brute;
     gpu::BindGroup bg_swarm, bg_charges, bg_brute;
     void release() {
         gpu::release_bind_group(bg_swarm); gpu::release_bind_group(bg_charges); gpu::release_bind_group(bg_brute);
         gpu::release_compute_pipeline(swarm); gpu::release_compute_pipeline(charges); gpu::release_compute_pipeline(brute);
-        for (gpu::Buffer* b : {&probI, &probF, &cnt, &best, &rep, &sides, &params, &wcost, &dist, &pred, &flag, &out})
+        for (gpu::Buffer* b : {&probI, &probF, &cnt, &best, &rep, &sides, &params, &wcost, &dist, &pred, &flag, &out, &list})
             if (b->size) gpu::release_buffer(*b);
     }
 };
@@ -683,14 +685,16 @@ bool solve_counts(const CountProblem& P, std::vector<int>& cnt_out) {
     const uint32_t per = uint32_t(std::max(maxdeg, 1)) * 4u, brute_threads = std::max(nadj, 1u) * per;
     {
         G.out = gpu::create_buffer(g_dev, nullptr, uint64_t(brute_threads) * 16, gpu::Usage::Storage | gpu::Usage::CopySrc);
+        // the short list: a sixteenth of the table (descents see ~2.5k on a 606k chameleon, of 757k)
+        G.list = gpu::create_buffer(g_dev, nullptr, 4 + uint64_t(brute_threads / 16 + 64) * 20, gpu::Usage::Storage | gpu::Usage::CopySrc);
         gpu::BindEntry le[] = {{40, gpu::Bind::StorageRead, G.probI.size}, {41, gpu::Bind::StorageRead, G.probF.size},
                                {42, gpu::Bind::StorageReadWrite, G.cnt.size}, {49, gpu::Bind::StorageReadWrite, G.out.size},
-                               {63, gpu::Bind::Uniform, sizeof(Params)}};
-        G.brute = gpu::create_compute_pipeline(g_dev, gpu::embedded_shader("count_brute"), le, 5);
+                               {50, gpu::Bind::StorageReadWrite, G.list.size}, {63, gpu::Bind::Uniform, sizeof(Params)}};
+        G.brute = gpu::create_compute_pipeline(g_dev, gpu::embedded_shader("count_brute"), le, 6);
         if (!G.brute.handle) { std::printf("   [gpu-counts] count_brute didn't compile\n"); G.release(); return false; }
         gpu::BindBufferEntry be[] = {{40, &G.probI, G.probI.size}, {41, &G.probF, G.probF.size}, {42, &G.cnt, G.cnt.size},
-                                     {49, &G.out, G.out.size}, {63, &G.params, sizeof(Params)}};
-        G.bg_brute = gpu::create_bind_group(g_dev, G.brute, be, 5);
+                                     {49, &G.out, G.out.size}, {50, &G.list, G.list.size}, {63, &G.params, sizeof(Params)}};
+        G.bg_brute = gpu::create_bind_group(g_dev, G.brute, be, 6);
     }
     auto set_params = [&]() { gpu::write_buffer(g_dev, G.params, 0, &pr, sizeof(Params)); };
 
@@ -932,7 +936,7 @@ bool solve_counts(const CountProblem& P, std::vector<int>& cnt_out) {
     // ---- 3 descent: every closed chain of 2-3 wires through every node, priced at once on the GPU; the CPU
     // applies the best ones that share no arc or 3/5 patch, and goes again until nothing pays ------------
     const Pen hard{env_d("CHISEL_CG_Q", 1e4), env_d("CHISEL_CG_P", 50.0), 1e6};
-    std::vector<uint32_t> ob(size_t(brute_threads) * 4);
+    std::vector<uint32_t> ob(size_t(brute_threads) * 4), lb;
     auto chain_of = [&](size_t i, std::vector<std::pair<int, int>>& ch) {
         ch.clear();
         for (int k = 1; k <= 3; ++k) {
@@ -952,11 +956,27 @@ bool solve_counts(const CountProblem& P, std::vector<int>& cnt_out) {
         std::vector<char> au(static_cast<size_t>(na)), gu(static_cast<size_t>(T.ng));
         std::vector<std::pair<int, int>> ch;
         for (; rounds < int(env_d("CHISEL_CG_DESC_ROUNDS", 200)); ++rounds) {
+            const uint32_t zero = 0;
             gpu::write_buffer(g_dev, G.cnt, 0, x.data(), size_t(na) * 4);
+            gpu::write_buffer(g_dev, G.list, 0, &zero, 4);
             dispatch(G.brute, G.bg_brute, brute_threads);
-            gpu::read_buffer(g_dev, G.out, 0, ob.size() * 4, ob.data());
+            // the chains that pay, off the short list; the whole table only if they overflowed it. Either way the
+            // same set, sorted by (price, invocation), so the order doesn't depend on which way they came
             std::vector<std::pair<float, size_t>> cand;
-            for (size_t i = 0; i < brute_threads; ++i) { const float d = bitsf(ob[4 * i]); if (d < -1e-3f) cand.push_back({d, i}); }
+            uint32_t nl = 0;
+            gpu::read_buffer(g_dev, G.list, 0, 4, &nl);
+            if (uint64_t(nl) * 20 + 4 <= G.list.size) {
+                lb.resize(size_t(nl) * 5);
+                if (nl) gpu::read_buffer(g_dev, G.list, 4, size_t(nl) * 20, lb.data());
+                for (size_t k = 0; k < nl; ++k) {
+                    const size_t i = lb[5 * k];
+                    for (int w = 0; w < 4; ++w) ob[4 * i + size_t(w)] = lb[5 * k + 1 + size_t(w)];
+                    cand.push_back({bitsf(lb[5 * k + 1]), i});
+                }
+            } else {
+                gpu::read_buffer(g_dev, G.out, 0, ob.size() * 4, ob.data());
+                for (size_t i = 0; i < brute_threads; ++i) { const float d = bitsf(ob[4 * i]); if (d < -1e-3f) cand.push_back({d, i}); }
+            }
             if (cand.empty()) break;
             std::sort(cand.begin(), cand.end());
             std::fill(au.begin(), au.end(), 0); std::fill(gu.begin(), gu.end(), 0);

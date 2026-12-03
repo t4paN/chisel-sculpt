@@ -5,9 +5,12 @@
 // one given or every one at once. Every closed chain of 2 or 3 wires out of t and back (t -> v1 -> t, t -> v1 -> v2
 // -> t), each wire +1 or -1 cell, priced on one copy of the counts without changing it. One invocation per
 // (first wire, second wire, their two signs); it tries every closing third wire itself. Out per invocation:
-// the best price change and the chain (adjacency entries, top bit = +1), or +inf.
+// the best price change and the chain (adjacency entries, top bit = +1), or +inf. One that lowers the price also
+// goes on a short list (5 words: invocation, then its 4), so the CPU reads a few thousand of those instead of the
+// whole table (12 MB a round on a 606k chameleon); only when the list overflows does it read the table.
 //
-// Bindings: 40 problem (u32) · 41 per arc target, weight · 42 the one answer · 49 out (4 words each) · 63 Params
+// Bindings: 40 problem (u32) · 41 per arc target, weight · 42 the one answer · 49 out (4 words each) ·
+// 50 the short list (count, reset to 0 before each dispatch; entries) · 63 Params
 
 struct Params {
     na : u32, ng : u32, nw : u32, no : u32,
@@ -25,6 +28,8 @@ struct Params {
 @group(0) @binding(41) var<storage, read>       pf   : array<f32>;
 @group(0) @binding(42) var<storage, read_write> cnt  : array<i32>;    // the one answer, at 0
 @group(0) @binding(49) var<storage, read_write> outb : array<u32>;
+struct ListB { n : atomic<u32>, e : array<u32> };
+@group(0) @binding(50) var<storage, read_write> lst  : ListB;
 @group(0) @binding(63) var<uniform>             P    : Params;
 
 const NONE : u32 = 0xFFFFFFFFu;
@@ -215,8 +220,20 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>, @builtin(num_workgroups)
     if (s1 > 0i) { h1 = 0x80000000u; }
     var h2 = 0u;
     if (s2 > 0i) { h2 = 0x80000000u; }
+    let o1 = j1 | h1;
+    let o2 = j2 | h2;
     outb[id * 4u] = bitcast<u32>(bestv);
-    outb[id * 4u + 1u] = j1 | h1;
-    outb[id * 4u + 2u] = j2 | h2;
+    outb[id * 4u + 1u] = o1;
+    outb[id * 4u + 2u] = o2;
     outb[id * 4u + 3u] = bj3;
+    if (bestv < -1e-3) {                      // the CPU's test for "pays", in the same float
+        let k = atomicAdd(&lst.n, 1u);
+        if (5u * k + 5u <= arrayLength(&lst.e)) {
+            lst.e[5u * k] = id;
+            lst.e[5u * k + 1u] = bitcast<u32>(bestv);
+            lst.e[5u * k + 2u] = o1;
+            lst.e[5u * k + 3u] = o2;
+            lst.e[5u * k + 4u] = bj3;
+        }
+    }
 }

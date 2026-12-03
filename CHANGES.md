@@ -2,6 +2,15 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-03 — Patch layout: flattening 6x faster, lighter set-up and repairs
+- Flattening a patch: the solve's factor backs off in small steps and the calmer one carries into the stretch rounds (a 15k-point patch ran 13k rounds, now ~3k); each neighbour is read once from one flat list; the biggest patches start first. 606k chameleon: 3.0 -> 0.5 s a fill.
+- Adding border nodes where a patch has too few no longer re-labels every face after each split (a split moves no border): 1.9 -> 0.2 s.
+- The surface's face-neighbour and mirror tables fill on all cores.
+- Row-count repairs read only the chains that pay, from a short list the GPU keeps, instead of the whole 12 MB table each round: same answers, ~6 -> 3 ms a round.
+- The decimal solve skips snapped wires' slopes: same answers, the four starts ~10% faster.
+- 606k chameleon in the app: layout 26.8 -> 19.8 s, merge 35.7 -> 29.1 s, same 302 poles, watertight; on the command line 21.7 -> 13.8 s.
+- The spread 0.44 -> 0.41 in the row-counts entry below was one lucky run: under three nudges both builds give 0.41-0.44 (the second fill swings with any tiny change).
+
 ## 2026-12-03 — Patch layout: row counts ~1.7x faster, steadier
 - The GPU swarm keeps each 3-/5-sided patch's side totals per copy instead of re-adding them from the counts twice a move, and a rejected move only puts the counts back; same answers, polish ~20% faster.
 - 4096 copies x 200 moves instead of 2048 x 400: the GPU sat mostly idle, so the same moves take ~2/3 the time.
