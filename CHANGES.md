@@ -2,6 +2,10 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-03 — Patch layout: a patch's flattening no longer blows up
+- Its solve (SOR) could run away on non-symmetric weights, a few % a round, which the jump test missed: two 15k-point patches of a 606k-vert chameleon ran to 1e118 and inf for 20000 rounds each, and came out as garbage (stretch ~900). A step past 100x the smallest so far now restarts the patch with a calmer factor.
+- That chameleon: average stretch 48 -> 1.3, size spread 0.50 -> 0.41, 62.1 -> 44.0 s. Five other models unchanged, byte for byte.
+
 ## 2026-12-03 — Patch layout: no GPU count try that can't succeed
 - When a region's sides don't map onto its mirror twin's, no mirrored answer exists; HiGHS proves it at once, the GPU swarm only after its whole schedule. The swarm now skips that try and takes the unmirrored one. 606k-vert chameleon: 86.2 -> 62.1 s, same output.
 

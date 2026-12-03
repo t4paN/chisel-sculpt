@@ -1823,9 +1823,12 @@ struct Chart {
         std::vector<int> inner;
         for (size_t i = 0; i < n; ++i) if (!fixed[i]) { inner.push_back(int(i)); uv[i] = cen; }
         // SOR; the factor is the textbook best for a grid this many points across
+        std::vector<V2> start;
         auto solve = [&]() {
             const double D = std::max(2.0, std::sqrt(double(inner.size())) * 1.5);
-            double om = 2.0 / (1.0 + std::sin(kPi / D)), last = kInf;
+            double om = 2.0 / (1.0 + std::sin(kPi / D)), last = kInf, best = kInf;
+            start.resize(inner.size());
+            for (size_t k = 0; k < inner.size(); ++k) start[k] = uv[size_t(inner[k])];
             for (int it = 0; it < 20000; ++it, ++iters) {
                 double md = 0;
                 for (int i : inner) {
@@ -1837,9 +1840,20 @@ struct Chart {
                     md = std::max(md, std::fabs(d.x) + std::fabs(d.y));
                 }
                 if (md < 1e-9) break;
+                // Blowing up: the weights aren't symmetric, so the factor can be too much for them, and the
+                // steps then grow a few % a round, which the jump test below misses (two 15k-point patches on
+                // a 606k chameleon ran to 1e118 and inf: 14 s of garbage a fill, 2026-12-03). Start over,
+                // calmer; at 1 (plain Gauss-Seidel) positive weights always settle.
+                if (!std::isfinite(md) || md > 100.0 * best) {
+                    if (om <= 1.0) return false;
+                    om = om < 1.05 ? 1.0 : 1.0 + 0.5 * (om - 1.0);
+                    for (size_t k = 0; k < inner.size(); ++k) uv[size_t(inner[k])] = start[k];
+                    last = best = kInf;
+                    continue;
+                }
+                best = std::min(best, md);
                 if (it > 50 && md > last * 1.5 && om > 1.05) om = 1.0 + 0.5 * (om - 1.0);   // not settling: calmer
                 last = md;
-                if (!std::isfinite(md)) return false;
             }
             return true;
         };
