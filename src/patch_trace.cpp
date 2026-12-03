@@ -133,50 +133,6 @@ template <class T> struct Shared {
 struct State { Shared<int> lab; Shared<PInfo> info; Shared<int> pe; };
 inline bool ok_all(const PInfo& s) { return s.valid && s.geom && s.vm && s.size; }
 
-// Faces wound against their neighbours: every edge still has two faces, so a merge calls the surface
-// watertight, but the half-edge twins don't pair up (a bird's claw tip, 2026-12-02). Each connected piece
-// is made to agree with its majority, so a surface that was already consistent comes out untouched.
-// Returns the number of faces flipped, -1 if an edge has more than two faces.
-int orient_faces(std::vector<int32_t>& F) {
-    const int nf = int(F.size() / 3);
-    std::unordered_map<uint64_t, std::array<int, 2>> em; em.reserve(F.size());
-    auto key = [](int a, int b) { return (uint64_t(uint32_t(std::min(a, b))) << 32) | uint32_t(std::max(a, b)); };
-    for (int f = 0; f < nf; ++f)
-        for (int k = 0; k < 3; ++k) {
-            auto it = em.find(key(F[3 * size_t(f) + size_t(k)], F[3 * size_t(f) + size_t((k + 1) % 3)]));
-            if (it == em.end()) em.emplace(key(F[3 * size_t(f) + size_t(k)], F[3 * size_t(f) + size_t((k + 1) % 3)]), std::array<int, 2>{f, -1});
-            else if (it->second[1] < 0) it->second[1] = f;
-            else return -1;
-        }
-    auto has = [&](int f, int a, int b) {       // face f runs a -> b
-        for (int k = 0; k < 3; ++k) if (F[3 * size_t(f) + size_t(k)] == a && F[3 * size_t(f) + size_t((k + 1) % 3)] == b) return true;
-        return false;
-    };
-    std::vector<int> flip(size_t(nf), -1), piece, q;
-    int total = 0;
-    for (int f0 = 0; f0 < nf; ++f0) {
-        if (flip[size_t(f0)] >= 0) continue;
-        piece.clear(); q.assign(1, f0); flip[size_t(f0)] = 0;
-        while (!q.empty()) {
-            const int f = q.back(); q.pop_back(); piece.push_back(f);
-            for (int k = 0; k < 3; ++k) {
-                int a = F[3 * size_t(f) + size_t(k)], b = F[3 * size_t(f) + size_t((k + 1) % 3)];
-                if (flip[size_t(f)]) std::swap(a, b);
-                const auto& e = em[key(a, b)];
-                const int g = e[0] == f ? e[1] : e[0];
-                if (g < 0 || flip[size_t(g)] >= 0) continue;
-                flip[size_t(g)] = has(g, a, b) ? 1 : 0;      // g must run b -> a once it agrees with f
-                q.push_back(g);
-            }
-        }
-        int nflip = 0; for (int f : piece) nflip += flip[size_t(f)];
-        const bool minority = 2 * nflip <= int(piece.size());
-        for (int f : piece)
-            if ((flip[size_t(f)] == 1) == minority) { std::swap(F[3 * size_t(f) + 1], F[3 * size_t(f) + 2]); ++total; }
-    }
-    return total;
-}
-
 // Worker threads kept alive across many short jobs (the field solve runs ~1000 steps of a few ms each:
 // starting threads per step would eat the gain). run(n, fn) calls fn(0..n-1) spread over the threads and
 // returns when all are done. Serial on the web (no pthreads there).
@@ -225,77 +181,160 @@ struct Pool {
 #endif
 };
 
+// Faces wound against their neighbours: every edge still has two faces, so a merge calls the surface
+// watertight, but the half-edge twins don't pair up (a bird's claw tip, 2026-12-02). Each connected piece
+// is made to agree with its majority, so a surface that was already consistent comes out untouched.
+// Returns the number of faces flipped, -1 if an edge has more than two faces.
+// Each face's neighbour across each side is looked up first, on the pool, among the faces round one end
+// (ascending, a face counted once per side it has on the edge, as the edge-keyed hash map before it was
+// filled): that map and the walk's lookups in it were 0.5 s on 1.2M faces (2026-12-03).
+int orient_faces(std::vector<int32_t>& F, Pool& pool) {
+    const int nf = int(F.size() / 3);
+    int nv = 0;
+    for (int32_t x : F) nv = std::max(nv, int(x) + 1);
+    std::vector<int> vf_start(size_t(nv) + 1, 0), vf(F.size());
+    for (int32_t x : F) vf_start[size_t(x) + 1]++;
+    for (int v = 0; v < nv; ++v) vf_start[size_t(v) + 1] += vf_start[size_t(v)];
+    { std::vector<int> fl(vf_start.begin(), vf_start.end() - 1); for (size_t i = 0; i < F.size(); ++i) vf[size_t(fl[size_t(F[i])]++)] = int(i / 3); }
+    std::vector<int> nbf(F.size(), -1);        // face across side k of face f (-1: none)
+    std::atomic<bool> three{false};
+    pool.run(64, [&](int c) {
+        const int f0 = int(int64_t(nf) * c / 64), f1 = int(int64_t(nf) * (c + 1) / 64);
+        for (int f = f0; f < f1; ++f)
+            for (int k = 0; k < 3; ++k) {
+                const int a = F[3 * size_t(f) + size_t(k)], b = F[3 * size_t(f) + size_t((k + 1) % 3)];
+                int n = 0, e[2] = {-1, -1};
+                for (int j = vf_start[size_t(a)]; j < vf_start[size_t(a) + 1]; ++j) {
+                    const int g = vf[size_t(j)];
+                    if (j > vf_start[size_t(a)] && vf[size_t(j - 1)] == g) continue;     // a twice in one face: listed twice
+                    for (int m = 0; m < 3; ++m) {
+                        const int p = F[3 * size_t(g) + size_t(m)], q = F[3 * size_t(g) + size_t((m + 1) % 3)];
+                        if ((p == a && q == b) || (p == b && q == a)) { if (n < 2) e[n] = g; ++n; }
+                    }
+                }
+                if (n > 2) three = true;
+                nbf[3 * size_t(f) + size_t(k)] = e[0] == f ? e[1] : e[0];
+            }
+    });
+    if (three) return -1;
+    auto has = [&](int f, int a, int b) {       // face f runs a -> b
+        for (int k = 0; k < 3; ++k) if (F[3 * size_t(f) + size_t(k)] == a && F[3 * size_t(f) + size_t((k + 1) % 3)] == b) return true;
+        return false;
+    };
+    std::vector<int> flip(size_t(nf), -1), piece, q;
+    int total = 0;
+    for (int f0 = 0; f0 < nf; ++f0) {
+        if (flip[size_t(f0)] >= 0) continue;
+        piece.clear(); q.assign(1, f0); flip[size_t(f0)] = 0;
+        while (!q.empty()) {
+            const int f = q.back(); q.pop_back(); piece.push_back(f);
+            for (int k = 0; k < 3; ++k) {
+                int a = F[3 * size_t(f) + size_t(k)], b = F[3 * size_t(f) + size_t((k + 1) % 3)];
+                if (flip[size_t(f)]) std::swap(a, b);
+                const int g = nbf[3 * size_t(f) + size_t(k)];
+                if (g < 0 || flip[size_t(g)] >= 0) continue;
+                flip[size_t(g)] = has(g, a, b) ? 1 : 0;      // g must run b -> a once it agrees with f
+                q.push_back(g);
+            }
+        }
+        int nflip = 0; for (int f : piece) nflip += flip[size_t(f)];
+        const bool minority = 2 * nflip <= int(piece.size());
+        for (int f : piece)
+            if ((flip[size_t(f)] == 1) == minority) { std::swap(F[3 * size_t(f) + 1], F[3 * size_t(f) + 2]); ++total; }
+    }
+    return total;
+}
+
 } // namespace
 
 bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_in, const TraceOptions& o,
                   Graph& out, std::vector<std::pair<int, int>>& corners_out) {
     const auto T0 = std::chrono::steady_clock::now();
     auto secs = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - T0).count(); };
+#ifdef __EMSCRIPTEN__
+    Pool pool(1);
+#else
+    Pool pool(int(std::min(std::max(1u, std::thread::hardware_concurrency()), 16u)));
+#endif
     std::vector<int32_t> Fd = Fd_in;           // out.F carries this copy, so the fill sees the same winding
-    if (const int nfl = orient_faces(Fd); nfl > 0) std::printf("[trace] %d faces were wound against their neighbours: flipped\n", nfl);
+    if (const int nfl = orient_faces(Fd, pool); nfl > 0) std::printf("[trace] %d faces were wound against their neighbours: flipped\n", nfl);
     const int nv = int(Vd.size() / 3), nf = int(Fd.size() / 3), nh = 3 * nf;
     std::vector<P3> V(static_cast<size_t>(nv));
     for (int i = 0; i < nv; ++i) V[size_t(i)] = {Vd[3 * size_t(i)], Vd[3 * size_t(i) + 1], Vd[3 * size_t(i) + 2]};
+    // The set-up's loops over every face / half-edge / vertex, in 64 fixed slices on the pool: each item writes
+    // only its own slot, and a sum into a vertex or face gathers its terms in the order the old scatter loop
+    // added them, so every number comes out as before (2026-12-03: the chameleon's set-up, field solve aside, 3.7 -> 0.6 s).
+    auto pfor = [&](int n, const auto& fn) {
+        pool.run(64, [&](int c) {
+            const int a = int(int64_t(n) * c / 64), b = int(int64_t(n) * (c + 1) / 64);
+            for (int i = a; i < b; ++i) fn(i);
+        });
+    };
 
     // ---- half-edges: h = 3f + k runs F[f,k] -> F[f,k+1] ----
     std::vector<int> HA(static_cast<size_t>(nh)), HB(static_cast<size_t>(nh)), HF(static_cast<size_t>(nh)), TW(static_cast<size_t>(nh)), PRV(static_cast<size_t>(nh)), EID(size_t(nh), -1);
-    std::unordered_map<uint64_t, int> hmap; hmap.reserve(size_t(nh) * 2);
     auto hkey = [](int a, int b) { return (uint64_t(uint32_t(a)) << 32) | uint32_t(b); };
-    for (int f = 0; f < nf; ++f)
+    pfor(nf, [&](int f) {
         for (int k = 0; k < 3; ++k) {
             const int h = 3 * f + k;
             HA[size_t(h)] = Fd[3 * size_t(f) + size_t(k)]; HB[size_t(h)] = Fd[3 * size_t(f) + size_t((k + 1) % 3)];
             HF[size_t(h)] = f; PRV[size_t(h)] = 3 * f + (k + 2) % 3;
-            hmap[hkey(HA[size_t(h)], HB[size_t(h)])] = h;
         }
-    for (int h = 0; h < nh; ++h) {
-        auto it = hmap.find(hkey(HB[size_t(h)], HA[size_t(h)]));
-        if (it == hmap.end()) { std::printf("[trace] the surface must be closed and manifold\n"); return false; }
-        TW[size_t(h)] = it->second;
-    }
-    int NE = 0;
-    for (int h = 0; h < nh; ++h) if (HA[size_t(h)] < HB[size_t(h)]) EID[size_t(h)] = NE++;
-    for (int h = 0; h < nh; ++h) if (HA[size_t(h)] > HB[size_t(h)]) EID[size_t(h)] = EID[size_t(TW[size_t(h)])];
-    auto hedge = [&](int a, int b) { auto it = hmap.find(hkey(a, b)); return it == hmap.end() ? -1 : it->second; };
+    });
     std::vector<int> vs_start(size_t(nv) + 1, 0), vs_h(static_cast<size_t>(nh));    // half-edges out of each vertex, ascending
     for (int h = 0; h < nh; ++h) vs_start[size_t(HA[size_t(h)]) + 1]++;
     for (int v = 0; v < nv; ++v) vs_start[size_t(v) + 1] += vs_start[size_t(v)];
     { std::vector<int> fl(vs_start.begin(), vs_start.end() - 1); for (int h = 0; h < nh; ++h) vs_h[size_t(fl[size_t(HA[size_t(h)])]++)] = h; }
+    // the half-edge a -> b, looked up among a's (the highest numbered when there are two, as the hash map filled
+    // in order kept it); the map itself was 0.5 s on 1.2M faces
+    auto hedge = [&](int a, int b) {
+        for (int k = vs_start[size_t(a) + 1] - 1; k >= vs_start[size_t(a)]; --k) if (HB[size_t(vs_h[size_t(k)])] == b) return vs_h[size_t(k)];
+        return -1;
+    };
+    std::atomic<bool> open_edge{false};
+    pfor(nh, [&](int h) { TW[size_t(h)] = hedge(HB[size_t(h)], HA[size_t(h)]); if (TW[size_t(h)] < 0) open_edge = true; });
+    if (open_edge) { std::printf("[trace] the surface must be closed and manifold\n"); return false; }
+    int NE = 0;
+    for (int h = 0; h < nh; ++h) if (HA[size_t(h)] < HB[size_t(h)]) EID[size_t(h)] = NE++;
+    for (int h = 0; h < nh; ++h) if (HA[size_t(h)] > HB[size_t(h)]) EID[size_t(h)] = EID[size_t(TW[size_t(h)])];
 
     std::vector<P3> FN(static_cast<size_t>(nf)), E1(static_cast<size_t>(nf)), E2(static_cast<size_t>(nf)), VN(static_cast<size_t>(nv)), HV(static_cast<size_t>(nh));
     std::vector<double> FAR(static_cast<size_t>(nf)), HTH(static_cast<size_t>(nh)), CA(static_cast<size_t>(nh)), KV(size_t(nv), 2 * kPi);
     auto fv = [&](int f, int k) { return V[size_t(Fd[3 * size_t(f) + size_t(k)])]; };
-    for (int f = 0; f < nf; ++f) {
+    pfor(nf, [&](int f) {
         const P3 n = cross(fv(f, 1) - fv(f, 0), fv(f, 2) - fv(f, 0));
         FAR[size_t(f)] = 0.5 * len(n); FN[size_t(f)] = unit(n);
         E1[size_t(f)] = unit(fv(f, 1) - fv(f, 0)); E2[size_t(f)] = cross(FN[size_t(f)], E1[size_t(f)]);
-        for (int k = 0; k < 3; ++k) { P3& vn = VN[size_t(Fd[3 * size_t(f) + size_t(k)])]; vn = vn + FN[size_t(f)] * FAR[size_t(f)]; }
-    }
-    for (auto& n : VN) n = unit(n);
+    });
+    pfor(nv, [&](int v) {                 // the faces round v in face order (its half-edges out are ascending)
+        P3 vn = VN[size_t(v)];
+        for (int k = vs_start[size_t(v)]; k < vs_start[size_t(v) + 1]; ++k) { const int f = HF[size_t(vs_h[size_t(k)])]; vn = vn + FN[size_t(f)] * FAR[size_t(f)]; }
+        VN[size_t(v)] = unit(vn);
+    });
     double EL = 0, TOTA = 0;
-    for (int h = 0; h < nh; ++h) {
+    pfor(nh, [&](int h) {
         HV[size_t(h)] = V[size_t(HB[size_t(h)])] - V[size_t(HA[size_t(h)])];
         const int f = HF[size_t(h)];
         HTH[size_t(h)] = std::atan2(dot(HV[size_t(h)], E2[size_t(f)]), dot(HV[size_t(h)], E1[size_t(f)]));
-        EL += len(HV[size_t(h)]);
-    }
-    for (int h = 0; h < nh; ++h) {
+    });
+    for (int h = 0; h < nh; ++h) EL += len(HV[size_t(h)]);
+    pfor(nh, [&](int h) {
         const P3 a = unit(HV[size_t(h)]), b = unit(HV[size_t(PRV[size_t(h)])] * -1.0);
         CA[size_t(h)] = std::acos(std::max(-1.0, std::min(1.0, dot(a, b))));
-        KV[size_t(HA[size_t(h)])] -= CA[size_t(h)];
-    }
+    });
+    pfor(nv, [&](int v) { for (int k = vs_start[size_t(v)]; k < vs_start[size_t(v) + 1]; ++k) KV[size_t(v)] -= CA[size_t(vs_h[size_t(k)])]; });
     EL /= nh;
     for (double a : FAR) TOTA += a;
     const double HQ = std::sqrt(TOTA / (o.quads > 0 ? o.quads : nv));
     std::vector<cplx> R4(static_cast<size_t>(nh)), R2(static_cast<size_t>(nh));     // carry a power-4 / power-2 value from HF[h] to HF[TW[h]]
-    for (int h = 0; h < nh; ++h) {
+    pfor(nh, [&](int h) {
         const double d = HTH[size_t(TW[size_t(h)])] - HTH[size_t(h)];
         R4[size_t(h)] = std::polar(1.0, 4 * d); R2[size_t(h)] = std::polar(1.0, 2 * d);
-    }
+    });
 
     // ---- 1. field ----
     std::vector<cplx> z(static_cast<size_t>(nf)); std::vector<double> Hm(static_cast<size_t>(nf));   // anisotropy (power 2), mean curvature
-    for (int f = 0; f < nf; ++f) {          // curvature per face: dn = [a b; b c] e, least squares on the 3 edges
+    pfor(nf, [&](int f) {                   // curvature per face: dn = [a b; b c] e, least squares on the 3 edges
         double M[3][3] = {{0}}, y[3] = {0};
         for (int k = 0; k < 3; ++k) {
             const int i0 = Fd[3 * size_t(f) + size_t((k + 1) % 3)], i1 = Fd[3 * size_t(f) + size_t((k + 2) % 3)];
@@ -329,14 +368,24 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
         }
         z[size_t(f)] = cplx((abc[0] - abc[2]) / 2, abc[1]);
         Hm[size_t(f)] = (abc[0] + abc[2]) / 2;
-    }
-    for (int it = 0; it < o.ksmooth; ++it) {
-        std::vector<cplx> s(static_cast<size_t>(nf));
-        for (int h = 0; h < nh; ++h) s[size_t(HF[size_t(TW[size_t(h)])])] += R2[size_t(h)] * z[size_t(HF[size_t(h)])];
-        for (int f = 0; f < nf; ++f) z[size_t(f)] = (z[size_t(f)] + s[size_t(f)]) * 0.25;
-        std::vector<double> hs(static_cast<size_t>(nf), 0.0);
-        for (int h = 0; h < nh; ++h) hs[size_t(HF[size_t(TW[size_t(h)])])] += Hm[size_t(HF[size_t(h)])];
-        for (int f = 0; f < nf; ++f) Hm[size_t(f)] = (Hm[size_t(f)] + hs[size_t(f)]) * 0.25;
+    });
+    {   // smoothing: each face gathers from the half-edges whose twin is on it, in half-edge order
+        std::vector<int> in_start(size_t(nf) + 1, 0), in_h(static_cast<size_t>(nh));
+        for (int h = 0; h < nh; ++h) in_start[size_t(HF[size_t(TW[size_t(h)])]) + 1]++;
+        for (int f = 0; f < nf; ++f) in_start[size_t(f) + 1] += in_start[size_t(f)];
+        { std::vector<int> fl(in_start.begin(), in_start.end() - 1); for (int h = 0; h < nh; ++h) in_h[size_t(fl[size_t(HF[size_t(TW[size_t(h)])])]++)] = h; }
+        std::vector<cplx> sz(static_cast<size_t>(nf)); std::vector<double> sh(static_cast<size_t>(nf));
+        for (int it = 0; it < o.ksmooth; ++it) {
+            pfor(nf, [&](int f) {
+                cplx t(0, 0); double u = 0.0;
+                for (int k = in_start[size_t(f)]; k < in_start[size_t(f) + 1]; ++k) {
+                    const int h = in_h[size_t(k)];
+                    t += R2[size_t(h)] * z[size_t(HF[size_t(h)])]; u += Hm[size_t(HF[size_t(h)])];
+                }
+                sz[size_t(f)] = t; sh[size_t(f)] = u;
+            });
+            pfor(nf, [&](int f) { z[size_t(f)] = (z[size_t(f)] + sz[size_t(f)]) * 0.25; Hm[size_t(f)] = (Hm[size_t(f)] + sh[size_t(f)]) * 0.25; });
+        }
     }
     std::vector<double> wgt(static_cast<size_t>(nf)); std::vector<cplx> rhs(static_cast<size_t>(nf));
     {
@@ -372,11 +421,6 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
     // Threaded: each step's loops run over 64 fixed slices of the faces and the sums are added slice by
     // slice in order, so the answer doesn't depend on the thread count. 1.2M faces: 29 s on one core
     // (chameleon at R384, 2026-12-02).
-#ifdef __EMSCRIPTEN__
-    Pool pool(1);
-#else
-    Pool pool(int(std::min(std::max(1u, std::thread::hardware_concurrency()), 16u)));
-#endif
     constexpr int NCH = 64;
     auto slice = [&](int c, int& f0, int& f1) { f0 = int(int64_t(nf) * c / NCH); f1 = int(int64_t(nf) * (c + 1) / NCH); };
     auto cg = [&](const std::vector<double>& dg, const std::vector<cplx>& b, std::vector<cplx>& x, double tol, int& its, double& rel) {
@@ -467,10 +511,12 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
     for (auto& u : U) u /= (std::abs(u) + 1e-30);
     // singularities: matched jumps round each vertex + its angle defect
     std::vector<double> Js(size_t(nv), 0.0);
-    for (int h = 0; h < nh; ++h) {
-        const int nx = TW[size_t(PRV[size_t(h)])];
-        Js[size_t(HA[size_t(h)])] += std::arg(U[size_t(HF[size_t(nx)])] * std::conj(R4[size_t(PRV[size_t(h)])] * U[size_t(HF[size_t(h)])])) / 4;
-    }
+    pfor(nv, [&](int v) {
+        for (int k = vs_start[size_t(v)]; k < vs_start[size_t(v) + 1]; ++k) {
+            const int h = vs_h[size_t(k)], nx = TW[size_t(PRV[size_t(h)])];
+            Js[size_t(v)] += std::arg(U[size_t(HF[size_t(nx)])] * std::conj(R4[size_t(PRV[size_t(h)])] * U[size_t(HF[size_t(h)])])) / 4;
+        }
+    });
     std::vector<double> idx(static_cast<size_t>(nv)); double isum = 0;
     for (int v = 0; v < nv; ++v) { idx[size_t(v)] = (Js[size_t(v)] + KV[size_t(v)]) / (2 * kPi); isum += idx[size_t(v)]; }
     if (std::abs(isum - 2) > 0.5) for (int v = 0; v < nv; ++v) idx[size_t(v)] = (-Js[size_t(v)] + KV[size_t(v)]) / (2 * kPi);
@@ -483,7 +529,11 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
     }
     NearGrid vgrid; vgrid.build(V, 2 * EL);
     std::vector<int> TWV(static_cast<size_t>(nv)); double symd = 0;
-    for (int v = 0; v < nv; ++v) { double d = 0; TWV[size_t(v)] = vgrid.nearest(mirx(V[size_t(v)]), &d); symd = std::max(symd, d); }
+    {
+        std::vector<double> dv(static_cast<size_t>(nv), 0.0);
+        pfor(nv, [&](int v) { TWV[size_t(v)] = vgrid.nearest(mirx(V[size_t(v)]), &dv[size_t(v)]); });
+        for (double d : dv) symd = std::max(symd, d);
+    }
     const bool SYM = symd < 0.05 * EL;
     {
         int tw = 0; for (int v : sv) tw += sing[size_t(TWV[size_t(v)])];
@@ -503,21 +553,23 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
     std::vector<int> hv(size_t(nv), 0);
     for (int h = 0; h < nh; ++h) hv[size_t(HA[size_t(h)])] = h;
     std::vector<P3> e1v(static_cast<size_t>(nv)), e2v(static_cast<size_t>(nv));
-    for (int v = 0; v < nv; ++v) {
+    pfor(nv, [&](int v) {
         const P3 e = HV[size_t(hv[size_t(v)])];
         e1v[size_t(v)] = unit(e - VN[size_t(v)] * dot(e, VN[size_t(v)])); e2v[size_t(v)] = cross(VN[size_t(v)], e1v[size_t(v)]);
-    }
+    });
     std::vector<double> ALF(static_cast<size_t>(nv));
     {
         std::vector<P3> D(static_cast<size_t>(nf));
-        for (int f = 0; f < nf; ++f) { const double ps = std::arg(U[size_t(f)]) / 4; D[size_t(f)] = E1[size_t(f)] * std::cos(ps) + E2[size_t(f)] * std::sin(ps); }
-        std::vector<cplx> acc(static_cast<size_t>(nv));
-        for (int h = 0; h < nh; ++h) {
-            const int v = HA[size_t(h)]; const P3 d = D[size_t(HF[size_t(h)])];
-            const double be = std::atan2(dot(d, e2v[size_t(v)]), dot(d, e1v[size_t(v)]));
-            acc[size_t(v)] += CA[size_t(h)] * std::polar(1.0, 4 * be);
-        }
-        for (int v = 0; v < nv; ++v) ALF[size_t(v)] = std::arg(acc[size_t(v)]) / 4;
+        pfor(nf, [&](int f) { const double ps = std::arg(U[size_t(f)]) / 4; D[size_t(f)] = E1[size_t(f)] * std::cos(ps) + E2[size_t(f)] * std::sin(ps); });
+        pfor(nv, [&](int v) {
+            cplx acc(0, 0);
+            for (int k = vs_start[size_t(v)]; k < vs_start[size_t(v) + 1]; ++k) {
+                const int h = vs_h[size_t(k)]; const P3 d = D[size_t(HF[size_t(h)])];
+                const double be = std::atan2(dot(d, e2v[size_t(v)]), dot(d, e1v[size_t(v)]));
+                acc += CA[size_t(h)] * std::polar(1.0, 4 * be);
+            }
+            ALF[size_t(v)] = std::arg(acc) / 4;
+        });
     }
     auto DIR = [&](int v, int d) {
         const double a = ALF[size_t(v)] + d * kPi / 2;
@@ -531,45 +583,68 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
     const int NN = 4 * nv;
     struct L1 { int s, d; double dr, l; };
     std::vector<L1> l1;
-    for (int h = 0; h < nh; ++h) {
-        const int i = HA[size_t(h)], j = HB[size_t(h)];
-        if (sing[size_t(i)] || sing[size_t(j)]) continue;
-        const P3 t = V[size_t(j)] - V[size_t(i)], tt = t - VN[size_t(i)] * dot(t, VN[size_t(i)]);
-        const int d = label(i, tt); const P3 fd = DIR(i, d);
-        l1.push_back({4 * i + d, 4 * j + label(j, fd), dot(t, cross(VN[size_t(i)], fd)), len(t)});
-    }
-    std::stable_sort(l1.begin(), l1.end(), [](const L1& a, const L1& b) { return a.s < b.s; });
     std::vector<int> l1s(size_t(NN) + 1, 0);
-    for (const L1& e : l1) l1s[size_t(e.s) + 1]++;
-    for (int i = 0; i < NN; ++i) l1s[size_t(i) + 1] += l1s[size_t(i)];
-    struct GL { int s, d, m; double w; };
-    std::vector<GL> gl; gl.reserve(l1.size() * 3);
-    for (const L1& e : l1) gl.push_back({e.s, e.d, -1, std::abs(e.dr) + o.eps * e.l});
-    for (const L1& e : l1)
-        for (int k = l1s[size_t(e.d)]; k < l1s[size_t(e.d) + 1]; ++k) {
-            const L1& e2 = l1[size_t(k)];
-            if (e.s / 4 == e2.d / 4) continue;
-            gl.push_back({e.s, e2.d, e.d, std::abs(e.dr + e2.dr) + o.eps * (e.l + e2.l)});
-        }
-    std::stable_sort(gl.begin(), gl.end(), [](const GL& a, const GL& b) {
-        if (a.s != b.s) return a.s < b.s;
-        if (a.d != b.d) return a.d < b.d;
-        return a.w < b.w;
-    });
-    std::vector<int> gstart(size_t(NN) + 1, 0), gsrc, gdst, gmid; std::vector<double> gw;
-    for (size_t k = 0; k < gl.size(); ++k) {
-        if (k > 0 && gl[k].s == gl[k - 1].s && gl[k].d == gl[k - 1].d) continue;
-        gsrc.push_back(gl[k].s); gdst.push_back(gl[k].d); gmid.push_back(gl[k].m); gw.push_back(gl[k].w + 1e-9);
-        gstart[size_t(gl[k].s) + 1]++;
+    {   // one link per half-edge off the singularities, then grouped by start node keeping half-edge order (a
+        // counting sort: the same order as the stable sort it replaces)
+        std::vector<L1> lh(static_cast<size_t>(nh)); std::vector<uint8_t> keep(static_cast<size_t>(nh), 0);
+        pfor(nh, [&](int h) {
+            const int i = HA[size_t(h)], j = HB[size_t(h)];
+            if (sing[size_t(i)] || sing[size_t(j)]) return;
+            const P3 t = V[size_t(j)] - V[size_t(i)], tt = t - VN[size_t(i)] * dot(t, VN[size_t(i)]);
+            const int d = label(i, tt); const P3 fd = DIR(i, d);
+            lh[size_t(h)] = {4 * i + d, 4 * j + label(j, fd), dot(t, cross(VN[size_t(i)], fd)), len(t)}; keep[size_t(h)] = 1;
+        });
+        for (int h = 0; h < nh; ++h) if (keep[size_t(h)]) l1s[size_t(lh[size_t(h)].s) + 1]++;
+        for (int i = 0; i < NN; ++i) l1s[size_t(i) + 1] += l1s[size_t(i)];
+        l1.resize(size_t(l1s[size_t(NN)]));
+        std::vector<int> fl(l1s.begin(), l1s.end() - 1);
+        for (int h = 0; h < nh; ++h) if (keep[size_t(h)]) l1[size_t(fl[size_t(lh[size_t(h)].s)]++)] = lh[size_t(h)];
     }
-    for (int i = 0; i < NN; ++i) gstart[size_t(i) + 1] += gstart[size_t(i)];
-    gl.clear(); gl.shrink_to_fit();
+    // Each node's links: its one-step ones, then its two-step ones (through each one-step end), sorted by (end,
+    // weight) keeping that order on ties, the first per end kept. Node by node on the pool, this is the same list
+    // one stable sort of every node's links gave, without the 14M-entry sort (0.7 s on the chameleon, 2026-12-03).
+    std::vector<int> gstart(size_t(NN) + 1, 0), gsrc, gdst, gmid; std::vector<double> gw;
+    {
+        struct GL { int d, m; double w; };
+        struct Chunk { std::vector<int> src, dst, mid; std::vector<double> w; };
+        std::vector<Chunk> ck(64);
+        pool.run(64, [&](int c) {
+            const int s0 = int(int64_t(NN) * c / 64), s1 = int(int64_t(NN) * (c + 1) / 64);
+            Chunk& C = ck[size_t(c)];
+            std::vector<GL> loc;
+            for (int sn = s0; sn < s1; ++sn) {
+                loc.clear();
+                for (int k = l1s[size_t(sn)]; k < l1s[size_t(sn) + 1]; ++k) { const L1& e = l1[size_t(k)]; loc.push_back({e.d, -1, std::abs(e.dr) + o.eps * e.l}); }
+                for (int k = l1s[size_t(sn)]; k < l1s[size_t(sn) + 1]; ++k) {
+                    const L1& e = l1[size_t(k)];
+                    for (int k2 = l1s[size_t(e.d)]; k2 < l1s[size_t(e.d) + 1]; ++k2) {
+                        const L1& e2 = l1[size_t(k2)];
+                        if (e.s / 4 == e2.d / 4) continue;
+                        loc.push_back({e2.d, e.d, std::abs(e.dr + e2.dr) + o.eps * (e.l + e2.l)});
+                    }
+                }
+                std::stable_sort(loc.begin(), loc.end(), [](const GL& a, const GL& b) { return a.d != b.d ? a.d < b.d : a.w < b.w; });
+                for (size_t k = 0; k < loc.size(); ++k) {
+                    if (k > 0 && loc[k].d == loc[k - 1].d) continue;
+                    C.src.push_back(sn); C.dst.push_back(loc[k].d); C.mid.push_back(loc[k].m); C.w.push_back(loc[k].w + 1e-9);
+                }
+            }
+        });
+        size_t tot = 0; for (const Chunk& C : ck) tot += C.dst.size();
+        gsrc.reserve(tot); gdst.reserve(tot); gmid.reserve(tot); gw.reserve(tot);
+        for (Chunk& C : ck) {
+            for (int sn : C.src) gstart[size_t(sn) + 1]++;
+            gsrc.insert(gsrc.end(), C.src.begin(), C.src.end()); gdst.insert(gdst.end(), C.dst.begin(), C.dst.end());
+            gmid.insert(gmid.end(), C.mid.begin(), C.mid.end()); gw.insert(gw.end(), C.w.begin(), C.w.end());
+            C = Chunk{};
+        }
+        for (int i = 0; i < NN; ++i) gstart[size_t(i) + 1] += gstart[size_t(i)];
+    }
     std::printf("[graph] %d nodes, %zu links [%.1f s]\n", NN, gdst.size(), secs()); std::fflush(stdout);
     std::vector<int> MIRN;
     if (SYM) {
         MIRN.resize(size_t(NN));
-        for (int v = 0; v < nv; ++v)
-            for (int d = 0; d < 4; ++d) MIRN[size_t(4 * v + d)] = 4 * TWV[size_t(v)] + label(TWV[size_t(v)], mirx(DIR(v, d)));
+        pfor(nv, [&](int v) { for (int d = 0; d < 4; ++d) MIRN[size_t(4 * v + d)] = 4 * TWV[size_t(v)] + label(TWV[size_t(v)], mirx(DIR(v, d))); });
     }
     std::vector<uint8_t> SEAM(static_cast<size_t>(nv));
     for (int v = 0; v < nv; ++v) SEAM[size_t(v)] = std::abs(V[size_t(v)].x) < 1e-6;
@@ -716,13 +791,16 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
 
     // ---- patch labelling, updated in place between calls ----
     // A path's nodes never change after add(), so the set of path ids pins the whole state. Each call diffs
-    // that set against the last call's and re-floods only the patches a path came or went from; patches are
-    // numbered by their lowest face, as a full pass numbers them, so the answer is the same.
+    // that set against the last call's and re-floods only the patches a path came or went from. Inside, a patch
+    // keeps a slot for its life (a_lab = slot per face; a_faces / a_info per slot, empty = free): numbering by
+    // lowest face here shifted every later patch on each change and rewrote half the faces each time (1.3 s of
+    // the chameleon, 2026-12-03). analyse() numbers them by lowest face, as a full pass does, so callers of a
+    // State see the same answer as ever.
     State s_snap; bool s_fresh = false;                       // what analyse() hands out, until the labels change
     std::vector<int> a_ids;                                   // the path ids the state is for
     std::unordered_map<int, std::vector<int>> a_he;           // per path: the half-edges it runs along, by step
     std::vector<int> a_pe(size_t(NE), -1), a_pk(size_t(NE), -1), a_lab(size_t(nf), -1);
-    std::vector<std::vector<int>> a_faces;                    // per patch, ascending
+    std::vector<std::vector<int>> a_faces;                    // per slot: its faces, ascending (empty: slot free)
     std::vector<PInfo> a_info;
     std::unordered_map<int, std::vector<std::pair<int, int>>> a_multi;   // edge two+ paths run along: every (id, step); the highest id owns it
     bool a_have = false;
@@ -825,15 +903,17 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
         a_pe[size_t(e)] = top.first; a_pk[size_t(e)] = top.second;
         if (ml.size() < 2) a_multi.erase(it);
     };
-    // a_new: the patches the last update_labels() flooded afresh (new numbering); empty when nothing changed
+    // a_new: the slots the last update_labels() flooded afresh; empty when nothing changed
     std::vector<int> a_new;
+    bool a_full_last = false;                                 // the last update_labels() that did anything flooded every face
+    std::vector<int> a_comp(size_t(nf), 0);                   // flood scratch: each re-flooded face's piece
     auto update_labels = [&]() {
         std::vector<int> ids; ids.reserve(paths.size());
         for (const auto& kv : paths) ids.push_back(kv.first);
         if (a_have && ids == a_ids) { a_new.clear(); return; }
         for (bool full = !a_have;; full = true) {
             s_fresh = false;
-            std::vector<int> grow, keep;          // faces to re-flood (ascending); old patches kept whole
+            std::vector<int> grow, dead;          // faces to re-flood (ascending); the slots they leave
             if (!full) {
                 std::vector<int> gone, came;
                 std::set_difference(a_ids.begin(), a_ids.end(), ids.begin(), ids.end(), std::back_inserter(gone));
@@ -850,28 +930,31 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
                     put(id);
                     for (int h : a_he[id]) { hit[size_t(a_lab[size_t(HF[size_t(h)])])] = 1; hit[size_t(a_lab[size_t(HF[size_t(TW[size_t(h)])])])] = 1; }
                 }
-                if (!full) {
-                    for (int r = 0; r < int(a_faces.size()); ++r)
-                        if (hit[size_t(r)]) grow.insert(grow.end(), a_faces[size_t(r)].begin(), a_faces[size_t(r)].end());
-                        else keep.push_back(r);
-                    std::sort(grow.begin(), grow.end());
+                // the hit patches' face lists are each ascending: merged, not sorted
+                for (int r = 0; r < int(a_faces.size()); ++r) {
+                    if (!hit[size_t(r)]) continue;
+                    dead.push_back(r);
+                    const size_t mid = grow.size();
+                    grow.insert(grow.end(), a_faces[size_t(r)].begin(), a_faces[size_t(r)].end());
+                    std::inplace_merge(grow.begin(), grow.begin() + std::ptrdiff_t(mid), grow.end());
                 }
             }
             if (full) {
                 std::fill(a_pe.begin(), a_pe.end(), -1); std::fill(a_pk.begin(), a_pk.end(), -1); a_he.clear(); a_multi.clear();
                 for (int id : ids) put(id);
-                grow.resize(size_t(nf)); std::iota(grow.begin(), grow.end(), 0); keep.clear();
+                grow.resize(size_t(nf)); std::iota(grow.begin(), grow.end(), 0);
+                a_faces.clear(); a_info.clear();
             }
-            // flood the re-labelled faces, lowest face first, so each piece comes out in its final order
+            // flood the re-labelled faces, lowest face first: pieces come out in order of their lowest face
             const int pend = ++a_st, done = ++a_st; bool leak = false;
             for (int f : grow) a_fst[size_t(f)] = pend;
-            std::vector<std::vector<int>> comps; std::vector<int> stk;
+            int npc = 0; std::vector<int> stk, csize;
             for (int f0 : grow) {
                 if (a_fst[size_t(f0)] != pend) continue;
-                comps.emplace_back(); auto& cf = comps.back();
+                const int c = npc++; csize.push_back(0);
                 a_fst[size_t(f0)] = done; stk.assign(1, f0);
                 while (!stk.empty()) {
-                    const int f = stk.back(); stk.pop_back(); cf.push_back(f);
+                    const int f = stk.back(); stk.pop_back(); a_comp[size_t(f)] = c; ++csize[size_t(c)];
                     for (int k = 0; k < 3; ++k) {
                         const int h = 3 * f + k;
                         if (a_pe[size_t(EID[size_t(h)])] >= 0) continue;
@@ -880,53 +963,59 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
                         else if (a_fst[size_t(g)] != done) leak = true;   // reached a patch thought untouched
                     }
                 }
-                std::sort(cf.begin(), cf.end());
             }
             if (leak) { std::printf("[trace] patch labels drifted, full pass\n"); continue; }
-            // number all patches by their lowest face
-            std::vector<std::array<int, 3>> rr;        // (lowest face, old patch or -1, new piece or -1)
-            for (int r : keep) rr.push_back({a_faces[size_t(r)][0], r, -1});
-            for (int c = 0; c < int(comps.size()); ++c) rr.push_back({comps[size_t(c)][0], -1, c});
-            std::sort(rr.begin(), rr.end());
-            const int n = int(rr.size());
-            std::vector<std::vector<int>> nfc(static_cast<size_t>(n)); std::vector<PInfo> ninfo(static_cast<size_t>(n)); std::vector<char> isnew(size_t(n), 0);
-            for (int i = 0; i < n; ++i) {
-                const int r = rr[size_t(i)][1];
-                if (r >= 0) {
-                    nfc[size_t(i)] = std::move(a_faces[size_t(r)]); ninfo[size_t(i)] = std::move(a_info[size_t(r)]);
-                    if (r != i) for (int f : nfc[size_t(i)]) a_lab[size_t(f)] = i;
-                } else {
-                    nfc[size_t(i)] = std::move(comps[size_t(rr[size_t(i)][2])]); isnew[size_t(i)] = 1;
-                    for (int f : nfc[size_t(i)]) a_lab[size_t(f)] = i;
-                }
+            // each piece's faces, ascending (grow is), into a slot: the lowest free one
+            std::vector<std::vector<int>> comps(static_cast<size_t>(npc));
+            for (int c = 0; c < npc; ++c) comps[size_t(c)].reserve(size_t(csize[size_t(c)]));
+            for (int f : grow) comps[size_t(a_comp[size_t(f)])].push_back(f);
+            for (int r : dead) { a_faces[size_t(r)].clear(); a_faces[size_t(r)].shrink_to_fit(); a_info[size_t(r)] = PInfo{}; }
+            a_new.clear();
+            size_t scan = 0;
+            for (int c = 0; c < npc; ++c) {
+                while (scan < a_faces.size() && !a_faces[scan].empty()) ++scan;
+                if (scan == a_faces.size()) { a_faces.emplace_back(); a_info.emplace_back(); }
+                const int r = int(scan);
+                a_faces[size_t(r)] = std::move(comps[size_t(c)]);
+                for (int f : a_faces[size_t(r)]) a_lab[size_t(f)] = r;
+                a_new.push_back(r);
             }
-            std::vector<std::vector<int>> sp(static_cast<size_t>(n));
-            for (int v : sv) { const int r = a_lab[size_t(HF[size_t(hv[size_t(v)])])]; if (isnew[size_t(r)]) sp[size_t(r)].push_back(Q4[size_t(v)]); }
+            std::vector<int> newi(a_faces.size(), -1);
+            for (size_t i = 0; i < a_new.size(); ++i) newi[size_t(a_new[i])] = int(i);
+            std::vector<std::vector<int>> sp(a_new.size());
+            for (int v : sv) { const int i = newi[size_t(a_lab[size_t(HF[size_t(hv[size_t(v)])])])]; if (i >= 0) sp[size_t(i)].push_back(Q4[size_t(v)]); }
             std::vector<int> hs;
-            for (int i = 0; i < n; ++i) {
-                if (!isnew[size_t(i)]) continue;
+            for (size_t i = 0; i < a_new.size(); ++i) {
+                const int r = a_new[i];
                 hs.clear(); double area = 0; int nvp = 0; const int vst = ++a_st;
-                for (int f : nfc[size_t(i)]) {
+                for (int f : a_faces[size_t(r)]) {
                     area += FAR[size_t(f)];
                     for (int k = 0; k < 3; ++k) {
                         const int h = 3 * f + k, v = HA[size_t(h)];
-                        if (a_lab[size_t(HF[size_t(TW[size_t(h)])])] != i) hs.push_back(h);
+                        if (a_lab[size_t(HF[size_t(TW[size_t(h)])])] != r) hs.push_back(h);
                         if (a_vst[size_t(v)] != vst) { a_vst[size_t(v)] = vst; ++nvp; }
                     }
                 }
-                ninfo[size_t(i)] = patch_info(hs, nvp, int(nfc[size_t(i)].size()), area, std::move(sp[size_t(i)]));
+                a_info[size_t(r)] = patch_info(hs, nvp, int(a_faces[size_t(r)].size()), area, std::move(sp[i]));
             }
-            a_new.clear();
-            for (int i = 0; i < n; ++i) if (isnew[size_t(i)]) a_new.push_back(i);
-            a_faces = std::move(nfc); a_info = std::move(ninfo); a_ids = ids; a_have = true;
+            a_ids = ids; a_have = true; a_full_last = full;
             break;
         }
     };
+    // the State callers read: patches numbered by their lowest face (a full pass's numbering)
     auto analyse = [&]() {
         update_labels();
         if (!s_fresh) {
-            s_snap.lab.p = std::make_shared<std::vector<int>>(a_lab); s_snap.pe.p = std::make_shared<std::vector<int>>(a_pe);
-            s_snap.info.p = std::make_shared<std::vector<PInfo>>(a_info); s_fresh = true;
+            std::vector<std::pair<int, int>> ord;     // (lowest face, slot)
+            for (int r = 0; r < int(a_faces.size()); ++r) if (!a_faces[size_t(r)].empty()) ord.push_back({a_faces[size_t(r)][0], r});
+            std::sort(ord.begin(), ord.end());
+            std::vector<int> rank(a_faces.size(), -1);
+            auto info = std::make_shared<std::vector<PInfo>>(); info->reserve(ord.size());
+            for (size_t i = 0; i < ord.size(); ++i) { rank[size_t(ord[i].second)] = int(i); info->push_back(a_info[size_t(ord[i].second)]); }
+            auto lab = std::make_shared<std::vector<int>>(size_t(nf));
+            for (int f = 0; f < nf; ++f) (*lab)[size_t(f)] = rank[size_t(a_lab[size_t(f)])];
+            s_snap.lab.p = std::move(lab); s_snap.pe.p = std::make_shared<std::vector<int>>(a_pe);
+            s_snap.info.p = std::move(info); s_fresh = true;
         }
         return s_snap;
     };
@@ -953,7 +1042,9 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
     std::vector<double> dd; std::set<int> dd_ids;
     auto run_round = [&](std::vector<Path>& cands, const std::string& tag) {
         if (cands.empty()) return 0;
-        State S = analyse();
+        // reads update_labels()' own arrays: a State snapshot per kept path copied ~10 MB each time (2026-12-03)
+        update_labels();
+        auto info_of_vert = [&](int v) -> const PInfo& { return a_info[size_t(a_lab[size_t(HF[size_t(hv[size_t(v)])])])]; };
         {
             bool gone = dd.empty();
             for (int id : dd_ids) if (!paths.count(id)) { gone = true; break; }
@@ -979,7 +1070,7 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
                 const int v = nd / 4;
                 if (vl[size_t(v)]) continue;
                 any_inner = true;
-                need = need || !ok_all(S.info[size_t(patch_of_vert(S, v))]);
+                need = need || !ok_all(info_of_vert(v));
             }
             if (!any_inner || !need) continue;
             bool same = true; Path q;
@@ -1002,16 +1093,20 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
             dd_ids.insert(add(p));
             if (SYM && !same) dd_ids.insert(add(q));
             ++n_in;
-            S = analyse();
+            update_labels();
             std::vector<int> nvx;
             for (int nd : p.nodes) nvx.push_back(nd / 4);
             if (SYM && !same) for (int nd : q.nodes) nvx.push_back(nd / 4);
             vdist_update(nvx, d);
         }
         int bad = 0, unq = 0;
-        for (const auto& s : S.info) { bad += !s.valid; unq += !ok_all(s); }
+        int npat = 0;
+        for (size_t r = 0; r < a_info.size(); ++r) {
+            if (a_faces[r].empty()) continue;
+            ++npat; bad += !a_info[r].valid; unq += !ok_all(a_info[r]);
+        }
         std::printf("[%s] %zu candidates, %d kept%s -> %zu paths, %zu patches, %d break a validity rule, %d break any rule [%.1f s]\n",
-                    tag.c_str(), cands.size(), n_in, SYM ? " (x2 mirrored)" : "", paths.size(), S.info.size(), bad, unq, secs());
+                    tag.c_str(), cands.size(), n_in, SYM ? " (x2 mirrored)" : "", paths.size(), size_t(npat), bad, unq, secs());
         std::fflush(stdout);
         return n_in;
     };
@@ -1085,16 +1180,26 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
         run_round(cands, "loops");
     }
 
+    // Searches inside one patch (restrict_: its vertices, ascending) see every node outside it blocked; rb / rt hold
+    // that, set up and torn down over the patch's own vertices. Whole-surface copies per call cost ~20x the searches
+    // themselves on the chameleon (1.8 s vs 0.09 s, 2026-12-03). Outside nodes' terminal flags never matter: a
+    // blocked node is never reached, nor taken as a link's middle.
+    std::vector<uint8_t> rb(size_t(NN), 1), rt(size_t(NN), 0);
     auto b2b = [&](const std::vector<int>* restrict_, int n, const std::string& tag, const std::vector<std::array<int, 3>>& extra) {
-        std::vector<uint8_t> b, term; blocks(b, term);
-        std::vector<uint8_t> inR;
-        if (restrict_) {
-            inR.assign(size_t(nv), 0); for (int v : *restrict_) inR[size_t(v)] = 1;
-            for (int v = 0; v < nv; ++v) if (!inR[size_t(v)]) for (int d = 0; d < 4; ++d) b[size_t(4 * v + d)] = 1;
-        }
+        std::vector<uint8_t> bw, tw_;
+        if (!restrict_) blocks(bw, tw_);
         const auto vl = vlab();
+        if (restrict_)
+            for (int v : *restrict_)
+                for (int d = 0; d < 4; ++d) {
+                    const size_t nd = size_t(4 * v + d);
+                    rb[nd] = blocked0[nd] || (vl[size_t(v)] & (1 << (d % 2))); rt[nd] = vl[size_t(v)] ? 1 : 0;
+                }
+        std::vector<uint8_t>& b = restrict_ ? rb : bw;
+        const std::vector<uint8_t>& term = restrict_ ? rt : tw_;
         std::vector<int> pv;
-        for (int v = 0; v < nv; ++v) if (vl[size_t(v)] && plus_half(v) && (!restrict_ || inR[size_t(v)])) pv.push_back(v);
+        if (restrict_) { for (int v : *restrict_) if (vl[size_t(v)] && plus_half(v)) pv.push_back(v); }
+        else for (int v = 0; v < nv; ++v) if (vl[size_t(v)] && plus_half(v)) pv.push_back(v);
         std::vector<Path> cands;
         auto try_from = [&](int node) {
             const uint8_t sv_ = b[size_t(node)]; b[size_t(node)] = 0;
@@ -1115,51 +1220,74 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
                 if (p && p->nodes.size() > 2) cands.push_back(*p);
             }
         if (restrict_) {                       // loops inside the patch too
-            std::vector<uint8_t> inpv(size_t(nv), 0); for (int v : pv) inpv[size_t(v)] = 1;
             std::vector<int> inner;
-            for (int v : *restrict_) if (!inpv[size_t(v)] && plus_half(v)) inner.push_back(v);
+            for (int v : *restrict_) if (!vl[size_t(v)] && plus_half(v)) inner.push_back(v);
             for (int v : seeds(inner, 3)) {
                 if (sing[size_t(v)]) continue;
                 for (int dd = 0; dd < 2; ++dd) { auto p = trace(4 * v + dd, b, term, true); if (p) cands.push_back(*p); }
             }
+            for (int v : *restrict_) for (int d = 0; d < 4; ++d) { rb[size_t(4 * v + d)] = 1; rt[size_t(4 * v + d)] = 0; }
         }
         return run_round(cands, tag);
     };
 
     b2b(nullptr, o.b2b, "b2b", {});
+    // the passes read update_labels()' own arrays: a State snapshot per patch tried was 0.4 s of the
+    // chameleon (2026-12-03). Patches go by lowest face, the order a State numbers them, and print that number.
+    auto rank_of = [&](int r) {
+        const int f0 = a_faces[size_t(r)][0]; int k = 0;
+        for (const auto& fs : a_faces) k += !fs.empty() && fs[0] < f0;
+        return k;
+    };
     for (int it = 0; it < o.recur; ++it) {
-        State S = analyse();
-        std::vector<int> seedf;
-        {
-            std::vector<int> firstf(S.info.size(), -1);
-            for (int f = 0; f < nf; ++f) if (firstf[size_t(S.lab[size_t(f)])] < 0) firstf[size_t(S.lab[size_t(f)])] = f;
-            for (size_t r = 0; r < S.info.size(); ++r) if (!ok_all(S.info[r])) seedf.push_back(firstf[r]);
-        }
+        update_labels();
+        std::vector<int> seedf;     // each patch breaking a rule, by its lowest face
+        for (size_t r = 0; r < a_faces.size(); ++r) if (!a_faces[r].empty() && !ok_all(a_info[r])) seedf.push_back(a_faces[r][0]);
+        std::sort(seedf.begin(), seedf.end());
         if (seedf.empty()) break;
         int got = 0;
         for (int f0 : seedf) {
-            S = analyse(); const int r = S.lab[size_t(f0)];
-            if (ok_all(S.info[size_t(r)])) continue;
+            update_labels(); const int r = a_lab[size_t(f0)];
+            if (ok_all(a_info[size_t(r)])) continue;
             std::vector<int> vs; double mx = 0;
-            {
-                std::vector<uint8_t> in(size_t(nv), 0);
-                for (int f = 0; f < nf; ++f) if (S.lab[size_t(f)] == r) for (int k = 0; k < 3; ++k) in[size_t(Fd[3 * size_t(f) + size_t(k)])] = 1;
-                for (int v = 0; v < nv; ++v) if (in[size_t(v)]) { vs.push_back(v); mx += V[size_t(v)].x; }
+            {   // from the patch's own face list, not a scan of every face
+                const int st = ++a_st;
+                for (int f : a_faces[size_t(r)])
+                    for (int k = 0; k < 3; ++k) {
+                        const int v = Fd[3 * size_t(f) + size_t(k)];
+                        if (a_vst[size_t(v)] != st) { a_vst[size_t(v)] = st; vs.push_back(v); }
+                    }
+                std::sort(vs.begin(), vs.end());
+                for (int v : vs) mx += V[size_t(v)].x;
                 mx /= std::max<size_t>(1, vs.size());
             }
-            if (!S.info[size_t(r)].valid) std::printf("   [invalid] patch %d: %s\n", r, S.info[size_t(r)].why.c_str());
+            const int rk = rank_of(r);
+            if (!a_info[size_t(r)].valid) std::printf("   [invalid] patch %d: %s\n", rk, a_info[size_t(r)].why.c_str());
             if (SYM && mx < -1e-3) continue;
-            got += b2b(&vs, 12, "patch " + std::to_string(r) + " pass " + std::to_string(it), S.info[size_t(r)].inward);
+            const auto inward = a_info[size_t(r)].inward;     // b2b's round re-labels: a copy, not a reference
+            got += b2b(&vs, 12, "patch " + std::to_string(rk) + " pass " + std::to_string(it), inward);
         }
         if (!got) break;
     }
 
     // ---- clean-up: newest first, drop a path (and twin) when no patch loses a rule ----
+    // each path's vertex set, sorted once: a path's nodes never change after add(), and re-sorting every path
+    // for every candidate's twin was 0.5 s of the chameleon's clean-up (2026-12-03)
+    std::unordered_map<int, std::vector<int>> vset_of;
+    auto vset_id = [&](int id) -> const std::vector<int>& {
+        auto it = vset_of.find(id);
+        if (it == vset_of.end()) it = vset_of.emplace(id, vset(paths.at(id).nodes)).first;
+        return it->second;
+    };
     auto twin_group = [&](int pid) {
         std::vector<int> grp{pid};
         if (SYM) {
             const auto qs = vset(mirror_of(paths.at(pid)).nodes);
-            for (const auto& kv : paths) if (kv.first != pid && vset(kv.second.nodes) == qs) { grp.push_back(kv.first); break; }
+            for (const auto& kv : paths) {
+                if (kv.first == pid) continue;
+                const auto& s2 = vset_id(kv.first);
+                if (s2.size() == qs.size() && s2 == qs) { grp.push_back(kv.first); break; }
+            }
         }
         return grp;
     };
@@ -1174,13 +1302,17 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
         std::vector<int> oldlab(size_t(nf), -1), oldst(size_t(nf), 0);
         int ost = 0;
         std::unordered_map<int, Flags> oldf;
+        // A refused drop puts its patches back as they were (faces, info, slot), not re-flooded: the same
+        // patches, edges and owners as before the drop, so the same info (0.4 s of re-floods, 2026-12-03).
+        struct Saved { int r; std::vector<int> faces; PInfo info; };
+        std::vector<Saved> saved;
         std::vector<int> ids; for (const auto& kv : paths) ids.push_back(kv.first);
         for (auto it = ids.rbegin(); it != ids.rend(); ++it) {
             if (!paths.count(*it)) continue;
-            update_labels();                                   // a refused drop put its paths back: catch up
+            update_labels();                                   // only after a full pass: catch up
             const auto grp = twin_group(*it);
             // the patches either side of the paths going, before
-            ++ost; oldf.clear();
+            ++ost; oldf.clear(); saved.clear();
             for (int g : grp)
                 for (int h : a_he.at(g))
                     for (int f : {HF[size_t(h)], HF[size_t(TW[size_t(h)])]}) {
@@ -1189,6 +1321,7 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
                         const PInfo& oi = a_info[size_t(r)];
                         oldf[r] = Flags{oi.valid, oi.geom, oi.vm, oi.size, oi.small};
                         for (int ff : a_faces[size_t(r)]) { oldlab[size_t(ff)] = r; oldst[size_t(ff)] = ost; }
+                        saved.push_back({r, a_faces[size_t(r)], oi});
                     }
             std::map<int, Path> keep; for (int g : grp) { keep[g] = paths.at(g); paths.erase(g); }
             update_labels();
@@ -1209,8 +1342,17 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
                 const PInfo& si = a_info[size_t(r)];
                 if (!si.valid || (ag && !si.geom) || (av && !si.vm) || (as && !si.size) || (asm_ && !si.small)) { good = false; break; }
             }
-            if (good) removed += int(grp.size());
-            else for (auto& kv : keep) paths[kv.first] = kv.second;
+            if (good) { removed += int(grp.size()); continue; }
+            for (auto& kv : keep) paths[kv.first] = kv.second;
+            if (a_full_last) continue;                         // slots renumbered: the next update_labels() re-floods
+            for (int r : a_new) { a_faces[size_t(r)].clear(); a_faces[size_t(r)].shrink_to_fit(); a_info[size_t(r)] = PInfo{}; }
+            for (Saved& sd : saved) {
+                for (int f : sd.faces) a_lab[size_t(f)] = sd.r;
+                a_faces[size_t(sd.r)] = std::move(sd.faces); a_info[size_t(sd.r)] = std::move(sd.info);
+            }
+            for (const auto& kv : keep) put(kv.first);          // ascending ids, as update_labels() puts them
+            a_ids.clear(); for (const auto& kv : paths) a_ids.push_back(kv.first);
+            a_new.clear(); s_fresh = false;
         }
     }
     // repair: a patch still breaking a validity rule gets a cut across, or loses a border path (and twin),

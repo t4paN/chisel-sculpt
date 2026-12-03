@@ -2,6 +2,12 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-03 — Patch layout: the trace 2.8x faster, same layout
+- Set-up on all cores (winding check, half-edges, curvature, the node graph built node by node instead of one 14M-link sort); each sum still adds its terms in the old order, so every number is bit-for-bit the same.
+- Patch labelling keeps each patch in a fixed slot between updates instead of renumbering every face; the passes read it directly instead of copying a snapshot; a refused clean-up drop puts its patches back instead of re-flooding them.
+- Single-patch searches touch only that patch's nodes; each path's vertex set is sorted once.
+- 606k-vert chameleon: trace 17.4 -> 6.3 s; in the app, layout 43.5 -> 33.2 s, merge 52.7 -> 42.5 s. Byte-identical trace output on six models, GPU and CPU paths.
+
 ## 2026-12-03 — Patch layout: the fills' relax on the GPU
 - The 300 relax rounds of each fill run on the GPU (fill_relax kernel): quad centres, each free point's walk across the sculpt's triangles (unfolded over every edge it crosses, so it stays on pocket walls), then the mirror twins. Floats, worked relative to each triangle's first corner; the CPU relaxes if the GPU gives up.
 - 606k-vert chameleon: relax 6.6 -> 0.5 s a fill; in the app, layout 55.9 -> 43.5 s, merge 65.1 -> 52.7 s, same poles and size spread. One-fill outputs match the CPU's to 0.0001 of an edge on average (worst point 0.07) on five models.
