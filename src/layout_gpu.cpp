@@ -315,6 +315,151 @@ double wire_cost_spk(const Tab& T, const Wire& w, int sg, std::vector<int>& cnt,
 
 double env_d(const char* k, double d) { const char* v = std::getenv(k); return v ? std::atof(v) : d; }
 
+// ---- decimals -------------------------------------------------------------------------------------------
+// The counts as decimals: x = x0 + sum_w y_w * wire_w with y real, so facing sides of every quad stay equal
+// whatever y is. Length price w (x - t)^2 (the chords pw() run above d^2, so this is a floor for the whole-number
+// price), arcs >= 1 and spoke rules as steep walls mu * miss^2, mu raised until they hold. Every term is a bowl,
+// so the bottom is THE bottom and L-BFGS walks to it in a few hundred steps. Rounding y then gives whole counts
+// with every quad still even; parity and what rounding broke are stages 2-3's job. On the GPU this would be
+// slower: ~1400 numbers, and each step depends on the last (dispatch overhead per step > the step itself).
+struct Dec {
+    const Tab& T; const std::vector<Wire>& W; const std::vector<double>& x0;
+    double mu = 1, mx = 1, ms = 1, eps = 1e-6;          // wall height, arc floor, spoke floor, ridge on y
+    double ratio = 0;                                   // longest / shortest spoke held to (0: the rule's own)
+    const std::vector<char>* fixed = nullptr;           // wires already snapped (baked into x0; y stays 0)
+    mutable std::vector<double> x, gx;
+    double fg(const std::vector<double>& y, std::vector<double>& gy, double* len = nullptr) const {
+        const CountProblem& P = *T.P;
+        const int na = T.na;
+        x = x0; gx.assign(size_t(na), 0.0);
+        for (size_t w = 0; w < W.size(); ++w) if (y[w] != 0.0) for (const auto& e : W[w].ent) x[size_t(e.first)] += y[w] * e.second;
+        double f = 0, L = 0;
+        for (int a = 0; a < na; ++a) {
+            const double d = x[size_t(a)] - P.t[size_t(a)], wa = P.w[size_t(a)];
+            if (P.lin) {                                  // Huber, 0.5 wide: |d| without the kink
+                const double ad = std::fabs(d), h = ad <= 0.5 ? d * d : ad - 0.25;
+                L += wa * h; gx[size_t(a)] += wa * (ad <= 0.5 ? 2.0 * d : (d > 0 ? 1.0 : -1.0));
+            } else { L += wa * d * d; gx[size_t(a)] += 2.0 * wa * d; }
+            const double m = mx - x[size_t(a)];
+            if (m > 0) { f += mu * m * m; gx[size_t(a)] -= 2.0 * mu * m; }
+        }
+        f += L;
+        for (int g = 0; g < T.ng; ++g) {
+            const auto& sides = P.sides[size_t(T.ngreg[size_t(g)])];
+            const int n = int(sides.size());
+            double S[5] = {0, 0, 0, 0, 0}, Th = 0, sp[5], gsp[5] = {0, 0, 0, 0, 0}, gS[5] = {0, 0, 0, 0, 0};
+            for (int i = 0; i < n; ++i) { for (int a : sides[size_t(i)]) S[i] += x[size_t(a)]; Th += 0.5 * S[i]; }
+            for (int k = 0; k < n; ++k) sp[k] = n == 3 ? Th - S[k] : Th - S[(k + 2) % 5] - S[(k + 3) % 5];
+            for (int k = 0; k < n; ++k) {
+                const double m = ms - sp[k];
+                if (m > 0) { f += mu * m * m; gsp[k] -= 2.0 * mu * m; }
+                const double rt = ratio > 0 ? ratio : P.spoke_ratio;
+                for (int j = 0; j < n; ++j) {
+                    const double r = sp[j] - rt * sp[k];
+                    if (j != k && r > 0) { f += mu * r * r; gsp[j] += 2.0 * mu * r; gsp[k] -= 2.0 * mu * r * rt; }
+                }
+            }
+            for (int k = 0; k < n; ++k) for (int i = 0; i < n; ++i) {
+                const bool in = n == 3 ? i == k : (i == (k + 2) % 5 || i == (k + 3) % 5);
+                gS[i] += gsp[k] * (0.5 - (in ? 1.0 : 0.0));
+            }
+            for (int i = 0; i < n; ++i) for (int a : sides[size_t(i)]) gx[size_t(a)] += gS[i];
+        }
+        gy.assign(W.size(), 0.0);
+        for (size_t w = 0; w < W.size(); ++w) {
+            double s = 2.0 * eps * y[w];
+            for (const auto& e : W[w].ent) s += e.second * gx[size_t(e.first)];
+            gy[w] = fixed && (*fixed)[w] ? 0.0 : s; f += eps * y[w] * y[w];
+        }
+        if (len) *len = L;
+        return f;
+    }
+};
+// L-BFGS (8 pairs) with Armijo backtracking; stops when a step gains < 1e-9 relative, 5 times running
+template <class FG> int lbfgs(std::vector<double>& y, const FG& fg, int max_it) {
+    const size_t n = y.size();
+    constexpr int M = 8;
+    std::vector<std::vector<double>> S, Yd;
+    std::vector<double> rho, g, d(n), y1(n), g1, al(M);
+    auto dot = [&](const std::vector<double>& a, const std::vector<double>& b) { double t = 0; for (size_t i = 0; i < n; ++i) t += a[i] * b[i]; return t; };
+    double f = fg(y, g);
+    int it = 0, flat = 0;
+    for (; it < max_it && flat < 5; ++it) {
+        d = g;
+        const int m = int(S.size());
+        for (int i = m - 1; i >= 0; --i) { al[size_t(i)] = rho[size_t(i)] * dot(S[size_t(i)], d); for (size_t k = 0; k < n; ++k) d[k] -= al[size_t(i)] * Yd[size_t(i)][k]; }
+        double gam = 1.0;
+        if (m) gam = dot(S[size_t(m - 1)], Yd[size_t(m - 1)]) / std::max(dot(Yd[size_t(m - 1)], Yd[size_t(m - 1)]), 1e-300);
+        else { double gi = 0; for (double v : g) gi = std::max(gi, std::fabs(v)); gam = gi > 0 ? 1.0 / gi : 1.0; }
+        for (double& v : d) v *= gam;
+        for (int i = 0; i < m; ++i) { const double b = rho[size_t(i)] * dot(Yd[size_t(i)], d); for (size_t k = 0; k < n; ++k) d[k] += (al[size_t(i)] - b) * S[size_t(i)][k]; }
+        for (double& v : d) v = -v;
+        double gd = dot(g, d);
+        if (!(gd < 0)) { S.clear(); Yd.clear(); rho.clear(); for (size_t k = 0; k < n; ++k) d[k] = -g[k]; gd = -dot(g, g); if (gd == 0) break; }
+        double step = 1, f1 = 0;
+        int ls = 0;
+        for (; ls < 40; ++ls) {
+            for (size_t k = 0; k < n; ++k) y1[k] = y[k] + step * d[k];
+            f1 = fg(y1, g1);
+            if (f1 <= f + 1e-4 * step * gd) break;
+            step *= 0.5;
+        }
+        if (ls == 40) break;
+        std::vector<double> s(n), yy(n);
+        for (size_t k = 0; k < n; ++k) { s[k] = y1[k] - y[k]; yy[k] = g1[k] - g[k]; }
+        const double sy = dot(s, yy);
+        if (sy > 1e-12) {
+            if (int(S.size()) == M) { S.erase(S.begin()); Yd.erase(Yd.begin()); rho.erase(rho.begin()); }
+            S.push_back(std::move(s)); Yd.push_back(std::move(yy)); rho.push_back(1.0 / sy);
+        }
+        flat = f - f1 < 1e-9 * std::max(1.0, std::fabs(f)) ? flat + 1 : 0;
+        y.swap(y1); g.swap(g1); f = f1;
+    }
+    return it;
+}
+// the decimal answer from x0: y (wire amounts) and its length price. mx / ms: floors the arcs / spokes are held
+// to (above 1, so the snap keeps them >= 1 more often); the walls rise 10x a stage from mu0 until they hold
+int decimal(Dec& D, double mu0, std::vector<double>& y, double& len, double& miss) {
+    int its = 0;
+    std::vector<double> gy;
+    for (double mu = mu0; mu <= 1e5; mu *= 10.0) {
+        D.mu = mu;
+        its += lbfgs(y, [&](const std::vector<double>& v, std::vector<double>& gv) { return D.fg(v, gv); }, 3000);
+        double L = 0;
+        const double f = D.fg(y, gy, &L);
+        len = L; miss = f - L;                          // what the walls still charge (+ the ridge, ~0)
+        if (mu >= 1e3 && miss < 1e-3 * std::max(1.0, L)) break;
+    }
+    return its;
+}
+// Whole wire amounts from the decimal ones. Rounding all ~1400 at once stacks errors where many wires cross one
+// arc; instead fix the half closest to whole, re-solve the rest around them, again, until none is left.
+std::vector<int> snap(Dec& D, std::vector<double> y, int& passes, int& its) {
+    const size_t nw = y.size();
+    std::vector<double> base = D.x0;
+    std::vector<char> fix(nw, 0);
+    Dec E{D.T, D.W, base};
+    E.mx = D.mx; E.ms = D.ms; E.ratio = D.ratio; E.fixed = &fix;
+    passes = 0; its = 0;
+    for (size_t left = nw; left > 0; ++passes) {
+        std::vector<std::pair<double, size_t>> fr;
+        for (size_t w = 0; w < nw; ++w) if (!fix[w]) fr.push_back({std::fabs(y[w] - std::round(y[w])), w});
+        std::sort(fr.begin(), fr.end());
+        const size_t take = left <= 8 ? left : std::max<size_t>(1, left / 2);
+        for (size_t i = 0; i < take; ++i) {
+            const size_t w = fr[i].second;
+            const double r = std::round(y[w]);
+            if (r != 0.0) for (const auto& e : D.W[w].ent) base[size_t(e.first)] += r * e.second;
+            fix[w] = 1; y[w] = 0.0;
+        }
+        left -= take;
+        if (left) { double L, m; its += decimal(E, 1e3, y, L, m); }
+    }
+    std::vector<int> x(base.size());
+    for (size_t a = 0; a < base.size(); ++a) x[a] = int(std::lround(base[a]));
+    return x;
+}
+
 struct Gpu {
     gpu::Buffer probI, probF, cnt, best, rep, params, wcost, dist, pred, flag, out;
     gpu::ComputePipeline swarm, charges, brute;
@@ -533,21 +678,28 @@ bool solve_counts(const CountProblem& P, std::vector<int>& cnt_out) {
     auto fbits = [](float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; };
     auto bitsf = [](uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; };
     // every replica starts from x at its rung of the temperature ladder
-    auto start_swarm = [&](const Pen& pp, double tlo, double thi, bool keep_x) {
+    // alt: every odd replica starts from it instead (alt_keep: it's valid), so two starts race inside one swarm
+    auto start_swarm = [&](const Pen& pp, double tlo, double thi, bool keep_x, const std::vector<int>* alt = nullptr, bool alt_keep = false) {
         std::vector<int> all(size_t(R) * size_t(na));
-        for (int r = 0; r < R; ++r) std::copy(x.begin(), x.end(), all.begin() + ptrdiff_t(size_t(r) * size_t(na)));
+        for (int r = 0; r < R; ++r) {
+            const std::vector<int>& v = alt && (r & 1) ? *alt : x;
+            std::copy(v.begin(), v.end(), all.begin() + ptrdiff_t(size_t(r) * size_t(na)));
+        }
         gpu::write_buffer(g_dev, G.cnt, 0, all.data(), all.size() * 4);
         gpu::write_buffer(g_dev, G.best, 0, all.data(), all.size() * 4);
-        const Stat s = energy(T, x, pp);
+        const Stat s0 = energy(T, x, pp), s1 = alt ? energy(T, *alt, pp) : s0;
         for (int r = 0; r < R; ++r) {
+            const bool odd = alt && (r & 1);
+            const Stat& s = odd ? s1 : s0;
+            const bool keep = odd ? alt_keep : keep_x;
             uint32_t* q = &rep[size_t(r) * kRep];
             std::fill(q, q + kRep, 0u);
             q[0] = fbits(float(s.E));
-            q[1] = fbits(keep_x ? float(s.E) : 3.0e38f);
+            q[1] = fbits(keep ? float(s.E) : 3.0e38f);
             q[2] = fbits(float(tlo * std::pow(thi / tlo, R > 1 ? double(r) / double(R - 1) : 0.0)));
             q[3] = 0x9E3779B9u * uint32_t(r + 1) ^ 0x85EBCA6Bu;
             q[4] = uint32_t(s.odd); q[5] = uint32_t(s.bad); q[6] = uint32_t(s.low);
-            q[8] = keep_x ? 1u : 0u;
+            q[8] = keep ? 1u : 0u;
         }
         gpu::write_buffer(g_dev, G.rep, 0, rep.data(), rep.size() * 4);
     };
@@ -575,9 +727,11 @@ bool solve_counts(const CountProblem& P, std::vector<int>& cnt_out) {
         std::printf("   [gpu-counts] 0 start: length cost %.1f, %d odd-bordered, %d past a spoke rule, %d arcs < 1, %d quads uneven\n",
                     s.len, s.odd, s.bad, s.low, uneq);
     }
-    // ---- 1 grow -----------------------------------------------------------------------------------
-    if (!warm) {
+    // ---- 1 decimals (below, once descent exists) or grow: the swarm from nothing, P/Q ramped ----------
+    const bool use_dec = env_d("CHISEL_CG_DECIMAL", 1) != 0;
+    auto grow = [&]() -> bool {
         const auto ts = Clock::now();
+        std::fill(x.begin(), x.end(), 0);
         // spoke price ramps from P0 to P1 as it cools: early on the swarm finds the cheap lengths, by the end
         // the shapes that keep the spoke rules (odd borders stay free: stage 2's job)
         const Pen pp{0.0, env_d("CHISEL_CG_GROW_P", 0.5), 20.0};
@@ -603,15 +757,17 @@ bool solve_counts(const CountProblem& P, std::vector<int>& cnt_out) {
             float me = 3e38f; uint32_t ml = NONE, macc = 0;
             for (int r = 0; r < R; ++r) { me = std::min(me, bitsf(rep[size_t(r) * kRep])); ml = std::min(ml, rep[size_t(r) * kRep + 6]); macc = std::max(macc, rep[size_t(r) * kRep + 7]); }
             std::printf("   [gpu-counts] grow found nothing (lowest price %.1f, fewest arcs < 1: %u, most moves taken %u)\n", me, ml, macc);
-            G.release(); return false;
+            return false;
         }
         const Stat s = energy(T, x, Pen{});
         std::printf("   [gpu-counts] 1 grow: length cost %.1f, %d odd-bordered, %d past a spoke rule, %.2f s\n",
                     s.len, s.odd, s.bad, std::chrono::duration<double>(Clock::now() - ts).count());
-    }
+        return true;
+    };
+    if (!warm && !use_dec && !grow()) { G.release(); return false; }
 
     // ---- 2 charges ---------------------------------------------------------------------------------
-    {
+    auto charges = [&]() {
         const auto ts = Clock::now();
         std::vector<int> charged;                                   // charge nodes now odd
         std::vector<char> isch(size_t(nodes), 0);
@@ -684,7 +840,7 @@ bool solve_counts(const CountProblem& P, std::vector<int>& cnt_out) {
                         " now length cost %.1f, %d odd-bordered, %d past a spoke rule, %.2f s\n",
                         C, it, chains, wires_used, unmatched, s.len, s.odd, s.bad, std::chrono::duration<double>(Clock::now() - ts).count());
         }
-    }
+    };
 
     // ---- 3 descent: every closed chain of 2-3 wires through every node, priced at once on the GPU; the CPU
     // applies the best ones that share no arc or 3/5 patch, and goes again until nothing pays ------------
@@ -839,13 +995,13 @@ bool solve_counts(const CountProblem& P, std::vector<int>& cnt_out) {
         if (valid()) descent(tag, firm);
     };
     // parallel tempering from x (kept as the best if it's already valid): D rounds, ladder tlo..thi
-    auto polish = [&](const char* tag, int D, double tlo, double thi) {
+    auto polish = [&](const char* tag, int D, double tlo, double thi, const std::vector<int>* alt = nullptr, bool alt_keep = false) {
         const auto ts = Clock::now();
         const Pen pp{env_d("CHISEL_CG_PQ", 60.0), env_d("CHISEL_CG_PP", 30.0), 1e4};
         pr.Q = float(pp.Q); pr.Pspk = float(pp.Pspk); pr.Lp = float(pp.Lp);
         pr.mode = 1; pr.moves = uint32_t(moves); pr.nrep = uint32_t(R); pr.flags = kNeedEven | kNeedSpokes; pr.lo_hard = 1;
         pr.worm_p = float(env_d("CHISEL_CG_WORM", 0.6)); pr.tscale = 1.0f; pr.kbits = 1;
-        start_swarm(pp, tlo, thi, valid());
+        start_swarm(pp, tlo, thi, valid(), alt, alt_keep);
         int swaps = 0;
         for (int d = 0; d < D; ++d) {
             pr.seed = seed++;
@@ -875,18 +1031,78 @@ bool solve_counts(const CountProblem& P, std::vector<int>& cnt_out) {
     };
     const double scale = std::max(1.0, double(nw) / 300.0);
 
-    descent("3 descent", Pen{1e4, env_d("CHISEL_CG_P", 50.0), 1e6});
-    mend_all("3 mend");
+    auto settle = [&]() {
+        charges();
+        descent("3 descent", Pen{1e4, env_d("CHISEL_CG_P", 50.0), 1e6});
+        mend_all("3 mend");
+    };
+    std::vector<int> alt;           // the runner-up start, raced inside the polish
+    if (use_dec) {
+        // Decimals from here (warm: last round's answer, cold: nothing), snapped, at two spoke floors: 2 leaves
+        // rounding and the parity chains room (settled every patch on the chameleon, where 1.5 left 3 for the
+        // polish, which can fail), 1.5 bends small heads less (dinohead round 1: 383 vs 411). A warm round's
+        // own answer races too: the size fit rescales every count, which local moves alone can't follow.
+        // Each start is settled; the cheapest leads the polish, the runner-up starts every other copy in it.
+        const auto ts = Clock::now();
+        const std::vector<double> x0(x.begin(), x.end());
+        const Pen race{1e4, env_d("CHISEL_CG_P", 50.0), 1e6};      // descent's spoke rate: a miss costs the polish ~15
+        std::vector<std::pair<double, std::vector<int>>> starts;
+        auto enter = [&](const char* what) {
+            settle();
+            const double e = energy(T, x, race).E;
+            std::printf("   [gpu-counts] 3 start %s: %.1f%s\n", what, e, valid() ? "" : " (a rule still broken)");
+            starts.push_back({e, x});
+        };
+        if (warm) enter("last round's answer");
+        Dec F{T, W, x0};                                            // floors at exactly 1: the bound
+        std::vector<double> y(size_t(nw), 0.0);
+        double flen = 0, fmiss = 0;
+        const int fits = decimal(F, 1.0, y, flen, fmiss);
+        std::printf("   [gpu-counts] 1 decimals: floor %.1f (d^2, spokes >= 1; no whole-number answer costs less), %d steps, %.2f s\n",
+                    flen, fits, std::chrono::duration<double>(Clock::now() - ts).count());
+        const double mss[2] = {env_d("CHISEL_CG_DEC_MS", 2.0), env_d("CHISEL_CG_DEC_MS2", 1.5)};
+        for (double ms : mss) {
+            const auto t1 = Clock::now();
+            Dec D{T, W, x0};
+            // the ratio rule gets the same room: rounding tipped thin 5-sided patches one cell past 10x (41 vs 4,
+            // chameleon), which no repair loop could undo without breaking a neighbour
+            D.mx = env_d("CHISEL_CG_DEC_MX", 1.25); D.ms = ms; D.ratio = env_d("CHISEL_CG_DEC_RATIO", 0.8 * P.spoke_ratio);
+            double len = 0, miss = 0;
+            const int its = decimal(D, 1e2, y, len, miss);
+            int passes = 0, sits = 0;
+            x = snap(D, y, passes, sits);
+            const Stat sd = energy(T, x, Pen{});
+            std::printf("   [gpu-counts] 1 decimals, spokes >= %.2g: %.1f (walls left %.2g), %d steps; snapped in %d passes (%d steps):"
+                        " length cost %.1f, %d odd-bordered, %d past a spoke rule, %d arcs < 1, %.2f s\n",
+                        ms, len, miss, its, passes, sits, sd.len, sd.odd, sd.bad, sd.low, std::chrono::duration<double>(Clock::now() - t1).count());
+            char what[48]; std::snprintf(what, sizeof what, "decimals %.2g", ms);
+            enter(what);
+        }
+        std::stable_sort(starts.begin(), starts.end(), [](const auto& p, const auto& q) { return p.first < q.first; });
+        x = starts[0].second;
+        alt = starts[1].second;
+        if (!warm && !valid()) {     // no decimal start settled: grow one the old way, it joins the race
+            if (grow()) {
+                settle();
+                if (valid()) alt = starts[0].second;
+                else x = starts[0].second;
+            } else x = starts[0].second;
+        }
+    } else settle();
     // ---- 4 polish: parallel tempering from there, then descent once more ---------------------------
-    const int PD = int(env_d("CHISEL_CG_POLISH_D", 30) * scale);
+    // from the decimals a third of the polish and half the cycles lose < 0.5% (chameleon 3580 -> 3592, 12.2 ->
+    // 6.0 s a round); grow's rougher start needs the full length
+    const int PD = int(env_d("CHISEL_CG_POLISH_D", use_dec ? 10 : 30) * scale);
     if (PD > 0) {
-        polish("4 polish", PD, env_d("CHISEL_CG_TLO", 0.01), env_d("CHISEL_CG_THI", 3.0));
+        bool alt_ok = false;
+        if (!alt.empty()) { const Stat q = energy(T, alt, Pen{}); alt_ok = q.odd == 0 && q.bad == 0 && q.low == 0; }
+        polish("4 polish", PD, env_d("CHISEL_CG_TLO", 0.01), env_d("CHISEL_CG_THI", 3.0), alt.empty() ? nullptr : &alt, alt_ok);
         descent("5 descent", valid() ? firm : Pen{1e4, env_d("CHISEL_CG_P", 50.0), 1e6});
     }
     mend_all("6 mend");
     // ---- 7 cycles: short cold polish from the best so far, descent, keep it if it's lower ----------
     {
-        const int K = int(env_d("CHISEL_CG_CYCLES", 4));
+        const int K = int(env_d("CHISEL_CG_CYCLES", use_dec ? 2 : 4));
         const int CD = int(env_d("CHISEL_CG_CYCLE_D", 8) * scale);
         for (int k = 0; k < K && valid(); ++k) {
             const std::vector<int> keep = x;

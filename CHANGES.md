@@ -2,6 +2,13 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-03 — Patch layout: GPU row counts start from decimals (dev tool only)
+- The counts are solved as decimals first (wire amounts, spoke rules as steep walls, L-BFGS on the CPU in ~1 s), then snapped to whole numbers in passes; quads stay even by construction. Replaces the swarm's "grow" start, and runs in every size-fit round.
+- The decimals hold spokes >= 2 (and >= 1.5, raced) and longest/shortest <= 8: rounding right on the rule's own edge left thin patches one cell over, past what any repair loop could fix.
+- Each round races its starts (both decimals, plus last round's answer) and polishes the best two together; grow only runs if no start settles.
+- Whole layout, field + counts on the GPU: chameleon R384 35.6 -> 23.3 s, spread 0.40 -> 0.35, 331k -> 392k quads (target 418k; HiGHS: 92.5 s, 0.37, 379k). Small heads ~9 -> ~5 s at the same spread.
+- The log prints a floor: what the decimals cost with the true rules; no whole-number answer can cost less.
+
 ## 2026-12-03 — Patch layout: row counts and cross field on the GPU (dev tool only)
 - `chisel-layout ... --gpu-counts 1`: the row counts come from the GPU. Every move adds or removes one row of quads between two 3/5-sided patches, so 4-sided patches stay even by construction; a swarm of 2048 copies, charge pairing for odd borders (Bellman-Ford on the GPU), then every short loop of rows priced at once. Whole layout: meathead 21.0 -> 9.8 s, goggs R180 13.6 -> 9.1 s, chameleon R384 92.5 -> 35.6 s, same poles; chameleon a little less even (spread 0.40 vs 0.37).
 - HiGHS still solves layouts the rows can't: when a quad row loops back into its own patch only a 3/5 pair inside that quad works (shark head); the GPU spots it up front and hands over.
