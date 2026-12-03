@@ -13,7 +13,7 @@ struct Params {
     na : u32, ng : u32, nw : u32, no : u32,
     nrep : u32, mode : u32, moves : u32, seed : u32,
     Q : f32, Pspk : f32, ratio : f32, Lp : f32,
-    worm_p : f32, tscale : f32, off_adj_own : u32, pad0 : u32,
+    worm_p : f32, tscale : f32, off_adj_own : u32, off_w_touch : u32,
     off_arc_ng : u32, off_arc_side : u32, off_ng_side : u32, off_ng_arcs : u32,
     off_w_off : u32, off_w_ent : u32, off_w_ng_off : u32, off_w_ng : u32,
     off_w_uv : u32, off_adj_off : u32, off_adj : u32, worm_max : u32,

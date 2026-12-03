@@ -16,7 +16,7 @@ layout(std140, binding = 63) uniform Params {
     uint na; uint ng; uint nw; uint no;
     uint nrep; uint mode; uint moves; uint seed;
     float Q; float Pspk; float ratio; float Lp;
-    float worm_p; float tscale; uint off_adj_own; uint pad0;
+    float worm_p; float tscale; uint off_adj_own; uint off_w_touch;
     uint off_arc_ng; uint off_arc_side; uint off_ng_side; uint off_ng_arcs;
     uint off_w_off; uint off_w_ent; uint off_w_ng_off; uint off_w_ng;
     uint off_w_uv; uint off_adj_off; uint off_adj; uint worm_max;

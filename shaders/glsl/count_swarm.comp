@@ -4,6 +4,8 @@
 // quads from one 3-/5-sided patch to another, already mirror-merged), which keeps every 4-sided patch's
 // facing sides equal; mode 1 also chains wires into a "worm" that closes on itself, so no 3-/5-sided
 // patch's border turns odd. Price = arc lengths vs targets + odd borders (Q) + spoke-rule misses (Pspk).
+// Each 3-/5-sided patch's side totals are kept per replica (ss), refilled from the counts each round and moved
+// with each wire: re-adding them from the counts twice a move was most of a move's memory reads (2026-12-03).
 #version 430
 layout(local_size_x = 64) in;
 
@@ -12,12 +14,13 @@ layout(std430, binding = 41) readonly buffer ProbF { float pf[]; };   // per arc
 layout(std430, binding = 42) buffer Cnt  { int cnt[]; };              // replica r's counts at r * na
 layout(std430, binding = 43) buffer Best { int best[]; };
 layout(std430, binding = 44) buffer Rep  { uint rep[]; };             // 16 words per replica
+layout(std430, binding = 45) buffer Side { int ss[]; };               // side total: slot s of replica r at s * nrep + r
 
 layout(std140, binding = 63) uniform Params {
     uint na; uint ng; uint nw; uint no;
     uint nrep; uint mode; uint moves; uint seed;
     float Q; float Pspk; float ratio; float Lp;
-    float worm_p; float tscale; uint off_adj_own; uint pad0;
+    float worm_p; float tscale; uint off_adj_own; uint off_w_touch;
     uint off_arc_ng; uint off_arc_side; uint off_ng_side; uint off_ng_arcs;
     uint off_w_off; uint off_w_ent; uint off_w_ng_off; uint off_w_ng;
     uint off_w_uv; uint off_adj_off; uint off_adj; uint worm_max;
@@ -54,18 +57,30 @@ float arc_cost(uint a, int n) {
     return c;
 }
 
-// 3-/5-sided patch g in the replica at base: Q if its border is odd, + Pspk x how far its (half, when odd)
-// spokes miss ">= 1 and within ratio"; odd and bad out
-float ng_pen(uint g, uint base, out uint odd, out uint bad) {
+// 3-/5-sided patch g's side totals in the replica at base, from its counts, into ss (its slots: word 7 on)
+void fill_sides(uint g, uint base, uint r) {
     uint o = P.off_ng_side + g * 8u;
     uint n = pi[o];
-    int S[5] = int[5](0, 0, 0, 0, 0);
-    int sum = 0;
+    uint sl = pi[o + 7u];
     for (uint i = 0u; i < n; i++) {
         uint j0 = pi[o + 1u + i];
         uint j1 = pi[o + 2u + i];
         int s = 0;
         for (uint j = j0; j < j1; j++) s += cnt[base + pi[P.off_ng_arcs + j]];
+        ss[(sl + i) * P.nrep + r] = s;
+    }
+}
+
+// 3-/5-sided patch g in replica r: Q if its border is odd, + Pspk x how far its (half, when odd)
+// spokes miss ">= 1 and within ratio"; odd and bad out
+float ng_pen(uint g, uint r, out uint odd, out uint bad) {
+    uint o = P.off_ng_side + g * 8u;
+    uint n = pi[o];
+    uint sl = pi[o + 7u];
+    int S[5] = int[5](0, 0, 0, 0, 0);
+    int sum = 0;
+    for (uint i = 0u; i < n; i++) {
+        int s = ss[(sl + i) * P.nrep + r];
         S[i] = s;
         sum += s;
     }
@@ -87,19 +102,16 @@ float ng_pen(uint g, uint base, out uint odd, out uint bad) {
     return pen;
 }
 
-// adds sg x wire w to the replica's counts. check: refuse (nothing changed, false) if an arc would drop
-// below lo_hard; an undo passes check = false. dE / dO / dB / dL: change in price, odd borders, spoke
-// misses, arcs below 1.
-bool apply_wire(uint w, int sg, uint base, bool check, out float dE, out int dO, out int dB, out int dL) {
+// adds sg x wire w to the replica's counts; refuses (nothing changed, false) if an arc would drop below
+// lo_hard. dE / dO / dB / dL: change in price, odd borders, spoke misses, arcs below 1.
+bool apply_wire(uint w, int sg, uint base, uint r, out float dE, out int dO, out int dB, out int dL) {
     dE = 0.0; dO = 0; dB = 0; dL = 0;
     uint e0 = pi[P.off_w_off + w];
     uint e1 = pi[P.off_w_off + w + 1u];
-    if (check) {
-        for (uint e = e0; e < e1; e++) {
-            uint a = pi[P.off_w_ent + 2u * e];
-            int c = int(pi[P.off_w_ent + 2u * e + 1u]);
-            if (cnt[base + a] + sg * c < int(P.lo_hard)) return false;
-        }
+    for (uint e = e0; e < e1; e++) {
+        uint a = pi[P.off_w_ent + 2u * e];
+        int c = int(pi[P.off_w_ent + 2u * e + 1u]);
+        if (cnt[base + a] + sg * c < int(P.lo_hard)) return false;
     }
     uint g0 = pi[P.off_w_ng_off + w];
     uint g1 = pi[P.off_w_ng_off + w + 1u];
@@ -108,7 +120,7 @@ bool apply_wire(uint w, int sg, uint base, bool check, out float dE, out int dO,
     int bb = 0;
     for (uint j = g0; j < g1; j++) {
         uint od; uint bd;
-        pb += ng_pen(pi[P.off_w_ng + j], base, od, bd);
+        pb += ng_pen(pi[P.off_w_ng + j], r, od, bd);
         ob += int(od);
         bb += int(bd);
     }
@@ -123,12 +135,16 @@ bool apply_wire(uint w, int sg, uint base, bool check, out float dE, out int dO,
         dl += int(n1 < 1) - int(n0 < 1);
         cnt[base + a] = n1;
     }
+    uint t0 = pi[P.off_w_touch + w];
+    uint t1 = pi[P.off_w_touch + w + 1u];
+    uint tb = P.off_w_touch + P.nw + 1u;
+    for (uint t = t0; t < t1; t++) ss[pi[tb + 2u * t] * P.nrep + r] += sg * int(pi[tb + 2u * t + 1u]);
     float pa = 0.0;
     int oa = 0;
     int ba = 0;
     for (uint j = g0; j < g1; j++) {
         uint od; uint bd;
-        pa += ng_pen(pi[P.off_w_ng + j], base, od, bd);
+        pa += ng_pen(pi[P.off_w_ng + j], r, od, bd);
         oa += int(od);
         ba += int(bd);
     }
@@ -137,6 +153,17 @@ bool apply_wire(uint w, int sg, uint base, bool check, out float dE, out int dO,
     dB = ba - bb;
     dL = dl;
     return true;
+}
+
+// takes back apply_wire(w, sg): the counts and side totals only, as the price change is already known
+void undo_wire(uint w, int sg, uint base, uint r) {
+    uint e0 = pi[P.off_w_off + w];
+    uint e1 = pi[P.off_w_off + w + 1u];
+    for (uint e = e0; e < e1; e++) cnt[base + pi[P.off_w_ent + 2u * e]] -= sg * int(pi[P.off_w_ent + 2u * e + 1u]);
+    uint t0 = pi[P.off_w_touch + w];
+    uint t1 = pi[P.off_w_touch + w + 1u];
+    uint tb = P.off_w_touch + P.nw + 1u;
+    for (uint t = t0; t < t1; t++) ss[pi[tb + 2u * t] * P.nrep + r] -= sg * int(pi[tb + 2u * t + 1u]);
 }
 
 void main() {
@@ -157,7 +184,8 @@ void main() {
     }
     for (uint g = 0u; g < P.ng; g++) {
         uint od; uint bd;
-        E += ng_pen(g, base, od, bd);
+        fill_sides(g, base, r);
+        E += ng_pen(g, r, od, bd);
         nodd += int(od);
         nbad += int(bd);
     }
@@ -167,7 +195,6 @@ void main() {
     rs = rep[rb + 3u] ^ (P.seed * 2654435761u);
     uint acc = rep[rb + 7u];
     float dE; int dO; int dB; int dL;
-    float ux; int u0_; int u1_; int u2_;
     for (uint m = 0u; m < P.moves; m++) {
         bool worm = P.mode == 1u && rndf() < P.worm_p;
         if (!worm) {
@@ -177,11 +204,11 @@ void main() {
             else if (pi[P.off_w_uv + 2u * w] != NONE) k = 2;      // a wire that flips borders moves by 2
             int sg = k;
             if ((rnd() & 1u) != 0u) sg = -k;
-            if (!apply_wire(w, sg, base, true, dE, dO, dB, dL)) continue;
+            if (!apply_wire(w, sg, base, r, dE, dO, dB, dL)) continue;
             if (dE <= 0.0 || rndf() < exp(-dE / T)) {
                 E += dE; nodd += dO; nbad += dB; nlow += dL; acc++;
             } else {
-                apply_wire(w, -sg, base, false, ux, u0_, u1_, u2_);
+                undo_wire(w, sg, base, r);
             }
         } else {
             uint start = rnd() % P.no;
@@ -215,7 +242,7 @@ void main() {
                 uint v = pi[P.off_adj + 2u * j + 1u];
                 int sg = 1;
                 if ((rnd() & 1u) != 0u) sg = -1;
-                if (!apply_wire(w, sg, base, true, dE, dO, dB, dL)) { fail = true; break; }
+                if (!apply_wire(w, sg, base, r, dE, dO, dB, dL)) { fail = true; break; }
                 lw[nl] = w; ls[nl] = sg; nl++;
                 tot += dE; tO += dO; tB += dB; tL += dL;
                 head = v;
@@ -225,7 +252,7 @@ void main() {
             if (ok) {
                 E += tot; nodd += tO; nbad += tB; nlow += tL; acc++;
             } else {
-                for (int i = int(nl) - 1; i >= 0; i--) apply_wire(lw[i], -ls[i], base, false, ux, u0_, u1_, u2_);
+                for (int i = int(nl) - 1; i >= 0; i--) undo_wire(lw[i], ls[i], base, r);
             }
         }
     }

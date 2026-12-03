@@ -37,6 +37,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <thread>
 #include <vector>
 
 namespace layout_gpu {
@@ -54,7 +55,7 @@ struct Params {
     uint32_t nrep, mode, moves, seed;   // replicas, 0 grow / 1 polish, moves per dispatch, dispatch seed
     float    Q, Pspk, ratio, Lp;        // odd-border price, spoke-miss price, spoke ratio, price per cell below 1
     float    worm_p, tscale;            // share of worm moves, temperature scale
-    uint32_t off_adj_own, pad0;         // adjacency entry -> its node (brute force over every node)
+    uint32_t off_adj_own, off_w_touch;  // adjacency entry -> its node (brute force over every node); per wire: side totals it moves
     uint32_t off_arc_ng, off_arc_side, off_ng_side, off_ng_arcs;
     uint32_t off_w_off, off_w_ent, off_w_ng_off, off_w_ng;
     uint32_t off_w_uv, off_adj_off, off_adj, worm_max;
@@ -381,27 +382,47 @@ struct Dec {
         return f;
     }
 };
-// L-BFGS (8 pairs) with Armijo backtracking; stops when a step gains < 1e-9 relative, 5 times running
+// L-BFGS (8 pairs) with Armijo backtracking; stops when a step gains < 1e-9 relative, 5 times running.
+// Dot products add in four interleaved lanes: one running sum waits ~4 cycles on every add, and ~16 of them a
+// step were half the decimals' time (chameleon, 2026-12-03). The pairs live in a fixed ring, no allocation a step.
 template <class FG> int lbfgs(std::vector<double>& y, const FG& fg, int max_it) {
     const size_t n = y.size();
     constexpr int M = 8;
-    std::vector<std::vector<double>> S, Yd;
-    std::vector<double> rho, g, d(n), y1(n), g1, al(M);
-    auto dot = [&](const std::vector<double>& a, const std::vector<double>& b) { double t = 0; for (size_t i = 0; i < n; ++i) t += a[i] * b[i]; return t; };
+    std::vector<double> Sr(size_t(M) * n), Yr(size_t(M) * n), rho(M), al(M), g, g1, d(n), y1(n), st(n), yt(n);
+    int head = 0, m = 0;                                // pair i (0 = oldest) sits in ring slot (head + i) % M
+    auto slot = [&](int i) { return (head + i) % M; };
+    auto dot = [&](const double* a, const double* b) {
+        double t0 = 0, t1 = 0, t2 = 0, t3 = 0;
+        size_t k = 0;
+        for (; k + 4 <= n; k += 4) { t0 += a[k] * b[k]; t1 += a[k + 1] * b[k + 1]; t2 += a[k + 2] * b[k + 2]; t3 += a[k + 3] * b[k + 3]; }
+        for (; k < n; ++k) t0 += a[k] * b[k];
+        return (t0 + t1) + (t2 + t3);
+    };
     double f = fg(y, g);
     int it = 0, flat = 0;
     for (; it < max_it && flat < 5; ++it) {
         d = g;
-        const int m = int(S.size());
-        for (int i = m - 1; i >= 0; --i) { al[size_t(i)] = rho[size_t(i)] * dot(S[size_t(i)], d); for (size_t k = 0; k < n; ++k) d[k] -= al[size_t(i)] * Yd[size_t(i)][k]; }
+        for (int i = m - 1; i >= 0; --i) {
+            const int q = slot(i);
+            const double* Si = &Sr[size_t(q) * n]; const double* Yi = &Yr[size_t(q) * n];
+            al[size_t(i)] = rho[size_t(q)] * dot(Si, d.data());
+            for (size_t k = 0; k < n; ++k) d[k] -= al[size_t(i)] * Yi[k];
+        }
         double gam = 1.0;
-        if (m) gam = dot(S[size_t(m - 1)], Yd[size_t(m - 1)]) / std::max(dot(Yd[size_t(m - 1)], Yd[size_t(m - 1)]), 1e-300);
-        else { double gi = 0; for (double v : g) gi = std::max(gi, std::fabs(v)); gam = gi > 0 ? 1.0 / gi : 1.0; }
+        if (m) {
+            const double* Sl = &Sr[size_t(slot(m - 1)) * n]; const double* Yl = &Yr[size_t(slot(m - 1)) * n];
+            gam = dot(Sl, Yl) / std::max(dot(Yl, Yl), 1e-300);
+        } else { double gi = 0; for (double v : g) gi = std::max(gi, std::fabs(v)); gam = gi > 0 ? 1.0 / gi : 1.0; }
         for (double& v : d) v *= gam;
-        for (int i = 0; i < m; ++i) { const double b = rho[size_t(i)] * dot(Yd[size_t(i)], d); for (size_t k = 0; k < n; ++k) d[k] += (al[size_t(i)] - b) * S[size_t(i)][k]; }
+        for (int i = 0; i < m; ++i) {
+            const int q = slot(i);
+            const double* Si = &Sr[size_t(q) * n];
+            const double b = rho[size_t(q)] * dot(&Yr[size_t(q) * n], d.data());
+            for (size_t k = 0; k < n; ++k) d[k] += (al[size_t(i)] - b) * Si[k];
+        }
         for (double& v : d) v = -v;
-        double gd = dot(g, d);
-        if (!(gd < 0)) { S.clear(); Yd.clear(); rho.clear(); for (size_t k = 0; k < n; ++k) d[k] = -g[k]; gd = -dot(g, g); if (gd == 0) break; }
+        double gd = dot(g.data(), d.data());
+        if (!(gd < 0)) { m = 0; for (size_t k = 0; k < n; ++k) d[k] = -g[k]; gd = -dot(g.data(), g.data()); if (gd == 0) break; }
         double step = 1, f1 = 0;
         int ls = 0;
         for (; ls < 40; ++ls) {
@@ -411,12 +432,14 @@ template <class FG> int lbfgs(std::vector<double>& y, const FG& fg, int max_it) 
             step *= 0.5;
         }
         if (ls == 40) break;
-        std::vector<double> s(n), yy(n);
-        for (size_t k = 0; k < n; ++k) { s[k] = y1[k] - y[k]; yy[k] = g1[k] - g[k]; }
-        const double sy = dot(s, yy);
-        if (sy > 1e-12) {
-            if (int(S.size()) == M) { S.erase(S.begin()); Yd.erase(Yd.begin()); rho.erase(rho.begin()); }
-            S.push_back(std::move(s)); Yd.push_back(std::move(yy)); rho.push_back(1.0 / sy);
+        for (size_t k = 0; k < n; ++k) { st[k] = y1[k] - y[k]; yt[k] = g1[k] - g[k]; }
+        const double sy = dot(st.data(), yt.data());
+        if (sy > 1e-12) {                               // a new newest pair; the oldest goes when the ring is full
+            if (m == M) head = (head + 1) % M; else ++m;
+            const int q = slot(m - 1);
+            std::copy(st.begin(), st.end(), Sr.begin() + std::ptrdiff_t(size_t(q) * n));
+            std::copy(yt.begin(), yt.end(), Yr.begin() + std::ptrdiff_t(size_t(q) * n));
+            rho[size_t(q)] = 1.0 / sy;
         }
         flat = f - f1 < 1e-9 * std::max(1.0, std::fabs(f)) ? flat + 1 : 0;
         y.swap(y1); g.swap(g1); f = f1;
@@ -467,13 +490,13 @@ std::vector<int> snap(Dec& D, std::vector<double> y, int& passes, int& its) {
 }
 
 struct Gpu {
-    gpu::Buffer probI, probF, cnt, best, rep, params, wcost, dist, pred, flag, out;
+    gpu::Buffer probI, probF, cnt, best, rep, sides, params, wcost, dist, pred, flag, out;
     gpu::ComputePipeline swarm, charges, brute;
     gpu::BindGroup bg_swarm, bg_charges, bg_brute;
     void release() {
         gpu::release_bind_group(bg_swarm); gpu::release_bind_group(bg_charges); gpu::release_bind_group(bg_brute);
         gpu::release_compute_pipeline(swarm); gpu::release_compute_pipeline(charges); gpu::release_compute_pipeline(brute);
-        for (gpu::Buffer* b : {&probI, &probF, &cnt, &best, &rep, &params, &wcost, &dist, &pred, &flag, &out})
+        for (gpu::Buffer* b : {&probI, &probF, &cnt, &best, &rep, &sides, &params, &wcost, &dist, &pred, &flag, &out})
             if (b->size) gpu::release_buffer(*b);
     }
 };
@@ -571,15 +594,21 @@ bool solve_counts(const CountProblem& P, std::vector<int>& cnt_out) {
     }
     pr.off_arc_side = uint32_t(I.size());
     for (int a = 0; a < na; ++a) for (int k = 0; k < 2; ++k) I.push_back(uint32_t(T.side[size_t(a)][size_t(k)]));
+    // per 3/5 patch, 8 words: its side count n (3 or 5), n + 1 offsets into ngarcs, and (word 7) its first
+    // side-total slot: the swarm keeps every side's cell total per copy, slot-major (count_swarm)
     std::vector<uint32_t> ngside(size_t(8 * T.ng), 0), ngarcs;
+    std::vector<std::vector<uint32_t>> arc_slots(static_cast<size_t>(na));      // the side totals each arc is part of (once per listing)
+    uint32_t nslot = 0;
     for (int g = 0; g < T.ng; ++g) {
         const auto& sides = P.sides[size_t(T.ngreg[size_t(g)])];
         ngside[size_t(8 * g)] = uint32_t(sides.size());
+        ngside[size_t(8 * g) + 7] = nslot;
         for (size_t i = 0; i < sides.size(); ++i) {
             ngside[size_t(8 * g) + 1 + i] = uint32_t(ngarcs.size());
-            for (int a : sides[i]) ngarcs.push_back(uint32_t(a));
+            for (int a : sides[i]) { ngarcs.push_back(uint32_t(a)); arc_slots[size_t(a)].push_back(nslot + uint32_t(i)); }
         }
         ngside[size_t(8 * g) + 1 + sides.size()] = uint32_t(ngarcs.size());
+        nslot += uint32_t(sides.size());
     }
     pr.off_ng_side = uint32_t(I.size()); I.insert(I.end(), ngside.begin(), ngside.end());
     pr.off_ng_arcs = uint32_t(I.size()); I.insert(I.end(), ngarcs.begin(), ngarcs.end());
@@ -596,6 +625,18 @@ bool solve_counts(const CountProblem& P, std::vector<int>& cnt_out) {
     pr.off_w_ng_off = uint32_t(I.size()); I.insert(I.end(), wngoff.begin(), wngoff.end());
     pr.off_w_ng = uint32_t(I.size()); I.insert(I.end(), wng.begin(), wng.end());
     pr.off_w_uv = uint32_t(I.size()); I.insert(I.end(), wuv.begin(), wuv.end());
+    {   // per wire, what one of it adds to each side total (nw + 1 offsets, then (slot, amount) pairs): the exact
+        // integer sums the kernel used to re-add from the counts, twice a move
+        std::vector<uint32_t> toff{0}, tl;
+        std::map<uint32_t, int> k;
+        for (const auto& w : W) {
+            k.clear();
+            for (const auto& e : w.ent) for (uint32_t sl : arc_slots[size_t(e.first)]) k[sl] += e.second;
+            for (const auto& kv : k) if (kv.second) { tl.push_back(kv.first); tl.push_back(uint32_t(kv.second)); }
+            toff.push_back(uint32_t(tl.size() / 2));
+        }
+        pr.off_w_touch = uint32_t(I.size()); I.insert(I.end(), toff.begin(), toff.end()); I.insert(I.end(), tl.begin(), tl.end());
+    }
     std::vector<uint32_t> aoff{0}, alist;
     int maxdeg = 0;
     for (const auto& l : adj) {
@@ -616,22 +657,27 @@ bool solve_counts(const CountProblem& P, std::vector<int>& cnt_out) {
     pr.ratio = float(P.spoke_ratio); pr.lin = P.lin ? 1u : 0u;
     pr.worm_max = 8; pr.maxdeg = uint32_t(maxdeg);
 
-    const int R = std::max(64, int(env_d("CHISEL_CG_REPS", 2048)) / 64 * 64);
+    // 4096 copies x 200 moves a round: the GPU sat mostly idle at 2048 (one chain of memory reads per copy), so twice
+    // the copies cost ~1.3x the time; same total moves, each copy swapping rungs twice as often (2026-12-03)
+    const int R = std::max(64, int(env_d("CHISEL_CG_REPS", 4096)) / 64 * 64);
     Gpu G;
     G.probI = gpu::create_buffer(g_dev, I.data(), I.size() * 4, gpu::Usage::Storage);
     G.probF = gpu::create_buffer(g_dev, F.data(), F.size() * 4, gpu::Usage::Storage);
     G.cnt   = gpu::create_buffer(g_dev, nullptr, uint64_t(R) * uint64_t(na) * 4, gpu::Usage::Storage | gpu::Usage::CopySrc);
     G.best  = gpu::create_buffer(g_dev, nullptr, uint64_t(R) * uint64_t(na) * 4, gpu::Usage::Storage | gpu::Usage::CopySrc);
     G.rep   = gpu::create_buffer(g_dev, nullptr, uint64_t(R) * kRep * 4, gpu::Usage::Storage | gpu::Usage::CopySrc);
+    G.sides = gpu::create_buffer(g_dev, nullptr, uint64_t(R) * uint64_t(std::max(nslot, 1u)) * 4, gpu::Usage::Storage);
     G.params = gpu::create_buffer(g_dev, nullptr, sizeof(Params), gpu::Usage::Uniform);
     {
         gpu::BindEntry le[] = {{40, gpu::Bind::StorageRead, G.probI.size}, {41, gpu::Bind::StorageRead, G.probF.size},
                                {42, gpu::Bind::StorageReadWrite, G.cnt.size}, {43, gpu::Bind::StorageReadWrite, G.best.size},
-                               {44, gpu::Bind::StorageReadWrite, G.rep.size}, {63, gpu::Bind::Uniform, sizeof(Params)}};
-        G.swarm = gpu::create_compute_pipeline(g_dev, gpu::embedded_shader("count_swarm"), le, 6);
+                               {44, gpu::Bind::StorageReadWrite, G.rep.size}, {45, gpu::Bind::StorageReadWrite, G.sides.size},
+                               {63, gpu::Bind::Uniform, sizeof(Params)}};
+        G.swarm = gpu::create_compute_pipeline(g_dev, gpu::embedded_shader("count_swarm"), le, 7);
         gpu::BindBufferEntry be[] = {{40, &G.probI, G.probI.size}, {41, &G.probF, G.probF.size}, {42, &G.cnt, G.cnt.size},
-                                     {43, &G.best, G.best.size}, {44, &G.rep, G.rep.size}, {63, &G.params, sizeof(Params)}};
-        if (G.swarm.handle) G.bg_swarm = gpu::create_bind_group(g_dev, G.swarm, be, 6);
+                                     {43, &G.best, G.best.size}, {44, &G.rep, G.rep.size}, {45, &G.sides, G.sides.size},
+                                     {63, &G.params, sizeof(Params)}};
+        if (G.swarm.handle) G.bg_swarm = gpu::create_bind_group(g_dev, G.swarm, be, 7);
     }
     if (!G.swarm.handle) { std::printf("   [gpu-counts] count_swarm didn't compile\n"); G.release(); return false; }
     const uint32_t per = uint32_t(std::max(maxdeg, 1)) * 4u, brute_threads = std::max(nadj, 1u) * per;
@@ -754,7 +800,7 @@ bool solve_counts(const CountProblem& P, std::vector<int>& cnt_out) {
         gpu::read_buffer(g_dev, G.best, uint64_t(br) * uint64_t(na) * 4, uint64_t(na) * 4, out.data());
         return true;
     };
-    const int moves = int(env_d("CHISEL_CG_MOVES", 400));
+    const int moves = int(env_d("CHISEL_CG_MOVES", 200));
 
     if (warm) {
         const Stat s = energy(T, x, Pen{});
@@ -1079,20 +1125,23 @@ bool solve_counts(const CountProblem& P, std::vector<int>& cnt_out) {
     };
     std::vector<int> alt;           // the runner-up start, raced inside the polish
     if (use_dec) {
-        // Decimals from here (warm: last round's answer, cold: nothing), snapped, at two spoke floors: 2 leaves
+        // Decimals from here (warm: last round's answer, cold: nothing), snapped, at four spoke floors: 2 leaves
         // rounding and the parity chains room (settled every patch on the chameleon, where 1.5 left 3 for the
-        // polish, which can fail), 1.5 bends small heads less (dinohead round 1: 383 vs 411). A warm round's
-        // own answer races too: the size fit rescales every count, which local moves alone can't follow.
-        // Each start is settled; the cheapest leads the polish, the runner-up starts every other copy in it.
+        // polish, which can fail), 1.5 bends small heads less (dinohead round 1: 383 vs 411); 1.75 and 1.25 are
+        // two more draws, as pairing and repair turn near-identical snaps into starts 10% apart (meathead 584 vs
+        // 676, 2026-12-03). A warm round's own answer races too: the size fit rescales every count, which local
+        // moves alone can't follow. Each start is settled; the cheapest that keeps every rule leads the polish, the
+        // runner-up starts every other copy in it.
         const auto ts = Clock::now();
         const std::vector<double> x0(x.begin(), x.end());
         const Pen race{1e4, env_d("CHISEL_CG_P", 50.0), 1e6};      // descent's spoke rate: a miss costs the polish ~15
-        std::vector<std::pair<double, std::vector<int>>> starts;
+        struct Start { bool bad; double e; std::vector<int> x; };     // bad: a rule still broken
+        std::vector<Start> starts;
         auto enter = [&](const char* what) {
             settle();
             const double e = energy(T, x, race).E;
             std::printf("   [gpu-counts] 3 start %s: %.1f%s\n", what, e, valid() ? "" : " (a rule still broken)");
-            starts.push_back({e, x});
+            starts.push_back({!valid(), e, x});
         };
         if (warm) enter("last round's answer");
         Dec F{T, W, x0};                                            // floors at exactly 1: the bound
@@ -1101,33 +1150,53 @@ bool solve_counts(const CountProblem& P, std::vector<int>& cnt_out) {
         const int fits = decimal(F, 1.0, y, flen, fmiss);
         std::printf("   [gpu-counts] 1 decimals: floor %.1f (d^2, spokes >= 1; no whole-number answer costs less), %d steps, %.2f s\n",
                     flen, fits, std::chrono::duration<double>(Clock::now() - ts).count());
-        const double mss[2] = {env_d("CHISEL_CG_DEC_MS", 2.0), env_d("CHISEL_CG_DEC_MS2", 1.5)};
-        for (double ms : mss) {
+        // Every spoke floor starts from the floor's answer, each on its own thread (the problem is convex: the start
+        // only sets how far a solve has to go); only the settling, on the GPU, takes them in turn. One after the
+        // other, each starting from the last, two floors were 1.2 s a round on the chameleon (2026-12-03).
+        struct Run { double ms; std::vector<int> x; double len = 0, miss = 0, secs = 0; int its = 0, passes = 0, sits = 0; };
+        std::vector<Run> runs;
+        for (const auto& kv : {std::make_pair("CHISEL_CG_DEC_MS", 2.0), std::make_pair("CHISEL_CG_DEC_MS2", 1.5),
+                               std::make_pair("CHISEL_CG_DEC_MS3", 1.75), std::make_pair("CHISEL_CG_DEC_MS4", 1.25)}) {
+            const double ms = env_d(kv.first, kv.second);
+            if (ms > 0) { runs.emplace_back(); runs.back().ms = ms; }
+        }
+        if (runs.empty()) { runs.emplace_back(); runs.back().ms = 2.0; }
+        auto solve = [&](Run& rn) {
             const auto t1 = Clock::now();
             Dec D{T, W, x0};
             // the ratio rule gets the same room: rounding tipped thin 5-sided patches one cell past 10x (41 vs 4,
             // chameleon), which no repair loop could undo without breaking a neighbour
-            D.mx = env_d("CHISEL_CG_DEC_MX", 1.25); D.ms = ms; D.ratio = env_d("CHISEL_CG_DEC_RATIO", 0.8 * P.spoke_ratio);
-            double len = 0, miss = 0;
-            const int its = decimal(D, 1e2, y, len, miss);
-            int passes = 0, sits = 0;
-            x = snap(D, y, passes, sits);
+            D.mx = env_d("CHISEL_CG_DEC_MX", 1.25); D.ms = rn.ms; D.ratio = env_d("CHISEL_CG_DEC_RATIO", 0.8 * P.spoke_ratio);
+            std::vector<double> yr = y;
+            rn.its = decimal(D, 1e2, yr, rn.len, rn.miss);
+            rn.x = snap(D, yr, rn.passes, rn.sits);
+            rn.secs = std::chrono::duration<double>(Clock::now() - t1).count();
+        };
+        std::vector<std::thread> more;
+        for (size_t k = 1; k < runs.size(); ++k) more.emplace_back([&, k] { solve(runs[k]); });
+        solve(runs[0]);
+        for (size_t k = 0; k < runs.size(); ++k) {
+            if (k >= 1) more[k - 1].join();
+            const Run& rn = runs[k];
+            x = rn.x;
             const Stat sd = energy(T, x, Pen{});
             std::printf("   [gpu-counts] 1 decimals, spokes >= %.2g: %.1f (walls left %.2g), %d steps; snapped in %d passes (%d steps):"
                         " length cost %.1f, %d odd-bordered, %d past a spoke rule, %d arcs < 1, %.2f s\n",
-                        ms, len, miss, its, passes, sits, sd.len, sd.odd, sd.bad, sd.low, std::chrono::duration<double>(Clock::now() - t1).count());
-            char what[48]; std::snprintf(what, sizeof what, "decimals %.2g", ms);
+                        rn.ms, rn.len, rn.miss, rn.its, rn.passes, rn.sits, sd.len, sd.odd, sd.bad, sd.low, rn.secs);
+            char what[48]; std::snprintf(what, sizeof what, "decimals %.2g", rn.ms);
             enter(what);
         }
-        std::stable_sort(starts.begin(), starts.end(), [](const auto& p, const auto& q) { return p.first < q.first; });
-        x = starts[0].second;
-        alt = starts[1].second;
+        // a start that settled every rule leads even when one that didn't is cheaper: a broken leader sends the
+        // round to grow (3 s on the chameleon), which four starts made likely (2026-12-03)
+        std::stable_sort(starts.begin(), starts.end(), [](const Start& p, const Start& q) { return p.bad != q.bad ? q.bad : p.e < q.e; });
+        x = starts[0].x;
+        if (starts.size() > 1) alt = starts[1].x;
         if (!warm && !valid()) {     // no decimal start settled: grow one the old way, it joins the race
             if (grow()) {
                 settle();
-                if (valid()) alt = starts[0].second;
-                else x = starts[0].second;
-            } else x = starts[0].second;
+                if (valid()) alt = starts[0].x;
+                else x = starts[0].x;
+            } else x = starts[0].x;
         }
     } else settle();
     // ---- 4 polish: parallel tempering from there, then descent once more ---------------------------

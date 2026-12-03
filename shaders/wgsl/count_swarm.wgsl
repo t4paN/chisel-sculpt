@@ -6,15 +6,17 @@
 // quads from one 3-/5-sided patch to another, already mirror-merged), which keeps every 4-sided patch's
 // facing sides equal; mode 1 also chains wires into a "worm" that closes on itself, so no 3-/5-sided
 // patch's border turns odd. Price = arc lengths vs targets + odd borders (Q) + spoke-rule misses (Pspk).
+// Each 3-/5-sided patch's side totals are kept per replica (ss), refilled from the counts each round and moved
+// with each wire: re-adding them from the counts twice a move was most of a move's memory reads (2026-12-03).
 //
 // Bindings: 40 problem (u32) · 41 per arc target, weight · 42 counts (replica r at r * na) · 43 best
-// counts · 44 replica state (16 words each) · 63 Params
+// counts · 44 replica state (16 words each) · 45 side totals (slot s of replica r at s * nrep + r) · 63 Params
 
 struct Params {
     na : u32, ng : u32, nw : u32, no : u32,
     nrep : u32, mode : u32, moves : u32, seed : u32,
     Q : f32, Pspk : f32, ratio : f32, Lp : f32,
-    worm_p : f32, tscale : f32, off_adj_own : u32, pad0 : u32,
+    worm_p : f32, tscale : f32, off_adj_own : u32, off_w_touch : u32,
     off_arc_ng : u32, off_arc_side : u32, off_ng_side : u32, off_ng_arcs : u32,
     off_w_off : u32, off_w_ent : u32, off_w_ng_off : u32, off_w_ng : u32,
     off_w_uv : u32, off_adj_off : u32, off_adj : u32, worm_max : u32,
@@ -27,6 +29,7 @@ struct Params {
 @group(0) @binding(42) var<storage, read_write> cnt  : array<i32>;
 @group(0) @binding(43) var<storage, read_write> best : array<i32>;
 @group(0) @binding(44) var<storage, read_write> rep  : array<u32>;
+@group(0) @binding(45) var<storage, read_write> ss   : array<i32>;
 @group(0) @binding(63) var<uniform>             P    : Params;
 
 const NONE : u32 = 0xFFFFFFFFu;
@@ -63,18 +66,30 @@ fn arc_cost(a : u32, n : i32) -> f32 {
 
 struct NgPen { pen : f32, odd : u32, bad : u32 };
 
-// 3-/5-sided patch g in the replica at base: Q if its border is odd, + Pspk x how far its (half, when odd)
-// spokes miss ">= 1 and within ratio"
-fn ng_pen(g : u32, base : u32) -> NgPen {
+// 3-/5-sided patch g's side totals in the replica at base, from its counts, into ss (its slots: word 7 on)
+fn fill_sides(g : u32, base : u32, r : u32) {
     let o = P.off_ng_side + g * 8u;
     let n = pi[o];
-    var S = array<i32, 5>(0i, 0i, 0i, 0i, 0i);
-    var sum = 0i;
+    let sl = pi[o + 7u];
     for (var i = 0u; i < n; i++) {
         let j0 = pi[o + 1u + i];
         let j1 = pi[o + 2u + i];
         var s = 0i;
         for (var j = j0; j < j1; j++) { s += cnt[base + pi[P.off_ng_arcs + j]]; }
+        ss[(sl + i) * P.nrep + r] = s;
+    }
+}
+
+// 3-/5-sided patch g in replica r: Q if its border is odd, + Pspk x how far its (half, when odd)
+// spokes miss ">= 1 and within ratio"
+fn ng_pen(g : u32, rr : u32) -> NgPen {
+    let o = P.off_ng_side + g * 8u;
+    let n = pi[o];
+    let sl = pi[o + 7u];
+    var S = array<i32, 5>(0i, 0i, 0i, 0i, 0i);
+    var sum = 0i;
+    for (var i = 0u; i < n; i++) {
+        let s = ss[(sl + i) * P.nrep + rr];
         S[i] = s;
         sum += s;
     }
@@ -100,21 +115,18 @@ fn ng_pen(g : u32, base : u32) -> NgPen {
 // change in price, odd borders, spoke misses, arcs below 1; ok = false: refused, nothing changed
 struct Delta { ok : bool, dE : f32, dO : i32, dB : i32, dL : i32 };
 
-// adds sg x wire w to the replica's counts. check: refuse if an arc would drop below lo_hard; an undo
-// passes check = false.
-fn apply_wire(w : u32, sg : i32, base : u32, check : bool) -> Delta {
+// adds sg x wire w to the replica's counts; refuses if an arc would drop below lo_hard
+fn apply_wire(w : u32, sg : i32, base : u32, rr : u32) -> Delta {
     var r : Delta;
     r.ok = false; r.dE = 0.0; r.dO = 0i; r.dB = 0i; r.dL = 0i;
     let e0 = pi[P.off_w_off + w];
     let e1 = pi[P.off_w_off + w + 1u];
-    if (check) {
-        for (var e = e0; e < e1; e++) {
-            let a = pi[P.off_w_ent + 2u * e];
-            let c = i32(pi[P.off_w_ent + 2u * e + 1u]);
-            let n1 = cnt[base + a] + sg * c;
-            let under = n1 < i32(P.lo_hard);
-            if (under) { return r; }
-        }
+    for (var e = e0; e < e1; e++) {
+        let a = pi[P.off_w_ent + 2u * e];
+        let c = i32(pi[P.off_w_ent + 2u * e + 1u]);
+        let n1 = cnt[base + a] + sg * c;
+        let under = n1 < i32(P.lo_hard);
+        if (under) { return r; }
     }
     let g0 = pi[P.off_w_ng_off + w];
     let g1 = pi[P.off_w_ng_off + w + 1u];
@@ -122,7 +134,7 @@ fn apply_wire(w : u32, sg : i32, base : u32, check : bool) -> Delta {
     var ob = 0i;
     var bb = 0i;
     for (var j = g0; j < g1; j++) {
-        let q = ng_pen(pi[P.off_w_ng + j], base);
+        let q = ng_pen(pi[P.off_w_ng + j], rr);
         pb += q.pen;
         ob += i32(q.odd);
         bb += i32(q.bad);
@@ -140,11 +152,18 @@ fn apply_wire(w : u32, sg : i32, base : u32, check : bool) -> Delta {
         dl += i32(low1) - i32(low0);
         cnt[base + a] = n1;
     }
+    let t0 = pi[P.off_w_touch + w];
+    let t1 = pi[P.off_w_touch + w + 1u];
+    let tb = P.off_w_touch + P.nw + 1u;
+    for (var t = t0; t < t1; t++) {
+        let sl = pi[tb + 2u * t] * P.nrep + rr;
+        ss[sl] = ss[sl] + sg * i32(pi[tb + 2u * t + 1u]);
+    }
     var pa = 0.0;
     var oa = 0i;
     var ba = 0i;
     for (var j = g0; j < g1; j++) {
-        let q = ng_pen(pi[P.off_w_ng + j], base);
+        let q = ng_pen(pi[P.off_w_ng + j], rr);
         pa += q.pen;
         oa += i32(q.odd);
         ba += i32(q.bad);
@@ -155,6 +174,23 @@ fn apply_wire(w : u32, sg : i32, base : u32, check : bool) -> Delta {
     r.dB = ba - bb;
     r.dL = dl;
     return r;
+}
+
+// takes back apply_wire(w, sg): the counts and side totals only, as the price change is already known
+fn undo_wire(w : u32, sg : i32, base : u32, rr : u32) {
+    let e0 = pi[P.off_w_off + w];
+    let e1 = pi[P.off_w_off + w + 1u];
+    for (var e = e0; e < e1; e++) {
+        let a = base + pi[P.off_w_ent + 2u * e];
+        cnt[a] = cnt[a] - sg * i32(pi[P.off_w_ent + 2u * e + 1u]);
+    }
+    let t0 = pi[P.off_w_touch + w];
+    let t1 = pi[P.off_w_touch + w + 1u];
+    let tb = P.off_w_touch + P.nw + 1u;
+    for (var t = t0; t < t1; t++) {
+        let sl = pi[tb + 2u * t] * P.nrep + rr;
+        ss[sl] = ss[sl] - sg * i32(pi[tb + 2u * t + 1u]);
+    }
 }
 
 @compute @workgroup_size(64)
@@ -176,7 +212,8 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>, @builtin(num_workgroups)
         nlow += i32(low);
     }
     for (var g = 0u; g < P.ng; g++) {
-        let q = ng_pen(g, base);
+        fill_sides(g, base, r);
+        let q = ng_pen(g, r);
         E += q.pen;
         nodd += i32(q.odd);
         nbad += i32(q.bad);
@@ -199,14 +236,14 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>, @builtin(num_workgroups)
             }
             var sg = k;
             if ((rnd() & 1u) != 0u) { sg = -k; }
-            let d = apply_wire(w, sg, base, true);
+            let d = apply_wire(w, sg, base, r);
             if (!d.ok) { continue; }
             var take = d.dE <= 0.0;
             if (!take) { take = rndf() < exp(-d.dE / T); }
             if (take) {
                 E += d.dE; nodd += d.dO; nbad += d.dB; nlow += d.dL; acc++;
             } else {
-                _ = apply_wire(w, -sg, base, false);
+                undo_wire(w, sg, base, r);
             }
         } else {
             let start = rnd() % P.no;
@@ -246,7 +283,7 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>, @builtin(num_workgroups)
                 let v = pi[P.off_adj + 2u * j + 1u];
                 var sg = 1i;
                 if ((rnd() & 1u) != 0u) { sg = -1i; }
-                let d = apply_wire(w, sg, base, true);
+                let d = apply_wire(w, sg, base, r);
                 if (!d.ok) { fail = true; break; }
                 lw[nl] = w;
                 ls[nl] = sg;
@@ -266,7 +303,7 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>, @builtin(num_workgroups)
             if (ok) {
                 E += tot; nodd += tO; nbad += tB; nlow += tL; acc++;
             } else {
-                for (var i = i32(nl) - 1i; i >= 0i; i--) { _ = apply_wire(lw[i], -ls[i], base, false); }
+                for (var i = i32(nl) - 1i; i >= 0i; i--) { undo_wire(lw[i], ls[i], base, r); }
             }
         }
     }

@@ -2,6 +2,13 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-03 — Patch layout: row counts ~1.7x faster, steadier
+- The GPU swarm keeps each 3-/5-sided patch's side totals per copy instead of re-adding them from the counts twice a move, and a rejected move only puts the counts back; same answers, polish ~20% faster.
+- 4096 copies x 200 moves instead of 2048 x 400: the GPU sat mostly idle, so the same moves take ~2/3 the time.
+- The decimal starts run on their own threads, at four spoke floors (2, 1.75, 1.5, 1.25) instead of two; a start that keeps every rule leads even when a broken one is cheaper (which sent rounds to the slow grow fallback). L-BFGS adds its dot products in four lanes and stops allocating a step.
+- Four starts take the luck out of pairing and repair, which turned near-identical starts into answers 10% apart: meathead 578-630 before, 577.7 every time now.
+- 606k-vert chameleon in the app: counts 17.6 -> 10.9 s over two fills, layout 33.2 -> 26.5 s, merge 42.5 -> 35.7 s, size spread 0.44 -> 0.41, same 302 poles. Four small heads: counts ~1.9 -> ~1.0 s a fill.
+
 ## 2026-12-03 — Patch layout: the trace 2.8x faster, same layout
 - Set-up on all cores (winding check, half-edges, curvature, the node graph built node by node instead of one 14M-link sort); each sum still adds its terms in the old order, so every number is bit-for-bit the same.
 - Patch labelling keeps each patch in a fixed slot between updates instead of renumbering every face; the passes read it directly instead of copying a snapshot; a refused clean-up drop puts its patches back instead of re-flooding them.
