@@ -22,6 +22,7 @@ struct Params {
     off_w_uv : u32, off_adj_off : u32, off_adj : u32, worm_max : u32,
     flags : u32, kbits : u32, lo_hard : u32, lin : u32,
     nsrc : u32, nnode : u32, node_t : u32, maxdeg : u32,
+    pair_p : f32, pair_w : f32, pad_p0 : u32, pad_p1 : u32,   // a 4-sided candidate's 3/5 pair: price, + per cell
 };
 
 @group(0) @binding(40) var<storage, read>       pi   : array<u32>;
@@ -95,6 +96,19 @@ fn ng_pen(g : u32, rr : u32) -> NgPen {
     }
     var r : NgPen;
     r.odd = u32(sum & 1i);
+    if (n == 4u) {          // a 3/5 pair candidate: facing sides may differ, at the pair's price; every side needs room
+        let ad = abs(S[0] - S[2]) + abs(S[1] - S[3]);
+        r.bad = 0u;
+        r.pen = 0.0;
+        if (ad > 0i) {
+            let mn = min(min(S[0], S[1]), min(S[2], S[3]));
+            let rm = max(0.0, f32(ad + 1i - mn));
+            if (rm > 0.0) { r.bad = 1u; }
+            r.pen = P.pair_p + P.pair_w * f32(ad) + P.Pspk * rm;
+        }
+        if (r.odd != 0u) { r.pen += P.Q; }
+        return r;
+    }
     let th = 0.5 * f32(sum);
     var lo = 1e30;
     var hi = -1e30;

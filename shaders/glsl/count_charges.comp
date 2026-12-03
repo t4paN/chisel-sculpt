@@ -21,6 +21,7 @@ layout(std140, binding = 63) uniform Params {
     uint off_w_uv; uint off_adj_off; uint off_adj; uint worm_max;
     uint flags; uint kbits; uint lo_hard; uint lin;
     uint nsrc; uint nnode; uint node_t; uint maxdeg;
+    float pair_p; float pair_w; uint pad_p0; uint pad_p1;   // a 4-sided candidate's 3/5 pair: price, + per cell
 } P;
 
 void main() {

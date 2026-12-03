@@ -25,6 +25,7 @@ layout(std140, binding = 63) uniform Params {
     uint off_w_uv; uint off_adj_off; uint off_adj; uint worm_max;
     uint flags; uint kbits; uint lo_hard; uint lin;
     uint nsrc; uint nnode; uint node_t; uint maxdeg;
+    float pair_p; float pair_w; uint pad_p0; uint pad_p1;   // a 4-sided candidate's 3/5 pair: price, + per cell
 } P;
 
 const uint NONE = 0xFFFFFFFFu;
@@ -89,6 +90,16 @@ float ng_pen2(uint g, uint gi, bool after) {
         if (after) s += dS[gi * 5u + i];
         S[i] = s;
         sum += s;
+    }
+    if (n == 4u) {          // a 3/5 pair candidate (count_swarm's ng_pen)
+        int ad = abs(S[0] - S[2]) + abs(S[1] - S[3]);
+        float pp = 0.0;
+        if (ad > 0) {
+            int mn = min(min(S[0], S[1]), min(S[2], S[3]));
+            pp = P.pair_p + P.pair_w * float(ad) + P.Pspk * max(0.0, float(ad + 1 - mn));
+        }
+        if ((sum & 1) != 0) pp += P.Q;
+        return pp;
     }
     float th = 0.5 * float(sum);
     float lo = 1e30;

@@ -37,6 +37,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <climits>
+#include <set>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -62,6 +65,8 @@ struct Params {
     uint32_t flags, kbits, lo_hard, lin;
     uint32_t nsrc, nnode, node_t, maxdeg;   // charges: sources, nodes; brute: its node (NONE: all; then nsrc =
                                             // adjacency entries), widest adjacency
+    float    pair_p, pair_w;                // a 4-sided candidate's 3/5 pair: its price, + per cell its facing sides differ
+    uint32_t pad_p0, pad_p1;
 };
 static_assert(sizeof(Params) % 16 == 0, "std140 block");
 constexpr uint32_t kNeedEven = 1u, kNeedSpokes = 2u, kRoundBest = 4u;
@@ -79,6 +84,7 @@ struct Tab {
     bool sym = false;
     std::vector<int> ngid, ngreg, orb;          // patch -> 3/5 id; 3/5 id -> patch; 3/5 id -> charge node
     std::vector<std::array<int, 2>> side;       // arc -> its side index in regs[0], regs[1]
+    double pair_p = 0, pair_w = 0;              // 4-sided entries (3/5 pair candidates): price of a pair, per cell
 };
 
 struct Pen { double Q = 0, Pspk = 0, Lp = 0; };
@@ -97,6 +103,17 @@ double ng_pen(const Tab& T, int g, const std::vector<int>& cnt, const Pen& pp, b
     long S[5] = {0, 0, 0, 0, 0}, sum = 0;
     for (int i = 0; i < n; ++i) { for (int a : sides[size_t(i)]) S[i] += cnt[size_t(a)]; sum += S[i]; }
     odd = (sum & 1) != 0;
+    if (n == 4) {       // a 3/5 pair candidate: facing sides may differ, at the pair's price; every side needs room
+        const long ad = std::labs(S[0] - S[2]) + std::labs(S[1] - S[3]);
+        double pen = odd ? pp.Q : 0.0;
+        bad = false;
+        if (ad > 0) {
+            const double rm = std::max(0.0, double(ad + 1 - std::min(std::min(S[0], S[1]), std::min(S[2], S[3]))));
+            bad = rm > 0.0;
+            pen += T.pair_p + T.pair_w * double(ad) + pp.Pspk * rm;
+        }
+        return pen;
+    }
     const double Th = 0.5 * double(sum);
     double lo = 1e30, hi = -1e30;
     for (int k = 0; k < n; ++k) {
@@ -123,13 +140,16 @@ Stat energy(const Tab& T, const std::vector<int>& cnt, const Pen& pp) {
 
 struct Wire { std::vector<std::pair<int, int>> ent; int u = -1, v = -1; std::vector<int> ngs; };
 
-bool build_tables(const CountProblem& P, Tab& T) {
+// pairs: 4-sided patches that join the 3/5 ones as pair candidates (wires end there too), or null
+bool build_tables(const CountProblem& P, Tab& T, const std::vector<char>* pairs = nullptr) {
+    T = Tab{};
     T.P = &P; T.na = P.na; T.nreg = int(P.sides.size());
     T.sym = !P.atw.empty();
+    T.pair_p = std::max(P.pair_price, 0.0); T.pair_w = P.pair_w;
     T.ngid.assign(size_t(T.nreg), -1);
     for (int r = 0; r < T.nreg; ++r) {
         const size_t n = P.sides[size_t(r)].size();
-        if (n == 3 || n == 5) { T.ngid[size_t(r)] = T.ng++; T.ngreg.push_back(r); }
+        if (n == 3 || n == 5 || (n == 4 && pairs && (*pairs)[size_t(r)])) { T.ngid[size_t(r)] = T.ng++; T.ngreg.push_back(r); }
     }
     T.side.assign(size_t(T.na), {-1, -1});
     for (int r = 0; r < T.nreg; ++r)
@@ -346,6 +366,7 @@ struct Dec {
     const Tab& T; const std::vector<Wire>& W; const std::vector<double>& x0;
     double mu = 1, mx = 1, ms = 1, eps = 1e-6;          // wall height, arc floor, spoke floor, ridge on y
     double ratio = 0;                                   // longest / shortest spoke held to (0: the rule's own)
+    double pe = env_d("CHISEL_CG_PAIR_EPS", 0.25);      // a pair candidate's |d|, eased this wide
     const std::vector<char>* fixed = nullptr;           // wires already snapped (baked into x0; y stays 0)
     mutable std::vector<double> x, gx;
     double fg(const std::vector<double>& y, std::vector<double>& gy, double* len = nullptr) const {
@@ -369,6 +390,18 @@ struct Dec {
             const int n = int(sides.size());
             double S[5] = {0, 0, 0, 0, 0}, Th = 0, sp[5], gsp[5] = {0, 0, 0, 0, 0}, gS[5] = {0, 0, 0, 0, 0};
             for (int i = 0; i < n; ++i) { for (int a : sides[size_t(i)]) S[i] += x[size_t(a)]; Th += 0.5 * S[i]; }
+            if (n == 4) {       // a pair candidate: what its facing sides differ by, at the per-cell price. |d|, eased
+                // round 0 (no kink for the line search): squared, the price spread the difference thin over every
+                // patch on the row, and rounding left the pair wherever the scraps summed up (wolfie 1013 vs 958)
+                const double d[2] = {S[0] - S[2], S[1] - S[3]};
+                for (int k = 0; k < 2; ++k) {
+                    const double r = std::sqrt(d[k] * d[k] + pe * pe);
+                    f += T.pair_w * (r - pe);
+                    for (int a : sides[size_t(k)]) gx[size_t(a)] += T.pair_w * d[k] / r;
+                    for (int a : sides[size_t(k + 2)]) gx[size_t(a)] -= T.pair_w * d[k] / r;
+                }
+                continue;
+            }
             for (int k = 0; k < n; ++k) sp[k] = n == 3 ? Th - S[k] : Th - S[(k + 2) % 5] - S[(k + 3) % 5];
             for (int k = 0; k < n; ++k) {
                 const double m = ms - sp[k];
@@ -483,7 +516,7 @@ std::vector<int> snap(Dec& D, std::vector<double> y, int& passes, int& its) {
     std::vector<double> base = D.x0;
     std::vector<char> fix(nw, 0);
     Dec E{D.T, D.W, base};
-    E.mx = D.mx; E.ms = D.ms; E.ratio = D.ratio; E.fixed = &fix;
+    E.mx = D.mx; E.ms = D.ms; E.ratio = D.ratio; E.fixed = &fix; E.pe = D.pe;
     passes = 0; its = 0;
     for (size_t left = nw; left > 0; ++passes) {
         std::vector<std::pair<double, size_t>> fr;
@@ -577,27 +610,63 @@ bool solve_counts(const CountProblem& P, std::vector<int>& cnt_out) {
     int nodes = 0;
     build_wires(T, W, nodes, adj);
     if (W.empty()) return false;
-    const int na = T.na, nw = int(W.size());
-    // An arc no wire reaches can never change. When a quad row loops back into its own patch (shark, quad 176,
-    // 2026-12-03), even facing sides force it to 0 cells: only a 3/5 pair in that patch (HiGHS's escape hatch,
-    // not modelled here) gets an answer. Likewise a start from HiGHS whose pairs left facing sides uneven.
-    {
-        std::vector<char> hit(size_t(na), 0);
+    // An arc no wire reaches can never change. When a quad row loops back into its own patch (shark, quad 176;
+    // wolfie's fur flap, 2026-12-03), even facing sides force it to 0 cells: only a 3/5 pair in a patch on that row
+    // gets an answer. Likewise a start from HiGHS whose pairs left facing sides uneven. In the last-resort round
+    // (pairs allowed) the 4-sided patches those rows run through, and the uneven ones, join the 3/5 patches as pair
+    // candidates, in mirror pairs: wires end there, and ng_pen prices a candidate's unequal facing sides as HiGHS
+    // does. Off a mirror-line patch: one pair there can't be its own mirror image.
+    auto stuck = [&](std::vector<int>& bare, std::vector<int>& uneq) {
+        bare.clear(); uneq.clear();
+        std::vector<char> hit(static_cast<size_t>(T.na), 0);
         for (const auto& w : W) for (const auto& e : w.ent) hit[size_t(e.first)] = 1;
-        int bare = 0, uneq = 0;
-        for (int a = 0; a < na; ++a) bare += !hit[size_t(a)];
-        if (int(P.start.size()) == na)
-            for (const auto& sides : P.sides) {
-                if (sides.size() != 4) continue;
+        for (int a = 0; a < T.na; ++a) if (!hit[size_t(a)]) bare.push_back(a);
+        if (int(P.start.size()) == T.na)
+            for (int r = 0; r < T.nreg; ++r) {
+                const auto& sides = P.sides[size_t(r)];
+                if (sides.size() != 4 || T.ngid[size_t(r)] >= 0) continue;
                 long S[4] = {0, 0, 0, 0};
                 for (int i = 0; i < 4; ++i) for (int a : sides[size_t(i)]) S[i] += P.start[size_t(a)];
-                uneq += S[0] != S[2] || S[1] != S[3];
+                if (S[0] != S[2] || S[1] != S[3]) uneq.push_back(r);
             }
-        if (bare || uneq) {
-            std::printf("   [gpu-counts] %d arcs no wire reaches, %d quads left uneven by the start: needs 3/5 pairs, not tried\n", bare, uneq);
-            return false;
+    };
+    std::vector<int> bare, uneq;
+    stuck(bare, uneq);
+    int npair = 0;
+    if ((!bare.empty() || !uneq.empty()) && P.pair_price >= 0 && int(P.pair_ok.size()) == T.nreg) {
+        std::vector<char> cand(static_cast<size_t>(T.nreg), 0);
+        auto ok = [&](int r) { return r >= 0 && P.pair_ok[size_t(r)] && (!T.sym || (P.rt[size_t(r)] != r && P.rt[size_t(r)] >= 0 && P.pair_ok[size_t(P.rt[size_t(r)])])); };
+        auto take = [&](int r) { if (ok(r) && !cand[size_t(r)]) { cand[size_t(r)] = 1; if (T.sym) cand[size_t(P.rt[size_t(r)])] = 1; } };
+        for (int r : uneq) take(r);
+        for (int a0 : bare) {                           // the rows through it, both ways, every branch, nearest first
+            std::vector<std::pair<int, int>> qu{{a0, 0}, {a0, 1}};
+            std::vector<char> seen(size_t(2 * T.na), 0);
+            seen[size_t(2 * a0)] = seen[size_t(2 * a0 + 1)] = 1;
+            for (size_t h = 0; h < qu.size() && h < 256; ++h) {
+                const int a = qu[h].first, k = qu[h].second, B = P.regs[size_t(a)][size_t(k)];
+                if (T.ngid[size_t(B)] >= 0) continue;   // a 3/5 patch: the row ends
+                take(B);
+                for (int e : P.sides[size_t(B)][size_t((T.side[size_t(a)][size_t(k)] + 2) % 4)]) {
+                    const int k2 = P.regs[size_t(e)][0] == B ? 1 : 0;
+                    if (!seen[size_t(2 * e + k2)]) { seen[size_t(2 * e + k2)] = 1; qu.push_back({e, k2}); }
+                }
+            }
+        }
+        for (char c : cand) npair += c;
+        if (npair) {
+            if (!build_tables(P, T, &cand)) return false;
+            W.clear(); adj.clear();
+            build_wires(T, W, nodes, adj);
+            std::printf("   [gpu-counts] 3/5 pairs allowed: %d candidate patches on the rows of %zu stranded arcs and %zu uneven quads\n",
+                        npair, bare.size(), uneq.size());
+            stuck(bare, uneq);
         }
     }
+    if (!bare.empty() || !uneq.empty()) {
+        std::printf("   [gpu-counts] %zu arcs no wire reaches, %zu quads left uneven by the start: needs 3/5 pairs, not tried\n", bare.size(), uneq.size());
+        return false;
+    }
+    const int na = T.na, nw = int(W.size());
 
     // ---- pack the problem for the kernels -------------------------------------------------------
     Params pr{};
@@ -671,6 +740,7 @@ bool solve_counts(const CountProblem& P, std::vector<int>& cnt_out) {
     pr.no = uint32_t(nodes);                 // worms start at any node, ground (mirrored) included
     pr.ratio = float(P.spoke_ratio); pr.lin = P.lin ? 1u : 0u;
     pr.worm_max = 8; pr.maxdeg = uint32_t(maxdeg);
+    pr.pair_p = float(T.pair_p); pr.pair_w = float(T.pair_w);
 
     // 4096 copies x 200 moves a round: the GPU sat mostly idle at 2048 (one chain of memory reads per copy), so twice
     // the copies cost ~1.3x the time; same total moves, each copy swapping rungs twice as often (2026-12-03)
@@ -1151,10 +1221,110 @@ bool solve_counts(const CountProblem& P, std::vector<int>& cnt_out) {
     };
     const double scale = std::max(1.0, double(nw) / 300.0);
 
+    // ---- pair hops (3/5 pair candidates only): a pair sits where rounding left it, and nothing above carries it
+    // along its row: a cell at a time leaves a second pair midway, at a second price. A hop carries a patch's whole
+    // difference along one wire at once (applied as often as it takes); every patch a pair reaches that way within
+    // 8 hops is priced, and the cheapest kept (wolfie: HiGHS had one 3 patches further along its row, its answer
+    // 5% cheaper, 2026-12-03)
+    std::vector<std::vector<int>> ng_wires(static_cast<size_t>(T.ng));
+    for (int w = 0; w < nw; ++w)
+        for (int g : W[size_t(w)].ngs)
+            if (std::find(ng_wires[size_t(g)].begin(), ng_wires[size_t(g)].end(), w) == ng_wires[size_t(g)].end()) ng_wires[size_t(g)].push_back(w);
+    auto facing = [&](int g, const std::vector<int>& c, long d[2]) {     // false: not 4-sided
+        const auto& sides = P.sides[size_t(T.ngreg[size_t(g)])];
+        if (sides.size() != 4) return false;
+        long S[4] = {0, 0, 0, 0};
+        for (int i = 0; i < 4; ++i) for (int a : sides[size_t(i)]) S[i] += c[size_t(a)];
+        d[0] = S[0] - S[2]; d[1] = S[1] - S[3];
+        return true;
+    };
+    auto hop_pairs = [&](const char* tag, const Pen& pp) {
+        if (!npair) return 0;
+        const auto ts = Clock::now();
+        int hops = 0;
+        // a search state: the wires taken (wire, times; sorted: the key), the patches the difference sits in
+        struct St { std::vector<int> x; double E; std::vector<std::pair<int, int>> took; std::vector<int> act; int depth; };
+        std::vector<int> nu;
+        auto local = [&](const std::vector<int>& c, int w) {
+            double e = 0; bool o, b;
+            for (const auto& en : W[size_t(w)].ent) e += arc_cost(T, en.first, c[size_t(en.first)], pp);
+            nu = W[size_t(w)].ngs;
+            std::sort(nu.begin(), nu.end()); nu.erase(std::unique(nu.begin(), nu.end()), nu.end());
+            for (int h : nu) e += ng_pen(T, h, c, pp, o, b);
+            return e;
+        };
+        const int cap = int(env_d("CHISEL_CG_HOP_STATES", 2000));
+        for (int round = 0; round < 8; ++round) {
+            bool any = false;
+            for (int g0 = 0; g0 < T.ng; ++g0) {
+                long d0[2];
+                if (!facing(g0, x, d0) || (!d0[0] && !d0[1])) continue;
+                bool lower = true;                      // wires carry the mirror half: its twin hops along
+                for (int g = 0; g < g0 && lower; ++g) lower = T.orb[size_t(g)] != T.orb[size_t(g0)];
+                if (!lower) continue;
+                const double e0 = energy(T, x, pp).E;
+                double best = e0 - 1e-6;
+                std::vector<int> bx;
+                std::set<std::vector<std::pair<int, int>>> seen;
+                std::vector<St> qu;
+                qu.push_back({x, e0, {}, {g0}, 0});
+                for (size_t h = 0; h < qu.size() && int(qu.size()) < cap; ++h) {
+                    if (qu[h].depth >= 6) continue;
+                    for (size_t ai = 0; ai < qu[h].act.size(); ++ai) {
+                        const int g = qu[h].act[ai], r = T.ngreg[size_t(g)];
+                        long d[2];
+                        if (!facing(g, qu[h].x, d) || (!d[0] && !d[1])) continue;
+                        for (int w : ng_wires[size_t(g)]) {
+                            long D[4] = {0, 0, 0, 0};           // its sides' change, the wire taken once
+                            for (const auto& e : W[size_t(w)].ent)
+                                for (int k = 0; k < 2; ++k)
+                                    if (P.regs[size_t(e.first)][size_t(k)] == r) D[T.side[size_t(e.first)][size_t(k)]] += e.second;
+                            for (int ax = 0; ax < 2; ++ax) {
+                                const long dd = D[ax] - D[ax + 2];
+                                if (!dd || !d[ax] || d[ax] % dd) continue;
+                                const int m = int(-d[ax] / dd);
+                                std::vector<std::pair<int, int>> took = qu[h].took;
+                                auto it = std::lower_bound(took.begin(), took.end(), std::make_pair(w, INT_MIN));
+                                if (it != took.end() && it->first == w) { it->second += m; if (!it->second) took.erase(it); }
+                                else took.insert(it, {w, m});
+                                if (!seen.insert(took).second) continue;
+                                std::vector<int> y = qu[h].x;
+                                const double l0 = local(y, w);
+                                bool low = false;
+                                for (const auto& e : W[size_t(w)].ent) { y[size_t(e.first)] += m * e.second; low |= y[size_t(e.first)] < 1; }
+                                if (low) continue;
+                                const double E = qu[h].E + local(y, w) - l0;
+                                if (E < best) { best = E; bx = y; }
+                                std::vector<int> act;           // where the difference sits now
+                                for (int k : qu[h].act) { long dk[2]; if (facing(k, y, dk) && (dk[0] || dk[1])) act.push_back(k); }
+                                for (int k : nu) {
+                                    long dk[2];
+                                    if (facing(k, y, dk) && (dk[0] || dk[1]) && std::find(act.begin(), act.end(), k) == act.end()) act.push_back(k);
+                                }
+                                qu.push_back({std::move(y), E, std::move(took), std::move(act), qu[h].depth + 1});
+                            }
+                        }
+                    }
+                }
+                if (!bx.empty()) {
+                    const double eb = energy(T, bx, pp).E;          // the running sum is in steps: check it whole
+                    if (eb < e0 - 1e-6) { x.swap(bx); ++hops; any = true; }
+                }
+            }
+            if (!any) break;
+        }
+        if (hops) {
+            const Stat s = energy(T, x, Pen{});
+            std::printf("   [gpu-counts] %s: %d pair hops; length cost %.1f, %d odd-bordered, %d past a spoke rule, %.2f s\n",
+                        tag, hops, s.len, s.odd, s.bad, std::chrono::duration<double>(Clock::now() - ts).count());
+        }
+        return hops;
+    };
     auto settle = [&]() {
         charges();
         descent("3 descent", Pen{1e4, env_d("CHISEL_CG_P", 50.0), 1e6});
         mend_all("3 mend");
+        if (hop_pairs("3 hops", valid() ? firm : Pen{1e4, env_d("CHISEL_CG_P", 50.0), 1e6})) mend_all("3 mend");
     };
     std::vector<int> alt;           // the runner-up start, raced inside the polish
     if (use_dec) {
@@ -1249,10 +1419,10 @@ bool solve_counts(const CountProblem& P, std::vector<int>& cnt_out) {
         const int CD = int(env_d("CHISEL_CG_CYCLE_D", 8) * scale);
         for (int k = 0; k < K && valid(); ++k) {
             const std::vector<int> keep = x;
-            const double e0 = energy(T, x, Pen{}).len;
+            const double e0 = energy(T, x, Pen{}).E;            // length, and the pairs' price if any
             polish("7 cycle", CD, env_d("CHISEL_CG_CTLO", 0.01), env_d("CHISEL_CG_CTHI", 0.5));
             descent("7 descent", firm);
-            if (!valid() || energy(T, x, Pen{}).len > e0) x = keep;
+            if (!valid() || energy(T, x, Pen{}).E > e0) x = keep;
         }
     }
     G.release();

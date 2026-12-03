@@ -51,6 +51,11 @@ struct CountProblem {
     std::vector<int> atw, rt;                          // mirror twins of arcs / patches; empty = not mirrored
     double spoke_ratio = 10.0;
     std::vector<int> start;                            // a valid answer to start from (the round before), or empty
+    // 3/5 pairs (the last-resort round, when facing sides can't all match): a 4-sided patch with pair_ok may have
+    // unequal facing sides, priced pair_price + pair_w x (|d1| + |d2|), its border even and every side over
+    // |d1| + |d2|, as the HiGHS model has it. pair_price < 0: none.
+    double pair_price = -1.0, pair_w = 0.0;
+    std::vector<char> pair_ok;                         // per patch
 };
 using CountSolver = bool (*)(const CountProblem&, std::vector<int>& cnt);
 // The fill's relax rounds handed to another solver (layout_gpu.cpp: the same rounds on the GPU, in floats).

@@ -1175,7 +1175,8 @@ struct Layout {
     static constexpr double kPairLastResort = 50.0;    // price of a 3/5 pair when nothing else fits
     // Row counts from count_solver (the GPU swarm), checked here against every rule before they're used; on any
     // miss the HiGHS solve runs as before. Its answer scores by the same cost, printed so the two compare.
-    bool counts_elsewhere(double h, bool sym, const std::vector<double>& tgt, Quant& q) {
+    // pair_price >= 0 (the last-resort round): 4-sided patches may take a 3/5 pair, as in the HiGHS model below
+    bool counts_elsewhere(double h, bool sym, const std::vector<double>& tgt, Quant& q, double pair_price, double mis_w) {
         (void)h;
         const auto t0 = std::chrono::steady_clock::now();
         const int na = int(arcs.size());
@@ -1192,6 +1193,13 @@ struct Layout {
         }
         if (sym && !S.tw.empty()) { P.atw = arc_twin_map(); P.rt = region_twins(); }
         if (int(warm_cnt.size()) == na) P.start = warm_cnt;
+        if (pair_price >= 0) {
+            const std::vector<int> rt_ = region_twins();
+            P.pair_price = pair_price; P.pair_w = mis_w;
+            P.pair_ok.assign(size_t(nreg), 0);
+            for (int r : q.order)
+                P.pair_ok[size_t(r)] = q.sides[size_t(r)].size() == 4 && !banned.count(r) && !(!rt_.empty() && rt_[size_t(r)] == r && !self_sym_pairs);
+        }
         std::vector<int> cnt;
         if (!count_solver(P, cnt) || int(cnt.size()) != na) {
             std::printf("   [counts] GPU swarm gave no answer: HiGHS solves it\n");
@@ -1203,13 +1211,20 @@ struct Layout {
         if (!P.atw.empty()) for (int a = 0; a < na; ++a) b_twin += P.atw[size_t(a)] >= 0 && cnt[size_t(a)] != cnt[size_t(P.atw[size_t(a)])];
         bad = b_low + b_twin;
         std::map<int, std::vector<int>> spokes;
+        std::vector<int> pairs; double pair_cost = 0;
         for (int r : q.order) {
             const auto& sides = q.sides[size_t(r)];
             const int n = int(sides.size());
             std::vector<long> Sd(size_t(n), 0); long T = 0;
             for (int i = 0; i < n; ++i) { for (const auto& e : sides[size_t(i)]) Sd[size_t(i)] += cnt[size_t(e.first)]; T += Sd[size_t(i)]; }
             if (n == 4) {
-                if (Sd[0] != Sd[2] || Sd[1] != Sd[3]) { ++bad; ++b_quad; }
+                if (Sd[0] != Sd[2] || Sd[1] != Sd[3]) {
+                    // a 3/5 pair: allowed here, border even, every side over the difference (the HiGHS rows)
+                    const long ad = std::labs(Sd[0] - Sd[2]) + std::labs(Sd[1] - Sd[3]);
+                    const long mn = std::min(std::min(Sd[0], Sd[1]), std::min(Sd[2], Sd[3]));
+                    if (pair_price >= 0 && P.pair_ok[size_t(r)] && !(T & 1) && mn >= ad + 1) { pairs.push_back(r); pair_cost += pair_price + mis_w * double(ad); }
+                    else { ++bad; ++b_quad; }
+                }
                 continue;
             }
             if (T & 1) { ++bad; ++b_odd; continue; }
@@ -1235,12 +1250,18 @@ struct Layout {
             for (int i = 0; i < 7; ++i) if (d <= B[i + 1]) { c = B[i] * B[i] + (B[i] + B[i + 1]) * (d - B[i]); break; }
             score += P.w[size_t(a)] * c;
         }
+        if (!pairs.empty()) {
+            std::printf("   [counts] GPU swarm: %zu patches took a 3/5 pair (price %.1f):", pairs.size(), pair_cost);
+            for (size_t i = 0; i < pairs.size() && i < 8; ++i) std::printf(" %d", pairs[i]);
+            std::printf("%s\n", pairs.size() > 8 ? " ..." : "");
+        }
+        score += pair_cost;
         std::printf("   [counts] GPU swarm: score %.1f, %.1f s\n", score,
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         q.cnt = cnt;
         warm_cnt = cnt;
         q.spokes = spokes;
-        mismatched.clear();
+        mismatched = pairs;
         soft_miss.assign(size_t(nreg), 0.0);
         return true;
     }
@@ -1278,7 +1299,7 @@ struct Layout {
         // 2026-12-03). So the swarm sits that try out, and takes the unmirrored one the fallback below makes.
         const std::vector<int> odd_twins = sym && !S.tw.empty() ? twin_mismatch(q) : std::vector<int>{};
         if (count_solver && odd_twins.empty() && relay_stage == 0 && diag_skip.empty() && len_mode != 0 &&
-            counts_elsewhere(h, sym, tgt, q)) return true;
+            counts_elsewhere(h, sym, tgt, q, pair_price, mis_w)) return true;
         Milp M;
         for (int a = 0; a < na; ++a) {                                          // n_a
             if (relay_stage == 2 && int(warm_cnt.size()) == na) M.var(0.0, std::max(1, warm_cnt[size_t(a)] - relay_win), warm_cnt[size_t(a)] + relay_win, true);

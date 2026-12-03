@@ -2,6 +2,12 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-03 — Patch layout: 3/5 pole pairs on the GPU
+- When facing sides can't all match (a quad row that loops back into its own patch), the GPU count now places the 3/5 pairs itself: the 4-sided patches on those rows become pair candidates, priced as HiGHS prices them (a fixed price, plus one per cell the sides differ, border even, every side wider than the difference). These sculpts no longer go to HiGHS.
+- In the decimal solve a pair's difference is priced per cell, not squared: squared, it spread a fifth of a cell over every patch on the row and rounding put the pair wherever the scraps added up (wolfie, first size-fit round: 1013 -> 990, HiGHS 961).
+- A pair can hop whole along one wire to a cheaper patch; repair loops compare the pairs' price along with length.
+- Layout time, wolfie R128: 120 -> 2.2 s; 3DBenchy 60 -> 3.1 s, spread 0.21 both; harness shark 40 -> 2.3 s, spread 0.21 -> 0.22. Wolfie's spread came out 0.40 vs HiGHS's 0.37, but under ten grid nudges it ranged 0.28-0.40, the un-nudged run the worst; sculpts that never need pairs come out byte for byte the same.
+
 ## 2026-12-03 — Patch layout: poles on the mirror line where a strip changes width
 - A strip of patches along the mirror line took one row count end to end, so where it wants 3 cells at one end and 70 at the other the cells squash and stretch. Up to four poles now go on the line where its width changes, each making one patch five-sided; a steep change over a short patch is shared out as the count solve would.
 - Mirrored dinohead R128: spread 0.38 -> 0.17, cells over twice the median 6.2% -> 0.1%, poles 104 -> 112; the other 14 sculpts the same or a little better, no slower.

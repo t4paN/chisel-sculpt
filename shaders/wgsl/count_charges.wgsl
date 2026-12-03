@@ -18,6 +18,7 @@ struct Params {
     off_w_uv : u32, off_adj_off : u32, off_adj : u32, worm_max : u32,
     flags : u32, kbits : u32, lo_hard : u32, lin : u32,
     nsrc : u32, nnode : u32, node_t : u32, maxdeg : u32,
+    pair_p : f32, pair_w : f32, pad_p0 : u32, pad_p1 : u32,   // a 4-sided candidate's 3/5 pair: price, + per cell
 };
 
 @group(0) @binding(40) var<storage, read>       pi    : array<u32>;
