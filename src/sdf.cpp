@@ -9,8 +9,12 @@
 #include "multires_stack.h"  // coarse splat soup: project_down_to_level, cascade_to_level
 #include "input.h"           // kSpecialProjects (Flow / Quad flow shown or hidden)
 #include "patch_layout.h"    // Patch layout pattern (special project)
-#ifdef CHISEL_LAYOUT_GPU_APP
-#include "layout_gpu.h"      // its GPU stages (native GL)
+#if defined(CHISEL_LAYOUT_GPU_APP) || defined(CHISEL_LAYOUT_GPU_WEB)
+#include "layout_gpu.h"      // its GPU stages (native GL; the web on the app's device)
+#endif
+#ifdef CHISEL_LAYOUT_GPU_WEB
+#include <emscripten.h>
+#include <emscripten/fiber.h>
 #endif
 #include <glad/glad.h>
 #include <cstdio>
@@ -4671,20 +4675,24 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
 // Drawn Flow lines are ignored (the older graph layout that used them as borders picked its
 // corners with HiGHS, removed 2026-12-04). Same density as the merge: one quad per merge vert.
 // Native GL: the cross field, the trace's loop searches, the row counts and the relax run on
-// the GPU (layout_gpu.cpp, in a context of the layout thread's own). The row counts run there
-// only, so without that context (WebGPU backend, the web) it's the plain merge with a note.
+// the GPU (layout_gpu.cpp, in a context of the layout thread's own). The web runs the same
+// stages on the app's device, from a fiber a slice per frame (web_layout_* below). The row
+// counts run on the GPU only, so without one (native WebGPU backend) it's the plain merge.
 static bool patch_layout_remesh(Mesh& m, const std::vector<FlowLine>& lines, std::string& note, bool gpu) {
     const auto t0 = std::chrono::steady_clock::now();
 #ifdef CHISEL_LAYOUT_GPU_APP
     struct Hold { bool on = false; ~Hold() { if (on) layout_gpu::app_end(); } } hold;
     hold.on = gpu && layout_gpu::app_begin();
     const bool gpu_ok = hold.on;
+#elif defined(CHISEL_LAYOUT_GPU_WEB)
+    if (gpu) layout_gpu::attach(gpu::app_device());
+    const bool gpu_ok = gpu;
 #else
     (void)gpu;
     const bool gpu_ok = false;
 #endif
     if (!gpu_ok) {      // say so now, not after the trace
-        note = "Patch layout needs the GPU (native GL builds): kept the plain merge";
+        note = "Patch layout needs the GPU (this build has none for it): kept the plain merge";
         std::printf("[patch-layout] %s\n", note.c_str());
         return false;
     }
@@ -4707,9 +4715,18 @@ static bool patch_layout_remesh(Mesh& m, const std::vector<FlowLine>& lines, std
     o.corner_quads = o.quads;
     patch_layout::TraceOptions to;
     to.aniso_ref = 0.5;   // curvature pulls by how one-way it is: ridges steer, round areas don't
-#ifdef CHISEL_LAYOUT_GPU_APP
+#if defined(CHISEL_LAYOUT_GPU_APP) || defined(CHISEL_LAYOUT_GPU_WEB)
     to.field_solver = layout_gpu::solve_field; to.loop_solver = layout_gpu::trace_loops;
     o.count_solver = layout_gpu::solve_counts; o.relax_solver = layout_gpu::relax;
+    // Dev: CHISEL_LAYOUT_CPU=bits sends stages back to the CPU (1 field, 2 loop searches, 4 relax)
+    // to tell a GPU stage's fault from the layout's own (web vs native A/B, 2026-12-04).
+    if (const char* e = std::getenv("CHISEL_LAYOUT_CPU")) {
+        const int b = std::atoi(e);
+        if (b & 1) to.field_solver = nullptr;
+        if (b & 2) to.loop_solver = nullptr;
+        if (b & 4) o.relax_solver = nullptr;
+        std::printf("[patch-layout] dev: CPU for%s%s%s\n", b & 1 ? " field" : "", b & 2 ? " loop searches" : "", b & 4 ? " relax" : "");
+    }
     std::printf("[patch-layout] GPU: cross field, loop searches, row counts, relax\n");
 #endif
     if (!patch_layout::trace_layout(V, F, to, g, o.corners)) {
@@ -5231,6 +5248,79 @@ struct LayoutRun {
     bool ok = false;
     std::atomic<bool> done{false};
 };
+
+#ifdef CHISEL_LAYOUT_GPU_WEB
+// The web has no threads, so the layout runs on an emscripten fiber (its own stack, swapped
+// with ASYNCIFY): each merge tick swaps in, and the layout swaps back at its next
+// patch_layout::yield_point() once kLayoutSliceMs is spent, or at once when a GPU readback
+// has to wait for its map (the map lands only after the frame hands the browser its turn).
+// The window keeps drawing at a lower fps instead of the tab freezing for the whole layout.
+// One layout at a time: a merge can't start while one runs, and none is ever cancelled.
+// Probe + numbers: trace-fails-and-web-layout-plan.md, W0.
+static constexpr double kLayoutSliceMs = 10.0;
+struct WebLayout {
+    emscripten_fiber_t frame_f, job_f;
+    std::vector<char> cstack, job_as, frame_as;   // C stack, ASYNCIFY save areas
+    std::shared_ptr<LayoutRun> run;
+    bool inside = false;
+    double slice_t0 = 0, start_t = 0, longest = 0;
+    int slices = 0, waits = 0;
+};
+static WebLayout g_wl;
+static void web_layout_out() {                       // job -> frame
+    const double ran = emscripten_get_now() - g_wl.slice_t0;
+    if (ran > g_wl.longest) g_wl.longest = ran;
+    g_wl.inside = false;
+    emscripten_fiber_swap(&g_wl.job_f, &g_wl.frame_f);
+    g_wl.inside = true;
+    g_wl.slice_t0 = emscripten_get_now();
+}
+static void web_layout_yield() { if (emscripten_get_now() - g_wl.slice_t0 >= kLayoutSliceMs) web_layout_out(); }
+static bool web_layout_in_job() { return g_wl.inside; }
+static void web_layout_wait()   { ++g_wl.waits; web_layout_out(); }
+static void web_layout_entry(void*) {
+    g_wl.inside = true;
+    g_wl.slice_t0 = emscripten_get_now();
+    LayoutRun* r = g_wl.run.get();
+    r->ok = patch_layout_remesh(r->m, r->lines, r->note, true);
+    const double ran = emscripten_get_now() - g_wl.slice_t0;
+    if (ran > g_wl.longest) g_wl.longest = ran;
+    g_wl.inside = false;
+    r->done.store(true);
+    emscripten_fiber_swap(&g_wl.job_f, &g_wl.frame_f);   // never resumed: a fiber must not return
+}
+static void web_layout_start(const std::shared_ptr<LayoutRun>& run) {
+    // 8 MB of C stack (native threads get as much; the layout's chains are deep) and 2 MB
+    // save areas: the unwound chain's locals land there at every swap.
+    // The C stack MUST start 16-aligned: the compiler assumes it and addresses some locals with an
+    // OR in place of an ADD, so an 8-aligned stack (all malloc promises on wasm32) silently
+    // corrupts them: printf put the decimal point a place off and the GPU relax came back wrong
+    // (2026-12-04, W2). Carved 64-aligned out of a slightly bigger block.
+    const size_t cbytes = 8u << 20;
+    g_wl.cstack.resize(cbytes + 64); g_wl.job_as.resize(2u << 20); g_wl.frame_as.resize(2u << 20);
+    char* cbase = (char*)(((uintptr_t)g_wl.cstack.data() + 63) & ~(uintptr_t)63);
+    g_wl.run = run;
+    g_wl.longest = 0; g_wl.slices = 0; g_wl.waits = 0;
+    g_wl.start_t = emscripten_get_now();
+    emscripten_fiber_init(&g_wl.job_f, web_layout_entry, nullptr, cbase, cbytes,
+                          g_wl.job_as.data(), g_wl.job_as.size());
+    emscripten_fiber_init_from_current_context(&g_wl.frame_f, g_wl.frame_as.data(), g_wl.frame_as.size());
+    patch_layout::yield_hook = web_layout_yield;
+    gpu::webgpu_set_map_wait_hook(web_layout_in_job, web_layout_wait);
+}
+static void web_layout_step() {                      // frame -> job, one slice
+    if (!g_wl.run || g_wl.run->done.load()) return;
+    ++g_wl.slices;
+    emscripten_fiber_swap(&g_wl.frame_f, &g_wl.job_f);
+    if (!g_wl.run->done.load()) return;
+    patch_layout::yield_hook = nullptr;
+    gpu::webgpu_set_map_wait_hook(nullptr, nullptr);
+    std::printf("[patch-layout] web: %.1f s over %d frames, longest slice %.0f ms, %d readback waits\n",
+                (emscripten_get_now() - g_wl.start_t) / 1000.0, g_wl.slices, g_wl.longest, g_wl.waits);
+    g_wl.run.reset();
+    std::vector<char>().swap(g_wl.cstack); std::vector<char>().swap(g_wl.job_as); std::vector<char>().swap(g_wl.frame_as);
+}
+#endif
 
 struct VoxelMergeJob {
     enum class Phase { Splat, Expand, Sign, Mesh, MeshCount, MeshWrite, Finish, Layout, Done, Failed };
@@ -6815,8 +6905,16 @@ VoxelMergeStatus voxel_merge_tick(Scene& scene, ComputeState& cs,
         std::printf("[sdf-flow] relax + poles: %.0f ms\n",
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pole_t0).count());
         if (j.pat.pattern == (int)SdfPattern::PatchLayout) {
-#ifdef __EMSCRIPTEN__
-            std::string note;                  // no threads on the web, no GPU count: refuses at once
+#if defined(CHISEL_LAYOUT_GPU_WEB)
+            auto run = std::make_shared<LayoutRun>();
+            run->m = std::move(welded);        // on failure it comes back untouched = the plain merge
+            run->lines = std::move(j.flow_lines);
+            web_layout_start(run);             // no threads: a fiber, a slice per tick (Phase::Layout)
+            j.layout = run;
+            j.phase = Phase::Layout;
+            return done(VoxelMergeStatus::Working);
+#elif defined(__EMSCRIPTEN__)
+            std::string note;                  // no GPU stages in this build: refuses at once
             if (!patch_layout_remesh(welded, j.flow_lines, note, false)) j.res.note = note;
 #else
             auto run = std::make_shared<LayoutRun>();
@@ -6840,6 +6938,9 @@ VoxelMergeStatus voxel_merge_tick(Scene& scene, ComputeState& cs,
     }
     case Phase::Layout: {
         // the patch layout's thread: wait for it a frame at a time, the window stays live
+#ifdef CHISEL_LAYOUT_GPU_WEB
+        web_layout_step();                     // the web: this frame's slice of it
+#endif
         if (!j.layout || !j.layout->done.load()) return done(VoxelMergeStatus::Working);
         std::shared_ptr<LayoutRun> run = std::move(j.layout);
         if (!run->ok) j.res.note = run->note;
@@ -6923,6 +7024,9 @@ float voxel_merge_estimate_seconds(int resolution) {
 }
 
 bool voxel_merge_waiting(const VoxelMergeJob& j) {
+#ifdef CHISEL_LAYOUT_GPU_WEB
+    (void)j; return false;   // the web's layout advances only on frames: keep them coming
+#endif
     return j.phase == VoxelMergeJob::Phase::Layout && j.layout && !j.layout->done.load();
 }
 

@@ -2,6 +2,14 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-04 — Patch layout runs in the browser
+- The web build runs Patch layout's GPU stages on the app's own WebGPU device, from an emscripten fiber that gets a ~10 ms slice each frame; GPU readbacks inside it hand the frame its turn instead of sleeping. The page keeps drawing while it works.
+- Orc R128 mirrored: 56 poles, spread 0.29 on Chromium and Firefox, wasm32 and wasm64, the same as native; 9-11 s.
+- The fiber's stack is carved 16-aligned: wasm32's malloc gives 8, and an 8-aligned stack silently corrupted aligned locals (printf digits, the GPU relax).
+- A readback from inside the fiber gets its own staging buffer: the frame's readbacks run while it waits on its map.
+- `chisel-layout` also builds on native WebGPU trees (headless wgpu-native device); 7 models match the GL tool's poles.
+- Dev: `CHISEL_LAYOUT_CPU=bits` sends the field (1), loop searches (2) or relax (4) back to the CPU; `chisel-fiber-probe` (web, not built by default) tests fibers + readbacks.
+
 ## 2026-12-04 — Patch layout: tiny tunnels closed, broken traces retried
 - Tunnels a voxel or two across (the merge bridging two surfaces that nearly touch) are cut out and capped before the trace, together with their mirror twins; real holes, straps and thin limbs are left alone. Only surfaces with handles pay for the search (gogginz 0.7 s, most nothing).
 - A trace that still leaves a broken patch is traced again with other seeds or curvature pull (up to 5 tries), and the first clean one is kept.

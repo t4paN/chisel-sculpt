@@ -57,6 +57,14 @@ Device device_from_webgpu(WGPUDevice, WGPUQueue);
 // readbacks drive their AllowProcessEvents callbacks via wgpuInstanceProcessEvents
 // (with an ASYNCIFY yield); native readbacks use wgpuDevicePoll and ignore this.
 void webgpu_set_instance(WGPUInstance);
+// Readback wait hook (web). A readback waits for its map callback in a loop; with no hook
+// each turn sleeps through ASYNCIFY back to the browser. A job running on its own fiber
+// (Patch layout) sets in_job (true while the job's fiber is the one running) and yield
+// (swap back to the frame). Mixing a fiber swap with an ASYNCIFY sleep on the same stack
+// is the combination to avoid. The job's read_buffer also gets its own staging buffer:
+// the frame's readbacks run while the job sits parked mid-wait on its map.
+// Native ignores all of it (wgpuDevicePoll blocks).
+void webgpu_set_map_wait_hook(bool (*in_job)(), void (*yield)());
 // Windowing code calls these once the surface is configured (and again on resize):
 // the swapchain colour format — swapchain render pipelines bake it as their colour
 // target, and the default render pass clears/loads it — and the default depth view

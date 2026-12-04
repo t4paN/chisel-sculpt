@@ -41,7 +41,9 @@
 #include <climits>
 #include <set>
 #include <string>
+#ifndef __EMSCRIPTEN__
 #include <thread>
+#endif
 #include <vector>
 
 namespace layout_gpu {
@@ -450,6 +452,7 @@ template <class FG> int lbfgs(std::vector<double>& y, const FG& fg, int max_it) 
     double f = fg(y, g);
     int it = 0, flat = 0;
     for (; it < max_it && flat < 5; ++it) {
+        patch_layout::yield_point();
         d = g;
         for (int i = m - 1; i >= 0; --i) {
             const int q = slot(i);
@@ -520,6 +523,7 @@ std::vector<int> snap(Dec& D, std::vector<double> y, int& passes, int& its) {
     E.mx = D.mx; E.ms = D.ms; E.ratio = D.ratio; E.fixed = &fix; E.pe = D.pe;
     passes = 0; its = 0;
     for (size_t left = nw; left > 0; ++passes) {
+        patch_layout::yield_point();
         std::vector<std::pair<double, size_t>> fr;
         for (size_t w = 0; w < nw; ++w) if (!fix[w]) fr.push_back({std::fabs(y[w] - std::round(y[w])), w});
         std::sort(fr.begin(), fr.end());
@@ -558,6 +562,7 @@ void dispatch(gpu::ComputePipeline& p, gpu::BindGroup& bg, uint32_t threads) {
     // each dispatch its own GPU job: GL otherwise queues a few hundred of them as one, which ran past the
     // kernel's 5 s job limit (xe "Timedout job", 2026-12-03) and would freeze the desktop for as long
     gpu::flush(g_dev);
+    patch_layout::yield_point();   // web: the frame gets its turn between GPU jobs once the slice is spent
 }
 
 } // namespace
@@ -1376,11 +1381,17 @@ bool solve_counts(const CountProblem& P, std::vector<int>& cnt_out) {
             rn.x = snap(D, yr, rn.passes, rn.sits);
             rn.secs = std::chrono::duration<double>(Clock::now() - t1).count();
         };
+#ifdef __EMSCRIPTEN__
+        for (size_t k = 0; k < runs.size(); ++k) { solve(runs[k]); patch_layout::yield_point(); }   // no threads on the web
+#else
         std::vector<std::thread> more;
         for (size_t k = 1; k < runs.size(); ++k) more.emplace_back([&, k] { solve(runs[k]); });
         solve(runs[0]);
+#endif
         for (size_t k = 0; k < runs.size(); ++k) {
+#ifndef __EMSCRIPTEN__
             if (k >= 1) more[k - 1].join();
+#endif
             const Run& rn = runs[k];
             x = rn.x;
             const Stat sd = energy(T, x, Pen{});

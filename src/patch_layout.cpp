@@ -30,6 +30,7 @@
 #endif
 
 namespace patch_layout {
+void (*yield_hook)() = nullptr;
 namespace {
 
 constexpr double kPi  = 3.14159265358979323846;
@@ -84,7 +85,7 @@ std::vector<double> cumlen(const std::vector<V3>& P) {
 // ---- threads (serial on the web: no pthreads there) -----------------------------------
 template <class Fn> void par_for(int n, Fn fn) {
 #ifdef __EMSCRIPTEN__
-    fn(0, n);
+    for (int a = 0; a < n; a += 4096) { fn(a, std::min(n, a + 4096)); yield_point(); }
 #else
     unsigned nt = std::min(std::max(1u, std::thread::hardware_concurrency()), 16u);
     if (n < 2048 || nt <= 1) { fn(0, n); return; }
@@ -152,7 +153,7 @@ struct KdTree {
 // dynamic share-out for uneven jobs (one patch each); serial on the web
 template <class Fn> void par_each(int n, Fn fn) {
 #ifdef __EMSCRIPTEN__
-    for (int i = 0; i < n; ++i) fn(i);
+    for (int i = 0; i < n; ++i) { fn(i); yield_point(); }
 #else
     unsigned nt = std::min(std::max(1u, std::thread::hardware_concurrency()), 16u);
     std::atomic<int> next{0};

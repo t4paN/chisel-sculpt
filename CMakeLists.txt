@@ -329,6 +329,18 @@ target_link_libraries(chisel PRIVATE mikktspace)
 # Patch layout's row counts run on the GPU only (layout_gpu.cpp). Until 2026-12-04 the vendored
 # HiGHS solver (MILP) backed them up and picked the old graph layout's corners; removed then.
 
+# W0 fiber probe (dev only, never built by default): a job on an emscripten fiber doing
+# gpu:: readbacks between frames. `cmake --build build-web --target chisel-fiber-probe`.
+if(EMSCRIPTEN)
+    add_executable(chisel-fiber-probe EXCLUDE_FROM_ALL src/gpu/fiber_probe.cpp src/gpu/webgpu_backend.cpp)
+    target_include_directories(chisel-fiber-probe PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    target_compile_definitions(chisel-fiber-probe PRIVATE CHISEL_BACKEND_WEBGPU=1)
+    target_compile_options(chisel-fiber-probe PRIVATE ${CHISEL_WEB_FLAGS})
+    target_link_options(chisel-fiber-probe PRIVATE ${CHISEL_WEB_FLAGS} -sASYNCIFY=1
+        -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4GB)
+    set_target_properties(chisel-fiber-probe PROPERTIES SUFFIX ".html")
+endif()
+
 # Emscripten web build: emdawnwebgpu port + emulated GLFW (compile+link), ASYNCIFY
 # for the event-loop-yielding async readbacks, memory growth, and an .html shell.
 # NOTE: JSPI (-sJSPI) was tried 2026-07-02 — near-zero overhead, but it can only
@@ -479,7 +491,18 @@ endif()
 
 # chisel-layout: headless dev tool, patch layout on an OBJ (traced, or an exported graph checked against the Python
 # prototype, flowshading/m3-highs/). Row counts / cross field / loop searches / relax on the GPU (layout_gpu.cpp)
-# through the GL backend in a hidden window: GL builds only, as the row counts have no CPU solver.
+# through the GL backend in a hidden window. On a native webgpu tree the same tool runs them through wgpu-native on a
+# headless device (step W1 of the web layout: WebGPU-only problems show up here, where they're easy to debug).
+if(CHISEL_GPU_BACKEND STREQUAL "webgpu" AND NOT EMSCRIPTEN)
+    add_executable(chisel-layout src/patch_layout_tool.cpp src/patch_layout.cpp src/patch_trace.cpp
+                   src/layout_gpu.cpp src/gpu/webgpu_backend.cpp)
+    target_include_directories(chisel-layout PRIVATE include ${CHISEL_GENERATED_DIR})
+    find_package(Threads REQUIRED)
+    target_compile_definitions(chisel-layout PRIVATE CHISEL_BACKEND_WEBGPU CHISEL_LAYOUT_GPU=1)
+    target_link_libraries(chisel-layout PRIVATE Threads::Threads wgpu)
+    set_target_properties(chisel-layout PROPERTIES BUILD_RPATH "${wgpu_native_SOURCE_DIR}/lib")
+    add_dependencies(chisel-layout chisel_shaders)
+endif()
 if(CHISEL_GPU_BACKEND STREQUAL "gl" AND NOT EMSCRIPTEN)
     add_executable(chisel-layout src/patch_layout_tool.cpp src/patch_layout.cpp src/patch_trace.cpp)
     target_include_directories(chisel-layout PRIVATE include)
@@ -495,11 +518,15 @@ if(CHISEL_GPU_BACKEND STREQUAL "gl" AND NOT EMSCRIPTEN)
     add_dependencies(chisel-layout chisel_shaders)
 endif()
 # The app's Patch layout (special project) runs the same GPU stages on its own thread, in a hidden window's
-# context (layout_gpu::app_begin). Native GL only: the web has no threads, the WebGPU backend's batching is one
-# thread's.
+# context (layout_gpu::app_begin). Native GL: the native WebGPU backend's batching is one thread's.
 if(CHISEL_GPU_BACKEND STREQUAL "gl" AND NOT EMSCRIPTEN)
     target_sources(chisel PRIVATE src/layout_gpu.cpp)
     target_compile_definitions(chisel PRIVATE CHISEL_LAYOUT_GPU_APP=1)
+endif()
+# The web runs them on the app's own WebGPU device, from a fiber a slice per frame (sdf.cpp web_layout_*).
+if(EMSCRIPTEN)
+    target_sources(chisel PRIVATE src/layout_gpu.cpp)
+    target_compile_definitions(chisel PRIVATE CHISEL_LAYOUT_GPU_WEB=1)
 endif()
 
 option(CHISEL_DEBUG_MULTIRES "Run post-projection cascade-to-L_max truth check" OFF)

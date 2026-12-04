@@ -27,6 +27,11 @@
 
 namespace patch_layout {
 
+// Web: the layout runs on an emscripten fiber, a slice per frame (sdf.cpp). yield_point() sits in its long loops;
+// the hook swaps back to the frame once the slice is spent. Null (native, the CLI) = one pointer test.
+extern void (*yield_hook)();
+inline void yield_point() { if (yield_hook) yield_hook(); }
+
 struct Graph {
     std::vector<double>  V;        // xyz per sculpt vertex
     std::vector<int32_t> F;        // 3 vertex ids per triangle

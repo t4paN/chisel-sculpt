@@ -169,6 +169,10 @@ void dispatch_1d(ComputeBatch& b, ComputePipeline& pipe, BindGroup& group, uint3
 // promise (see pump_until_mapped). Native readbacks use wgpuDevicePoll instead.
 static WGPUInstance g_instance = nullptr;
 void webgpu_set_instance(WGPUInstance i) { g_instance = i; }
+static bool (*g_job_in)() = nullptr;
+static void (*g_job_yield)() = nullptr;
+void webgpu_set_map_wait_hook(bool (*in_job)(), void (*yield)()) { g_job_in = in_job; g_job_yield = yield; }
+static bool in_job() { return g_job_in && g_job_in(); }
 
 // ---- Dab batch (see gpu.h batch_begin) -----------------------------------------
 // One shared encoder; at most one compute pass open on it at a time. Batched
@@ -510,7 +514,11 @@ static void onMap(WGPUMapAsyncStatus status, WGPUStringView, void* ud1, void*) {
 static void pump_until_mapped(Device& dev, const MapState& ms) {
 #ifdef __EMSCRIPTEN__
     (void)dev;
-    while (!ms.done) { wgpuInstanceProcessEvents(g_instance); emscripten_sleep(1); }
+    while (!ms.done) {
+        wgpuInstanceProcessEvents(g_instance);
+        if (ms.done) break;
+        if (in_job()) g_job_yield(); else emscripten_sleep(1);
+    }
 #else
     while (!ms.done) wgpuDevicePoll(dev.device, /*wait=*/true, nullptr);
 #endif
@@ -539,11 +547,16 @@ void map_read(Device& dev, const Buffer& staging, uint64_t size, void* out) {
 // A single growable readback staging buffer (MapRead|CopyDst) reused by read_buffer.
 // The app is single-threaded and readbacks are discrete one-shot points, so one
 // scratch buffer that grows to the largest request is enough.
-static WGPUBuffer g_read_staging = nullptr;
-static uint64_t   g_read_staging_size = 0;
+// Slot 1 belongs to a fiber job (see webgpu_set_map_wait_hook): its read can sit
+// parked mid-map across frames that do their own readbacks.
+static WGPUBuffer g_read_staging_slot[2] = {};
+static uint64_t   g_read_staging_slot_size[2] = {};
 
 void read_buffer(Device& dev, const Buffer& src, uint64_t offset, uint64_t size, void* out) {
     fb_flush_for_read();
+    const int slot = in_job() ? 1 : 0;
+    WGPUBuffer& g_read_staging = g_read_staging_slot[slot];
+    uint64_t& g_read_staging_size = g_read_staging_slot_size[slot];
     if (g_read_staging_size < size) {
         if (g_read_staging) wgpuBufferRelease(g_read_staging);
         WGPUBufferDescriptor bd = {};

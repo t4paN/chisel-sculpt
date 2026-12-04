@@ -20,9 +20,14 @@
 //   on by default (--gpu-counts 0 refuses)
 // --gpu-field 1: the cross field's linear solve on the GPU (same window), the CPU as fallback
 // --gpu-paths 1: the loops round's searches on the GPU; --gpu-relax 1: the fills' relax rounds on the GPU
+#ifdef CHISEL_BACKEND_WEBGPU
+#include <webgpu/webgpu.h>
+#include <webgpu/wgpu.h>
+#else
 #include <glad/glad.h>
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
+#endif
 #include "layout_gpu.h"
 #endif
 
@@ -102,7 +107,63 @@ int main(int argc, char** argv) {
         std::printf("preset quick: aniso-ref %.2f, %d fills, %d quads\n", to.aniso_ref, o.fit_sizes + 1, o.quads);
     }
     if (gpu_counts || gpu_field || gpu_paths || gpu_relax) {
-#ifdef CHISEL_LAYOUT_GPU
+#if defined(CHISEL_LAYOUT_GPU) && defined(CHISEL_BACKEND_WEBGPU)
+        // headless wgpu-native device, limits asked the app's way (wgpu_surface.cpp): baseline + the two buffer sizes
+        WGPUInstance inst = wgpuCreateInstance(nullptr);
+        struct R { WGPUAdapter a = nullptr; WGPUDevice d = nullptr; } r;
+        WGPURequestAdapterCallbackInfo acb = {};
+        acb.mode = WGPUCallbackMode_AllowProcessEvents;
+        acb.callback = [](WGPURequestAdapterStatus st, WGPUAdapter a, WGPUStringView, void* u, void*) {
+            if (st == WGPURequestAdapterStatus_Success) ((R*)u)->a = a; };
+        acb.userdata1 = &r;
+        WGPURequestAdapterOptions aopt = {};
+        aopt.powerPreference = WGPUPowerPreference_HighPerformance;
+        wgpuInstanceRequestAdapter(inst, &aopt, acb);
+        for (int i = 0; i < 200 && !r.a; ++i) wgpuInstanceProcessEvents(inst);
+        if (!r.a) { std::fprintf(stderr, "no WebGPU adapter\n"); return 2; }
+        WGPULimits sup = WGPU_LIMITS_INIT, lim = WGPU_LIMITS_INIT;
+        wgpuAdapterGetLimits(r.a, &sup);
+        lim.maxBufferSize = sup.maxBufferSize;
+        lim.maxStorageBufferBindingSize = sup.maxStorageBufferBindingSize;
+        WGPUDeviceDescriptor dd = WGPU_DEVICE_DESCRIPTOR_INIT;
+        dd.requiredLimits = &lim;
+        dd.uncapturedErrorCallbackInfo.callback = [](WGPUDevice const*, WGPUErrorType t, WGPUStringView m, void*, void*) {
+            std::printf("[wgpu] uncaptured error (type %d): %.*s\n", (int)t, (int)m.length, m.data ? m.data : ""); std::fflush(stdout); };
+        WGPURequestDeviceCallbackInfo dcb = {};
+        dcb.mode = WGPUCallbackMode_AllowProcessEvents;
+        dcb.callback = [](WGPURequestDeviceStatus st, WGPUDevice d, WGPUStringView, void* u, void*) {
+            if (st == WGPURequestDeviceStatus_Success) ((R*)u)->d = d; };
+        dcb.userdata1 = &r;
+        wgpuAdapterRequestDevice(r.a, &dd, dcb);
+        for (int i = 0; i < 200 && !r.d; ++i) wgpuInstanceProcessEvents(inst);
+        if (!r.d) { std::fprintf(stderr, "no WebGPU device\n"); return 2; }
+        gpu::webgpu_set_instance(inst);
+        gpu::Device dev = gpu::device_from_webgpu(r.d, wgpuDeviceGetQueue(r.d));
+        gpu::set_app_device(dev);
+        {
+            WGPULimits g = WGPU_LIMITS_INIT;
+            wgpuDeviceGetLimits(r.d, &g);
+            gpu::DeviceLimits dl;
+            dl.max_buffer_size = g.maxBufferSize; dl.max_storage_binding_size = g.maxStorageBufferBindingSize;
+            if (g.maxComputeWorkgroupsPerDimension > 0) dl.max_workgroups_per_dim = g.maxComputeWorkgroupsPerDimension;
+            gpu::set_device_limits(dl);
+        }
+        std::string gpu_name = "wgpu";
+        {
+            WGPUAdapterInfo info = {};
+            if (wgpuAdapterGetInfo(r.a, &info) == WGPUStatus_Success) {
+                gpu_name = "wgpu: " + std::string(info.device.data ? info.device.data : "", info.device.length);
+                wgpuAdapterInfoFreeMembers(info);
+            }
+        }
+        layout_gpu::attach(dev);
+        if (gpu_counts) o.count_solver = layout_gpu::solve_counts;
+        if (gpu_field) to.field_solver = layout_gpu::solve_field;
+        if (gpu_paths) to.loop_solver = layout_gpu::trace_loops;
+        if (gpu_relax) o.relax_solver = layout_gpu::relax;
+        std::printf("GPU (%s, %llu MB a buffer):%s%s%s%s\n", gpu_name.c_str(), (unsigned long long)(gpu::device_limits().max_storage_binding_size >> 20),
+                    gpu_field ? " field" : "", gpu_paths ? " loop searches" : "", gpu_counts ? " row counts" : "", gpu_relax ? " relax" : "");
+#elif defined(CHISEL_LAYOUT_GPU)
         if (!glfwInit()) { std::fprintf(stderr, "glfwInit failed\n"); return 2; }
         glfwWindowHint(GLFW_CLIENT_API, GLFW_OPENGL_API);
         glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);

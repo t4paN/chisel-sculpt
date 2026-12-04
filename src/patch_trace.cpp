@@ -142,7 +142,7 @@ inline bool ok_all(const PInfo& s) { return s.valid && s.geom && s.vm && s.size;
 struct Pool {
 #ifdef __EMSCRIPTEN__
     explicit Pool(int) {}
-    template <class Fn> void run(int n, Fn fn) { for (int i = 0; i < n; ++i) fn(i); }
+    template <class Fn> void run(int n, Fn fn) { for (int i = 0; i < n; ++i) { fn(i); yield_point(); } }
 #else
     std::vector<std::thread> th;
     std::mutex mu; std::condition_variable cv_go, cv_idle;
