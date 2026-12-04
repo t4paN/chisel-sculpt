@@ -354,7 +354,7 @@ printing.
 | Y | Faithful union of the selection |
 | M | Mirror-symmetric union — the result stays editable under X-mirror |
 | − | **Subtract**: union the selection, then carve away every *unselected* (tinted) mesh — booleans with your bystander objects as cutters |
-| G | **Pattern**: which way the triangle rows run. Curvature nudge (default) leans them along the shape's bends; Plain doesn't; Curvature, 6-way follows the bends in 60° steps, the way triangles tile; Graph paper lays the rows along the world's X, Y and Z; Flow lays a fresh grid whose rows flow round the shape as one, with far fewer poles and kinks (not with mirror yet: mirrored merges use Curvature nudge) |
+| G | **Pattern**: how the new surface is laid. (Tris) Curvature Nudge (default) lays triangles whose rows lean along the shape's bends; (Quads) Patch Layout - Experimental lays quads patch by patch, with few poles, mirrored when the model is. It can fail on some models (you then get the plain merge) and takes a while on big ones. Levels after is greyed out with it: the levels would be rebuilt as triangles and the quads lost |
 | [ / ] | Less / more **Detail**: the prompt shows the triangles to expect, and how long once you've run one merge. A skull marks the top step (desktop only): a very heavy mesh and a long wait |
 | H | **Close holes**: Normal, More or Most, for paper-thin models only (see below) |
 | N / Esc | Cancel |

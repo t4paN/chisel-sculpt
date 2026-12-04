@@ -1358,7 +1358,10 @@ void app_ops_remesh_and_merge(App& a) {
                 // wants the topology to follow it right away (D in the merge
                 // dialog opts out). Runs through the normal remesh block next
                 // frame — same GPU-limit guard, same notification.
-                if (input.voxel_merge_rebuild_levels > 0) {
+                // Not after Patch Layout: the rebuild would remesh its quads into triangles
+                // (the dialog greys Levels after out; this keeps a saved pick from sneaking in).
+                const bool quads = input.voxel_merge_pattern == (int)SdfPattern::PatchLayout;
+                if (input.voxel_merge_rebuild_levels > 0 && !quads) {
                     // Fresh subdiv levels under the merge result, the top kept near the
                     // merge's own count. Its remesh follows a density field too, so it
                     // stands in for the adaptive remesh below.

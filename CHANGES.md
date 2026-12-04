@@ -2,6 +2,10 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-04 — Merge dialog: two patterns, tris or quads
+- The Pattern list offers two: (Tris) Curvature Nudge, the default, and (Quads) Patch Layout - Experimental. Plain, 6-way and Graph paper measured no better than Curvature Nudge and are hidden with Flow and Quad flow; dev hooks still reach them.
+- Levels after is greyed out on Patch Layout: Rebuild levels would remesh the quads into triangles. The L key and a saved pick skip it too.
+
 ## 2026-12-04 — Quad Patch Layout, out in the open (experimental); Flow line tool removed
 - The merge dialog's Pattern list offers Quad Patch Layout to everyone, tagged experimental: some models it can't lay yet, and then the merge keeps its plain triangles. Flow and Quad flow stay parked behind special projects; the list, the G key and saved settings skip what's hidden.
 - The Flow line tool (U) is gone: its brush, key, icon, overlay and the lines kept on meshes. Quad Patch Layout never used them. Flow and Quad flow still read lines from the `CHISEL_FLOW_LINES` dev hook.

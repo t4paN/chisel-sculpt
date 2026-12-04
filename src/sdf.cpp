@@ -4691,7 +4691,7 @@ static bool patch_layout_remesh(Mesh& m, std::string& note, bool gpu) {
     const bool gpu_ok = false;
 #endif
     if (!gpu_ok) {      // say so now, not after the trace
-        note = "Quad Patch Layout needs the GPU (this build has none for it): kept the plain merge";
+        note = "Patch Layout needs the GPU (this build has none for it): kept the plain merge";
         std::printf("[patch-layout] %s\n", note.c_str());
         return false;
     }
@@ -4726,7 +4726,7 @@ static bool patch_layout_remesh(Mesh& m, std::string& note, bool gpu) {
     std::printf("[patch-layout] GPU: cross field, loop searches, row counts, relax\n");
 #endif
     if (!patch_layout::trace_layout(V, F, to, g, o.corners)) {
-        note = "Quad Patch Layout couldn't trace this surface (it must be closed): kept the plain merge";
+        note = "Patch Layout couldn't trace this surface (it must be closed): kept the plain merge";
         return false;
     }
     // = chisel-layout --preset quick: 2 fills, squared row lengths, steep price on
@@ -4734,7 +4734,7 @@ static bool patch_layout_remesh(Mesh& m, std::string& note, bool gpu) {
     o.fit_sizes = 1; o.mis_w = 20; o.pair_price = 0; o.len_mode = 2; o.relax_all = true; o.relax = 300;
     patch_layout::Result r;
     if (!patch_layout::build(g, o, r)) {
-        note = "Quad Patch Layout couldn't lay this model: kept the plain merge";
+        note = "Patch Layout couldn't lay this model: kept the plain merge";
         return false;
     }
     // Each quad (a b c d) goes in as tris (a b c) + (a c d); their shared a-c is the hidden
@@ -7096,22 +7096,23 @@ const SdfChoice kModeItems[] = {
     { "Surface Nets",   "Smoother, more even surface" },
 };
 const SdfChoice kPatternItems[] = {
-    { "Curvature nudge", "Triangle rows lean along the shape's bends" },
+    { "(Tris) Curvature Nudge", "Triangle rows lean along the shape's bends" },
     { "Plain",           "Even triangles, no pull from the shape's bends" },
     { "Curvature, 6-way", "Triangle rows follow the shape's bends in 60-degree steps, the way triangles tile; the clean-up flips edges to match" },
     { "Graph paper",      "Triangle rows run along the world's X, Y and Z, like a grid laid over the model" },
     { "Flow",             "Lays a fresh triangle grid whose rows flow round the shape as one: far fewer poles and kinks. A little slower" },
     { "Quad flow",        "Like Flow, on a square grid: each square is two triangles sharing a diagonal" },
-    { "Quad Patch Layout (experimental)", "Quads laid patch by patch along the shape's curvature: few poles, only at the patch corners, mirrored when the model is. Takes a while on big models. Experimental, here be dragons: some models it can't lay yet, and then you get the plain merge" },
+    { "(Quads) Patch Layout - Experimental", "Quads laid patch by patch along the shape's curvature: few poles, only at the patch corners, mirrored when the model is. Takes a while on big models. Experimental, here be dragons: some models it can't lay yet, and then you get the plain merge" },
 };
 const SdfChoice kPolesItems[] = {
     { "Walk & cancel", "Needless poles wander until pairs meet and cancel out" },
 };
 const SdfRow kModeRow    = { "Mode",    kModeItems,    2, 0 };
-// Flow and Quad flow are parked (special projects): hidden from the dialog unless
-// kSpecialProjects (input.h), still reachable with CHISEL_MERGE_PATTERN=4/5. Quad Patch
-// Layout shows for everyone, tagged experimental.
-bool pattern_shown(int k) { return kSpecialProjects || k < (int)SdfPattern::Flow || k == (int)SdfPattern::PatchLayout; }
+// The dialog offers two: Curvature Nudge (tris) and Patch Layout (quads, experimental). Plain,
+// 6-way and Graph paper measured no better than Curvature Nudge; Flow and Quad flow are parked
+// (special projects). All stay reachable with CHISEL_MERGE_PATTERN=1..5, and
+// kSpecialProjects (input.h) shows them again.
+bool pattern_shown(int k) { return kSpecialProjects || k == (int)SdfPattern::CurvatureNudge || k == (int)SdfPattern::PatchLayout; }
 const SdfRow kPatternRow = { "Pattern", kPatternItems, 7, (int)SdfPattern::CurvatureNudge, 7, pattern_shown };
 const SdfRow kPolesRow   = { "Poles",   kPolesItems,   1, (int)SdfPoles::WalkCancel };
 }  // namespace

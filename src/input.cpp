@@ -2331,7 +2331,7 @@ static void handle_modal_key(GLFWwindow* w, int key) {
             }
             break;
         case GLFW_KEY_H: if (merge) in.voxel_merge_close_holes = (in.voxel_merge_close_holes + 1) % 3; break;
-        case GLFW_KEY_L: if (merge) in.voxel_merge_rebuild_levels = (in.voxel_merge_rebuild_levels + 1) % 6; break;
+        case GLFW_KEY_L: if (merge && in.voxel_merge_pattern != (int)SdfPattern::PatchLayout) in.voxel_merge_rebuild_levels = (in.voxel_merge_rebuild_levels + 1) % 6; break;
         case GLFW_KEY_LEFT_BRACKET:
             if (merge) in.voxel_merge_resolution = voxel_merge_step_resolution(in.voxel_merge_resolution, -1);
             break;

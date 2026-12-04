@@ -4229,19 +4229,31 @@ void draw_skin_dialogs(InputState& input, int win_w, int win_h, const DialogInfo
         }
         key_hint("H");
 
-        // Then rebuild subdiv levels under the result (Off, 1..5); L steps.
+        // Then rebuild subdiv levels under the result (Off, 1..5); L steps. Greyed out on
+        // Patch Layout: Rebuild levels remeshes L0 as triangles, so the quads would be lost
+        // (levels on the patches = levels-on-quads-handoff.md). The pick is kept for tris.
+        const bool quads = input.voxel_merge_pattern == (int)SdfPattern::PatchLayout;
         dlg_label("Levels after", label_w, row_h);
         ImGui::SameLine(0.0f, 0.0f);
         {
             static const char* const kLv[6] = { "Off", "1", "2", "3", "4", "5" };
+            if (quads) ImGui::BeginDisabled();
             for (int i = 0; i < 6; i++) {
                 if (i) ImGui::SameLine();
                 ImGui::PushID(i + 7100);   // the toggles draw their label, so no ## suffix
-                if (dlg_toggle(kLv[i], input.voxel_merge_rebuild_levels == i)) input.voxel_merge_rebuild_levels = i;
+                const bool on = quads ? i == 0 : input.voxel_merge_rebuild_levels == i;
+                if (dlg_toggle(kLv[i], on) && !quads) input.voxel_merge_rebuild_levels = i;
                 ImGui::PopID();
-                dlg_tip(i == 0 ? "Keep the merge as one flat mesh"
-                               : "Then build this many subdiv levels under it, the top kept near the merge's triangle count");
+                if (quads) {
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                        tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Below,
+                                "Not with Patch Layout yet: the levels would be rebuilt as triangles and the quads lost", nullptr);
+                } else {
+                    dlg_tip(i == 0 ? "Keep the merge as one flat mesh"
+                                   : "Then build this many subdiv levels under it, the top kept near the merge's triangle count");
+                }
             }
+            if (quads) ImGui::EndDisabled();
         }
         key_hint("L");
 
