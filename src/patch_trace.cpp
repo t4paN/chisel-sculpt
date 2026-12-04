@@ -920,8 +920,10 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
         MIRN.resize(size_t(NN));
         pfor(nv, [&](int v) { for (int d = 0; d < 4; ++d) MIRN[size_t(4 * v + d)] = 4 * TWV[size_t(v)] + label(TWV[size_t(v)], mirx(DIR(v, d))); });
     }
+    yield_point();
     std::vector<uint8_t> SEAM(static_cast<size_t>(nv));
     for (int v = 0; v < nv; ++v) SEAM[size_t(v)] = std::abs(V[size_t(v)].x) < 1e-6;
+    yield_point();
 
     // ---- trace: shortest field path from node s, back to s (loop) or to the nearest terminal ----
     // search scratch, one per thread that traces: distances and links reset only where a search went
@@ -1182,6 +1184,7 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
     bool a_full_last = false;                                 // the last update_labels() that did anything flooded every face
     std::vector<int> a_comp(size_t(nf), 0);                   // flood scratch: each re-flooded face's piece
     auto update_labels = [&]() {
+        yield_point();
         std::vector<int> ids; ids.reserve(paths.size());
         for (const auto& kv : paths) ids.push_back(kv.first);
         if (a_have && ids == a_ids) { a_new.clear(); return; }
@@ -1225,6 +1228,7 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
             int npc = 0; std::vector<int> stk, csize;
             for (int f0 : grow) {
                 if (a_fst[size_t(f0)] != pend) continue;
+                yield_point();
                 const int c = npc++; csize.push_back(0);
                 a_fst[size_t(f0)] = done; stk.assign(1, f0);
                 while (!stk.empty()) {
@@ -1260,6 +1264,7 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
             for (int v : sv) { const int i = newi[size_t(a_lab[size_t(HF[size_t(hv[size_t(v)])])])]; if (i >= 0) sp[size_t(i)].push_back(Q4[size_t(v)]); }
             std::vector<int> hs;
             for (size_t i = 0; i < a_new.size(); ++i) {
+                yield_point();
                 const int r = a_new[i];
                 hs.clear(); double area = 0; int nvp = 0; const int vst = ++a_st;
                 for (int f : a_faces[size_t(r)]) {
@@ -1278,6 +1283,7 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
     };
     // the State callers read: patches numbered by their lowest face (a full pass's numbering)
     auto analyse = [&]() {
+        yield_point();   // web: hand the frame its turn before each whole-mesh relabel
         update_labels();
         if (!s_fresh) {
             std::vector<std::pair<int, int>> ord;     // (lowest face, slot)
@@ -1333,6 +1339,7 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
         for (int k = 0; k < int(cands.size()); ++k) heap.push({score(cands[size_t(k)]), -k});
         int n_in = 0;
         while (!heap.empty()) {
+            yield_point();
             const int k = -heap.top().second; heap.pop();
             Path p = cands[size_t(k)];
             const double sc = score(p);
@@ -1394,6 +1401,7 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
         std::vector<double> dd(pool.size());
         for (size_t i = 0; i < pool.size(); ++i) dd[i] = len(V[size_t(pool[i])] - V[size_t(first)]);
         while (int(outs.size()) < n) {
+            yield_point();
             const size_t k = size_t(std::max_element(dd.begin(), dd.end()) - dd.begin());
             if (dd[k] <= 2 * EL) break;
             outs.push_back(pool[k]);
@@ -1423,6 +1431,7 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
         for (int v : seeds(half, o.seeds))
             for (int dd = 0; dd < 2; ++dd) jobs.push_back({4 * v + dd, true});
         std::vector<std::optional<Path>> got;
+        yield_point();
         if (o.loop_solver) {        // the same searches on the GPU (layout_gpu.cpp); the CPU below if it gives up
             LoopGraph lg;
             lg.nn = NN; lg.nl = int(gdst.size());
@@ -1521,6 +1530,7 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
         if (seedf.empty()) break;
         int got = 0;
         for (int f0 : seedf) {
+            yield_point();
             update_labels(); const int r = a_lab[size_t(f0)];
             if (ok_all(a_info[size_t(r)])) continue;
             std::vector<int> vs; double mx = 0;
@@ -1669,6 +1679,7 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
                 }
         }
         for (int v : vs) {
+            yield_point();
             if (!vl[size_t(v)]) continue;
             const bool rc = ring[size_t(v)] >= 0 && !term_ring[0].empty();
             for (int par = 0; par < 2; ++par) {
@@ -1810,6 +1821,7 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
                     pids.push_back(S.pe[size_t(EID[size_t(h)])]);
             std::sort(pids.begin(), pids.end()); pids.erase(std::unique(pids.begin(), pids.end()), pids.end());
             for (auto it = pids.rbegin(); it != pids.rend(); ++it) {
+                yield_point();
                 if (!paths.count(*it)) continue;
                 const auto grp = twin_group(*it);
                 std::map<int, Path> keep; for (int g : grp) { keep[g] = paths.at(g); paths.erase(g); }
@@ -1827,6 +1839,7 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
     {
         std::set<int> skip;                                   // rings left alone, by their lowest face
         for (int guard = 0; guard < 16; ++guard) {
+            yield_point();
             const State S = analyse();
             int r = -1, f_lo = -1;
             std::vector<uint8_t> seen(S.info.size(), 0);
@@ -1910,6 +1923,7 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
     // cap round a thin tip whose border bends nowhere): extra corners halfway along the longest sides, or a
     // third of the way round a cap; the patch next door gets a 3-pole at each
     for (int r = 0; r < np_; ++r) {
+        yield_point();
         PInfo& st = S.info.mut(size_t(r));
         if (st.valid || !st.has_loop || st.n < 0 || st.n > 2) continue;
         const int m = int(st.loop.size()); std::vector<int> cs = st.cq;
@@ -1967,6 +1981,7 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
     // (on the mirror line when there is one, else the flattest mirrored pair); each node dropped becomes a
     // pole of the patches next door. One such patch used to throw the whole layout away.
     for (int r = 0; r < np_; ++r) {
+        yield_point();
         PInfo& st = S.info.mut(size_t(r));
         if (st.valid || !st.has_loop || st.n <= o.max_sides) continue;
         if (SYM && px[size_t(r)] < -1e-3) { mirror_after.push_back(r); continue; }
@@ -2075,6 +2090,7 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
         }
     }
     for (int r = 0; r < np_; ++r) {
+        yield_point();
         const PInfo& st = S.info[size_t(r)];
         if (st.valid) continue;
         P3 c; int k = 0;
@@ -2113,6 +2129,7 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
     out.V = Vd; out.F = Fd; out.arcs.clear(); out.lm_pts.clear();
     int nnodes = 0;
     for (int s0 = 0; s0 < nv; ++s0) {
+        if ((s0 & 4095) == 0) yield_point();
         if (!node[size_t(s0)]) continue;
         ++nnodes;
         for (int n0 : adj[size_t(s0)]) {

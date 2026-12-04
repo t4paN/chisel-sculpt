@@ -196,6 +196,7 @@ struct Surf {
             for (int k = 0; k < 3; ++k) N[size_t(t[size_t(k)])] = N[size_t(t[size_t(k)])] + fn;
         }
         for (auto& n : N) n = n * (1.0 / (norm(n) + 1e-30));
+        yield_point();
         ed.reserve(nf * 2);
         for (size_t f = 0; f < nf; ++f)
             for (int i = 0; i < 3; ++i) {
@@ -210,13 +211,16 @@ struct Surf {
         vf.resize(size_t(vf_start[nv]));
         std::vector<int> fill(vf_start.begin(), vf_start.end() - 1);
         for (size_t f = 0; f < nf; ++f) for (int v : F[f]) vf[size_t(fill[size_t(v)]++)] = int(f);
+        yield_point();
         tree.build(V.data(), int(nv));
         std::vector<int> tw_(nv); std::vector<double> dd(nv);
         par_for(int(nv), [&](int a, int b) { for (int i = a; i < b; ++i) tw_[size_t(i)] = tree.nearest(mirror(V[size_t(i)]), &dd[size_t(i)]); });
         double dmax = nv ? *std::max_element(dd.begin(), dd.end()) : 1.0;
         if (dmax < 1e-3) tw = tw_;
         face_of.reserve(nf);
+        yield_point();
         for (size_t f = 0; f < nf; ++f) face_of[tri_key(F[f][0], F[f][1], F[f][2])] = int(f);
+        yield_point();
         // these two only read the maps, one face each: all cores
         fn.resize(nf); fadj.assign(nf, {-1, -1, -1});
         par_for(int(nf), [&](int a, int b) {
@@ -628,7 +632,9 @@ struct Layout {
                 if (ks >= 0) v = A.path[size_t(ks)]; else vt = S.tw[size_t(v)];
             }
             split_arc_at(v); if (vt >= 0 && vt != v) { split_arc_at(vt); ++n; }
+            yield_point();
             refresh(); ++n;
+            yield_point();
         }
         return n;
     }
@@ -1493,6 +1499,7 @@ struct Chart {
             start.resize(inner.size());
             for (size_t k = 0; k < inner.size(); ++k) start[k] = uv[size_t(inner[k])];
             for (int it = 0; it < 20000; ++it, ++iters) {
+                if ((it & 15) == 0) yield_point();   // web: one giant patch ran 2.8 s here unbroken (chameleon)
                 double md = 0;
                 for (int i : inner) {
                     const double w = iw[size_t(i)];
@@ -1567,6 +1574,7 @@ struct Chart {
             };
             stretch0 = stretch1 = stretch();
             for (int round = 0; round < 8; ++round) {
+                yield_point();
                 std::vector<V2> keep_uv = uv; std::vector<double> keep_w = nbw, keep_iw = iw;
                 for (int i : inner) for (int k = nbo[size_t(i)]; k < nbo[size_t(i) + 1]; ++k) nbw[size_t(k)] /= std::max(1e-3, sv[size_t(nbi[size_t(k)])]);
                 totals();
@@ -1915,6 +1923,7 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
             std::vector<double> el; for (const auto& qq : quads) el.push_back(norm(X[size_t(qq[1])] - X[size_t(qq[0])]));
             double el_ = median(el);
             KdTree xt; xt.build(X.data(), int(nx));
+            yield_point();
             std::vector<int> im(nx); std::vector<double> dm(nx);
             par_for(int(nx), [&](int a, int b) { for (int i = a; i < b; ++i) im[size_t(i)] = xt.nearest(mirror(X[size_t(i)]), &dm[size_t(i)]); });
             twv.assign(nx, -1); size_t ok = 0;
@@ -1938,9 +1947,12 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
                     int a = qq[size_t(k)], b = qq[size_t((k + 1) % 4)];
                     nb[size_t(a)].push_back(b); nb[size_t(b)].push_back(a);
                 }
+            yield_point();
             for (auto& l : nb) { std::sort(l.begin(), l.end()); l.erase(std::unique(l.begin(), l.end()), l.end()); }
+            yield_point();
             std::vector<std::vector<int>> vq(nx);
             for (size_t qi = 0; qi < quads.size(); ++qi) for (int v : quads[qi]) vq[size_t(v)].push_back(int(qi));
+            yield_point();
             // the GPU first (the same rounds in floats, layout_gpu.cpp); every point needs its spot for it
             bool gpu_done = false;
             if (L.relax_solver && std::all_of(sp.begin(), sp.end(), [](const SP& p) { return p.f >= 0; })) {
@@ -1953,6 +1965,7 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
                         R.F[3 * f + size_t(k)] = S.F[f][size_t(k)]; R.fadj[3 * f + size_t(k)] = S.fadj[f][size_t(k)];
                         R.fn[3 * f + size_t(k)] = float(k == 0 ? S.fn[f].x : k == 1 ? S.fn[f].y : S.fn[f].z);
                     }
+                yield_point();
                 R.tw = S.tw; R.ftw = S.ftw;
                 R.quads.reserve(4 * quads.size());
                 for (const auto& qq : quads) R.quads.insert(R.quads.end(), qq.begin(), qq.end());
@@ -1960,6 +1973,7 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
                 for (size_t i = 0; i < nx; ++i) { R.nb_off[i + 1] = R.nb_off[i] + int(nb[i].size()); R.vq_off[i + 1] = R.vq_off[i] + int(vq[i].size()); }
                 R.nb.reserve(size_t(R.nb_off[nx])); R.vq.reserve(size_t(R.vq_off[nx]));
                 for (size_t i = 0; i < nx; ++i) { R.nb.insert(R.nb.end(), nb[i].begin(), nb[i].end()); R.vq.insert(R.vq.end(), vq[i].begin(), vq[i].end()); }
+                yield_point();
                 R.twin = twv;
                 R.free_.assign(nx, 0);
                 for (int v : free_) R.free_[size_t(v)] = 1;
@@ -1969,6 +1983,7 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
                     Xf[3 * i] = X[i].x; Xf[3 * i + 1] = X[i].y; Xf[3 * i + 2] = X[i].z;
                     pf[i] = sp[i].f; for (int k = 0; k < 3; ++k) pb[3 * i + size_t(k)] = sp[i].b[k];
                 }
+                yield_point();
                 if (L.relax_solver(R, Xf, pf, pb) && pf.size() == nx) {
                     for (size_t i = 0; i < nx; ++i) {
                         X[i] = {Xf[3 * i], Xf[3 * i + 1], Xf[3 * i + 2]};
@@ -3384,7 +3399,9 @@ bool build(const Graph& g, const Options& o, Result& out) {
     auto T0 = std::chrono::steady_clock::now();
     auto secs = [&]() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - T0).count(); };
     Surf S; S.init(g);
+    yield_point();
     Layout C(S);
+    yield_point();
     C.self_sym_pairs = o.self_sym_pairs; C.spoke_ratio = o.spoke_ratio; C.mis_w_fill = o.mis_w; C.len_mode = o.len_mode;
     C.count_solver = o.count_solver; C.relax_solver = o.relax_solver;
     for (size_t i = 0; i + 2 < g.lm_pts.size(); i += 3) C.lm.push_back({g.lm_pts[i], g.lm_pts[i + 1], g.lm_pts[i + 2]});
@@ -3403,12 +3420,14 @@ bool build(const Graph& g, const Options& o, Result& out) {
         std::fflush(stdout);
     };
     C.refresh(); graph_line();
+    yield_point();
     const bool use_list = !o.corners_file.empty() || !o.corners.empty();   // corners listed as (vert, face)
     {
         int en = C.enough_nodes();
         std::printf("[enough_nodes] %d\n", en); graph_line();
         if (en < 0) { std::printf("[layout] a piece of the surface has no layout border (separate shell?): refused\n"); return false; }
     }
+    yield_point();
     const double h = std::sqrt(S.area / o.quads), hc = std::sqrt(S.area / (o.corner_quads > 0 ? o.corner_quads : o.quads));
     {
         auto tg = C.arc_targets(hc); double s = 0;
@@ -3416,6 +3435,7 @@ bool build(const Graph& g, const Options& o, Result& out) {
         std::printf("[targets] hc %.6f sum %.4f min %.4f max %.4f\n", hc, s,
                     *std::min_element(tg.begin(), tg.end()), *std::max_element(tg.begin(), tg.end()));
     }
+    yield_point();
     double tc = secs();
     {
         // quad_corners: corner = the sector's region owns one quad at the node (straight = 2, inward = 3+)
@@ -3452,7 +3472,9 @@ bool build(const Graph& g, const Options& o, Result& out) {
         for (const auto& kv : types) std::printf(" %d: %d", kv.first, kv.second);
         std::printf(" }\n"); std::fflush(stdout);
     }
+    yield_point();
     if (o.sym && o.midline_span > 0) C.break_midline_wires(h, o.midline_span);
+    yield_point();
     std::printf("corner solve: %.1f s (fast)\n", secs() - tc);
     {
         std::map<int, int> val; int poles = 0;
@@ -3464,6 +3486,7 @@ bool build(const Graph& g, const Options& o, Result& out) {
         for (const auto& kv : types) std::printf(" %d: %d", kv.first, kv.second);
         std::printf(" }\n"); std::fflush(stdout);
     }
+    yield_point();
     // size fit: rows by surface, not by outline; quad count corrected in the same loop;
     // the best round wins, not the last (the fit swings, it doesn't settle)
     const double pp = o.pair_price > 0 ? o.pair_price : -1.0;
@@ -3513,6 +3536,7 @@ bool build(const Graph& g, const Options& o, Result& out) {
             else std::printf("   mirror: 100%%\n");
         }
         std::printf("   [%.1f s]\n", secs()); std::fflush(stdout);
+        yield_point();
         if (ok_n && sc + miss < bsc) { bsc = sc + miss; best = res; have_best = true; best_split = C.split_poles; best_banned = C.banned; }
         const double fs = sc + miss;
         if (!have_best && fs < fsc) { fsc = fs; fbest = res; have_fb = true; f_split = C.split_poles; f_banned = C.banned; }
@@ -3528,6 +3552,7 @@ bool build(const Graph& g, const Options& o, Result& out) {
         std::printf("size fit: no round within 15%% of %d quads, keeping the best score anyway\n", o.quads);
         res = fbest; C.split_poles = f_split; C.banned = f_banned;
     }
+    yield_point();
     const auto& X = res.X; const auto& Q = res.Q;
     std::vector<double> qa(Q.size()); double mean = 0, var = 0, lo = 0, hi = 0;
     for (size_t i = 0; i < Q.size(); ++i) { qa[i] = quad_area(X, Q[i]); mean += qa[i]; }
@@ -3541,6 +3566,7 @@ bool build(const Graph& g, const Options& o, Result& out) {
     std::printf("patches with unequal facing sides (one 3/5 pair each): %zu; kept plain (no cut fits): %zu\n", C.split_poles.size(), C.banned.size());
     std::printf("total time: %.1f s\n", secs());
     std::printf("mesh: %zu quads, %zu verts, poles %d (3 edges: %d, 5+: %d)\n", Q.size(), X.size(), poles, p3, p5);
+    yield_point();
     out.X.clear(); for (const auto& x : X) { out.X.push_back(x.x); out.X.push_back(x.y); out.X.push_back(x.z); }
     out.Q.clear(); for (const auto& q : Q) out.Q.insert(out.Q.end(), q.begin(), q.end());
     out.qpatch = res.qpatch; out.poles = poles; out.spread = spread;
@@ -3550,6 +3576,7 @@ bool build(const Graph& g, const Options& o, Result& out) {
         // corners, so the point goes and they become one quad (a x c y).
         size_t ndb = 0;
         for (int round = 0; round < 8; ++round) {
+            yield_point();
             const size_t nq0 = out.Q.size() / 4;
             std::vector<std::vector<int>> vq(out.X.size() / 3);
             for (size_t i = 0; i < nq0; ++i) for (int k = 0; k < 4; ++k) vq[size_t(out.Q[4 * i + size_t(k)])].push_back(int(i));
@@ -3588,6 +3615,7 @@ bool build(const Graph& g, const Options& o, Result& out) {
             out.poles = 0; for (int v : val) out.poles += v != 4;
         }
     }
+    yield_point();
     {
         // A patch that filled wrong can leave the quads open or folded; that must never reach
         // the scene. Every edge must join exactly two quads. A quad wound backwards (seen at a
@@ -3595,8 +3623,13 @@ bool build(const Graph& g, const Options& o, Result& out) {
         // quad to quad from the first, then the whole shell made to face out.
         const size_t nq = out.Q.size() / 4;
         std::unordered_map<uint64_t, std::vector<int>> eq; eq.reserve(nq * 4);
-        for (size_t i = 0; i < nq; ++i)
+        // web: these whole-mesh passes run on the page's thread, so each hands the frame its turn
+        // (yield_point) every few thousand quads; a no-op on native
+        for (size_t i = 0; i < nq; ++i) {
             for (int k = 0; k < 4; ++k) eq[ekey(out.Q[4 * i + size_t(k)], out.Q[4 * i + size_t((k + 1) % 4)])].push_back(int(i));
+            if ((i & 4095) == 0) yield_point();
+        }
+        yield_point();
         size_t bad = 0, badq = 0, badv = 0;
         for (const auto& kv : eq) {
             if (kv.second.size() == 2) continue;
@@ -3611,8 +3644,10 @@ bool build(const Graph& g, const Options& o, Result& out) {
         }
         // four different corners; the diagonal the app splits along (0-2) is neither an edge nor
         // shared with another quad (two quads over the same two corners = a fold)
+        yield_point();
         std::unordered_map<uint64_t, int> diag; diag.reserve(nq);
         for (size_t i = 0; i < nq; ++i) diag[ekey(out.Q[4 * i], out.Q[4 * i + 2])]++;
+        yield_point();
         // Two quads that touch only at two opposite corners are a fine quad mesh, but split along
         // that same diagonal their tris would stack: the second one splits along its other one.
         for (size_t i = 0; i < nq; ++i) {
@@ -3622,6 +3657,7 @@ bool build(const Graph& g, const Options& o, Result& out) {
             diag[d0]--; diag[d1]++;
             int t = c[0]; c[0] = c[1]; c[1] = c[2]; c[2] = c[3]; c[3] = t;
         }
+        yield_point();
         for (size_t i = 0; i < nq; ++i) {
             const int* c = &out.Q[4 * i];
             bool dup = c[0] == c[1] || c[0] == c[2] || c[0] == c[3] || c[1] == c[2] || c[1] == c[3] || c[2] == c[3];
@@ -3635,12 +3671,17 @@ bool build(const Graph& g, const Options& o, Result& out) {
                 badq++;
             }
         }
+        yield_point();
         {                                      // the quads round each point make one fan
             std::unordered_map<int, std::vector<std::pair<int, int>>> fan;
-            for (size_t i = 0; i < nq; ++i)
+            for (size_t i = 0; i < nq; ++i) {
                 for (int k = 0; k < 4; ++k)
                     fan[out.Q[4 * i + size_t(k)]].push_back({out.Q[4 * i + size_t((k + 1) % 4)], out.Q[4 * i + size_t((k + 3) % 4)]});
+                if ((i & 4095) == 0) yield_point();
+            }
+            size_t nfan = 0;
             for (const auto& kv : fan) {
+                if ((++nfan & 4095) == 0) yield_point();
                 // its ring (the far ends of each quad's two spokes, joined) must be one closed loop
                 const auto& f = kv.second;
                 std::unordered_map<int, std::vector<int>> ring;
@@ -3664,11 +3705,13 @@ bool build(const Graph& g, const Options& o, Result& out) {
             for (int k = 0; k < 4; ++k) if (out.Q[4 * q + size_t(k)] == a && out.Q[4 * q + size_t((k + 1) % 4)] == b) return true;
             return false;
         };
-        std::vector<signed char> done(nq, 0); size_t flipped = 0;
+        yield_point();
+        std::vector<signed char> done(nq, 0); size_t flipped = 0, nvis = 0;
         for (size_t s0 = 0; s0 < nq; ++s0) {
             if (done[s0]) continue;
             done[s0] = 1; std::vector<size_t> st{s0};
             while (!st.empty()) {
+                if ((++nvis & 4095) == 0) yield_point();
                 size_t q = st.back(); st.pop_back();
                 for (int k = 0; k < 4; ++k) {
                     int a = out.Q[4 * q + size_t(k)], b = out.Q[4 * q + size_t((k + 1) % 4)];

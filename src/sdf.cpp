@@ -5251,12 +5251,12 @@ struct LayoutRun {
 
 #ifdef CHISEL_LAYOUT_GPU_WEB
 // The web has no threads, so the layout runs on an emscripten fiber (its own stack, swapped
-// with ASYNCIFY): each merge tick swaps in, and the layout swaps back at its next
+// with ASYNCIFY): the pump below swaps in, and the layout swaps back at its next
 // patch_layout::yield_point() once kLayoutSliceMs is spent, or at once when a GPU readback
-// has to wait for its map (the map lands only after the frame hands the browser its turn).
-// The window keeps drawing at a lower fps instead of the tab freezing for the whole layout.
+// has to wait for its map (the map lands only after the browser gets its turn).
+// The window keeps drawing instead of the tab freezing for the whole layout.
 // One layout at a time: a merge can't start while one runs, and none is ever cancelled.
-// Probe + numbers: trace-fails-and-web-layout-plan.md, W0.
+// Probe + numbers: trace-fails-and-web-layout-plan.md, W0 and W3.
 static constexpr double kLayoutSliceMs = 10.0;
 struct WebLayout {
     emscripten_fiber_t frame_f, job_f;
@@ -5267,6 +5267,34 @@ struct WebLayout {
     int slices = 0, waits = 0;
 };
 static WebLayout g_wl;
+static bool g_wl_waited = false;                     // the last swap out was a readback wait
+// The pump (2026-12-04, W3): tasks of its own swap into the layout, not the frame. Tied to the frame,
+// every GPU readback cost a whole vsync (~16 ms for a ~1 ms wait: 603 of the orc's 997 frames were
+// such waits) and a smaller slice meant more of them. The browser still draws between tasks.
+// What resumes the layout. After a spent slice: a posted message (chained timers are clamped to
+// >= 4 ms: Firefox took 21 s for the orc's 4600 turns, Chromium 7.4 s; messages aren't clamped).
+// After a readback wait: whichever comes first of a timer (Chromium maps in ~1 ms) and the next
+// frame (Firefox delivers maps on its refresh tick: timer polls alone took ~7 tries a readback).
+// A token makes the loser a no-op, so one layout never runs on two chains. Never while the frame is
+// parked in an ASYNCIFY sleep (its own readback): two suspended stacks is what fibers + ASYNCIFY
+// can't take; then it tries again 1 ms later.
+extern "C" EMSCRIPTEN_KEEPALIVE void web_layout_pump_msg();
+EM_JS(void, web_layout_schedule, (int waited), {
+    var gen = Module.__wlGen = (Module.__wlGen | 0) + 1;
+    var fire = function() {
+        if (gen !== Module.__wlGen) return;
+        if (typeof Asyncify !== 'undefined' && Asyncify.currData) { setTimeout(fire, 1); return; }
+        Module.__wlGen++;
+        _web_layout_pump_msg();
+    };
+    if (waited) { setTimeout(fire, 0); requestAnimationFrame(fire); return; }
+    if (!Module.__wlChan) {
+        Module.__wlChan = new MessageChannel();
+        Module.__wlChan.port1.onmessage = function() { var f = Module.__wlFire; Module.__wlFire = null; if (f) f(); };
+    }
+    Module.__wlFire = fire;
+    Module.__wlChan.port2.postMessage(0);
+});
 static void web_layout_out() {                       // job -> frame
     const double ran = emscripten_get_now() - g_wl.slice_t0;
     if (ran > g_wl.longest) g_wl.longest = ran;
@@ -5277,7 +5305,8 @@ static void web_layout_out() {                       // job -> frame
 }
 static void web_layout_yield() { if (emscripten_get_now() - g_wl.slice_t0 >= kLayoutSliceMs) web_layout_out(); }
 static bool web_layout_in_job() { return g_wl.inside; }
-static void web_layout_wait()   { ++g_wl.waits; web_layout_out(); }
+static void web_layout_wait()   { ++g_wl.waits; g_wl_waited = true; web_layout_out(); }
+static void web_layout_pump(void*);
 static void web_layout_entry(void*) {
     g_wl.inside = true;
     g_wl.slice_t0 = emscripten_get_now();
@@ -5307,19 +5336,26 @@ static void web_layout_start(const std::shared_ptr<LayoutRun>& run) {
     emscripten_fiber_init_from_current_context(&g_wl.frame_f, g_wl.frame_as.data(), g_wl.frame_as.size());
     patch_layout::yield_hook = web_layout_yield;
     gpu::webgpu_set_map_wait_hook(web_layout_in_job, web_layout_wait);
+    web_layout_schedule(0);
 }
-static void web_layout_step() {                      // frame -> job, one slice
-    if (!g_wl.run || g_wl.run->done.load()) return;
-    ++g_wl.slices;
-    emscripten_fiber_swap(&g_wl.frame_f, &g_wl.job_f);
-    if (!g_wl.run->done.load()) return;
+static void web_layout_finish() {
     patch_layout::yield_hook = nullptr;
     gpu::webgpu_set_map_wait_hook(nullptr, nullptr);
-    std::printf("[patch-layout] web: %.1f s over %d frames, longest slice %.0f ms, %d readback waits\n",
+    std::printf("[patch-layout] web: %.1f s over %d slices, longest slice %.0f ms, %d readback waits\n",
                 (emscripten_get_now() - g_wl.start_t) / 1000.0, g_wl.slices, g_wl.longest, g_wl.waits);
+    std::fflush(stdout);
     g_wl.run.reset();
     std::vector<char>().swap(g_wl.cstack); std::vector<char>().swap(g_wl.job_as); std::vector<char>().swap(g_wl.frame_as);
 }
+static void web_layout_pump(void*) {                 // timer -> job, one slice
+    if (!g_wl.run || g_wl.run->done.load()) return;
+    ++g_wl.slices;
+    g_wl_waited = false;
+    emscripten_fiber_swap(&g_wl.frame_f, &g_wl.job_f);
+    if (g_wl.run->done.load()) { web_layout_finish(); return; }
+    web_layout_schedule(g_wl_waited ? 1 : 0);
+}
+extern "C" EMSCRIPTEN_KEEPALIVE void web_layout_pump_msg() { web_layout_pump(nullptr); }
 #endif
 
 struct VoxelMergeJob {
@@ -6909,7 +6945,7 @@ VoxelMergeStatus voxel_merge_tick(Scene& scene, ComputeState& cs,
             auto run = std::make_shared<LayoutRun>();
             run->m = std::move(welded);        // on failure it comes back untouched = the plain merge
             run->lines = std::move(j.flow_lines);
-            web_layout_start(run);             // no threads: a fiber, a slice per tick (Phase::Layout)
+            web_layout_start(run);             // no threads: a fiber, pumped by a timer between frames
             j.layout = run;
             j.phase = Phase::Layout;
             return done(VoxelMergeStatus::Working);
@@ -6937,10 +6973,7 @@ VoxelMergeStatus voxel_merge_tick(Scene& scene, ComputeState& cs,
         return finish_tail(welded);
     }
     case Phase::Layout: {
-        // the patch layout's thread: wait for it a frame at a time, the window stays live
-#ifdef CHISEL_LAYOUT_GPU_WEB
-        web_layout_step();                     // the web: this frame's slice of it
-#endif
+        // the patch layout's thread (the web: its fiber's pump): wait for it a frame at a time, the window stays live
         if (!j.layout || !j.layout->done.load()) return done(VoxelMergeStatus::Working);
         std::shared_ptr<LayoutRun> run = std::move(j.layout);
         if (!run->ok) j.res.note = run->note;
@@ -7025,7 +7058,9 @@ float voxel_merge_estimate_seconds(int resolution) {
 
 bool voxel_merge_waiting(const VoxelMergeJob& j) {
 #ifdef CHISEL_LAYOUT_GPU_WEB
-    (void)j; return false;   // the web's layout advances only on frames: keep them coming
+    // The web keeps drawing: Firefox hands back GPU readbacks on its frame tick, so with the frame idle
+    // the orc's layout took 19.8 s, drawing 8.5 s (Chromium 6.6 s either way; 2026-12-04, W3).
+    (void)j; return false;
 #endif
     return j.phase == VoxelMergeJob::Phase::Layout && j.layout && !j.layout->done.load();
 }

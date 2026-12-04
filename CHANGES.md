@@ -2,12 +2,17 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-04 — Patch layout in the browser: smooth slices, faster
+- Pause points wherever the layout ran long without one: the trace's candidate, repair and relabel loops, the flattening solver (a single giant patch could hold the page for seconds), the start-up and final mesh checks, and the GPU graph packing. No-ops natively; native output unchanged.
+- The layout is pumped by tasks of its own instead of the frame: a slice continues via a posted message, a GPU readback wait via whichever comes first of a timer and the next frame. Tied to the frame, every readback cost a whole vsync.
+- The web keeps drawing frames during the layout: Firefox hands back GPU readbacks on its frame tick, so idle frames slowed it down.
+
 ## 2026-12-04 — Patch layout runs in the browser
-- The web build runs Patch layout's GPU stages on the app's own WebGPU device, from an emscripten fiber that gets a ~10 ms slice each frame; GPU readbacks inside it hand the frame its turn instead of sleeping. The page keeps drawing while it works.
-- Orc R128 mirrored: 56 poles, spread 0.29 on Chromium and Firefox, wasm32 and wasm64, the same as native; 9-11 s.
+- The web build runs Patch layout's GPU stages on the app's own WebGPU device, from an emscripten fiber that runs in short slices; GPU readbacks inside it hand the browser its turn instead of sleeping. The page keeps drawing while it works.
+- Same result as native on Chromium and Firefox, wasm32 and wasm64.
 - The fiber's stack is carved 16-aligned: wasm32's malloc gives 8, and an 8-aligned stack silently corrupted aligned locals (printf digits, the GPU relax).
 - A readback from inside the fiber gets its own staging buffer: the frame's readbacks run while it waits on its map.
-- `chisel-layout` also builds on native WebGPU trees (headless wgpu-native device); 7 models match the GL tool's poles.
+- `chisel-layout` also builds on native WebGPU trees (headless wgpu-native device), matching the GL tool.
 - Dev: `CHISEL_LAYOUT_CPU=bits` sends the field (1), loop searches (2) or relax (4) back to the CPU; `chisel-fiber-probe` (web, not built by default) tests fibers + readbacks.
 
 ## 2026-12-04 — Patch layout: tiny tunnels closed, broken traces retried

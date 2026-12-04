@@ -1486,14 +1486,18 @@ bool trace_loops(const patch_layout::LoopGraph& g, const std::vector<int>& start
     if (maxdeg > 15) { std::printf("   [loops] GPU: a node with %d links (path_relax gathers <= 16 pushes a thread)\n", maxdeg); return false; }
     pp.off_start = uint32_t(G.size()); for (uint32_t n = 0; n <= nn; ++n) G.push_back(uint32_t(g.start[n]));
     pp.off_dst = uint32_t(G.size()); for (uint32_t e = 0; e < nl; ++e) G.push_back(uint32_t(g.dst[e]));
+    patch_layout::yield_point();   // web: packing a 3.6M-link graph ran ~200 ms in one go (chameleon)
     pp.off_mid = uint32_t(G.size()); for (uint32_t e = 0; e < nl; ++e) G.push_back(g.mid[e] < 0 ? NONE : uint32_t(g.mid[e]));
+    patch_layout::yield_point();
     double wsum = 0;
     pp.off_w = uint32_t(G.size());
     for (uint32_t e = 0; e < nl; ++e) { const float w = float(g.w[e]); uint32_t b; std::memcpy(&b, &w, 4); G.push_back(b); wsum += g.w[e]; }
     pp.off_blk = uint32_t(G.size());
     G.resize(G.size() + (nn + 31) / 32, 0u);
     for (uint32_t n = 0; n < nn; ++n) if (g.blocked[n]) G[pp.off_blk + n / 32] |= 1u << (n % 32);
+    patch_layout::yield_point();
     pp.off_src = uint32_t(G.size()); for (uint32_t e = 0; e < nl; ++e) G.push_back(uint32_t(g.src[e]));
+    patch_layout::yield_point();
     const uint32_t tail = uint32_t(G.size());
     // closing links into each seed, found once
     std::vector<int> seed_of(nn, -1);
@@ -1508,6 +1512,7 @@ bool trace_loops(const patch_layout::LoopGraph& g, const std::vector<int>& start
     const uint32_t cap = uint32_t(std::min<uint64_t>({uint64_t(K0) * nn, uint64_t(1) << 23, lim / 8}));
     gpu::Buffer Bg = gpu::create_buffer(g_dev, nullptr, (uint64_t(tail) + 2 * K0 + 2 + 4096) * 4, gpu::Usage::Storage);
     gpu::write_buffer(g_dev, Bg, 0, G.data(), uint64_t(tail) * 4);
+    patch_layout::yield_point();
     gpu::Buffer Bd = gpu::create_buffer(g_dev, nullptr, uint64_t(K0) * per, gpu::Usage::Storage | gpu::Usage::CopySrc);
     gpu::Buffer Bq = gpu::create_buffer(g_dev, nullptr, uint64_t(K0) * per, gpu::Usage::Storage | gpu::Usage::CopySrc);
     gpu::Buffer Bf = gpu::create_buffer(g_dev, nullptr, uint64_t(cap) * 8, gpu::Usage::Storage);
@@ -1525,7 +1530,9 @@ bool trace_loops(const patch_layout::LoopGraph& g, const std::vector<int>& start
     gpu::BindEntry l_pr[] = {{40, SR, Bg.size}, {41, SR, Bd.size}, {42, SW, Bq.size}, {63, UB, PS}};
     gpu::BindEntry l_wk[] = {{40, SR, Bg.size}, {41, SR, Bd.size}, {42, SR, Bq.size}, {44, SR, Bs.size}, {46, SW, Bo.size}, {63, UB, PS}};
     gpu::ComputePipeline k_in = gpu::create_compute_pipeline(g_dev, gpu::embedded_shader("path_init"), l_in, 4);
+    patch_layout::yield_point();
     gpu::ComputePipeline k_rx = gpu::create_compute_pipeline(g_dev, gpu::embedded_shader("path_relax"), l_rx, 6);
+    patch_layout::yield_point();
     gpu::ComputePipeline k_ar = gpu::create_compute_pipeline(g_dev, gpu::embedded_shader("path_args"), l_ar, 3);
     gpu::ComputePipeline k_pr = gpu::create_compute_pipeline(g_dev, gpu::embedded_shader("path_pred"), l_pr, 4);
     gpu::ComputePipeline k_wk = gpu::create_compute_pipeline(g_dev, gpu::embedded_shader("path_walk"), l_wk, 6);
