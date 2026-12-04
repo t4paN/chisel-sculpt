@@ -2,6 +2,10 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-04 — Quad Patch Layout, out in the open (experimental); Flow line tool removed
+- The merge dialog's Pattern list offers Quad Patch Layout to everyone, tagged experimental: some models it can't lay yet, and then the merge keeps its plain triangles. Flow and Quad flow stay parked behind special projects; the list, the G key and saved settings skip what's hidden.
+- The Flow line tool (U) is gone: its brush, key, icon, overlay and the lines kept on meshes. Quad Patch Layout never used them. Flow and Quad flow still read lines from the `CHISEL_FLOW_LINES` dev hook.
+
 ## 2026-12-04 — Patch layout in the browser: smooth slices, faster
 - Pause points wherever the layout ran long without one: the trace's candidate, repair and relabel loops, the flattening solver (a single giant patch could hold the page for seconds), the start-up and final mesh checks, and the GPU graph packing. No-ops natively; native output unchanged.
 - The layout is pumped by tasks of its own instead of the frame: a slice continues via a posted message, a GPU readback wait via whichever comes first of a timer and the next frame. Tied to the frame, every readback cost a whole vsync.

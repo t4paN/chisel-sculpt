@@ -29,9 +29,9 @@ constexpr float kDebounceSec   = 1.0f;   // quiet time after the last edit befor
 const char* kBrushKey[(int)BrushType::COUNT] = {
     "draw", "clay", "inflate", "crease", "pinch",
     "move", "limb", "pose", "smooth", "mask", "paint", "bucket", "stipple", "paint_stipple", "paint_blend",
-    "clip", "flow_line"
+    "clip"
 };
-static_assert((int)BrushType::COUNT == 17, "kBrushKey is out of sync with BrushType");
+static_assert((int)BrushType::COUNT == 16, "kBrushKey is out of sync with BrushType");
 
 // Section names of the per-device brush-feel profiles written until 2026-11-12. Read
 // once to migrate a stored blob into the single [brush] section, never written.
@@ -433,7 +433,7 @@ void apply_global_key(InputState& in, const std::string& key, const std::string&
     else if (key == "sdf_pattern") {
         // Index into the dialog's row (sdf.h); an index a newer build added is dropped.
         const int k = (int)std::strtol(val.c_str(), nullptr, 10);
-        if (k >= 0 && k < sdf_pattern_row().count) in.voxel_merge_pattern = k;
+        if (sdf_row_shown(sdf_pattern_row(), k)) in.voxel_merge_pattern = k;
     }
     else if (key == "fill_angle") in.fill_angle = clampf(std::strtof(val.c_str(), nullptr), 0.0f, 180.0f);
     else if (key == "bucket_paint_walls") in.bucket_paint_walls = parse_bool(val);

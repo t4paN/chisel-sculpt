@@ -1187,7 +1187,6 @@ const RailBrush kRailBrushes[] = {
     {"bPose",    "Pose",    KeyAction::BRUSH_POSE,    Icon::BrushPose,    BrushType::POSE},
     {"bStipple", "Stipple", KeyAction::BRUSH_STIPPLE, Icon::BrushStipple, BrushType::STIPPLE},
     {"bClip",    "Clip",    KeyAction::BRUSH_CLIP,    Icon::BrushClip,    BrushType::CLIP},
-    {"bFlowLine","Flow line", KeyAction::BRUSH_FLOWLINE, Icon::BrushFlowLine, BrushType::FLOWLINE},
     {"bSmooth",  "Smooth",  KeyAction::COUNT,         Icon::BrushSmooth,  BrushType::SMOOTH},
     {"bMask",    "Mask",    KeyAction::BRUSH_MASK,    Icon::BrushMask,    BrushType::MASK},
 };
@@ -1209,15 +1208,8 @@ constexpr int kPaintBrushCount = (int)(sizeof kPaintBrushes / sizeof kPaintBrush
 // The brush list the rail shows: paint mode swaps in its own dock.
 const RailBrush* rail_brushes(const InputState& in, int* n) {
     if (in.paint_mode) { *n = kPaintBrushCount; return kPaintBrushes; }
-    // Parked tools (kSpecialProjects) left out.
-    static const std::vector<RailBrush> shown = [] {
-        std::vector<RailBrush> v;
-        for (const RailBrush& b : kRailBrushes)
-            if (kSpecialProjects || b.type != BrushType::FLOWLINE) v.push_back(b);
-        return v;
-    }();
-    *n = (int)shown.size();
-    return shown.data();
+    *n = kRailBrushCount;
+    return kRailBrushes;
 }
 
 // Is this entry the tool in hand? (The caller adds "and in EDIT mode".)
@@ -3833,7 +3825,7 @@ void dlg_tip(const char* tip) {
 // one per entry, each with its tip. The row's shipped default reads "(default)".
 // Returns the picked index, or -1.
 int dlg_combo(const char* id, const SdfRow& row, int cur) {
-    if (cur < 0 || cur >= row.count) cur = row.def;
+    if (!sdf_row_shown(row, cur)) cur = row.def;
     char face[96];
     // Trailing spaces leave room for the caret drawn over the button's right end.
     std::snprintf(face, sizeof face, "%s%s    ", row.items[cur].name, cur == row.def ? " (default)" : "");
@@ -3853,6 +3845,7 @@ int dlg_combo(const char* id, const SdfRow& row, int cur) {
     ImGui::SetNextWindowPos(ImVec2(a.x, b.y + 4.0f), ImGuiCond_Appearing);
     if (begin_skin_popup(pid, ImVec2(8.0f, 8.0f), false)) {
         for (int i = 0; i < row.count; i++) {
+            if (!sdf_row_shown(row, i)) continue;
             char lab[96];
             std::snprintf(lab, sizeof lab, "%s%s", row.items[i].name, i == row.def ? " (default)" : "");
             ImGui::PushID(i);

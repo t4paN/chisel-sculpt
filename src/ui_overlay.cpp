@@ -163,7 +163,7 @@ void draw_voxel_merge_confirm(TextOverlay& text, int resolution, int close_holes
     // The Pattern block (sdf.h): one line per row, the shipped default tagged.
     auto pick = [](const SdfRow& r, int i) {
         static char buf[96];
-        if (i < 0 || i >= r.count) i = r.def;
+        if (!sdf_row_shown(r, i)) i = r.def;
         std::snprintf(buf, sizeof buf, "%s%s", r.items[i].name, i == r.def ? " (default)" : "");
         return (const char*)buf;
     };
@@ -904,10 +904,6 @@ void draw_help_popup(InputState& input, int win_w, int win_h) {
                       L(KeyAction::BRUSH_POSE), L(KeyAction::BRUSH_STIPPLE), L(KeyAction::BRUSH_CLIP),
                       L(KeyAction::BRUSH_MASK));
         help_row(k, "Limb  Pose  Stipple  Clip  Mask");
-        if (kSpecialProjects) {
-            std::snprintf(k, sizeof(k), "%s", L(KeyAction::BRUSH_FLOWLINE));
-            help_row(k, "Flow line (where a Flow merge starts)");
-        }
         std::snprintf(k, sizeof(k), "%s %s", L(KeyAction::BRUSH_PREV), L(KeyAction::BRUSH_NEXT));
         help_row(k, "Cycle alpha (Draw, Mask)");
         std::snprintf(k, sizeof(k), "%s %s", L(KeyAction::PAINT_BUCKET), L(KeyAction::PAINT_PICKER));
@@ -1258,13 +1254,11 @@ void draw_button_islands(InputState& input, int win_w, int win_h,
         {"Pose",    "Pose",    btip(7, KeyAction::BRUSH_POSE),    BrushType::POSE},
         {"Stipple", "Stipple", btip(10, KeyAction::BRUSH_STIPPLE), BrushType::STIPPLE},
         {"Clip",    "Clip",    btip(11, KeyAction::BRUSH_CLIP),   BrushType::CLIP},
-        {"FlowLine","Flow line", btip(12, KeyAction::BRUSH_FLOWLINE), BrushType::FLOWLINE},
         {"Smooth",  "Smooth",  "Shortcut: double-press Shift",    BrushType::SMOOTH},
         {"Mask",    "Mask",    btip(9, KeyAction::BRUSH_MASK),    BrushType::MASK},
     };
 
     for (int i = 0; i < (int)IM_ARRAYSIZE(brushes); i++) {
-        if (!kSpecialProjects && brushes[i].type == BrushType::FLOWLINE) continue;
         if (brushes[i].type == BrushType::SMOOTH) {
             if (squircle_button(brushes[i].id, brushes[i].display, brushes[i].tooltip,
                                 ImVec2(brush_w, btn_h), smooth_on)) {
@@ -1994,42 +1988,6 @@ void draw_clip_curve(const std::vector<float>& raw, bool flip, bool straight,
     dl->PathStroke(cold, 0, 2.0f);
 }
 
-void draw_flow_lines(const std::vector<FlowLine>& lines, const FlowLine* live, const Camera& cam,
-                     int win_w, int win_h) {
-    ImDrawList* dl = ImGui::GetBackgroundDrawList();
-    const ImU32 dark = IM_COL32(20, 20, 20, 170);
-    const ImU32 line = IM_COL32(120, 220, 255, 235);
-    const Vec3 eye = cam.get_position();
-    auto one = [&](const FlowLine& L) {
-        const size_t n = L.pts.size();
-        if (n == 0) return;
-        // A point faces us when its normal points back toward the eye.
-        auto facing = [&](size_t i) { return L.nrm[i].dot(eye - L.pts[i]) > 0.0f; };
-        std::vector<ImVec2> run;
-        auto flush = [&]() {
-            if (run.size() >= 2) {
-                dl->AddPolyline(run.data(), (int)run.size(), dark, 0, 5.0f);
-                dl->AddPolyline(run.data(), (int)run.size(), line, 0, 2.2f);
-            }
-            run.clear();
-        };
-        for (size_t i = 0; i < n; i++) {
-            float sx, sy;
-            if (!facing(i) || (cam.perspective && cam.view_depth(L.pts[i]) <= 1e-4f)
-                || !cam.world_to_screen(L.pts[i], win_w, win_h, sx, sy)) { flush(); continue; }
-            run.push_back(ImVec2(sx, sy));
-        }
-        flush();
-        float sx, sy;   // where it starts: a dot
-        if (facing(0) && cam.world_to_screen(L.pts[0], win_w, win_h, sx, sy)) {
-            dl->AddCircleFilled(ImVec2(sx, sy), 4.5f, dark, 16);
-            dl->AddCircleFilled(ImVec2(sx, sy), 3.0f, line, 16);
-        }
-    };
-    for (const FlowLine& L : lines) one(L);
-    if (live) one(*live);
-}
-
 void draw_pose_hinge(const PoseHinge& hinge, const Camera& cam, int win_w, int win_h,
                      int hover, bool mirror) {
     if (!hinge.set) return;
@@ -2128,7 +2086,7 @@ void draw_keybind_window(InputState& input, int win_w, int win_h) {
                 int owner = -1;
                 const KeyScope sc = key_action_info((KeyAction)i).scope;
                 for (int j = 0; j < (int)KeyAction::COUNT; j++)
-                    if (j != i && work[j] == kb && !key_action_hidden(j) &&
+                    if (j != i && work[j] == kb &&
                         key_scopes_overlap(sc, key_action_info((KeyAction)j).scope)) { owner = j; break; }
                 if (owner < 0) {
                     work[i] = kb;
@@ -2207,7 +2165,7 @@ void draw_keybind_window(InputState& input, int win_w, int win_h) {
                 unit_first[units] = i;
                 unit_h[units++] = head_h;
             }
-            if (!key_action_hidden(i)) unit_h[units - 1] += row_h;
+            unit_h[units - 1] += row_h;
         }
         unit_first[units] = (int)KeyAction::COUNT;
         const int fixed_unit = units;
@@ -2264,7 +2222,6 @@ void draw_keybind_window(InputState& input, int win_w, int win_h) {
                 ImGui::Dummy(ImVec2(0.0f, 4.0f));
                 ImGui::TextColored(accent, "%s", key_action_info((KeyAction)unit_first[u]).group);
                 for (int i = unit_first[u]; i < unit_first[u + 1]; i++) {
-                    if (key_action_hidden(i)) continue;
                     const KeyActionInfo& info = key_action_info((KeyAction)i);
                     ImGui::PushID(i);
                     ImGui::AlignTextToFramePadding();

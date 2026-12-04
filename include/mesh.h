@@ -53,8 +53,8 @@ std::shared_ptr<const MeshTexture> decode_mesh_texture(std::vector<uint8_t> byte
 // SOA triangle mesh
 struct ObjPart;
 
-// A Flow line (the U tool): points drawn on a sculpt, world space, with the surface
-// normal under each (MeshEntity::flow_lines).
+// A Flow line: points on a sculpt, world space, with the surface normal under each. Guides
+// Flow and Quad flow (parked); only the CHISEL_FLOW_LINES dev hook supplies them now.
 struct FlowLine { std::vector<Vec3> pts, nrm; };
 
 struct Mesh {

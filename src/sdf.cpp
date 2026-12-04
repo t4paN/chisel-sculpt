@@ -4668,17 +4668,16 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
     return true;
 }
 
-// Patch layout (special project): the finished merge surface re-laid as quads whose poles
+// Quad Patch Layout (experimental; patch_layout in the code): the finished merge surface re-laid as quads whose poles
 // sit only where a patch layout puts them. The layout is traced (patch_trace.cpp: a cross
 // field along the curvature, patch borders traced along it) with chisel-layout's
 // "--preset quick" settings; its poles were 3-7x fewer than Crests' on four test sculpts.
-// Drawn Flow lines are ignored (the older graph layout that used them as borders picked its
-// corners with HiGHS, removed 2026-12-04). Same density as the merge: one quad per merge vert.
+// Same density as the merge: one quad per merge vert.
 // Native GL: the cross field, the trace's loop searches, the row counts and the relax run on
 // the GPU (layout_gpu.cpp, in a context of the layout thread's own). The web runs the same
-// stages on the app's device, from a fiber a slice per frame (web_layout_* below). The row
+// stages on the app's device, from a fiber run in slices (web_layout_* below). The row
 // counts run on the GPU only, so without one (native WebGPU backend) it's the plain merge.
-static bool patch_layout_remesh(Mesh& m, const std::vector<FlowLine>& lines, std::string& note, bool gpu) {
+static bool patch_layout_remesh(Mesh& m, std::string& note, bool gpu) {
     const auto t0 = std::chrono::steady_clock::now();
 #ifdef CHISEL_LAYOUT_GPU_APP
     struct Hold { bool on = false; ~Hold() { if (on) layout_gpu::app_end(); } } hold;
@@ -4692,7 +4691,7 @@ static bool patch_layout_remesh(Mesh& m, const std::vector<FlowLine>& lines, std
     const bool gpu_ok = false;
 #endif
     if (!gpu_ok) {      // say so now, not after the trace
-        note = "Patch layout needs the GPU (this build has none for it): kept the plain merge";
+        note = "Quad Patch Layout needs the GPU (this build has none for it): kept the plain merge";
         std::printf("[patch-layout] %s\n", note.c_str());
         return false;
     }
@@ -4701,10 +4700,7 @@ static bool patch_layout_remesh(Mesh& m, const std::vector<FlowLine>& lines, std
     std::vector<double> V(size_t(nv) * 3);
     for (uint32_t v = 0; v < nv; v++) { V[3*v] = m.pos_x[v]; V[3*v+1] = m.pos_y[v]; V[3*v+2] = m.pos_z[v]; }
     std::vector<int32_t> F(m.indices.begin(), m.indices.end());
-    size_t drawn = 0;
-    for (const FlowLine& fl : lines) drawn += fl.pts.size() >= 2;
     std::printf("[patch-layout] %u verts\n", nv);
-    if (drawn) std::printf("[patch-layout] traced layout: the %zu drawn Flow line(s) are ignored\n", drawn);
     // Dev: CHISEL_LAYOUT_IN_DUMP=path.obj saves the surface the layout gets, so chisel-layout
     // can iterate on it without the app (orc tuning, 2026-12-01).
     if (const char* dp = std::getenv("CHISEL_LAYOUT_IN_DUMP")) {
@@ -4730,7 +4726,7 @@ static bool patch_layout_remesh(Mesh& m, const std::vector<FlowLine>& lines, std
     std::printf("[patch-layout] GPU: cross field, loop searches, row counts, relax\n");
 #endif
     if (!patch_layout::trace_layout(V, F, to, g, o.corners)) {
-        note = "Patch layout couldn't trace this surface (it must be closed): kept the plain merge";
+        note = "Quad Patch Layout couldn't trace this surface (it must be closed): kept the plain merge";
         return false;
     }
     // = chisel-layout --preset quick: 2 fills, squared row lengths, steep price on
@@ -4738,7 +4734,7 @@ static bool patch_layout_remesh(Mesh& m, const std::vector<FlowLine>& lines, std
     o.fit_sizes = 1; o.mis_w = 20; o.pair_price = 0; o.len_mode = 2; o.relax_all = true; o.relax = 300;
     patch_layout::Result r;
     if (!patch_layout::build(g, o, r)) {
-        note = "Patch layout couldn't lay this model: kept the plain merge";
+        note = "Quad Patch Layout couldn't lay this model: kept the plain merge";
         return false;
     }
     // Each quad (a b c d) goes in as tris (a b c) + (a c d); their shared a-c is the hidden
@@ -5239,11 +5235,10 @@ static void sdf_gl_check(const char* stage) {
 // *binding* state in between, so each tick re-establishes program + SSBO bindings
 // + uniforms before dispatching. Phases advance one step per tick (Sign — the
 // dominant pass — is budgeted across several ticks).
-// Patch layout runs off the main thread (tens of seconds): it owns its mesh and lines, so a
+// Patch layout runs off the main thread (tens of seconds): it owns its mesh, so a
 // cancelled merge can drop the job while the thread finishes on its own copy.
 struct LayoutRun {
     Mesh m;
-    std::vector<FlowLine> lines;
     std::string note;
     bool ok = false;
     std::atomic<bool> done{false};
@@ -5311,7 +5306,7 @@ static void web_layout_entry(void*) {
     g_wl.inside = true;
     g_wl.slice_t0 = emscripten_get_now();
     LayoutRun* r = g_wl.run.get();
-    r->ok = patch_layout_remesh(r->m, r->lines, r->note, true);
+    r->ok = patch_layout_remesh(r->m, r->note, true);
     const double ran = emscripten_get_now() - g_wl.slice_t0;
     if (ran > g_wl.longest) g_wl.longest = ran;
     g_wl.inside = false;
@@ -5404,7 +5399,7 @@ struct VoxelMergeJob {
     std::vector<std::shared_ptr<const MeshTexture>> texs, ntexs;
     std::vector<float>    soup_nrm;
 
-    std::vector<FlowLine> flow_lines;   // the sources' Flow lines (U tool): Flow's start line
+    std::vector<FlowLine> flow_lines;   // Flow lines for Flow / Quad flow (dev hook CHISEL_FLOW_LINES)
     std::vector<float> field_cpu;  // post-flood signed field (read once, reused by relax)
     std::vector<float> soup;       // MC output triangle soup (read once in Mesh)
 
@@ -5926,13 +5921,9 @@ VoxelMergeJob* voxel_merge_begin(Scene& scene, ComputeState& cs,
                                        job->soup_uv, job->soup_tex, job->texs, job->ntexs, job->soup_nrm);
     job->res.in_tris     = (uint32_t)(idx.size() / 3);
     if (idx.empty()) return fail("selection has no triangles");
-    for (uint32_t id : scene.selected_ids())
-        if (const MeshEntity* e = scene.find_entity(id))
-            for (const FlowLine& L : e->flow_lines) if (L.pts.size() >= 2) job->flow_lines.push_back(L);
-    // Dev (CHISEL_FLOW_LINES / the Quad flow dev panel): a lines file from "x y z" rows, a
-    // blank row between lines (headless runs can't draw them). It REPLACES the model's own
-    // lines: a merge result keeps the lines it was given, so adding them would double them
-    // every merge. "None" drops the model's own too.
+    // Dev (CHISEL_FLOW_LINES / the Quad flow dev panel): Flow lines for Flow and Quad flow, from a
+    // lines file of "x y z" rows, a blank row between lines. The tool that drew them on the model
+    // (U) was removed 2026-12-04; this is the only way in.
     {
         const QuadFlowDev& qd = quad_flow_dev();
         if (qd.lines < 0) job->flow_lines.clear();
@@ -6355,8 +6346,6 @@ VoxelMergeStatus voxel_merge_tick(Scene& scene, ComputeState& cs,
             // ---- Splice into the scene as the merged entity ----
             uint32_t merged_id = scene.merge_selected_into(welded, 0);
             if (merged_id == 0) return fail("scene splice failed");
-            // The sources' Flow lines carry on to the result: a re-merge starts from them.
-            if (MeshEntity* me = scene.find_entity(merged_id)) me->flow_lines = std::move(j.flow_lines);
 
             auto t1 = std::chrono::high_resolution_clock::now();
             j.res.elapsed_ms = std::chrono::duration<double, std::milli>(t1 - j.t0).count();
@@ -6944,24 +6933,22 @@ VoxelMergeStatus voxel_merge_tick(Scene& scene, ComputeState& cs,
 #if defined(CHISEL_LAYOUT_GPU_WEB)
             auto run = std::make_shared<LayoutRun>();
             run->m = std::move(welded);        // on failure it comes back untouched = the plain merge
-            run->lines = std::move(j.flow_lines);
             web_layout_start(run);             // no threads: a fiber, pumped by a timer between frames
             j.layout = run;
             j.phase = Phase::Layout;
             return done(VoxelMergeStatus::Working);
 #elif defined(__EMSCRIPTEN__)
             std::string note;                  // no GPU stages in this build: refuses at once
-            if (!patch_layout_remesh(welded, j.flow_lines, note, false)) j.res.note = note;
+            if (!patch_layout_remesh(welded, note, false)) j.res.note = note;
 #else
             auto run = std::make_shared<LayoutRun>();
             run->m = std::move(welded);        // on failure it comes back untouched = the plain merge
-            run->lines = std::move(j.flow_lines);
             bool gpu = false;
 #ifdef CHISEL_LAYOUT_GPU_APP
             gpu = layout_gpu::app_context();   // here: the main thread makes windows
 #endif
             std::thread([run, gpu]() {
-                run->ok = patch_layout_remesh(run->m, run->lines, run->note, gpu);
+                run->ok = patch_layout_remesh(run->m, run->note, gpu);
                 run->done.store(true);
             }).detach();
             j.layout = run;
@@ -6977,7 +6964,6 @@ VoxelMergeStatus voxel_merge_tick(Scene& scene, ComputeState& cs,
         if (!j.layout || !j.layout->done.load()) return done(VoxelMergeStatus::Working);
         std::shared_ptr<LayoutRun> run = std::move(j.layout);
         if (!run->ok) j.res.note = run->note;
-        j.flow_lines = std::move(run->lines);
         Mesh welded = std::move(run->m);
         return finish_tail(welded);
     }
@@ -7116,16 +7102,17 @@ const SdfChoice kPatternItems[] = {
     { "Graph paper",      "Triangle rows run along the world's X, Y and Z, like a grid laid over the model" },
     { "Flow",             "Lays a fresh triangle grid whose rows flow round the shape as one: far fewer poles and kinks. A little slower" },
     { "Quad flow",        "Like Flow, on a square grid: each square is two triangles sharing a diagonal" },
-    { "Patch layout",     "Quads laid patch by patch along the curvature: few poles, only at the patch corners, mirrored when the model is. Slow (15-30 seconds)" },
+    { "Quad Patch Layout (experimental)", "Quads laid patch by patch along the shape's curvature: few poles, only at the patch corners, mirrored when the model is. Takes a while on big models. Experimental, here be dragons: some models it can't lay yet, and then you get the plain merge" },
 };
 const SdfChoice kPolesItems[] = {
     { "Walk & cancel", "Needless poles wander until pairs meet and cancel out" },
 };
 const SdfRow kModeRow    = { "Mode",    kModeItems,    2, 0 };
-// Flow, Quad flow and Patch layout are parked (special projects): hidden from the dialog
-// unless kSpecialProjects (input.h), still reachable with CHISEL_MERGE_PATTERN=4/5/6.
-const SdfRow kPatternRow = { "Pattern", kPatternItems, kSpecialProjects ? 7 : 4,
-                             (int)SdfPattern::CurvatureNudge, 7 };
+// Flow and Quad flow are parked (special projects): hidden from the dialog unless
+// kSpecialProjects (input.h), still reachable with CHISEL_MERGE_PATTERN=4/5. Quad Patch
+// Layout shows for everyone, tagged experimental.
+bool pattern_shown(int k) { return kSpecialProjects || k < (int)SdfPattern::Flow || k == (int)SdfPattern::PatchLayout; }
+const SdfRow kPatternRow = { "Pattern", kPatternItems, 7, (int)SdfPattern::CurvatureNudge, 7, pattern_shown };
 const SdfRow kPolesRow   = { "Poles",   kPolesItems,   1, (int)SdfPoles::WalkCancel };
 }  // namespace
 const SdfRow& sdf_mode_row()    { return kModeRow; }

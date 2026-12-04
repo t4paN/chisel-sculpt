@@ -36,7 +36,11 @@ enum class SdfPoles   { WalkCancel = 0 };
 struct SdfChoice { const char* name; const char* tip; };
 // count = entries the UI offers and settings accept; all = every entry the dev env hooks
 // may pick (special projects parked past count), 0 = same as count.
-struct SdfRow    { const char* label; const SdfChoice* items; int count; int def; int all = 0; };
+// shown: which entries the dialog, the G key and saved settings offer (null = all of them); a
+// hidden one stays reachable through its env hook (all). Lets a later entry show while the
+// ones before it stay parked (Quad Patch Layout past Flow and Quad flow).
+struct SdfRow    { const char* label; const SdfChoice* items; int count; int def; int all = 0; bool (*shown)(int) = nullptr; };
+inline bool sdf_row_shown(const SdfRow& r, int k) { return k >= 0 && k < r.count && (!r.shown || r.shown(k)); }
 const SdfRow& sdf_mode_row();
 const SdfRow& sdf_pattern_row();
 const SdfRow& sdf_poles_row();
