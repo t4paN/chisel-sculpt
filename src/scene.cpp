@@ -559,6 +559,10 @@ void Scene::load_entities(std::vector<EntityRecord>& records,
                                  [&](const std::pair<uint32_t, RetopoState>& l) { return l.first == rec.id; });
         if (kept != live.end()) up->retopo = std::move(kept->second);
         else                    retopo_load(up->retopo, std::move(rec.retopo));
+        // The quad pairing (QUAD chunk) is for the working mesh's triangles: a locked stack rebuilds that mesh below,
+        // so it steps aside and comes back if the triangles still line up.
+        std::vector<uint8_t> saved_quads = std::move(up->mesh.quad_diag);
+        up->mesh.quad_diag.clear();
 
         // A locked stack stores base + displacement layers; the on-disk mesh is
         // only the cached current-level surface. Regenerate it from the stack
@@ -603,6 +607,11 @@ void Scene::load_entities(std::vector<EntityRecord>& records,
             // disk) it initialises them from the working mesh at current-level
             // fidelity — the same fallback pattern the v3->v4 migration uses.
             multires_sync_paint(up->multires, up->mesh);
+        }
+        if (!saved_quads.empty()) {
+            if (saved_quads.size() == up->mesh.tri_count()) up->mesh.quad_diag = std::move(saved_quads);
+            else std::printf("[load] entity %u: quad pairing is for %zu tris, the mesh has %u: loads as triangles\n",
+                             up->id, saved_quads.size(), up->mesh.tri_count());
         }
         up->mesh.recompute_normals();
         up->mesh.build_adjacency();
