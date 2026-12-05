@@ -2,6 +2,12 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-05 — Patch Layout: no more swirls on dense merges, repair in seconds
+- Relax gets more rounds the denser the merge (300 per 75k quads, up to 2400). Each round evens the grid out over a fixed number of quads, so a fixed 300 left dense merges half-relaxed: the leftover stretch and shear stood out as swirls wherever the layout happened to put them. Dense merges take longer; small ones are unchanged.
+- The trace's repair no longer crawls on dense merges: candidate cuts are thinned to a spread-out sample, and broken patches are counted from the live layout instead of a full copy.
+- A repair merge may no longer fuse two broken patches into one broken giant (it used to snowball and then force a full re-trace).
+- A cut that leaves the same number of broken patches is kept when it takes sides off an over-sided one, so fewer patches reach the last-resort corner demotion that fills them twisted.
+
 ## 2026-12-05 — Patch Layout: Rings row, evener patches; Keep detail in the merge dialog
 - Merge dialog, new Rings row (Q cycles, Patch Layout only): Fewest poles (as before), Balanced or Even. A closed ring of four-sided patches carries one row count all the way round, so where it is wide in one place and narrow in another its quads stretch and shear; Balanced and Even let such rings take a 3/5 pole pair, Even more readily. If pole pairs leave a model with no layout, it is laid the old way.
 - The trace cuts three- and five-sided patches whose sides can't be filled honestly (a negative spoke) into pieces that can, keeping the cut whose worst piece comes out best.

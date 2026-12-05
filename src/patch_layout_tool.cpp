@@ -55,6 +55,7 @@ int main(int argc, char** argv) {
 #ifdef CHISEL_LAYOUT_GPU
     gpu_counts = true;
 #endif
+    bool relax_set = false;
     for (int i = 3; i + 1 < argc; i += 2) {
         if (std::strcmp(argv[i], "--preset")) continue;
         if (std::strcmp(argv[i + 1], "quick")) { std::fprintf(stderr, "unknown preset %s (known: quick)\n", argv[i + 1]); return 2; }
@@ -68,7 +69,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(k, "--corner-quads")) { o.corner_quads = std::atoi(v); corner_set = true; }
         else if (!std::strcmp(k, "--pair-price")) o.pair_price = std::atof(v);
         else if (!std::strcmp(k, "--midline-span")) o.midline_span = std::atof(v);
-        else if (!std::strcmp(k, "--relax")) o.relax = std::atoi(v);
+        else if (!std::strcmp(k, "--relax")) { o.relax = std::atoi(v); relax_set = true; }
         else if (!std::strcmp(k, "--fit-sizes")) o.fit_sizes = std::atoi(v);
         else if (!std::strcmp(k, "--quad-corners")) o.quad_corners = std::atoi(v) != 0;
         else if (!std::strcmp(k, "--corners")) o.corners_file = v;
@@ -104,7 +105,8 @@ int main(int argc, char** argv) {
         const int nv = int(g.V.size() / 3);
         if (!quads_set) o.quads = nv;
         if (!corner_set) o.corner_quads = quads_set ? o.quads : nv;
-        std::printf("preset quick: aniso-ref %.2f, %d fills, %d quads\n", to.aniso_ref, o.fit_sizes + 1, o.quads);
+        if (!relax_set) o.relax = patch_layout::relax_rounds(o.quads);
+        std::printf("preset quick: aniso-ref %.2f, %d fills, %d quads, relax %d\n", to.aniso_ref, o.fit_sizes + 1, o.quads, o.relax);
     }
     if (gpu_counts || gpu_field || gpu_paths || gpu_relax) {
 #if defined(CHISEL_LAYOUT_GPU) && defined(CHISEL_BACKEND_WEBGPU)

@@ -1313,6 +1313,22 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
         return s_snap;
     };
     auto count_bad = [](const State& S) { int b = 0; for (const auto& s : S.info) b += !s.valid; return b; };
+    // the same count, straight off the live slots: no State built. A State copies the whole face labelling
+    // and edge owners (two mesh-sized arrays) for callers that read them; the repair's trial cuts only want
+    // this number, and a big patch tries thousands of them (goggins at R512: minutes a repair step, 2026-12-05).
+    auto live_bad = [&]() {
+        update_labels();
+        int b = 0;
+        for (size_t r = 0; r < a_faces.size(); ++r) b += !a_faces[r].empty() && !a_info[r].valid;
+        return b;
+    };
+    // sides past max_sides, summed over the patches that have too many (after live_bad(): the slots are current)
+    auto live_excess = [&]() {
+        int x = 0;
+        for (size_t r = 0; r < a_faces.size(); ++r)
+            if (!a_faces[r].empty() && !a_info[r].valid && a_info[r].has_loop && a_info[r].n > o.max_sides) x += a_info[r].n - o.max_sides;
+        return x;
+    };
     auto patch_of_vert = [&](const State& S, int v) { return S.lab[size_t(HF[size_t(hv[size_t(v)])])]; };
 
     // distance to the paths so far, on the mesh edges
@@ -1421,6 +1437,16 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
             for (size_t i = 0; i < pool.size(); ++i) dd[i] = std::min(dd[i], len(V[size_t(pool[i])] - V[size_t(pool[k])]));
         }
         return outs;
+    };
+    // Where a repair tries its cuts from: the patch's verts a path runs through. Every one used to be tried,
+    // each try re-flooding the patch, so a big patch cost its border times its area: minutes a repair step on
+    // goggins at R512 (2026-12-05). Past kCutSeeds they're thinned to that many, spread evenly (seeds() above:
+    // farthest first). A smaller patch keeps them all, so small models come out as before.
+    static constexpr int kCutSeeds = 256;
+    auto cut_from = [&](const std::vector<int>& vs, const auto& vl) {
+        std::vector<int> pool; for (int v : vs) if (vl[size_t(v)]) pool.push_back(v);
+        if (int(pool.size()) > kCutSeeds) { pool = seeds(pool, kCutSeeds); std::sort(pool.begin(), pool.end()); }
+        return pool;
     };
 
     std::vector<uint8_t> blocked0(size_t(NN), 0), none(size_t(NN), 0);
@@ -1698,8 +1724,7 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
                 const double bal0 = a_info[size_t(r)].geom ? a_info[size_t(r)].bal : std::min(a_info[size_t(r)].bal, -1.0);
                 const double need = std::min(kBal, std::max(0.0, bal0) + 0.05);
                 double best = -kInf; std::vector<Path> best_grp;
-                for (int v : vs) {
-                    if (!vl[size_t(v)]) continue;
+                for (int v : cut_from(vs, vl)) {
                     for (int par = 0; par < 2; ++par) {
                         if (!(vl[size_t(v)] & (1 << par))) continue;
                         for (int dd : {par + 1, par + 3}) {
@@ -1752,6 +1777,12 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
     std::vector<std::array<int, 4>> ring_ends;   // the four cut ends of each ring opened into two strips
     auto try_split = [&](int r, const State& S, int nbad0) {
         const auto vs = patch_verts(S, r);
+        // A patch with too many sides (8, say) is cut into honest pieces one cut at a time: 8 -> 4 + 6 leaves as
+        // many broken patches as before, so a cut that only takes sides off counts too. Without it such a patch
+        // reached the last resort below, which calls three of its corners straight sides, and the fill twisted
+        // its quads into an S to meet the corners it lost (goggins at R512, back of the head, 2026-12-05).
+        int ex0 = 0;
+        for (const auto& si : S.info) if (!si.valid && si.has_loop && si.n > o.max_sides) ex0 += si.n - o.max_sides;
         std::vector<uint8_t> b, term; blocks(b, term);
         const auto vl = vlab();
         std::vector<uint8_t> in(size_t(nv), 0); for (int v : vs) in[size_t(v)] = 1;
@@ -1780,9 +1811,13 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
                     for (int v : vs) if (ring[size_t(v)] == k) for (int d = 0; d < 4; ++d) term_ring[k][size_t(4 * v + d)] = 0;
                 }
         }
-        for (int v : vs) {
+        // an inward turn's corner first: carrying its border on into the patch squares the corner off, and
+        // with the seeds thinned the corner itself might not be among them
+        std::vector<int> cand;
+        for (const auto& iw : S.info[size_t(r)].inward) if (vl[size_t(iw[0])] && !std::count(cand.begin(), cand.end(), iw[0])) cand.push_back(iw[0]);
+        for (int v : cut_from(vs, vl)) if (!std::count(cand.begin(), cand.end(), v)) cand.push_back(v);
+        for (int v : cand) {
             yield_point();
-            if (!vl[size_t(v)]) continue;
             const bool rc = ring[size_t(v)] >= 0 && !term_ring[0].empty();
             for (int par = 0; par < 2; ++par) {
                 if (!(vl[size_t(v)] & (1 << par))) continue;
@@ -1800,8 +1835,16 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
                         }
                     }
                     std::vector<int> ids; for (const auto& g : grp) ids.push_back(add(g));
-                    const int n1 = count_bad(analyse());
+                    const int n1 = live_bad();
                     if (n1 < nbad0) { std::printf("   [repair] cut across patch %d: %d -> %d broken patches\n", r, nbad0, n1); return true; }
+                    if (n1 == nbad0 && ex0 > 0) {
+                        const int ex1 = live_excess();
+                        // and every piece valid or just many-sided: a piece with an inward turn or a hole is a worse
+                        // break than sides (gogginz at R128 traded its 7 sides for an L, then every retry, 2026-12-05)
+                        bool tame = true;
+                        for (int rn : a_new) { const PInfo& si = a_info[size_t(rn)]; tame = tame && (si.valid || (si.has_loop && si.n > o.max_sides)); }
+                        if (ex1 < ex0 && tame) { std::printf("   [repair] cut across patch %d: sides over the limit %d -> %d\n", r, ex0, ex1); return true; }
+                    }
                     for (int k : ids) paths.erase(k);
                     if (rc) ring_cuts.push_back(*p);
                 }
@@ -1869,7 +1912,7 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
                 }
                 if (SYM) for (size_t i = 0; i < 2; ++i) { Path q = mirror_of(grp[i]); if (vset(q.nodes) != vset(grp[i].nodes)) grp.push_back(q); }
                 std::vector<int> ids; for (const auto& g : grp) ids.push_back(add(g));
-                const int n1 = count_bad(analyse());
+                const int n1 = live_bad();
                 if (n1 < nbad0) {
                     std::printf("   [repair] two cuts across ring patch %d: %d -> %d broken patches\n", r, nbad0, n1);
                     for (size_t i = 0; i + 1 < grp.size(); i += 2)
@@ -1927,8 +1970,16 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
                 if (!paths.count(*it)) continue;
                 const auto grp = twin_group(*it);
                 std::map<int, Path> keep; for (int g : grp) { keep[g] = paths.at(g); paths.erase(g); }
-                const int n1 = count_bad(analyse());
-                if (n1 < nbad0) { fixed = true; std::printf("   [repair] dropped path %d (+twin): %d -> %d broken patches\n", *it, nbad0, n1); break; }
+                const int n1 = live_bad();
+                // Two broken patches merged into one broken one also lower the count. On a small model that's
+                // harmless (a retrace then often finds a better layout), but on a dense one it snowballed into a
+                // giant L-shape that every later cut and retrace ground over for minutes (goggins at R512: 7k ->
+                // 35k verts in four drops, 2026-12-05). So a merge that comes out broken must stay under
+                // kSnowFaces; one that comes out valid may be any size.
+                static constexpr size_t kSnowFaces = 20000;
+                bool merged_ok = true; size_t merged_faces = 0;
+                for (int rn : a_new) { merged_ok = merged_ok && a_info[size_t(rn)].valid; merged_faces += a_faces[size_t(rn)].size(); }
+                if (n1 < nbad0 && (merged_ok || merged_faces <= kSnowFaces)) { fixed = true; std::printf("   [repair] dropped path %d (+twin): %d -> %d broken patches\n", *it, nbad0, n1); break; }
                 for (auto& kv : keep) paths[kv.first] = kv.second;
             }
         }

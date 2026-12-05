@@ -4731,7 +4731,9 @@ static bool patch_layout_remesh(Mesh& m, std::string& note, bool gpu, int rings)
     }
     // = chisel-layout --preset quick: 2 fills, squared row lengths, steep price on
     // unequal facing sides instead of 3/5 pole pairs, relax moves borders too.
-    o.fit_sizes = 1; o.mis_w = 20; o.pair_price = 0; o.len_mode = 2; o.relax_all = true; o.relax = 300;
+    o.fit_sizes = 1; o.mis_w = 20; o.pair_price = 0; o.len_mode = 2; o.relax_all = true;
+    o.relax = patch_layout::relax_rounds(o.quads);
+    std::printf("[patch-layout] relax: %d rounds for %d quads\n", o.relax, o.quads);
     // The Rings row. A closed strip of 4-sided patches carries one row count all the way round,
     // so where the wanted rows vary round it (a temple band, a neck) its quads stretch and shear;
     // only a 3/5 pole pair lets the count change along the ring. Balanced and Even let the row

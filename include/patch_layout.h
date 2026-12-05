@@ -18,6 +18,7 @@
 // Row counts: Options::count_solver (layout_gpu.cpp, the GPU swarm), required. Until 2026-12-04 HiGHS (a MILP
 // solver) backed it up and picked the graph layout's corners (merge_small, fast pick + repair); both went with it,
 // so build() needs given corners. The graph itself (build_graph, Flow lines as borders) still builds.
+#include <algorithm>
 #include <array>
 #include <complex>
 #include <cstdint>
@@ -188,6 +189,14 @@ struct TraceOptions {
 bool trace_layout(const std::vector<double>& V, const std::vector<int32_t>& F, const TraceOptions& o,
                   Graph& out, std::vector<std::pair<int, int>>& corners);
 
+// The app's relax rounds for a layout of `quads` quads. 300 was tuned on ~75k-quad merges; relax evens the grid
+// out over a fixed number of quads per round, so a denser merge needs proportionally more to reach as far on
+// the surface. With 300 at 600k the stretch and shear stayed as swirls across the skull; 2400 cleared them
+// (goggins at R512, 2026-12-05). Capped at that 2400: past it the rounds cost minutes (untested beyond).
+inline int relax_rounds(int quads) {
+    const double k = double(quads) / 75000.0;
+    return int(300 * std::min(std::max(k, 1.0), 8.0));
+}
 // Runs the whole pipeline; progress goes to stdout as "[stage] ..." lines.
 bool build(const Graph& g, const Options& o, Result& out);
 
