@@ -1040,6 +1040,8 @@ void app_files_frame(App& a) {
             // SDF remesh knobs for CHISEL_AUTO_MERGE runs.
             if (const char* env = std::getenv("CHISEL_MERGE_RES"))
                 input.voxel_merge_resolution = std::min(768, std::max(64, std::atoi(env)));
+            if (const char* env = std::getenv("CHISEL_MERGE_RINGS"))     // Patch Layout's Rings row, 0..2
+                input.voxel_merge_quad_rings = std::min(2, std::max(0, std::atoi(env)));
             if (const char* env = std::getenv("CHISEL_MERGE_MIRROR"))
                 input.voxel_merge_mirror = std::atoi(env) != 0;
             if (const char* env = std::getenv("CHISEL_MERGE_CLOSE_HOLES"))

@@ -776,6 +776,7 @@ struct InputState {
     bool voxel_merge_surface_nets; // S toggles: Surface Nets vs Marching Cubes extractor (the Mode row)
     int  voxel_merge_pattern  = 0;     // G cycles the Pattern row (SdfPattern, sdf.h)
     int  voxel_merge_poles    = 0;     // P cycles the Poles row (SdfPoles)
+    int  voxel_merge_quad_rings = 0;   // Q cycles Patch Layout's Rings row: 0 fewest poles, 1 balanced, 2 even
     bool voxel_merge_poles_on = true;  // O: the Poles toggle (off = no pole walk)
     int  voxel_merge_resolution;   // target cells along longest axis (see voxel_merge_step_resolution)
     int  voxel_merge_close_holes = 0;   // H in merge dialog: 0 Normal, 1 More, 2 Most (film models only)

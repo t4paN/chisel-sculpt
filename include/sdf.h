@@ -88,6 +88,7 @@ struct SdfPatternOpts {
     int  poles    = (int)SdfPoles::WalkCancel;
     bool poles_on = true;   // off: no pole walk (valence flips still run)
     int  levels_after = 0;  // the dialog's "Levels after": Flow lays its grid so its coarse form is L0
+    int  quad_rings = 0;    // Patch Layout's "Rings" row: 0 fewest poles, 1 balanced, 2 even (sdf.cpp)
 };
 
 // After a Flow merge with "Levels after": the coarse grid to install as L0 (xyz per

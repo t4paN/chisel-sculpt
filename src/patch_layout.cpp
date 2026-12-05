@@ -1640,6 +1640,59 @@ double quad_area(const std::vector<V3>& X, const std::array<int, 4>& q) {
     return 0.5 * (norm(cross(b - a, c - a)) + norm(cross(c - a, d - a)));
 }
 
+// Quad shape, the part area can't see (goggs 2026-12-04: neck slivers, sheared cheek diamonds).
+// stretch = mean of one opposite-side pair over the other, >= 1 (1 = square-ish);
+// lean = worst corner's distance from 90 degrees.
+struct QuadShape { double stretch, lean; };
+QuadShape quad_shape(const std::vector<V3>& X, const std::array<int, 4>& q) {
+    V3 p[4]; for (int k = 0; k < 4; ++k) p[k] = X[size_t(q[size_t(k)])];
+    double e[4];
+    for (int k = 0; k < 4; ++k) e[k] = norm(p[(k + 1) % 4] - p[k]);
+    double a = e[0] + e[2], b = e[1] + e[3];
+    double st = std::max(a, b) / std::max(std::min(a, b), 1e-300);
+    double lean = 0;
+    for (int k = 0; k < 4; ++k) {
+        V3 u = p[(k + 1) % 4] - p[k], v = p[(k + 3) % 4] - p[k];
+        double nu = norm(u), nv = norm(v);
+        if (nu < 1e-300 || nv < 1e-300) { lean = 90; break; }
+        double c = std::max(-1.0, std::min(1.0, dot(u, v) / (nu * nv)));
+        lean = std::max(lean, std::fabs(std::acos(c) * 180.0 / kPi - 90.0));
+    }
+    return {st, lean};
+}
+
+// One log line of quad shape, plus the patches holding most of the bad ones (by corner count
+// and size), so a fix can be aimed: "bad" = stretch > 2 or lean > 35 degrees.
+void log_quad_shape(const char* tag, const std::vector<V3>& X, const std::vector<std::array<int, 4>>& Q,
+                    const std::vector<int>& qpatch, const std::function<int(int)>& corners_of) {
+    if (Q.empty()) return;
+    std::vector<double> st(Q.size()), ln(Q.size());
+    size_t s2 = 0, s3 = 0, l25 = 0, l35 = 0, l50 = 0;
+    std::map<int, std::array<size_t, 2>> per;   // patch -> {bad, all}
+    for (size_t i = 0; i < Q.size(); ++i) {
+        QuadShape qs = quad_shape(X, Q[i]); st[i] = qs.stretch; ln[i] = qs.lean;
+        s2 += qs.stretch > 2; s3 += qs.stretch > 3;
+        l25 += qs.lean > 25; l35 += qs.lean > 35; l50 += qs.lean > 50;
+        auto& pp = per[i < qpatch.size() ? qpatch[i] : -1];
+        pp[1]++; pp[0] += qs.stretch > 2 || qs.lean > 35;
+    }
+    auto pct = [&](size_t n) { return 100.0 * double(n) / double(Q.size()); };
+    auto p95 = [](std::vector<double> v) { size_t k = v.size() * 95 / 100; std::nth_element(v.begin(), v.begin() + long(k), v.end()); return v[k]; };
+    std::printf("%s shape: stretch >2x %.1f%%, >3x %.1f%%, p95 %.2f | lean >25 %.1f%%, >35 %.1f%%, >50 %.1f%%, p95 %.0f deg\n",
+                tag, pct(s2), pct(s3), p95(st), pct(l25), pct(l35), pct(l50), p95(ln));
+    std::vector<std::pair<size_t, int>> worst;
+    for (const auto& kv : per) if (kv.second[0]) worst.push_back({kv.second[0], kv.first});
+    std::sort(worst.rbegin(), worst.rend());
+    if (!worst.empty()) {
+        std::printf("   bad quads by patch (patch: bad/all, corners):");
+        for (size_t i = 0; i < worst.size() && i < 8; ++i) {
+            int r = worst[i].second;
+            std::printf(" %d: %zu/%zu %dc", r, worst[i].first, per[r][1], r >= 0 ? corners_of(r) : 0);
+        }
+        std::printf("\n");
+    }
+}
+
 // Every patch a grid / middle-pole n-gon / row pattern, shared border points welded, then
 // relaxed on the sculpt. False when the counts can't be solved.
 bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_price, Filled& out, bool verbose = true,
@@ -1663,6 +1716,43 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
         const auto tq0 = std::chrono::steady_clock::now();
         if (!L.quantize(h, sym, pair_price, q)) return false;
         if (verbose) std::printf("   [fill] cell counts %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - tq0).count());
+        // Dev: CHISEL_LAYOUT_SIDES=r1,r2,... prints those patches' sides: length, cells, length per cell.
+        // Facing sides get equal cells, so unequal lengths per cell there = squashed / leaning quads.
+        // Dev: CHISEL_LAYOUT_COUNTS_DUMP=file writes every arc (id regs len want cells) and every patch's sides
+        // (r: arc lists per side, "|" between sides; spokes after "s"), last fill wins: chains are followed offline.
+        if (const char* path = std::getenv("CHISEL_LAYOUT_COUNTS_DUMP")) {
+            if (FILE* f = std::fopen(path, "w")) {
+                const std::vector<double> tg = L.arc_targets(h);
+                for (size_t a = 0; a < L.arcs.size(); ++a)
+                    std::fprintf(f, "a %zu %d %d %.5f %.3f %d\n", a, L.arcs[a].regs[0], L.arcs[a].regs[1], L.arcs[a].len, tg[a], q.cnt[a]);
+                for (int r : q.order) {
+                    std::fprintf(f, "r %d", r);
+                    for (const Side& sd : q.sides[size_t(r)]) { std::fprintf(f, " |"); for (const auto& ab : sd) std::fprintf(f, " %d", ab.first); }
+                    auto sp = q.spokes.find(r);
+                    if (sp != q.spokes.end()) { std::fprintf(f, " s"); for (int k : sp->second) std::fprintf(f, " %d", k); }
+                    std::fprintf(f, "\n");
+                }
+                std::fclose(f);
+            }
+        }
+        if (const char* env = std::getenv("CHISEL_LAYOUT_SIDES")) {
+            std::set<int> want; for (const char* c = env; *c;) { want.insert(std::atoi(c)); while (*c && *c != ',') ++c; if (*c) ++c; }
+            const std::vector<double> tg = L.arc_targets(h);
+            for (int r : q.order) {
+                if (!want.count(r) || size_t(r) >= q.sides.size()) continue;
+                std::printf("   [sides] patch %d, %zu sides:", r, q.sides[size_t(r)].size());
+                for (const Side& sd : q.sides[size_t(r)]) {
+                    double len = 0, want_c = 0; int c = 0;
+                    for (const auto& ab : sd) { len += L.arcs[size_t(ab.first)].len; c += q.cnt[size_t(ab.first)]; want_c += tg[size_t(ab.first)]; }
+                    std::printf("  [%zu arcs len %.3f cells %d want %.1f -> %.4f/cell; arcs", sd.size(), len, c, want_c, c ? len / c : 0.0);
+                    for (const auto& ab : sd) std::printf(" %d", ab.first);
+                    std::printf("]");
+                }
+                auto sp = q.spokes.find(r);
+                if (sp != q.spokes.end()) { std::printf("  spokes"); for (int k : sp->second) std::printf(" %d", k); }
+                std::printf("\n");
+            }
+        }
         // every patch flattened onto its domain; a border vertex sits where its share of the side's
         // cells puts it, so border point i of a side lands exactly on domain point i / n
         std::vector<Chart> charts(size_t(L.nreg));
@@ -3535,6 +3625,7 @@ bool build(const Graph& g, const Options& o, Result& out) {
             if (bad) std::printf("   MIRROR: %.1f%% of points mirrored\n", 100.0 * (1.0 - double(bad) / double(X.size())));
             else std::printf("   mirror: 100%%\n");
         }
+        log_quad_shape("   round", X, Q, res.qpatch, [&](int r) { return C.corners_of(r); });
         std::printf("   [%.1f s]\n", secs()); std::fflush(stdout);
         yield_point();
         if (ok_n && sc + miss < bsc) { bsc = sc + miss; best = res; have_best = true; best_split = C.split_poles; best_banned = C.banned; }
@@ -3563,6 +3654,7 @@ bool build(const Graph& g, const Options& o, Result& out) {
     int poles = 0, p3 = 0, p5 = 0;
     for (int v : val) { poles += v != 4; p3 += v == 3; p5 += v >= 5; }
     std::printf("size fit kept: spread %.2f, <0.5x %.1f%%, >2x %.1f%%, %zu quads\n", spread, 100 * lo / double(Q.size()), 100 * hi / double(Q.size()), Q.size());
+    log_quad_shape("kept", X, Q, res.qpatch, [&](int r) { return C.corners_of(r); });
     std::printf("patches with unequal facing sides (one 3/5 pair each): %zu; kept plain (no cut fits): %zu\n", C.split_poles.size(), C.banned.size());
     std::printf("total time: %.1f s\n", secs());
     std::printf("mesh: %zu quads, %zu verts, poles %d (3 edges: %d, 5+: %d)\n", Q.size(), X.size(), poles, p3, p5);

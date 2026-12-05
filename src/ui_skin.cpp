@@ -4114,7 +4114,7 @@ void draw_skin_dialogs(InputState& input, int win_w, int win_h, const DialogInfo
 
         const float row_h = dlg_row_h();
         float label_w = text_size(UiFont::Sans, 13.0f, title_case("Detail")).x;
-        for (const char* l : { "Mode", "Pattern", "Poles", "Close holes", "Levels after" })
+        for (const char* l : { "Mode", "Pattern", "Poles", "Close holes", "Keep detail", "Levels after" })
             label_w = std::max(label_w, text_size(UiFont::Sans, 13.0f, title_case(l)).x);
         if (info.has_density)
             label_w = std::max(label_w, text_size(UiFont::Sans, 13.0f, title_case("Remesh after")).x);
@@ -4228,6 +4228,44 @@ void draw_skin_dialogs(InputState& input, int win_w, int win_h, const DialogInfo
             }
         }
         key_hint("H");
+
+        // Snap the result back onto the source (finer-than-voxel detail survives). Same flag
+        // as the burger menu's "Remesh keeps detail", which the plain remesher also reads;
+        // here because it changes what a merge makes (user, 2026-12-04). K flips.
+        dlg_label("Keep detail", label_w, row_h);
+        ImGui::SameLine(0.0f, 0.0f);
+        ImGui::PushID(7200);
+        if (dlg_toggle("On", input.remesh_keep_detail))   input.remesh_keep_detail = true;
+        dlg_tip("Snap the result back onto your sculpt, so detail finer than a grid cell survives");
+        ImGui::SameLine();
+        if (dlg_toggle("Off", !input.remesh_keep_detail)) input.remesh_keep_detail = false;
+        dlg_tip("Keep the raw grid surface: small forms and creases come out rounder");
+        ImGui::PopID();
+        key_hint("K");
+
+        // Patch Layout only: may the row counts buy 3/5 pole pairs on lopsided rings of patches
+        // (sdf.cpp patch_layout_remesh)? Fewer poles vs evener quads. Q cycles. Greyed on tris.
+        {
+            const bool pl = input.voxel_merge_pattern == (int)SdfPattern::PatchLayout;
+            dlg_label("Rings", label_w, row_h);
+            ImGui::SameLine(0.0f, 0.0f);
+            static const char* const kNames[3] = { "Fewest poles", "Balanced", "Even" };
+            static const char* const kTips[3] = {
+                "Quads keep one row count all the way round a ring of patches: fewest poles, but where a ring is wide in one place and narrow in another its quads stretch and shear",
+                "Lopsided rings may take a pair of poles, priced high: fixes the worst bands for a few extra poles",
+                "Lopsided rings take pole pairs readily: evenest quads, more poles, some on plain forms too",
+            };
+            if (!pl) ImGui::BeginDisabled();
+            for (int i = 0; i < 3; i++) {
+                if (i) ImGui::SameLine();
+                ImGui::PushID(i + 7300);
+                if (dlg_toggle(kNames[i], input.voxel_merge_quad_rings == i)) input.voxel_merge_quad_rings = i;
+                dlg_tip(kTips[i]);
+                ImGui::PopID();
+            }
+            if (!pl) ImGui::EndDisabled();
+        }
+        key_hint("Q");
 
         // Then rebuild subdiv levels under the result (Off, 1..5); L steps. Greyed out on
         // Patch Layout: Rebuild levels remeshes L0 as triangles, so the quads would be lost

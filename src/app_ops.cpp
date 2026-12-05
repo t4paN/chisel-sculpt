@@ -1292,7 +1292,8 @@ void app_ops_remesh_and_merge(App& a) {
                                            input.voxel_merge_close_holes,
                                            SdfPatternOpts{ input.voxel_merge_pattern, input.voxel_merge_poles,
                                                            input.voxel_merge_poles_on,
-                                                           input.voxel_merge_rebuild_levels });
+                                                           input.voxel_merge_rebuild_levels,
+                                                           input.voxel_merge_quad_rings });
             input.voxel_merge_in_progress = true;
         }
     }

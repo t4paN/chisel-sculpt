@@ -2,6 +2,13 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-05 — Patch Layout: Rings row, evener patches; Keep detail in the merge dialog
+- Merge dialog, new Rings row (Q cycles, Patch Layout only): Fewest poles (as before), Balanced or Even. A closed ring of four-sided patches carries one row count all the way round, so where it is wide in one place and narrow in another its quads stretch and shear; Balanced and Even let such rings take a 3/5 pole pair, Even more readily. If pole pairs leave a model with no layout, it is laid the old way.
+- The trace cuts three- and five-sided patches whose sides can't be filled honestly (a negative spoke) into pieces that can, keeping the cut whose worst piece comes out best.
+- Keep detail moves into the merge dialog (On/Off, K key); same setting as the burger menu's Remesh keeps detail.
+- Keep detail's snap: a vertex the snap left on the voxel surface borrows its snapped neighbours' move instead of staying a voxel's step below them (blocks and streaks on noses and lids once quads were laid over them).
+- The layout log reports quad shape per fit round and for the kept layout: stretch and corner lean, plus the worst patches. Dev: `CHISEL_LAYOUT_COUNTS_DUMP`, `CHISEL_LAYOUT_SIDES`, `CHISEL_TRACE_BAL`, `CHISEL_RING_RATIO`, `CHISEL_MERGE_RINGS`.
+
 ## 2026-12-04 — Merge dialog: two patterns, tris or quads
 - The Pattern list offers two: (Tris) Curvature Nudge, the default, and (Quads) Patch Layout - Experimental. Plain, 6-way and Graph paper measured no better than Curvature Nudge and are hidden with Flow and Quad flow; dev hooks still reach them.
 - Levels after is greyed out on Patch Layout: Rebuild levels would remesh the quads into triangles. The L key and a saved pick skip it too.

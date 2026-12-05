@@ -639,11 +639,30 @@ bool solve_counts(const CountProblem& P, std::vector<int>& cnt_out) {
     std::vector<int> bare, uneq;
     stuck(bare, uneq);
     int npair = 0;
-    if ((!bare.empty() || !uneq.empty()) && P.pair_price >= 0 && int(P.pair_ok.size()) == T.nreg) {
+    // Lopsided rings (2026-12-05): a closed strip of quads with no 3/5 patch on it carries one row count all the way
+    // round. Where it runs 0.1 wide in one place and 0.6 in another (goggs' brow: wanted 6..37 rows, got 12 everywhere)
+    // every quad is crushed or stretched 3:1 and no cut can help: only a 3/5 pair gives the row count an end. So when
+    // pairs are allowed, the 4-sided patches on a ring whose wanted rows vary more than kRingRatio join as candidates.
+    std::vector<int> lop_rings;
+    if (P.pair_price >= 0 && int(P.pair_ok.size()) == T.nreg) {
+        double kRingRatio = 2.5;
+        if (const char* e = std::getenv("CHISEL_RING_RATIO")) kRingRatio = std::atof(e);
+        for (int wi = 0; wi < int(W.size()) && kRingRatio > 0; ++wi) {
+            if (W[size_t(wi)].u >= 0 || !W[size_t(wi)].ngs.empty()) continue;      // links charges / touches a 3/5: not a ring
+            double lo = 1e300, hi = 0;
+            for (const auto& e : W[size_t(wi)].ent) { lo = std::min(lo, P.t[size_t(e.first)]); hi = std::max(hi, P.t[size_t(e.first)]); }
+            if (hi > kRingRatio * std::max(lo, 1.0)) lop_rings.push_back(wi);
+        }
+    }
+    if ((!bare.empty() || !uneq.empty() || !lop_rings.empty()) && P.pair_price >= 0 && int(P.pair_ok.size()) == T.nreg) {
         std::vector<char> cand(static_cast<size_t>(T.nreg), 0);
         auto ok = [&](int r) { return r >= 0 && P.pair_ok[size_t(r)] && (!T.sym || (P.rt[size_t(r)] != r && P.rt[size_t(r)] >= 0 && P.pair_ok[size_t(P.rt[size_t(r)])])); };
         auto take = [&](int r) { if (ok(r) && !cand[size_t(r)]) { cand[size_t(r)] = 1; if (T.sym) cand[size_t(P.rt[size_t(r)])] = 1; } };
         for (int r : uneq) take(r);
+        for (int wi : lop_rings)
+            for (const auto& e : W[size_t(wi)].ent)
+                for (int k = 0; k < 2; ++k) take(P.regs[size_t(e.first)][size_t(k)]);
+        if (!lop_rings.empty()) std::printf("   [gpu-counts] %zu lopsided ring(s): their quads may take 3/5 pairs\n", lop_rings.size());
         for (int a0 : bare) {                           // the rows through it, both ways, every branch, nearest first
             std::vector<std::pair<int, int>> qu{{a0, 0}, {a0, 1}};
             std::vector<char> seen(size_t(2 * T.na), 0);

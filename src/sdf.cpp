@@ -4677,7 +4677,7 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
 // the GPU (layout_gpu.cpp, in a context of the layout thread's own). The web runs the same
 // stages on the app's device, from a fiber run in slices (web_layout_* below). The row
 // counts run on the GPU only, so without one (native WebGPU backend) it's the plain merge.
-static bool patch_layout_remesh(Mesh& m, std::string& note, bool gpu) {
+static bool patch_layout_remesh(Mesh& m, std::string& note, bool gpu, int rings) {
     const auto t0 = std::chrono::steady_clock::now();
 #ifdef CHISEL_LAYOUT_GPU_APP
     struct Hold { bool on = false; ~Hold() { if (on) layout_gpu::app_end(); } } hold;
@@ -4732,8 +4732,23 @@ static bool patch_layout_remesh(Mesh& m, std::string& note, bool gpu) {
     // = chisel-layout --preset quick: 2 fills, squared row lengths, steep price on
     // unequal facing sides instead of 3/5 pole pairs, relax moves borders too.
     o.fit_sizes = 1; o.mis_w = 20; o.pair_price = 0; o.len_mode = 2; o.relax_all = true; o.relax = 300;
+    // The Rings row. A closed strip of 4-sided patches carries one row count all the way round,
+    // so where the wanted rows vary round it (a temple band, a neck) its quads stretch and shear;
+    // only a 3/5 pole pair lets the count change along the ring. Balanced and Even let the row
+    // counts buy such pairs on lopsided rings: Even prices a pole low (evenest quads, poles land
+    // on simple forms too), Balanced higher. Prices from the 26-model A/B, 2026-12-05.
+    if (rings == 1)      { o.pair_price = 5; o.mis_w = 3; }
+    else if (rings == 2) { o.pair_price = 5; o.mis_w = 1; }
+    std::printf("[patch-layout] rings: %s\n", rings == 1 ? "balanced" : rings == 2 ? "even" : "fewest poles");
     patch_layout::Result r;
-    if (!patch_layout::build(g, o, r)) {
+    bool built = patch_layout::build(g, o, r);
+    if (!built && rings) {      // pole pairs left some model with no row counts (handtest, 2026-12-05): today's way
+        std::printf("[patch-layout] no layout with ring pole pairs: trying again without\n");
+        o.mis_w = 20; o.pair_price = 0;
+        r = patch_layout::Result();
+        built = patch_layout::build(g, o, r);
+    }
+    if (!built) {
         note = "Patch Layout couldn't lay this model: kept the plain merge";
         return false;
     }
@@ -5239,6 +5254,7 @@ static void sdf_gl_check(const char* stage) {
 // cancelled merge can drop the job while the thread finishes on its own copy.
 struct LayoutRun {
     Mesh m;
+    int rings = 0;          // SdfPatternOpts::quad_rings
     std::string note;
     bool ok = false;
     std::atomic<bool> done{false};
@@ -5306,7 +5322,7 @@ static void web_layout_entry(void*) {
     g_wl.inside = true;
     g_wl.slice_t0 = emscripten_get_now();
     LayoutRun* r = g_wl.run.get();
-    r->ok = patch_layout_remesh(r->m, r->note, true);
+    r->ok = patch_layout_remesh(r->m, r->note, true, r->rings);
     const double ran = emscripten_get_now() - g_wl.slice_t0;
     if (ran > g_wl.longest) g_wl.longest = ran;
     g_wl.inside = false;
@@ -6933,22 +6949,24 @@ VoxelMergeStatus voxel_merge_tick(Scene& scene, ComputeState& cs,
 #if defined(CHISEL_LAYOUT_GPU_WEB)
             auto run = std::make_shared<LayoutRun>();
             run->m = std::move(welded);        // on failure it comes back untouched = the plain merge
+            run->rings = j.pat.quad_rings;
             web_layout_start(run);             // no threads: a fiber, pumped by a timer between frames
             j.layout = run;
             j.phase = Phase::Layout;
             return done(VoxelMergeStatus::Working);
 #elif defined(__EMSCRIPTEN__)
             std::string note;                  // no GPU stages in this build: refuses at once
-            if (!patch_layout_remesh(welded, note, false)) j.res.note = note;
+            if (!patch_layout_remesh(welded, note, false, 0)) j.res.note = note;
 #else
             auto run = std::make_shared<LayoutRun>();
             run->m = std::move(welded);        // on failure it comes back untouched = the plain merge
+            run->rings = j.pat.quad_rings;
             bool gpu = false;
 #ifdef CHISEL_LAYOUT_GPU_APP
             gpu = layout_gpu::app_context();   // here: the main thread makes windows
 #endif
             std::thread([run, gpu]() {
-                run->ok = patch_layout_remesh(run->m, run->note, gpu);
+                run->ok = patch_layout_remesh(run->m, run->note, gpu, run->rings);
                 run->done.store(true);
             }).detach();
             j.layout = run;

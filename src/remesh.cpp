@@ -3342,7 +3342,28 @@ uint32_t snap_mesh_to_soup(Mesh& m, const std::vector<float>& pos,
     auto t0 = std::chrono::steady_clock::now();
     RefSurface ref;
     ref.build_borrowed(pos.data(), idx.data(), (uint32_t)(idx.size() / 3), cell);
-    uint32_t moved = 0, refused = 0;
+    uint32_t moved = 0, refused = 0, borrowed = 0;
+    // done: the vert snapped, or already sat on the source (a zero move is an answer too)
+    std::vector<uint8_t> done(snap ? m.vertex_count() : 0, 0);
+    const std::vector<float> px0 = snap ? m.pos_x : std::vector<float>(),
+                             py0 = snap ? m.pos_y : std::vector<float>(),
+                             pz0 = snap ? m.pos_z : std::vector<float>();
+    // the fan check: every incident tri keeps its facing and a quarter of its area with v at c
+    auto fan_ok = [&](uint32_t v, Vec3 c) {
+        for (uint32_t j = m.vert_tri_offset[v]; j < m.vert_tri_offset[v+1]; j++) {
+            uint32_t t = m.vert_tri_list[j];
+            Vec3 p3[3], r3[3];
+            for (int k = 0; k < 3; k++) {
+                uint32_t u = m.indices[t*3+k];
+                p3[k] = m.get_pos(u);
+                r3[k] = (u == v) ? c : p3[k];
+            }
+            Vec3 nb = (p3[1] - p3[0]).cross(p3[2] - p3[0]);
+            Vec3 na = (r3[1] - r3[0]).cross(r3[2] - r3[0]);
+            if (na.dot(nb) < 0.25f * nb.dot(nb)) return false;
+        }
+        return true;
+    };
 
     for (int pass = 0; snap && pass < 2; pass++) {
         // Fresh normals each pass: the second pass picks up verts whose fan
@@ -3351,6 +3372,7 @@ uint32_t snap_mesh_to_soup(Mesh& m, const std::vector<float>& pos,
         m.recompute_normals();
         const uint32_t vc = m.vertex_count();
         for (uint32_t v = 0; v < vc; v++) {
+            if (done[v]) continue;
             if (pinned && v < (uint32_t)pinned->size() && (*pinned)[v]) continue;
             Vec3 q = m.get_pos(v);
             if (seam_tol > 0.0f && q.x < seam_tol) continue;   // mirror half: leave the seam column alone
@@ -3362,27 +3384,65 @@ uint32_t snap_mesh_to_soup(Mesh& m, const std::vector<float>& pos,
             if (!raycast_ref(ref, q, nrm, max_step, h)) continue;
             h += offset;                                   // aim for source + offset, not the source
             if (std::fabs(h) > max_step - offset) continue;
-            if (std::fabs(h) < 1e-7f) continue;
+            if (std::fabs(h) < 1e-7f) { done[v] = 1; continue; }
             Vec3 c = q + nrm * h;
             if (!accept(c, nrm)) { refused++; continue; }
             if (seam_tol > 0.0f) c.x = std::max(seam_tol, c.x);
-            const uint32_t ts = m.vert_tri_offset[v], te = m.vert_tri_offset[v+1];
-            bool fan_ok = true;
-            for (uint32_t j = ts; j < te && fan_ok; j++) {
-                uint32_t t = m.vert_tri_list[j];
-                Vec3 p3[3], r3[3];
-                for (int k = 0; k < 3; k++) {
-                    uint32_t u = m.indices[t*3+k];
-                    p3[k] = m.get_pos(u);
-                    r3[k] = (u == v) ? c : p3[k];
-                }
-                Vec3 nb = (p3[1] - p3[0]).cross(p3[2] - p3[0]);
-                Vec3 na = (r3[1] - r3[0]).cross(r3[2] - r3[0]);
-                if (na.dot(nb) < 0.25f * nb.dot(nb)) fan_ok = false;
-            }
-            if (!fan_ok) continue;
+            if (!fan_ok(v, c)) continue;
             m.pos_x[v] = c.x; m.pos_y[v] = c.y; m.pos_z[v] = c.z;
+            done[v] = 1;
             moved++;
+        }
+    }
+
+    // A vert the snap left alone (ray missed, hit refused, fan check failed) stays on the
+    // voxel surface while its neighbours jump to the source: where the merge sat most of a
+    // voxel off (a nose tip, an eyelid), that's a step of up to a voxel between them, which
+    // reads as blocks and then as streaks once Patch Layout lays quads over it (goggs nose,
+    // 2026-12-04). It borrows its snapped neighbours' mean move instead, a ring a sweep, as
+    // rebuild_wrap_level does; a borrowed move that would fold a tri is left out.
+    if (snap) {
+        const uint32_t vc = m.vertex_count();
+        std::vector<uint32_t> todo;
+        for (uint32_t v = 0; v < vc; v++) {
+            if (done[v]) continue;
+            if (pinned && v < (uint32_t)pinned->size() && (*pinned)[v]) continue;
+            if (seam_tol > 0.0f && m.pos_x[v] < seam_tol) continue;
+            todo.push_back(v);
+        }
+        std::vector<std::pair<uint32_t, Vec3>> got;
+        for (int sweep = 0; sweep < 8 && !todo.empty(); sweep++) {
+            got.clear();
+            for (uint32_t v : todo) {
+                Vec3 sum(0, 0, 0); int n = 0;
+                for (uint32_t j = m.vert_tri_offset[v]; j < m.vert_tri_offset[v+1]; j++) {
+                    const uint32_t t = m.vert_tri_list[j];
+                    for (int k = 0; k < 3; k++) {
+                        const uint32_t u = m.indices[t*3+k];
+                        if (u == v || !done[u]) continue;
+                        sum = sum + Vec3(m.pos_x[u] - px0[u], m.pos_y[u] - py0[u], m.pos_z[u] - pz0[u]);
+                        n++;
+                    }
+                }
+                if (n) got.push_back({v, sum * (1.0f / (float)n)});
+            }
+            if (got.empty()) break;
+            std::vector<uint32_t> left;
+            size_t gi = 0;
+            for (uint32_t v : todo) {
+                if (gi < got.size() && got[gi].first == v) {
+                    Vec3 c = m.get_pos(v) + got[gi].second;
+                    gi++;
+                    if (seam_tol > 0.0f) c.x = std::max(seam_tol, c.x);
+                    if (fan_ok(v, c)) {
+                        m.pos_x[v] = c.x; m.pos_y[v] = c.y; m.pos_z[v] = c.z;
+                        done[v] = 1; borrowed++;
+                        continue;
+                    }
+                }
+                left.push_back(v);
+            }
+            todo.swap(left);
         }
     }
 
@@ -3419,8 +3479,8 @@ uint32_t snap_mesh_to_soup(Mesh& m, const std::vector<float>& pos,
                         dists.back() * pct, dists.size());
         }
     }
-    std::printf("[sdf] snap to source: %u tris indexed, %u moves, %u refused at joins (%.0f ms)%s\n",
-                ref.nt, moved, refused,
+    std::printf("[sdf] snap to source: %u tris indexed, %u moves, %u refused at joins, %u borrowed from neighbours (%.0f ms)%s\n",
+                ref.nt, moved, refused, borrowed,
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
                 snap ? "" : " - keep-detail OFF, measuring only");
     return moved;

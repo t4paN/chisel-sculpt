@@ -118,6 +118,7 @@ struct Path { std::vector<int> nodes; bool closed = false; double cost = 0; };
 struct PInfo {
     bool valid = false, geom = false, vm = false, size = false, small = false;
     int n = 0; double area = 0; std::string why;
+    double bal = 1;                                   // 3/5 sides: shortest spoke over the mean side (proportion repair)
     std::vector<std::pair<int, int>> corners;        // (vert, face)
     std::vector<std::array<int, 3>> inward;           // (vert, label in, label out + 2)
     bool has_loop = false; std::vector<int> loop, cq; std::vector<double> ln;
@@ -1140,6 +1141,18 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
         else if (nn == 5) { for (int q = 0; q < 5; ++q) g = g && E(q) + E(q + 1) + E(q + 4) + tol >= E(q + 2) + E(q + 3); }
         else { for (int q = 0; q < nn; ++q) g = g && E(q) <= E(q + 2) + E(q + 4) + tol; }
         st.geom = g;
+        // Balance: a 3- or 5-sided patch is filled from a middle pole, one spoke per corner gap; each spoke's
+        // length follows from the sides (a 5-sided side is the sum of its two spokes, so spoke q =
+        // (E(q) + E(q+1) + E(q+4) - E(q+2) - E(q+3)) / 2, the same sums as the rule above). A spoke near
+        // zero leaves one wedge a sliver even when the rule passes (goggs brow 2026-12-05: about one cell).
+        if (nn == 3 || nn == 5) {
+            double mean = 0; for (double x : e_) mean += x; mean /= nn;
+            double sp = kInf;
+            for (int q = 0; q < nn; ++q)
+                sp = std::min(sp, nn == 3 ? 0.5 * (E(q + 1) + E(q + 2) - E(q))
+                                          : 0.5 * (E(q) + E(q + 1) + E(q + 4) - E(q + 2) - E(q + 3)));
+            st.bal = sp / std::max(mean, 1e-12);
+        }
         bool big = area > o.max_area * TOTA;
         if (nn == 4) {
             const double pa = 0.25 * (E(0) + E(2)) * (E(1) + E(3)), q = area / std::max(pa, 1e-12);
@@ -1639,6 +1652,95 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
             a_new.clear(); s_fresh = false;
         }
     }
+    // ---- proportion repair (2026-12-05) ----
+    // A valid patch whose sides are out of proportion (geom off) leans and stretches in the fill, and no row
+    // counts can save it: goggs' temple, a 5-sided patch with sides 0.07 / 1.04 / 0.43 / 0.76 / 0.43, has no
+    // honest spoke counts at all. The passes keep a cut for where it runs (through a patch breaking a rule), not
+    // for what it leaves, and the clean-up only refuses to make things worse. Here each such patch tries a cut
+    // from every border point, both ways, kept only when every piece it leaves is valid, in proportion,
+    // singularity-matched and not tiny. A mirrored cut goes in with its twin, as everywhere else.
+    {
+        // shortest spoke a 3/5-sided patch may have, as a share of its mean side; CHISEL_TRACE_BAL overrides (dev)
+        double kBal = 0.05;
+        if (const char* e = std::getenv("CHISEL_TRACE_BAL")) kBal = std::atof(e);
+        int fixed = 0, tried = 0;
+        for (int round = 0; round < 3 && kBal >= 0; ++round) {   // < 0: repair off (dev A/B)
+            update_labels();
+            std::vector<int> seedf;
+            for (size_t r = 0; r < a_faces.size(); ++r)
+                if (!a_faces[r].empty() && a_info[r].valid && (!a_info[r].geom || a_info[r].bal < kBal)) seedf.push_back(a_faces[r][0]);
+            if (seedf.empty()) break;
+            int got = 0;
+            for (int f0 : seedf) {
+                yield_point();
+                update_labels();
+                const int r = a_lab[size_t(f0)];
+                if (!a_info[size_t(r)].valid || (a_info[size_t(r)].geom && a_info[size_t(r)].bal >= kBal)) continue;
+                std::vector<int> vs; double mx = 0;
+                {
+                    const int st = ++a_st;
+                    for (int f : a_faces[size_t(r)])
+                        for (int k = 0; k < 3; ++k) {
+                            const int v = Fd[3 * size_t(f) + size_t(k)];
+                            if (a_vst[size_t(v)] != st) { a_vst[size_t(v)] = st; vs.push_back(v); }
+                        }
+                    for (int v : vs) mx += V[size_t(v)].x;
+                    mx /= std::max<size_t>(1, vs.size());
+                }
+                if (SYM && mx < -1e-3) continue;        // its twin on +x does it
+                ++tried;
+                std::vector<uint8_t> b, term; blocks(b, term);
+                const auto vl = vlab();
+                std::vector<uint8_t> in(size_t(nv), 0); for (int v : vs) in[size_t(v)] = 1;
+                for (int v = 0; v < nv; ++v) if (!in[size_t(v)]) for (int d = 0; d < 4; ++d) b[size_t(4 * v + d)] = 1;
+                // every cut from every border point, both ways; the best one kept: the one whose worst piece is the most
+                // balanced (4-sided pieces count as 1), and only when that beats the patch itself by a margin
+                const double bal0 = a_info[size_t(r)].geom ? a_info[size_t(r)].bal : std::min(a_info[size_t(r)].bal, -1.0);
+                const double need = std::min(kBal, std::max(0.0, bal0) + 0.05);
+                double best = -kInf; std::vector<Path> best_grp;
+                for (int v : vs) {
+                    if (!vl[size_t(v)]) continue;
+                    for (int par = 0; par < 2; ++par) {
+                        if (!(vl[size_t(v)] & (1 << par))) continue;
+                        for (int dd : {par + 1, par + 3}) {
+                            yield_point();
+                            const int node = 4 * v + dd % 4; const uint8_t s_ = b[size_t(node)]; b[size_t(node)] = 0;
+                            auto p = trace(node, b, term, false);
+                            b[size_t(node)] = s_;
+                            if (!p || p->nodes.size() < 3) continue;
+                            std::vector<Path> grp{*p};
+                            if (SYM) {
+                                Path q = mirror_of(*p);
+                                if (vset(q.nodes) != vset(p->nodes)) {
+                                    if (hugs_twin(*p, q)) { auto ps = symmetrize(*p); if (!ps) continue; grp = {*ps}; }
+                                    else grp.push_back(q);
+                                }
+                            }
+                            std::vector<int> ids; for (const auto& g : grp) ids.push_back(add(g));
+                            update_labels();
+                            bool ok = !a_new.empty(); double worst = kInf;
+                            for (int rn : a_new) {
+                                const PInfo& si = a_info[size_t(rn)];
+                                ok = ok && si.valid && si.geom && si.vm && si.small;
+                                worst = std::min(worst, si.n == 4 ? 1.0 : si.bal);
+                            }
+                            if (ok && worst >= need && worst > best) { best = worst; best_grp = grp; }
+                            for (int k : ids) paths.erase(k);
+                            update_labels();
+                        }
+                    }
+                }
+                if (!best_grp.empty()) {
+                    for (const auto& g : best_grp) add(g);
+                    ++fixed; ++got;
+                    if (std::getenv("CHISEL_TRACE_DBG"))
+                        std::printf("   [proportion] patch at (%+.2f ...) balance %.2f -> pieces >= %.2f\n", mx, bal0, best);
+                }
+            }
+            if (!got) break;
+        }
+        std::printf("[proportion] %d patch(es) out of proportion tried, %d cut into pieces that fit [%.1f s]\n", tried, fixed, secs());
+    }
     // repair: a patch still breaking a validity rule gets a cut across, or loses a border path (and twin),
     // when that lowers the number of such patches
     auto patch_verts = [&](const State& S, int r) {
@@ -2098,6 +2200,39 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
         c = c * (1.0 / std::max(1, k));
         std::printf("   [invalid after clean-up] patch %d: %s, %d faces at (%+.2f %+.2f %+.2f)\n", r, st.why.c_str(), pcnt[size_t(r)], c.x, c.y, c.z);
         ++broken;
+    }
+    // Valid but out of proportion: these become the leaning/stretched patches of the fill (goggs temple,
+    // 2026-12-05). Side lengths are the trace's own (along the field), corner to corner.
+    for (int r = 0; r < np_; ++r) {
+        const PInfo& st = S.info[size_t(r)];
+        if (!st.valid || (st.geom && st.bal >= 0.15)) continue;
+        P3 c; int k = 0;
+        for (int f = 0; f < nf; ++f) if (S.lab[size_t(f)] == r) { c = c + fv(f, 0) + fv(f, 1) + fv(f, 2); k += 3; }
+        c = c * (1.0 / std::max(1, k));
+        std::printf("   [%s] patch %d: %d sides, %d faces at (%+.2f %+.2f %+.2f), balance %.2f, sides", st.geom ? "lopsided" : "facing sides off",
+                    r, st.n, pcnt[size_t(r)], c.x, c.y, c.z, st.bal);
+        const int m = int(st.loop.size()), nn = int(st.cq.size());
+        for (int a = 0; a < nn; ++a) {
+            const int q0 = st.cq[size_t(a)], q1 = st.cq[size_t((a + 1) % nn)];
+            int q = (q0 + 1) % m; double sm = 0;
+            for (;;) { sm += st.ln[size_t(q)]; if (q == q1) break; q = (q + 1) % m; }
+            std::printf(" %.3f", sm);
+        }
+        std::printf("\n");
+        if (std::getenv("CHISEL_TRACE_DBG")) {
+            // where its corners and poles are: a pole far from the patch's middle can't be balanced by cuts
+            std::printf("      corners");
+            for (const auto& cv : st.corners) std::printf(" (%+.3f %+.3f %+.3f)", V[size_t(cv.first)].x, V[size_t(cv.first)].y, V[size_t(cv.first)].z);
+            std::printf("\n      poles");
+            std::set<int> seen;
+            for (int f = 0; f < nf; ++f) if (S.lab[size_t(f)] == r)
+                for (int k = 0; k < 3; ++k) {
+                    const int v = Fd[3 * size_t(f) + size_t(k)];
+                    if (sing[size_t(v)] && seen.insert(v).second)
+                        std::printf(" (%+.3f %+.3f %+.3f q%d)", V[size_t(v)].x, V[size_t(v)].y, V[size_t(v)].z, Q4[size_t(v)]);
+                }
+            std::printf("\n");
+        }
     }
     {
         std::map<int, int> ns; int nbad = 0, g = 0, vm = 0, sz = 0, sm = 0; double amax = 0;
