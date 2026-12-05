@@ -85,6 +85,14 @@ void app_refresh_active_gpu_residency(App& a);
 void app_print_undo_top(App& a, const char* tag);
 void app_take_rescue(App& a, const char* op);
 void app_arm_geometry_handoff(App& a, const Mesh& m);
+// Quad dyntopo (quad_dyntopo.h). Pen-down: check the mesh can take it and keep the quad
+// view current. After a committed sculpt stroke: refine what it touched, push the undo
+// entry that rides with the stroke's own.
+void app_quad_dyntopo_pen_down(App& a);
+void app_quad_dyntopo_after_stroke(App& a);
+// The active mesh's topology changed under an undo / redo of such an entry (or the pass
+// itself): mirror map, GPU buffers, residency, pick buffers.
+void app_topology_changed(App& a);
 
 // app_ops.cpp: the frame's one-shot user operations, each called where it ran in main.
 void app_ops_paint_clicks(App& app, int win_w, int win_h);   // C colour picker, fill bucket

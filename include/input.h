@@ -440,6 +440,12 @@ struct InputState {
     // the memory guard has to reason about; the edge target is mean / sqrt(x).
     float remesh_detail = 1.0f;
 
+    // Quad dyntopo (quad_dyntopo.h): after each sculpt stroke, the quads it stretched past
+    // quad_dyntopo_grow x their size (before any stroke) are cut, into quads only. Off at
+    // every launch; needs an all-quad mesh without subdivision levels or UVs.
+    bool  quad_dyntopo = false;
+    float quad_dyntopo_grow = 1.5f;
+
     // Viewport projection. Orthographic is the default and stays that way: it is what
     // every version shipped and what the brush feel was tuned against. Perspective is
     // opt-in; camera_fov is its vertical FOV in degrees and is ignored while the

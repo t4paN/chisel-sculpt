@@ -254,7 +254,8 @@ static void clear_dirty(std::vector<uint32_t>& verts, std::vector<uint8_t>& flag
     verts.clear();
 }
 
-void MultiresGPU::materialize_cpu(MultiresStack& stack, Mesh& mesh, const gpu::Buffer& vbo_pos) {
+void MultiresGPU::materialize_cpu(MultiresStack& stack, Mesh& mesh, const gpu::Buffer& vbo_pos,
+                                  std::vector<uint32_t>* pulled) {
     if (!supported || !cpu_dirty) return;
     const auto t0 = std::chrono::steady_clock::now();
     pull_stale_list(*this, mesh.vertex_count());
@@ -343,6 +344,7 @@ void MultiresGPU::materialize_cpu(MultiresStack& stack, Mesh& mesh, const gpu::B
     }
 
     cpu_dirty = false;
+    if (pulled) pulled->insert(pulled->end(), dirty_verts.begin(), dirty_verts.end());
     clear_dirty(dirty_verts, dirty_flag);
 
     // User-paced, but it is what an undo across levels, a save or an object switch

@@ -99,9 +99,12 @@ struct MultiresStack {
     bool locked = false;
 };
 
+// with_mirror = false leaves base_mirror empty, the state a remesh or a loaded file
+// is in: levels then get their pairs by position when one is next asked for.
 void multires_stack_init_from_lock(MultiresStack& stack,
                                    const Mesh& locked_mesh,
-                                   int icosphere_level);
+                                   int icosphere_level,
+                                   bool with_mirror = true);
 
 void multires_stack_debug_print(const MultiresStack& stack);
 

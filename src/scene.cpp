@@ -102,7 +102,7 @@ UndoStack& Scene::active_undo() {
 
 // ---- Mirror map ----
 
-void Scene::materialize_active_cpu() {
+void Scene::materialize_active_cpu(std::vector<uint32_t>* pulled) {
     // blood-moon 3b-iv part 2b: choke point ahead of every CPU read of the active
     // entity's disp/base/pos. No-op until 2c marks the CPU copy dirty (the pen-up
     // readback still keeps it fresh today), so behavior-neutral. 2c extends this to
@@ -112,7 +112,7 @@ void Scene::materialize_active_cpu() {
     // Active entity is the working set (offset 0), so its surface lives in the
     // renderer's working position VBO. 2c-i syncs both storage (disp/base) and
     // surface (mesh.pos) from the GPU.
-    e->multires_gpu.materialize_cpu(e->multires, e->mesh, renderer_.vbo_pos);
+    e->multires_gpu.materialize_cpu(e->multires, e->mesh, renderer_.vbo_pos, pulled);
 }
 
 void Scene::refresh_mirror_map(int icosphere_level) {

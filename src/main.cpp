@@ -1740,6 +1740,13 @@ int main(int argc, char* argv[]) {
             // action. Held back this way it fires on the X keypress instead, which is
             // the moment it means something.
             if (!input.mirror_x || !input.mirror_topological) return;
+            if (input.quad_dyntopo) {   // every refine renumbers one side alone: no pairs
+                input.mirror_topological = false;
+                std::snprintf(input.notification, sizeof(input.notification),
+                              "Quad dyntopo: mirror is World Space");
+                input.notification_timer = 2.5f;
+                return;
+            }
             if (mesh->mirror_world_symmetric()) return;
             input.mirror_topological = false;
             input.mirror_unavailable_timer = 2.5f;
@@ -2170,6 +2177,7 @@ int main(int argc, char* argv[]) {
             // Active entity lives in the working buffers at offset 0; the brush
             // dispatches over its full [0, vertex_count) range.
             bench::pd_arm(renderer.gpu_dev);
+            if (input.quad_dyntopo) app_quad_dyntopo_pen_down(app);
             brush_stroke.begin(renderer, camera,
                                (float)input.mouse_x, (float)input.mouse_y,
                                input.brush_size,
@@ -2229,6 +2237,10 @@ int main(int argc, char* argv[]) {
                     if (top && hinge.set && UndoStack::global_pushes > pushes_at_stroke_start)
                         hinge.moves.push_back({top->seq, brush_stroke.pose.start, hinge.lever});
                 }
+                // Quad dyntopo: refine what the stroke stretched. After the pose block
+                // (which ties the lever to the stroke's own entry), before a tap-undo.
+                if (input.quad_dyntopo && UndoStack::global_pushes > pushes_at_stroke_start)
+                    app_quad_dyntopo_after_stroke(app);
                 if (touch_undo_on_commit) {
                     touch_undo_on_commit = false;
                     if (UndoStack::global_pushes > pushes_at_stroke_start)

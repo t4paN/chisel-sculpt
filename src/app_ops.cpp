@@ -29,6 +29,9 @@
 #include "brush_alpha.h"
 #include "scene_snapshot.h"
 #include "object_xform.h"
+#include "quad_dyntopo.h"
+#include <chrono>
+#include <memory>
 #if defined(__EMSCRIPTEN__)
 #include <emscripten/heap.h>
 #include <malloc.h>
@@ -1394,4 +1397,113 @@ void app_ops_remesh_and_merge(App& a) {
             }
         }
     }
+}
+
+// ---- Quad dyntopo -------------------------------------------------------------
+
+namespace {
+quad_dyntopo::Cache g_qdt;
+bool g_qdt_ok = false;   // this stroke's pen-down found a mesh it can refine
+}
+
+void app_topology_changed(App& a) {
+    auto& scene = a.scene;
+    // Same fixups as after a remesh: mirror pairs go by position from here on (and are
+    // dropped: nothing reads them while quad dyntopo is on), the working buffers,
+    // adjacency and the GPU's copy of the base come from the CPU mesh, the pick
+    // buffers are stale.
+    scene.set_mirror_topology(false);
+    Mesh& m = scene.active_mesh();
+    m.mirror_x_map.clear();
+    a.compute.mirror_map_vertex_count = 0;      // the GPU's copy is for the old numbering
+    scene.sync();
+    a.mesh     = &scene.active_mesh();
+    a.multires = &scene.active_multires();
+    app_refresh_active_gpu_residency(a);
+    a.screen_buffers_dirty = true;
+    a.brush_stroke.vertex_count = 0;
+    a.brush_stroke.phase = StrokePhase::NONE;
+}
+
+void app_quad_dyntopo_pen_down(App& a) {
+    auto& input = a.input;
+    auto& scene = a.scene;
+    g_qdt_ok = false;
+    if (input.interaction_mode != InputState::InteractionMode::EDIT || input.paint_mode) return;
+    MeshEntity& ent = scene.active_entity();
+    const char* why = nullptr;
+    const MultiresStack& mr = ent.multires;
+    if (mr.locked && (!mr.disp.empty() || mr.current_level != mr.base_level))
+        why = "Quad dyntopo: not on a mesh with subdivision levels";
+    else if (ent.mesh.has_uv() || ent.mesh.texture || ent.mesh.normal_map)
+        why = "Quad dyntopo: not on a mesh with UVs";
+    if (!why) {
+        scene.materialize_active_cpu();
+        g_qdt_ok = quad_dyntopo::cache_ensure(g_qdt, ent.mesh, ent.id, why);
+    }
+    if (why) {
+        static uint32_t told = 0xFFFFFFFFu;   // once per mesh, not every stroke
+        if (told != ent.id) {
+            told = ent.id;
+            std::snprintf(input.notification, sizeof(input.notification), "%s", why);
+            input.notification_timer = 4.0f;
+        }
+        std::printf("[quad-dyntopo] off for this stroke: %s\n", why);
+    }
+}
+
+void app_quad_dyntopo_after_stroke(App& a) {
+    auto& input = a.input;
+    auto& scene = a.scene;
+    if (!g_qdt_ok) return;
+    g_qdt_ok = false;
+    UndoStack& undo = scene.active_undo();
+    const UndoEntry* top = undo.peek_undo();
+    if (!top || top->kind != UndoEntry::Kind::STROKE) return;      // a paint or mask stroke
+    MeshEntity& ent = scene.active_entity();
+    Mesh& m = ent.mesh;
+    const auto t0 = std::chrono::steady_clock::now();
+    // What the stroke touched: a GPU-resident stroke hands it over with its positions;
+    // one that came down at pen-up left it in its own entry.
+    std::vector<uint32_t> touched;
+    scene.materialize_active_cpu(&touched);
+    if (touched.empty()) touched = top->verts;
+    const double ms_pull = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+    quad_dyntopo::Params p;
+    p.grow = input.quad_dyntopo_grow;
+    p.turn_cost = 10.0f;
+    if (std::getenv("CHISEL_QDT_BOTH")) p.mode = quad_dyntopo::Split::Both;
+    auto patch = std::make_shared<quad_dyntopo::TopoPatch>();
+    quad_dyntopo::AppStats st;
+    const uint32_t v0 = m.vertex_count(), t0n = m.tri_count();
+    const bool changed = quad_dyntopo::after_stroke(g_qdt, m, ent.id, touched, p, *patch, st);
+    std::printf("[quad-dyntopo] stroke touched %zu verts: %d splits (%d refused), %d paths, %d turns, %d rotations, "
+                "%d stuck, %d squared, %d gated | poles %d -> %d | %u v / %u t -> %u v / %u t\n",
+                touched.size(), st.refine.splits + st.close.splits, st.refine.refused + st.close.refused,
+                st.close.paths, st.close.turns, st.close.rotations, st.close.stuck, st.squared, st.refine.gated, st.poles0, changed ? st.poles1 : st.poles0,
+                v0, t0n, m.vertex_count(), m.tri_count());
+    if (!changed) {
+        std::printf("[quad-dyntopo]   nothing stretched past x%.2f (pull %.1f ms, sync %.1f ms)\n",
+                    p.grow, ms_pull, st.ms_sync);
+        return;
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const int level = ent.multires.base_level;
+    ent.multires = MultiresStack{};
+    multires_stack_init_from_lock(ent.multires, m, level, false);
+    UndoEntry e;
+    e.kind          = UndoEntry::Kind::TOPO;
+    e.topo          = patch;
+    e.with_previous = true;      // one Ctrl+Z takes it and the stroke under it
+    e.level         = level;
+    undo.push(std::move(e));
+    scene.mark_edited();
+    app_topology_changed(a);
+    quad_dyntopo::cache_stamp(g_qdt, scene.active_mesh(), ent.id);
+    std::printf("[quad-dyntopo]   pull %.1f ms, sync %.1f ms, square-up %.1f ms, refine %.2f ms, close %.1f ms, write %.1f ms, "
+                "refresh %.1f ms, undo %zu KB\n",
+                ms_pull, st.ms_sync, st.ms_square, st.refine.ms, st.close.ms, st.ms_write,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count(),
+                patch->bytes() >> 10);
 }

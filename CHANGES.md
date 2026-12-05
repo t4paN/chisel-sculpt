@@ -2,6 +2,14 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-05 — Quad dyntopo (experimental, off by default); .chisel keeps quads
+- New "Quad dyntopo (test)" checkbox under the remesh detail slider, with a "cut at" stretch slider. On a quad mesh (a Patch Layout result), a stroke that stretches quads past the bar gets them cut at pen-up, and only ever into quads. Cuts go across the direction that grew; odd ends are paired up by the cheapest run of extra cuts, and an end with no partner waits as a small fan for a later stroke to close. Not live during the stroke yet.
+- Cuts are judged against each quad's neighbourhood density from before any stroke, and only where the area around it grew. Smoothing slides vertices without growing the surface, and judged quad by quad it popped pockets of fine quads.
+- Square-up evens out the diamonds a pull makes where the grid runs diagonal to it: each quad is pulled toward the closest square of its own size, along the surface, before the cuts and after. It only touches quads the stroke made worse, and it runs threaded on the desktop. The cuts are judged on the shape as sculpted, not as squared, or the stretch it spreads over a bump's crown got cut there.
+- Only the quads that changed are rewritten; undo keeps just those, and normals are recomputed around them. One Ctrl+Z takes the cuts and their stroke together.
+- Refused, with a notice, on meshes with subdivision levels, UVs or paint layers, and on triangle meshes. Topological mirror is held to World Space while it is on.
+- .chisel files keep which triangles pair up into quads (a new chunk, skipped by older versions). A Patch Layout result used to reload as plain triangles.
+
 ## 2026-12-05 — Patch Layout: air bubbles and floating specks no longer refuse the merge
 - Before laying quads, the merged skin is split into its separate pieces. Air bubbles (sealed pockets inside the solid, left where a masked move or inflate pushed the skin through itself) face inward and are dropped; outside pieces under 0.5% of the surface are dropped as specks. A single leftover piece used to send the whole merge back to plain triangles, because the layout can't border a piece no path crosses. The merge notice says what was dropped; the plain fallback keeps every piece.
 
