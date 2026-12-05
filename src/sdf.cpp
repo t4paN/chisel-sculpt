@@ -4695,11 +4695,69 @@ static bool patch_layout_remesh(Mesh& m, std::string& note, bool gpu, int rings)
         std::printf("[patch-layout] %s\n", note.c_str());
         return false;
     }
-    const uint32_t nv = m.vertex_count();
     patch_layout::Graph g;
-    std::vector<double> V(size_t(nv) * 3);
-    for (uint32_t v = 0; v < nv; v++) { V[3*v] = m.pos_x[v]; V[3*v+1] = m.pos_y[v]; V[3*v+2] = m.pos_z[v]; }
-    std::vector<int32_t> F(m.indices.begin(), m.indices.end());
+    std::vector<double> V; std::vector<int32_t> F;
+    {   // Separate pieces: the layout needs a border on every piece, and a small one never gets a path through it,
+        // so one leftover piece refused the whole merge. Two kinds are dropped here. Air bubbles: a sealed pocket
+        // inside the solid (left where a masked move or inflate pushed the skin through itself) has a skin facing
+        // inward, so its enclosed volume has the opposite sign to the main piece's. Specks: outside pieces under
+        // 0.5% of the surface. The plain merge, the fallback on failure, keeps them all (2026-12-05).
+        const uint32_t nv0 = m.vertex_count();
+        const size_t nt = m.indices.size() / 3;
+        std::vector<uint32_t> par(nv0);
+        for (uint32_t v = 0; v < nv0; v++) par[v] = v;
+        auto find = [&](uint32_t x) { while (par[x] != x) { par[x] = par[par[x]]; x = par[x]; } return x; };
+        for (size_t t = 0; t < nt; t++) {
+            const uint32_t a = find(m.indices[3*t]);
+            for (int k = 1; k < 3; k++) { const uint32_t b = find(m.indices[3*t+k]); if (a != b) par[b] = a; }
+        }
+        std::vector<int> comp_of(nv0, -1); std::vector<double> vol, area;
+        std::vector<int> tcomp(nt);
+        for (size_t t = 0; t < nt; t++) {
+            const uint32_t root = find(m.indices[3*t]);
+            if (comp_of[root] < 0) { comp_of[root] = (int)vol.size(); vol.push_back(0.0); area.push_back(0.0); }
+            const int c = comp_of[root]; tcomp[t] = c;
+            const uint32_t i0 = m.indices[3*t], i1 = m.indices[3*t+1], i2 = m.indices[3*t+2];
+            const double ax = m.pos_x[i0], ay = m.pos_y[i0], az = m.pos_z[i0];
+            const double bx = m.pos_x[i1] - ax, by = m.pos_y[i1] - ay, bz = m.pos_z[i1] - az;
+            const double cx = m.pos_x[i2] - ax, cy = m.pos_y[i2] - ay, cz = m.pos_z[i2] - az;
+            const double nx_ = by * cz - bz * cy, ny_ = bz * cx - bx * cz, nz_ = bx * cy - by * cx;
+            vol[size_t(c)] += (ax * nx_ + ay * ny_ + az * nz_) / 6.0;
+            area[size_t(c)] += 0.5 * std::sqrt(nx_ * nx_ + ny_ * ny_ + nz_ * nz_);
+        }
+        const size_t nc = vol.size();
+        std::vector<char> keep(nc, 1);
+        int bubbles = 0, specks = 0;
+        if (nc > 1) {
+            size_t big = 0; double tot = 0.0;
+            for (size_t c = 0; c < nc; c++) { tot += area[c]; if (area[c] > area[big]) big = c; }
+            const double out_sign = vol[big] >= 0 ? 1.0 : -1.0;
+            for (size_t c = 0; c < nc; c++) {
+                if (c == big) continue;
+                if (vol[c] * out_sign < 0) { keep[c] = 0; bubbles++; }
+                else if (area[c] < 0.005 * tot) { keep[c] = 0; specks++; }
+                if (c < 40) std::printf("[patch-layout] piece %zu: %.2f%% of the surface, %s\n", c, 100.0 * area[c] / tot,
+                            !keep[c] ? (vol[c] * out_sign < 0 ? "air bubble (faces inward): dropped" : "speck: dropped") : "kept");
+            }
+        }
+        std::vector<int32_t> remap(nv0, -1);
+        for (size_t t = 0; t < nt; t++) {
+            if (!keep[size_t(tcomp[t])]) continue;
+            for (int k = 0; k < 3; k++) {
+                const uint32_t v = m.indices[3*t+k];
+                if (remap[v] < 0) { remap[v] = int32_t(V.size() / 3); V.push_back(m.pos_x[v]); V.push_back(m.pos_y[v]); V.push_back(m.pos_z[v]); }
+                F.push_back(remap[v]);
+            }
+        }
+        if (bubbles || specks) {
+            char bb[48] = "", sp[48] = "";
+            if (bubbles) std::snprintf(bb, sizeof bb, "%d air bubble%s", bubbles, bubbles == 1 ? "" : "s");
+            if (specks) std::snprintf(sp, sizeof sp, "%d floating speck%s", specks, specks == 1 ? "" : "s");
+            note = std::string("Patch Layout dropped ") + bb + (bubbles && specks ? " and " : "") + sp;
+            std::printf("[patch-layout] %s\n", note.c_str());
+        }
+    }
+    const uint32_t nv = uint32_t(V.size() / 3);
     std::printf("[patch-layout] %u verts\n", nv);
     // Dev: CHISEL_LAYOUT_IN_DUMP=path.obj saves the surface the layout gets, so chisel-layout
     // can iterate on it without the app (orc tuning, 2026-12-01).
@@ -6983,7 +7041,7 @@ VoxelMergeStatus voxel_merge_tick(Scene& scene, ComputeState& cs,
         // the patch layout's thread (the web: its fiber's pump): wait for it a frame at a time, the window stays live
         if (!j.layout || !j.layout->done.load()) return done(VoxelMergeStatus::Working);
         std::shared_ptr<LayoutRun> run = std::move(j.layout);
-        if (!run->ok) j.res.note = run->note;
+        if (!run->note.empty()) j.res.note = run->note;   // failure, or what the layout dropped
         Mesh welded = std::move(run->m);
         return finish_tail(welded);
     }

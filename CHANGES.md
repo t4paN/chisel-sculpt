@@ -2,6 +2,9 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-05 — Patch Layout: air bubbles and floating specks no longer refuse the merge
+- Before laying quads, the merged skin is split into its separate pieces. Air bubbles (sealed pockets inside the solid, left where a masked move or inflate pushed the skin through itself) face inward and are dropped; outside pieces under 0.5% of the surface are dropped as specks. A single leftover piece used to send the whole merge back to plain triangles, because the layout can't border a piece no path crosses. The merge notice says what was dropped; the plain fallback keeps every piece.
+
 ## 2026-12-05 — Patch Layout: less stretch from the size fit
 - The size fit's later rounds correct the quad count only. Their per-patch size boosts evened quad sizes out, but a boosted patch's rows no longer matched its neighbours' along shared sides, and relax paid for it in stretch and shear bands. Quad sizes come out a little less even; shapes clearly better, with fewer poles. `CHISEL_FIT_BOOST=1` brings the boosts back (dev).
 
