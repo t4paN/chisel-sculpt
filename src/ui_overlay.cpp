@@ -1740,6 +1740,21 @@ void draw_settings_menu_items(InputState& input, MultiresInfo mres, bool sync_ta
                                  "Anything other than x1 reworks the WHOLE mesh, so it\n"
                                  "takes longer. Ctrl+click to type an exact value.");
 
+            ImGui::Checkbox("Quad dyntopo (test)", &input.quad_dyntopo);
+            if (ImGui::IsItemHovered())
+                ui_skin_menu_tip("On: after every sculpt stroke, quads the stroke stretched\n"
+                                 "are cut across the stretch, into quads only. Where a cut\n"
+                                 "ends it leaves a 3/5 pole pair.\n\n"
+                                 "Needs an all-quad mesh (Quad Patch Layout) with no\n"
+                                 "subdivision levels, UVs or paint layers.\n"
+                                 "Mirror works in World Space while it is on.\n"
+                                 "Not saved - it is off at every launch.");
+            ImGui::SetNextItemWidth(mw);
+            ImGui::SliderFloat("##qdtGrow", &input.quad_dyntopo_grow, 1.2f, 3.0f, "cut at x%.2f stretch");
+            if (ImGui::IsItemHovered())
+                ui_skin_menu_tip("A quad is cut once it is this many times its size\n"
+                                 "before you started sculpting it. Lower = more quads.");
+
             ImGui::Separator();
 
             draw_appearance_menu_items(input);

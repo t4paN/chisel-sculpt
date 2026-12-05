@@ -65,7 +65,7 @@ public:
     // renderer_) are no-ops until 2c starts marking the CPU copy dirty — so this is
     // behavior-neutral groundwork: the call sites are placed now, the pos body lands
     // with 2c without touching any consumer again.
-    void materialize_active_cpu();
+    void materialize_active_cpu(std::vector<uint32_t>* pulled = nullptr);
 
     // ---- GPU sync ----
     // Bind the active entity into the working set (bind_active_) and refresh any

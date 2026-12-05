@@ -103,6 +103,7 @@ void UndoStack::push(UndoEntry&& e) {
     if (e.kind == UndoEntry::Kind::MASK && e.verts.empty()) return;
     if (e.kind == UndoEntry::Kind::PAINT && e.verts.empty()) return;
     if (e.kind == UndoEntry::Kind::PROJECTION && e.before.empty()) return;
+    if (e.kind == UndoEntry::Kind::TOPO && !e.topo) return;
     for (const auto& r : redo_stack) total_bytes -= entry_bytes(r);
     redo_stack.clear();
     total_bytes += entry_bytes(e);
@@ -249,6 +250,19 @@ void UndoStack::bring_to_pose(UndoEntry& e, Scene& scene) {
 }
 
 bool UndoStack::apply(UndoEntry& e, MeshEntity& ent, Scene& scene, bool forward) {
+    if (e.kind == UndoEntry::Kind::TOPO) {
+        if (!e.topo || scene.active_mesh_id() != ent.id) return false;
+        // Strokes undone just before this were reverted on the GPU; the patch rewrites
+        // the CPU mesh, so that has to come down first.
+        scene.materialize_active_cpu();
+        quad_dyntopo::topo_patch_apply(ent.mesh, *e.topo, forward);
+        // No levels when the patch was made, none now: the base is the mesh.
+        const int level = ent.multires.base_level;
+        ent.multires = MultiresStack{};
+        multires_stack_init_from_lock(ent.multires, ent.mesh, level, false);   // pairs: on demand
+        topo_applied = true;
+        return false;
+    }
     // Positions captured before an object transform get carried into today's pose
     // first; everything below then applies them as if no transform had happened.
     bring_to_pose(e, scene);

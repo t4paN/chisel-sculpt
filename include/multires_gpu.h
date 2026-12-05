@@ -118,7 +118,10 @@ struct MultiresGPU {
     // (banded readback, inverse of upload_disp_partial), then clear the dirty set.
     // No-op unless cpu_dirty. Call before any CPU read of the active level's
     // disp/base/pos. `vbo_pos` is the active entity's working position VBO (offset 0).
-    void materialize_cpu(MultiresStack& stack, Mesh& mesh, const gpu::Buffer& vbo_pos);
+    // `pulled` (optional): the vertex ids that were stale, appended. After a stroke that is
+    // the stroke's touched set, which quad dyntopo works from.
+    void materialize_cpu(MultiresStack& stack, Mesh& mesh, const gpu::Buffer& vbo_pos,
+                         std::vector<uint32_t>* pulled = nullptr);
 
     void cleanup();
     // The same for this mesh's snapshot and stale-list buffers (see

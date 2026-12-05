@@ -1,6 +1,8 @@
 #pragma once
 #include "mesh.h"
 #include "multires_stack.h"
+#include "quad_dyntopo.h"
+#include <memory>
 #include "object_xform.h"
 #include <algorithm>
 #include <cstdint>
@@ -12,7 +14,7 @@ struct MeshEntity;
 struct ComputeState;
 
 struct UndoEntry {
-    enum class Kind { STROKE, PROJECTION, MASK, LEVEL, PAINT, DENSITY };
+    enum class Kind { STROKE, PROJECTION, MASK, LEVEL, PAINT, DENSITY, TOPO };
     Kind kind = Kind::STROKE;
 
     // --- STROKE fields ---
@@ -63,6 +65,13 @@ struct UndoEntry {
     int from_level = 0;
     int to_level   = 0;
 
+    // --- TOPO fields (quad dyntopo: the refine that followed a stroke) ---
+    // Ids below the patch's old vertex count never change, so the stroke under it applies
+    // as recorded once this is undone. Entries apply strictly newest-first.
+    std::shared_ptr<quad_dyntopo::TopoPatch> topo;
+    // One Ctrl+Z takes this and the entry under it (the stroke it followed); one redo puts both back.
+    bool with_previous = false;
+
     // Position on the scene-wide edit clock, stamped by UndoStack::push. SceneSnapshot
     // ages against it, and the pose brush finds its lever moves by it.
     uint64_t seq = 0;
@@ -100,6 +109,9 @@ public:
     static uint64_t next_seq() { return ++global_pushes; }
 
     void push(UndoEntry&& e);
+    // Set by an undo / redo that changed the mesh's topology (a TOPO entry). The caller
+    // owns the consequences (mirror map, GPU buffers) and clears it.
+    bool topo_applied = false;
     bool can_undo() const { return !undo_stack.empty(); }
     bool can_redo() const { return !redo_stack.empty(); }
 
@@ -157,7 +169,9 @@ private:
 
     static size_t entry_bytes(const UndoEntry& e) {
         size_t b;
-        if (e.kind == UndoEntry::Kind::PROJECTION ||
+        if (e.kind == UndoEntry::Kind::TOPO) {
+            b = e.topo ? e.topo->bytes() : 0;
+        } else if (e.kind == UndoEntry::Kind::PROJECTION ||
             e.kind == UndoEntry::Kind::LEVEL) {
             b = e.before.bytes();
         } else if (e.kind == UndoEntry::Kind::MASK ||

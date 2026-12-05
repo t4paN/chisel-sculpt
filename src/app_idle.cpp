@@ -905,10 +905,21 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
                           "Undid object %s", xforms.last_label());
             input.notification_timer = 1.5f;
         } else {
-            const UndoEntry* top = scene.active_undo().peek_undo();
-            const uint64_t seq = top ? top->seq : 0;
-            cascade_active(scene.active_undo().undo(scene.active_entity(), scene));
-            scene.active_entity().pose.on_undo(seq);
+            // One Ctrl+Z takes an entry and whatever rides on it: a quad dyntopo refine
+            // sits on top of the stroke it followed and goes back with it.
+            for (;;) {
+                const UndoEntry* top = scene.active_undo().peek_undo();
+                if (!top) break;
+                const uint64_t seq = top->seq;
+                const bool more = top->with_previous;
+                cascade_active(scene.active_undo().undo(scene.active_entity(), scene));
+                if (scene.active_undo().topo_applied) {
+                    scene.active_undo().topo_applied = false;
+                    app_topology_changed(a);
+                }
+                scene.active_entity().pose.on_undo(seq);
+                if (!more) break;
+            }
             print_undo_top("ctrl-z");
         }
         screen_buffers_dirty = true;
@@ -923,10 +934,20 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
                           "Redid object %s", xforms.last_label());
             input.notification_timer = 1.5f;
         } else {
-            const UndoEntry* top = scene.active_undo().peek_redo();
-            const uint64_t seq = top ? top->seq : 0;
-            cascade_active(scene.active_undo().redo(scene.active_entity(), scene));
-            scene.active_entity().pose.on_redo(seq);
+            // ...and one redo puts the stroke back with the refine that followed it.
+            for (;;) {
+                const UndoEntry* top = scene.active_undo().peek_redo();
+                if (!top) break;
+                const uint64_t seq = top->seq;
+                cascade_active(scene.active_undo().redo(scene.active_entity(), scene));
+                if (scene.active_undo().topo_applied) {
+                    scene.active_undo().topo_applied = false;
+                    app_topology_changed(a);
+                }
+                scene.active_entity().pose.on_redo(seq);
+                const UndoEntry* next = scene.active_undo().peek_redo();
+                if (!next || !next->with_previous) break;
+            }
             print_undo_top("ctrl-shift-z");
         }
         screen_buffers_dirty = true;

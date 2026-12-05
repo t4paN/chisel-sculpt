@@ -365,7 +365,8 @@ void multires_sync_paint(MultiresStack& stack, const Mesh& working) {
 
 void multires_stack_init_from_lock(MultiresStack& stack,
                                    const Mesh& locked_mesh,
-                                   int icosphere_level) {
+                                   int icosphere_level,
+                                   bool with_mirror) {
     stack.base = locked_mesh;
     stack.base_level = icosphere_level;
     stack.current_level = icosphere_level;
@@ -391,6 +392,8 @@ void multires_stack_init_from_lock(MultiresStack& stack,
     stack.base.density.clear();
     stack.base.paint_layers = PaintLayerStack{};   // the entity's mesh owns them
 
+    stack.base_mirror.clear();
+    if (!with_mirror) return;
     build_mirror_spatial(stack.base, stack.base_mirror);
 
     uint32_t V = (uint32_t)stack.base_mirror.size();

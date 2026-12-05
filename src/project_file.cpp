@@ -78,6 +78,11 @@ static constexpr uint8_t  MTEX_FORMAT = 1;
 // id, u8 format, u32 name length + bytes, u32 image byte count + bytes, u32 float count +
 // map_pos, u32 float count + map_norm. A reader that predates it just skips the chunk.
 static constexpr uint8_t  MNRM_FORMAT = 1;
+// Which triangles pair up into quads (2026-12-05): QUAD, u32 entity id, u8 format, u32 triangle count, then 2 bits
+// per triangle, 4 to a byte, low bits first: 0-2 = the edge that is the quad's hidden diagonal, 3 = a lone triangle.
+// The working mesh's triangles. Without it a Patch Layout result reloads as plain triangles, and quad tools refuse
+// it. A reader that predates it skips the chunk.
+static constexpr uint8_t  QUAD_FORMAT = 1;
 
 struct ChunkHeader {
     char     tag[4];
@@ -460,6 +465,23 @@ static void write_mnrm_chunk(std::ofstream& f, const EntityRecord& e) {
     write_chunk_end(f, sp);
 }
 
+static void write_quad_chunk(std::ofstream& f, const EntityRecord& e) {
+    const Mesh& m = e.mesh;
+    const uint32_t tc = m.tri_count();
+    std::vector<uint8_t> packed((tc + 3) / 4, 0);
+    for (uint32_t t = 0; t < tc; ++t) {
+        const uint8_t k = m.quad_diag[t] > 2 ? 3 : m.quad_diag[t];
+        packed[t >> 2] |= uint8_t(k << ((t & 3) * 2));
+    }
+    std::streampos sp;
+    write_chunk_begin(f, "QUAD", sp);
+    write_u32(f, e.id);
+    write_u8(f, QUAD_FORMAT);
+    write_u32(f, tc);
+    write_raw(f, packed.data(), packed.size());
+    write_chunk_end(f, sp);
+}
+
 // MLYR: u32 entity id, u8 format, u32 name length + bytes, u8 flags (1 = visible).
 static void write_mlyr_chunk(std::ofstream& f, const EntityRecord& e) {
     std::streampos sp;
@@ -486,6 +508,7 @@ SaveResult save_project(const char* path, const ProjectData& data) {
         write_enty_chunk(f, e);
         if (!e.mesh.paint_layers.empty()) write_layr_chunk(f, e);
         write_mlyr_chunk(f, e);
+        if (!e.mesh.quad_diag.empty() && e.mesh.quad_diag.size() == e.mesh.tri_count()) write_quad_chunk(f, e);
         const Mesh& tm = mtex_source(e);
         if (tm.texture && tm.has_uv()) {
             if (tm.texture->encoded.empty()) encode_png(*tm.texture);
@@ -974,6 +997,26 @@ static bool read_mtex_chunk(ChunkReader& r, ProjectData& data) {
     return true;
 }
 
+// QUAD (see write_quad_chunk). It lands on the record's mesh; load_entities puts it back after a locked stack
+// rebuilds the working mesh, and drops it there if the triangle count doesn't match.
+static bool read_quad_chunk(ChunkReader& r, ProjectData& data) {
+    uint32_t eid, tc;
+    uint8_t format;
+    if (!r.read_u32(eid) || !r.read_u8(format) || format == 0 || format > QUAD_FORMAT) return false;
+    EntityRecord* e = nullptr;
+    for (EntityRecord& c : data.entities) if (c.id == eid) e = &c;
+    if (!e || !r.read_u32(tc) || (size_t(tc) + 3) / 4 > r.remaining()) return false;
+    std::vector<uint8_t> packed((size_t(tc) + 3) / 4);
+    if (!packed.empty() && !r.read_raw(packed.data(), packed.size())) return false;
+    std::vector<uint8_t>& qd = e->mesh.quad_diag;
+    qd.resize(tc);
+    for (uint32_t t = 0; t < tc; ++t) {
+        const uint8_t k = (packed[t >> 2] >> ((t & 3) * 2)) & 3;
+        qd[t] = k == 3 ? 0xFF : k;
+    }
+    return true;
+}
+
 // MNRM (see write_mnrm_chunk). Off = the mesh keeps its colour and loses only the map.
 static bool read_mnrm_chunk(ChunkReader& r, ProjectData& data) {
     uint32_t eid, len, nbytes, npos, nnorm;
@@ -1050,6 +1093,9 @@ static LoadResult load_project_v2(std::ifstream& f, std::streamoff file_size,
         } else if (std::memcmp(hdr.tag, "MTEX", 4) == 0) {
             if (!read_mtex_chunk(cr, data))
                 std::printf("[load] a mesh's texture didn't read back: it loads untextured\n");
+        } else if (std::memcmp(hdr.tag, "QUAD", 4) == 0) {
+            if (!read_quad_chunk(cr, data))
+                std::printf("[load] a mesh's quad pairing didn't read back: it loads as triangles\n");
         } else if (std::memcmp(hdr.tag, "MNRM", 4) == 0) {
             if (!read_mnrm_chunk(cr, data))
                 std::printf("[load] a mesh's normal map didn't read back: it loads without it\n");
