@@ -17,6 +17,7 @@
 // pieces). So it refines the stretched flanks of a stroke, not the crown, and never below the mesh's own density.
 //   Both    - any direction past the bar: split 1 -> 4.
 //   Stretch - only the direction that grew: 1 -> 2, the cut running across the stretch.
+#include <array>
 #include <cstdint>
 #include <unordered_set>
 #include <vector>
@@ -52,7 +53,7 @@ struct Params {
     int   pair_reach   = 4000;   // close: search states before an end gives up
     int   relax_rounds = 2;      // per pass, on the new quads
     int   close_relax  = 6;      // at pen-up, on everything the stroke made
-    int   square_rounds = 150;   // app pen-up: square-up rounds (before and after the cuts), 0 = off
+    int   square_rounds = 70;    // app pen-up: square-up rounds at step 1.0 (= 150 at 0.5) (before and after the cuts), 0 = off
     float square_aspect = 1.4f;  // ...on quads stretched past this (sides or diagonals)
     float square_lean   = 20.0f; // ...or leaning past this many degrees
     bool  relax_ring   = true;
@@ -107,15 +108,19 @@ namespace quad_dyntopo {
 // Vertex ids below vc0 never change, so the stroke entry under this one still applies once this is undone.
 struct TopoPatch {
     uint32_t vc0 = 0, vc1 = 0;
-    std::vector<uint32_t> idx0, idx1;
-    std::vector<uint8_t>  qd0, qd1;
+    // Only the triangle slots that changed: tc0/tc1 = triangle counts before/after; for each slot in `slots`, its 3
+    // indices + quad_diag before (if slot < tc0) and after (if slot < tc1). Slots past the shorter count are all in it.
+    uint32_t tc0 = 0, tc1 = 0;
+    std::vector<uint32_t> slots;
+    std::vector<uint32_t> idx0, idx1;          // 3 per slot (unused rows zero)
+    std::vector<uint8_t>  qd0, qd1;            // 1 per slot
     std::vector<uint32_t> moved;               // old vertices relax slid
     std::vector<float>    moved0, moved1;      // xyz before / after
     std::vector<float>    add_pos;             // xyz of vertices vc0..vc1
     std::vector<uint32_t> add_color;           // empty if the mesh has no colour
     std::vector<float>    add_mask, add_density;
     size_t bytes() const {
-        return (idx0.size() + idx1.size() + moved.size() + add_color.size()) * 4 + qd0.size() + qd1.size()
+        return (slots.size() + idx0.size() + idx1.size() + moved.size() + add_color.size()) * 4 + qd0.size() + qd1.size()
              + (moved0.size() + moved1.size() + add_pos.size() + add_mask.size() + add_density.size()) * 4;
     }
 };
@@ -126,8 +131,15 @@ void topo_patch_apply(::Mesh& m, const TopoPatch& p, bool forward);
 // it was made from is gone: another entity, an undo across a refine, a remesh.
 struct Cache {
     Mesh     q;
+    // Where each face lives in the sculpt mesh's triangle list, so a stroke rewrites only the faces it changed:
+    // its triangle slots (a quad 2, a waiting n-gon n-2), each slot's face, and the faces as last written.
+    std::vector<std::array<int, 6>> ftri;
+    std::vector<uint8_t>            fnt;
+    std::vector<int>                towner;
+    std::vector<Face>               Fw;
     bool     valid = false;
     uint32_t entity = 0, topo = 0, vc = 0, tc = 0, first = 0, last = 0;
+    uint64_t ihash = 0;   // of the whole triangle list: the slot map is only good for exactly that list
 };
 // Pen-down. False (and why) if the mesh can't be used: lone triangles, paint layers.
 bool cache_ensure(Cache& c, const ::Mesh& m, uint32_t entity, const char*& why);
@@ -139,6 +151,7 @@ struct AppStats {
     int    poles0 = 0, poles1 = 0;
     double ms_sync = 0, ms_write = 0, ms_square = 0;
     int    squared = 0;          // vertices square-up moved (both rounds)
+    double ms_patch = 0, ms_wmesh = 0, ms_adj = 0, ms_norm = 0;   // ms_write, broken down
     int    nv_refined = 0;       // vertex count after the cut passes: past it, close() made them
 };
 // Pen-up: refine what the stroke touched and write it into m (indices, quad_diag, new vertices with colour /

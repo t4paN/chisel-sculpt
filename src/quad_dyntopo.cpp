@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <atomic>
+#include <thread>
 #include <functional>
 #include <cmath>
 #include <cstdio>
@@ -357,6 +359,7 @@ struct Shell {
 };
 
 void square_relax(Mesh& m, const std::vector<int>& verts, int rounds, float step, float settle = 0) {
+    auto prof0 = std::chrono::steady_clock::now();
     std::vector<int> movers;
     for (int v : verts) {
         bool ok = !m.vf[v].empty();
@@ -392,69 +395,122 @@ void square_relax(Mesh& m, const std::vector<int>& verts, int rounds, float step
         sh.home.resize(movers.size());
         for (size_t i = 0; i < movers.size(); ++i) sh.home[i] = idx[m.vf[movers[i]][0]];
     }
-    std::vector<V3> acc(movers.size()), nacc(movers.size());
-    std::vector<float> cnt(movers.size());
-    std::vector<std::array<int, 4>> fslot(faces.size());
-    for (size_t j = 0; j < faces.size(); ++j)
-        for (int k = 0; k < 4; ++k) { auto it = slot.find(m.F[faces[j]].v[k]); fslot[j][k] = it == slot.end() ? -1 : it->second; }
-    for (int r = 0; r < rounds; ++r) {
-        std::fill(acc.begin(), acc.end(), V3{ 0, 0, 0 });
-        std::fill(cnt.begin(), cnt.end(), 0.0f);
-        std::fill(nacc.begin(), nacc.end(), V3{ 0, 0, 0 });
-        for (size_t j = 0; j < faces.size(); ++j) {
-            const Face& f = m.F[faces[j]];
-            V3 p[4], c{ 0, 0, 0 };
-            for (int k = 0; k < 4; ++k) { p[k] = P(m, f.v[k]); c = c + p[k] * 0.25f; }
-            V3 nraw = cross(p[2] - p[0], p[3] - p[1]);
-            V3 n = unit(nraw);
-            V3 t = unit(p[0] - c);
-            t = unit(t - n * dot(t, n));
-            V3 b = cross(n, t);
-            // z = (1/4) sum q_k (-i)^k : the square's centre-to-corner-0 vector (rotation and scale in one)
-            float zr = 0, zi = 0;
-            for (int k = 0; k < 4; ++k) {
-                float qr = dot(p[k] - c, t), qi = dot(p[k] - c, b);
-                // multiply by (-i)^k
-                float rr = qr, ii = qi;
-                for (int j = 0; j < k; ++j) { float tmp = rr; rr = ii; ii = -tmp; }
-                zr += rr * 0.25f; zi += ii * 0.25f;
-            }
-            float tr = zr, ti = zi;   // target_k = z * i^k
-            for (int k = 0; k < 4; ++k) {
-                const int sl = fslot[j][k];
-                if (sl >= 0) {
-                    V3 target = c + t * tr + b * ti;
-                    acc[sl] = acc[sl] + (target - p[k]);
-                    nacc[sl] = nacc[sl] + nraw;   // a mover's faces are all in `faces`: this is its vertex normal
-                    cnt[sl] += 1.0f;
-                }
-                float tmp = tr; tr = -ti; ti = tmp;   // times i
-            }
-        }
-        float moved = 0;
-        // Back onto the surface as it was every 4th round: between snaps a vertex only drifts by its steps' curvature
-        // error, and the snap (a walk over nearby faces) is most of the cost.
-        const bool snap = (r & 3) == 3 || r == rounds - 1;
+    // Per face (as fit each round): where its square wants each corner, as an offset, and its area normal.
+    // Per mover: which (face, corner) it reads, flat. Two phases a round, faces then movers, so threads never
+    // write what another reads in the same phase.
+    std::vector<std::array<V3, 4>> want(faces.size());
+    std::vector<V3> fnorm(faces.size());
+    std::vector<int> rd_off(movers.size() + 1, 0), rd;
+    {
+        std::unordered_map<int, int> fidx;
+        for (size_t j = 0; j < faces.size(); ++j) fidx[faces[j]] = int(j);
         for (size_t i = 0; i < movers.size(); ++i) {
-            if (cnt[i] == 0) continue;
-            int v = movers[i];
-            V3 d = acc[i] * (1.0f / cnt[i]), nn = unit(nacc[i]);
-            moved = std::max(moved, dot(d, d));
-            d = d - nn * dot(d, nn);
-            V3 q = P(m, v) + d * step;
-            if (snap) q = sh.project(int(i), q);
-            m.V[3 * v] = q.x; m.V[3 * v + 1] = q.y; m.V[3 * v + 2] = q.z;
-        }
-        if (moved < settle * settle) {   // nothing is going anywhere any more: snap and stop
-            if (!snap)
-                for (size_t i = 0; i < movers.size(); ++i) {
-                    int v = movers[i];
-                    V3 q = sh.project(int(i), P(m, v));
-                    m.V[3 * v] = q.x; m.V[3 * v + 1] = q.y; m.V[3 * v + 2] = q.z;
-                }
-            break;
+            for (int f : m.vf[movers[i]]) {
+                const Face& F = m.F[f];
+                for (int k = 0; k < 4; ++k) if (F.v[k] == movers[i]) rd.push_back(fidx[f] * 4 + k);
+            }
+            rd_off[i + 1] = int(rd.size());
         }
     }
+    auto fit = [&](size_t j) {
+        const Face& f = m.F[faces[j]];
+        V3 p[4], c{ 0, 0, 0 };
+        for (int k = 0; k < 4; ++k) { p[k] = P(m, f.v[k]); c = c + p[k] * 0.25f; }
+        V3 nraw = cross(p[2] - p[0], p[3] - p[1]);
+        V3 n = unit(nraw);
+        V3 t = unit(p[0] - c);
+        t = unit(t - n * dot(t, n));
+        V3 b = cross(n, t);
+        // z = (1/4) sum q_k (-i)^k : the square's centre-to-corner-0 vector (rotation and scale in one)
+        float zr = 0, zi = 0;
+        for (int k = 0; k < 4; ++k) {
+            float rr = dot(p[k] - c, t), ii = dot(p[k] - c, b);
+            for (int q = 0; q < k; ++q) { float tmp = rr; rr = ii; ii = -tmp; }   // times (-i)^k
+            zr += rr * 0.25f; zi += ii * 0.25f;
+        }
+        float tr = zr, ti = zi;   // target_k = c + z * i^k
+        for (int k = 0; k < 4; ++k) {
+            want[j][k] = c + t * tr + b * ti - p[k];
+            float tmp = tr; tr = -ti; ti = tmp;
+        }
+        fnorm[j] = nraw;   // a mover's faces are all in `faces`: their sum is its vertex normal
+    };
+    // returns the squared length of its unscaled move (for the settle test)
+    auto move = [&](size_t i, bool snap) {
+        if (rd_off[i] == rd_off[i + 1]) return 0.0f;
+        V3 d{ 0, 0, 0 }, nn{ 0, 0, 0 };
+        for (int r = rd_off[i]; r < rd_off[i + 1]; ++r) { d = d + want[rd[r] >> 2][rd[r] & 3]; nn = nn + fnorm[rd[r] >> 2]; }
+        d = d * (1.0f / float(rd_off[i + 1] - rd_off[i]));
+        nn = unit(nn);
+        const float mv = dot(d, d);
+        d = d - nn * dot(d, nn);
+        const int v = movers[i];
+        V3 q = P(m, v) + d * step;
+        if (snap) q = sh.project(int(i), q);
+        m.V[3 * v] = q.x; m.V[3 * v + 1] = q.y; m.V[3 * v + 2] = q.z;
+        return mv;
+    };
+    auto snap_all = [&](size_t i0, size_t i1) {
+        for (size_t i = i0; i < i1; ++i) {
+            const int v = movers[i];
+            V3 q = sh.project(int(i), P(m, v));
+            m.V[3 * v] = q.x; m.V[3 * v + 1] = q.y; m.V[3 * v + 2] = q.z;
+        }
+    };
+    // Threads: started once for all the rounds, meeting at a barrier between phases (a fresh set each round cost
+    // more than the work). Small jobs stay on this thread.
+    unsigned nt = 1;
+#ifndef __EMSCRIPTEN__   // the web build has no threads
+    if (movers.size() >= 256)   // ~100 movers a thread at least, or the meeting costs more than the work
+        nt = std::max(1u, std::min({ std::thread::hardware_concurrency(), 12u, unsigned(movers.size() / 100) }));
+#endif
+    std::vector<float> mx(nt, 0.0f);
+    // A spinning barrier: the phases are tens of microseconds, and waking sleeping threads takes about as long.
+    std::atomic<unsigned> arrived{ 0 }, generation{ 0 };
+    auto barrier = [&]() {
+        const unsigned gen = generation.load(std::memory_order_acquire);
+        if (arrived.fetch_add(1, std::memory_order_acq_rel) + 1 == nt) {
+            arrived.store(0, std::memory_order_relaxed);
+            generation.fetch_add(1, std::memory_order_acq_rel);
+        } else {
+            while (generation.load(std::memory_order_acquire) == gen) std::this_thread::yield();
+        }
+    };
+    auto worker = [&](unsigned w) {
+        const size_t f0 = faces.size() * w / nt, f1 = faces.size() * (w + 1) / nt;
+        const size_t m0 = movers.size() * w / nt, m1 = movers.size() * (w + 1) / nt;
+        for (int r = 0; r < rounds; ++r) {
+            for (size_t j = f0; j < f1; ++j) fit(j);
+            if (nt > 1) barrier();
+            // Back onto the surface as it was every 4th round: between snaps a vertex only drifts by its steps'
+            // curvature error, and the snap (a walk over nearby faces) is most of the cost.
+            const bool snap = (r & 3) == 3 || r == rounds - 1;
+            float local = 0;
+            for (size_t i = m0; i < m1; ++i) local = std::max(local, move(i, snap));
+            mx[w] = local;
+            if (nt > 1) barrier();
+            float moved = 0;
+            for (float x : mx) moved = std::max(moved, x);
+            if (moved < settle * settle) {   // nothing is going anywhere any more: snap and stop (all threads agree)
+                if (!snap) snap_all(m0, m1);
+                return;
+            }
+        }
+    };
+    auto prof1 = std::chrono::steady_clock::now();
+    if (nt == 1) worker(0);
+#ifndef __EMSCRIPTEN__
+    else {
+        std::vector<std::thread> pool;
+        for (unsigned w = 1; w < nt; ++w) pool.emplace_back(worker, w);
+        worker(0);
+        for (std::thread& th : pool) th.join();
+    }
+#endif
+    if (std::getenv("QDT_SQPROF"))
+        std::printf("    square_relax: %zu movers, %zu faces, %u threads | setup %.1f ms, rounds %.1f ms\n", movers.size(), faces.size(), nt,
+                    std::chrono::duration<double, std::milli>(prof1 - prof0).count(),
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prof1).count());
 }
 
 // The cost of a face's fill once these sides are split: a turn leaves a pole pair.
@@ -561,7 +617,7 @@ std::vector<int> out_of_shape(const Mesh& m, const std::vector<int>& region, flo
     return out;
 }
 
-void square_up_settled(Mesh& m, const std::vector<int>& verts, int rounds, float settle) { square_relax(m, verts, rounds, 0.5f, settle); }
+void square_up_settled(Mesh& m, const std::vector<int>& verts, int rounds, float settle) { square_relax(m, verts, rounds, 1.0f, settle); }
 
 void vertex_normal(const Mesh& m, int v, float n[3]) {
     V3 r = vnormal(m, v);
@@ -747,7 +803,19 @@ uint32_t avg_rgba(uint32_t a, uint32_t b, uint32_t c, uint32_t d, int n) {
 }  // namespace
 
 // The cache's own fingerprint of the mesh it was made from (topo_version moves on every adjacency rebuild).
+// Writes are in place now, so a triangle list rearranged behind the cache's back would be written over wrongly:
+// fingerprint all of it (about a millisecond at 550k tris), not just its ends.
+static uint64_t index_hash(const ::Mesh& m) {
+    uint64_t h0 = 1469598103934665603ull, h1 = 0x9E3779B97F4A7C15ull;
+    const size_t n = m.indices.size();
+    size_t i = 0;
+    for (; i + 1 < n; i += 2) { h0 = (h0 ^ m.indices[i]) * 1099511628211ull; h1 = (h1 ^ m.indices[i + 1]) * 0x100000001B3ull; }
+    if (i < n) h0 = (h0 ^ m.indices[i]) * 1099511628211ull;
+    return h0 ^ (h1 * 31);
+}
+
 void cache_stamp(Cache& c, const ::Mesh& m, uint32_t entity) {
+    c.ihash = index_hash(m);
     c.entity = entity; c.topo = m.topo_version; c.vc = m.vertex_count(); c.tc = m.tri_count();
     c.first = m.indices.empty() ? 0 : m.indices.front();
     c.last  = m.indices.empty() ? 0 : m.indices.back();
@@ -756,7 +824,8 @@ void cache_stamp(Cache& c, const ::Mesh& m, uint32_t entity) {
 namespace {
 bool matches(const Cache& c, const ::Mesh& m, uint32_t entity) {
     return c.valid && c.entity == entity && c.topo == m.topo_version && c.vc == m.vertex_count()
-        && c.tc == m.tri_count() && !m.indices.empty() && c.first == m.indices.front() && c.last == m.indices.back();
+        && c.tc == m.tri_count() && !m.indices.empty() && c.first == m.indices.front() && c.last == m.indices.back()
+        && c.ihash == index_hash(m);
 }
 int count_poles(const Mesh& q) {
     int n = 0;
@@ -778,6 +847,7 @@ bool cache_ensure(Cache& c, const ::Mesh& m, uint32_t entity, const char*& why) 
     // Lone triangles: a fan an earlier stroke left where a cut end found no partner. Each connected group of them is
     // one 5- to 8-sided face; its straightest corners are the cut midpoints. Anything else is a real triangle mesh.
     std::vector<Face> waiting;
+    std::vector<std::vector<uint32_t>> waiting_tris;
     {
         std::unordered_map<uint64_t, uint32_t> edge;   // directed edge of a lone tri -> tri
         std::vector<uint32_t> lone;
@@ -856,14 +926,26 @@ bool cache_ensure(Cache& c, const ::Mesh& m, uint32_t entity, const char*& why) 
             Face f;
             f.n = uint8_t(n); f.cm = 0;
             for (int k = 0; k < n; ++k) { f.v[k] = cyc[k]; if (!mid[k]) f.cm |= uint8_t(1u << k); }
+            if (tris.size() != size_t(n - 2)) {   // a vertex inside the group: not a fan of one face
+                why = "Quad dyntopo: this mesh has triangles too, it needs all quads";
+                return false;
+            }
             waiting.push_back(f);
+            waiting_tris.push_back(tris);
         }
     }
     std::vector<int> quads;
     quads.reserve(size_t(tc) * 2);
+    c.ftri.clear(); c.fnt.clear();
+    c.towner.assign(tc, -1);
     for (uint32_t t = 0; t < tc; ++t) {
         const int u = mate[t];
         if (u < 0 || uint32_t(u) < t) continue;
+        {
+            const int fi = int(c.ftri.size());
+            c.ftri.push_back({ int(t), u, -1, -1, -1, -1 }); c.fnt.push_back(2);
+            c.towner[t] = fi; c.towner[u] = fi;
+        }
         const uint32_t* i = &m.indices[size_t(t) * 3];
         const int k = kd[t];
         const uint32_t a = i[k], b = i[(k + 1) % 3], cc = i[(k + 2) % 3];
@@ -876,7 +958,14 @@ bool cache_ensure(Cache& c, const ::Mesh& m, uint32_t entity, const char*& why) 
     const uint32_t vc = m.vertex_count();
     c.q.V.resize(size_t(vc) * 3);
     for (uint32_t v = 0; v < vc; ++v) { c.q.V[3 * v] = m.pos_x[v]; c.q.V[3 * v + 1] = m.pos_y[v]; c.q.V[3 * v + 2] = m.pos_z[v]; }
+    for (const auto& tris : waiting_tris) {
+        const int fi = int(c.ftri.size());
+        std::array<int, 6> sl{ -1, -1, -1, -1, -1, -1 };
+        for (size_t k = 0; k < tris.size(); ++k) { sl[k] = int(tris[k]); c.towner[tris[k]] = fi; }
+        c.ftri.push_back(sl); c.fnt.push_back(uint8_t(tris.size()));
+    }
     c.q.build(quads, waiting);
+    c.Fw = c.q.F;
     c.valid = true;
     cache_stamp(c, m, entity);
     std::printf("[quad-dyntopo] quad view: %d quads, %d verts, %d poles, %zu waiting face(s) from earlier strokes (sizes as of now)\n",
@@ -884,21 +973,105 @@ bool cache_ensure(Cache& c, const ::Mesh& m, uint32_t entity, const char*& why) 
     return true;
 }
 
-static void write_mesh(::Mesh& m, const Mesh& q) {
-    m.indices.clear(); m.quad_diag.clear();
-    m.indices.reserve(size_t(q.nf()) * 6); m.quad_diag.reserve(size_t(q.nf()) * 2);
-    for (const Face& f : q.F) {
+static bool same_face(const Face& a, const Face& b) {
+    if (a.n != b.n) return false;
+    for (int i = 0; i < a.n; ++i) if (a.v[i] != b.v[i]) return false;
+    return true;
+}
+
+// Rewrite only the faces that differ from what was last written: their old triangle slots are freed, their new
+// triangles take free slots first, then go on the end; leftover holes are filled from the end. Records every slot
+// that changed (or went away) in the patch, with its content before and after. Returns the faces it wrote.
+static std::vector<int> write_changed(::Mesh& m, Cache& c, TopoPatch& patch) {
+    const Mesh& q = c.q;
+    const uint32_t tc0 = m.tri_count();
+    std::vector<int> dirty;
+    for (int fi = 0; fi < q.nf(); ++fi)
+        if (fi >= int(c.Fw.size()) || !same_face(q.F[fi], c.Fw[fi])) dirty.push_back(fi);
+    c.ftri.resize(q.nf(), { -1, -1, -1, -1, -1, -1 });
+    c.fnt.resize(q.nf(), 0);
+    // first touch of a slot keeps what was there (if it existed)
+    std::unordered_map<uint32_t, uint32_t> seen;   // slot -> row in the patch
+    auto touch = [&](uint32_t sl) {
+        if (seen.count(sl)) return;
+        seen[sl] = uint32_t(patch.slots.size());
+        patch.slots.push_back(sl);
+        if (sl < tc0) {
+            patch.idx0.insert(patch.idx0.end(), { m.indices[3 * size_t(sl)], m.indices[3 * size_t(sl) + 1], m.indices[3 * size_t(sl) + 2] });
+            patch.qd0.push_back(m.quad_diag[sl]);
+        } else {
+            patch.idx0.insert(patch.idx0.end(), { 0u, 0u, 0u });
+            patch.qd0.push_back(0xFF);
+        }
+    };
+    std::vector<int> freed;
+    for (int fi : dirty)
+        for (int k = 0; k < c.fnt[fi]; ++k) { freed.push_back(c.ftri[fi][k]); c.towner[c.ftri[fi][k]] = -1; }
+    std::sort(freed.begin(), freed.end(), std::greater<int>());   // pop the lowest first
+    uint32_t tc = tc0;
+    auto put = [&](uint32_t sl, uint32_t a, uint32_t b, uint32_t cc, uint8_t qd) {
+        touch(sl);
+        if (sl >= m.tri_count()) { m.indices.resize(3 * size_t(sl + 1)); m.quad_diag.resize(sl + 1); }
+        m.indices[3 * size_t(sl)] = a; m.indices[3 * size_t(sl) + 1] = b; m.indices[3 * size_t(sl) + 2] = cc;
+        m.quad_diag[sl] = qd;
+    };
+    for (int fi : dirty) {
+        const Face& f = q.F[fi];
+        uint32_t tri[6][3]; uint8_t qd[6]; int nt = 0;
         if (f.n == 4) {
-            m.indices.insert(m.indices.end(), { uint32_t(f.v[0]), uint32_t(f.v[1]), uint32_t(f.v[2]),
-                                                uint32_t(f.v[0]), uint32_t(f.v[2]), uint32_t(f.v[3]) });
-            m.quad_diag.push_back(2); m.quad_diag.push_back(0);
+            tri[0][0] = f.v[0]; tri[0][1] = f.v[1]; tri[0][2] = f.v[2]; qd[0] = 2;
+            tri[1][0] = f.v[0]; tri[1][1] = f.v[2]; tri[1][2] = f.v[3]; qd[1] = 0;
+            nt = 2;
         } else {   // an end nothing could pair: a fan of lone triangles
-            for (int i = 1; i + 1 < f.n; ++i) {
-                m.indices.insert(m.indices.end(), { uint32_t(f.v[0]), uint32_t(f.v[i]), uint32_t(f.v[i + 1]) });
-                m.quad_diag.push_back(0xFF);
-            }
+            for (int i = 1; i + 1 < f.n; ++i) { tri[nt][0] = f.v[0]; tri[nt][1] = f.v[i]; tri[nt][2] = f.v[i + 1]; qd[nt] = 0xFF; ++nt; }
+        }
+        for (int k = 0; k < nt; ++k) {
+            uint32_t sl;
+            if (!freed.empty()) { sl = uint32_t(freed.back()); freed.pop_back(); }
+            else sl = tc++;
+            put(sl, tri[k][0], tri[k][1], tri[k][2], qd[k]);
+            c.ftri[fi][k] = int(sl);
+            if (sl >= c.towner.size()) c.towner.resize(sl + 1, -1);
+            c.towner[sl] = fi;
+        }
+        for (int k = nt; k < 6; ++k) c.ftri[fi][k] = -1;
+        c.fnt[fi] = uint8_t(nt);
+    }
+    // holes left over: move the last triangle into the lowest hole until none are left below the end
+    std::sort(freed.begin(), freed.end());
+    std::unordered_set<int> hole(freed.begin(), freed.end());
+    size_t lo = 0;
+    while (!hole.empty()) {
+        const uint32_t last = tc - 1;
+        if (hole.count(int(last))) { touch(last); hole.erase(int(last)); --tc; continue; }
+        while (!hole.count(freed[lo])) ++lo;
+        const uint32_t sl = uint32_t(freed[lo]);
+        hole.erase(int(sl));
+        touch(last);
+        put(sl, m.indices[3 * size_t(last)], m.indices[3 * size_t(last) + 1], m.indices[3 * size_t(last) + 2], m.quad_diag[last]);
+        const int fo = c.towner[last];
+        for (int k = 0; k < c.fnt[fo]; ++k) if (c.ftri[fo][k] == int(last)) c.ftri[fo][k] = int(sl);
+        c.towner[sl] = fo; c.towner[last] = -1;
+        --tc;
+    }
+    m.indices.resize(3 * size_t(tc)); m.quad_diag.resize(tc);
+    c.towner.resize(tc);
+    // what each touched slot holds now
+    patch.tc0 = tc0; patch.tc1 = tc;
+    patch.idx1.resize(patch.idx0.size()); patch.qd1.resize(patch.qd0.size());
+    for (size_t r = 0; r < patch.slots.size(); ++r) {
+        const uint32_t sl = patch.slots[r];
+        if (sl < tc) {
+            for (int k = 0; k < 3; ++k) patch.idx1[3 * r + k] = m.indices[3 * size_t(sl) + k];
+            patch.qd1[r] = m.quad_diag[sl];
+        } else {
+            for (int k = 0; k < 3; ++k) patch.idx1[3 * r + k] = 0;
+            patch.qd1[r] = 0xFF;
         }
     }
+    c.Fw.resize(q.nf());
+    for (int fi : dirty) c.Fw[fi] = q.F[fi];
+    return dirty;
 }
 
 static void finish_topology(::Mesh& m) {
@@ -966,8 +1139,6 @@ bool after_stroke(Cache& c, ::Mesh& m, uint32_t entity, const std::vector<uint32
     patch = TopoPatch{};
     patch.vc0 = vc0;
     patch.vc1 = uint32_t(q.nv());
-    patch.idx0 = m.indices;
-    patch.qd0 = m.quad_diag;
     for (uint32_t v = 0; v < vc0; ++v) {
         const float* a = &before[3 * v];
         const float* b = &q.V[3 * v];
@@ -999,10 +1170,31 @@ bool after_stroke(Cache& c, ::Mesh& m, uint32_t entity, const std::vector<uint32
 
     m.pos_x.resize(vc1); m.pos_y.resize(vc1); m.pos_z.resize(vc1);
     for (uint32_t v = 0; v < vc1; ++v) { m.pos_x[v] = q.V[3 * v]; m.pos_y[v] = q.V[3 * v + 1]; m.pos_z[v] = q.V[3 * v + 2]; }
-    write_mesh(m, q);
-    patch.idx1 = m.indices;
-    patch.qd1 = m.quad_diag;
-    finish_topology(m);
+    st.ms_patch = ms(t1);
+    auto tw = std::chrono::steady_clock::now();
+    const std::vector<int> wrote = write_changed(m, c, patch);
+    st.ms_wmesh = ms(tw);
+    {
+        const uint32_t vc = m.vertex_count();
+        m.norm_x.resize(vc); m.norm_y.resize(vc); m.norm_z.resize(vc);
+        m.mirror_x_map.clear();
+        tw = std::chrono::steady_clock::now();
+        m.build_adjacency();
+        st.ms_adj = ms(tw);
+        tw = std::chrono::steady_clock::now();
+        // Normals only where something changed: the stroke's vertices, the slid ones, the new ones, the corners of
+        // every face rewritten (the rest of the mesh kept its shape and its normals).
+        std::vector<uint32_t> dn;
+        dn.reserve(touched.size() + patch.moved.size() + (vc1 - vc0) + wrote.size() * 4);
+        for (uint32_t v : touched) if (v < vc) dn.push_back(v);
+        for (uint32_t v : patch.moved) dn.push_back(v);
+        for (uint32_t v = vc0; v < vc1; ++v) dn.push_back(v);
+        for (int fi : wrote) for (int i = 0; i < q.F[fi].n; ++i) dn.push_back(uint32_t(q.F[fi].v[i]));
+        std::sort(dn.begin(), dn.end()); dn.erase(std::unique(dn.begin(), dn.end()), dn.end());
+        m.recompute_normals_partial(dn);
+        m.invalidate_mirror_symmetry();
+        st.ms_norm = ms(tw);
+    }
     cache_stamp(c, m, entity);
     st.ms_write = ms(t1);
     return true;
@@ -1010,8 +1202,18 @@ bool after_stroke(Cache& c, ::Mesh& m, uint32_t entity, const std::vector<uint32
 
 void topo_patch_apply(::Mesh& m, const TopoPatch& p, bool forward) {
     const uint32_t vc = forward ? p.vc1 : p.vc0;
-    m.indices = forward ? p.idx1 : p.idx0;
-    m.quad_diag = forward ? p.qd1 : p.qd0;
+    const uint32_t tc = forward ? p.tc1 : p.tc0;
+    const auto& idx = forward ? p.idx1 : p.idx0;
+    const auto& qd = forward ? p.qd1 : p.qd0;
+    m.indices.resize(3 * size_t(std::max(p.tc0, p.tc1)));
+    m.quad_diag.resize(std::max(p.tc0, p.tc1));
+    for (size_t r = 0; r < p.slots.size(); ++r) {
+        const uint32_t sl = p.slots[r];
+        if (sl >= tc) continue;
+        for (int k = 0; k < 3; ++k) m.indices[3 * size_t(sl) + k] = idx[3 * r + k];
+        m.quad_diag[sl] = qd[r];
+    }
+    m.indices.resize(3 * size_t(tc)); m.quad_diag.resize(tc);
     m.pos_x.resize(vc); m.pos_y.resize(vc); m.pos_z.resize(vc);
     const auto& mp = forward ? p.moved1 : p.moved0;
     for (size_t k = 0; k < p.moved.size(); ++k) {
