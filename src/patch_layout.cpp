@@ -3631,7 +3631,12 @@ bool build(const Graph& g, const Options& o, Result& out) {
         if (ok_n && sc + miss < bsc) { bsc = sc + miss; best = res; have_best = true; best_split = C.split_poles; best_banned = C.banned; }
         const double fs = sc + miss;
         if (!have_best && fs < fsc) { fsc = fs; fbest = res; have_fb = true; f_split = C.split_poles; f_banned = C.banned; }
-        for (int r = 0; r < C.nreg; ++r) {
+        // Later rounds fix the quad count only. The per-patch size boosts evened sizes out (spread -0.04 on the
+        // regression set) but a boosted patch's rows no longer matched its neighbours' along the shared sides,
+        // and relax paid for it in stretch and shear: 20 of 27 models better without them, 1 slightly worse
+        // (2026-12-05, dinohead R384: biggest swirl 2.9% -> 1.3% of the quads). CHISEL_FIT_BOOST=1 brings them back.
+        static const bool fit_boost = std::getenv("CHISEL_FIT_BOOST") && std::atoi(std::getenv("CHISEL_FIT_BOOST")) != 0;
+        if (fit_boost) for (int r = 0; r < C.nreg; ++r) {
             double f = rc[size_t(r)] > 0 ? ratio[size_t(r)] : 1.0;
             C.boost[size_t(r)] = std::min(4.0, std::max(0.4, C.boost[size_t(r)] * std::pow(std::sqrt(f), 0.8)));
         }

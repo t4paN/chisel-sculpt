@@ -2,6 +2,9 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-05 — Patch Layout: less stretch from the size fit
+- The size fit's later rounds correct the quad count only. Their per-patch size boosts evened quad sizes out, but a boosted patch's rows no longer matched its neighbours' along shared sides, and relax paid for it in stretch and shear bands. Quad sizes come out a little less even; shapes clearly better, with fewer poles. `CHISEL_FIT_BOOST=1` brings the boosts back (dev).
+
 ## 2026-12-05 — Patch Layout: no more swirls on dense merges, repair in seconds
 - Relax gets more rounds the denser the merge (300 per 75k quads, up to 2400). Each round evens the grid out over a fixed number of quads, so a fixed 300 left dense merges half-relaxed: the leftover stretch and shear stood out as swirls wherever the layout happened to put them. Dense merges take longer; small ones are unchanged.
 - The trace's repair no longer crawls on dense merges: candidate cuts are thinned to a spread-out sample, and broken patches are counted from the live layout instead of a full copy.
