@@ -2,6 +2,9 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-06 — Quad dyntopo: row cuts
+- Stretched quads are now cut a whole row at a time instead of one quad at a time, so a pull no longer leaves patches of mixed density.
+
 ## 2026-12-06 — Quad dyntopo: horn regrid (off by default), coarsen groundwork
 - New "Rebuild pulled horns" checkbox under Quad dyntopo, off by default: a long pull's stretched quads are relaid as rings and columns ending in a cap, instead of cut. The plain cuts come out more even for now; the option stays for comparison.
 - New vertices blend colour, mask and density from their parents by weight; vertices the regrid reuses get theirs back on undo.
