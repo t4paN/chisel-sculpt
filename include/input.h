@@ -445,6 +445,7 @@ struct InputState {
     // every launch; needs an all-quad mesh without subdivision levels or UVs.
     bool  quad_dyntopo = false;
     float quad_dyntopo_grow = 1.5f;
+    bool  quad_dyntopo_horns = false;  // lay a pulled-out tube again as rings instead of cutting it (off by default)
 
     // Viewport projection. Orthographic is the default and stays that way: it is what
     // every version shipped and what the brush feel was tuned against. Perspective is

@@ -354,6 +354,16 @@ AutoStroke AS;
 void auto_point(GLFWwindow* w, double s, double& x, double& y) {
     int ww = 0, wh = 0;
     glfwGetWindowSize(w, &ww, &wh);
+    // CHISEL_AUTO_STROKE_LINE=x0,y0,x1,y1 (fractions of the window): a straight drag instead, start to end over
+    // the stroke's frames (a Move pull)
+    if (const char* l = std::getenv("CHISEL_AUTO_STROKE_LINE")) {
+        double x0 = 0.5, y0 = 0.5, x1 = 0.8, y1 = 0.5;
+        std::sscanf(l, "%lf,%lf,%lf,%lf", &x0, &y0, &x1, &y1);
+        const double f = std::min(1.0, s / std::max(1.0, double(AS.speed) * AS.frames));
+        x = ww * (x0 + (x1 - x0) * f);
+        y = wh * (y0 + (y1 - y0) * f);
+        return;
+    }
     const double R = 0.16 * std::min(ww, wh);
     const double r = R * (0.75 + 0.25 * std::sin(s / (7.0 * R)));
     x = 0.5 * ww + r * std::cos(s / R);

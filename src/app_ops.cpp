@@ -1473,6 +1473,9 @@ void app_quad_dyntopo_after_stroke(App& a) {
     quad_dyntopo::Params p;
     p.grow = input.quad_dyntopo_grow;
     p.turn_cost = 10.0f;
+    p.regrid = input.quad_dyntopo_horns;
+    if (const char* e = std::getenv("CHISEL_QDT_REGRID_LEN")) p.regrid_length = float(std::atof(e));   // dev: tube cutoff
+    if (const char* e = std::getenv("CHISEL_QDT_REGRID_GROW")) p.regrid_growth = float(std::atof(e));
     if (std::getenv("CHISEL_QDT_BOTH")) p.mode = quad_dyntopo::Split::Both;
     auto patch = std::make_shared<quad_dyntopo::TopoPatch>();
     quad_dyntopo::AppStats st;
@@ -1483,6 +1486,14 @@ void app_quad_dyntopo_after_stroke(App& a) {
                 touched.size(), st.refine.splits + st.close.splits, st.refine.refused + st.close.refused,
                 st.close.paths, st.close.turns, st.close.rotations, st.close.stuck, st.squared, st.refine.gated, st.poles0, changed ? st.poles1 : st.poles0,
                 v0, t0n, m.vertex_count(), m.tri_count());
+    if (p.regrid) {
+        const quad_dyntopo::RegridStats& rg = st.regrid;
+        if (rg.why) std::printf("[quad-dyntopo]   no regrid: %s (length %.3f, opening radius %.3f)\n", rg.why, rg.length, rg.opening_radius);
+        else std::printf("[quad-dyntopo]   regrid: %d tube(s), %d rings, %d -> %d columns in %d bands, cap %dx%d, %d quads out, "
+                         "%d in, %zu verts laid (%zu on old ids, %zu left over), %.1f ms\n",
+                         rg.tubes, rg.rings, rg.columns, rg.tip_columns, rg.reductions, rg.cap_a, rg.cap_b, rg.faces_removed,
+                         rg.faces_added, rg.made.size(), rg.reused.size(), rg.orphans.size(), rg.ms);
+    }
     if (!changed) {
         std::printf("[quad-dyntopo]   nothing stretched past x%.2f (pull %.1f ms, sync %.1f ms)\n",
                     p.grow, ms_pull, st.ms_sync);

@@ -2,6 +2,12 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-06 — Quad dyntopo: horn regrid (off by default), coarsen groundwork
+- New "Rebuild pulled horns" checkbox under Quad dyntopo, off by default: a long pull's stretched quads are relaid as rings and columns ending in a cap, instead of cut. The plain cuts come out more even for now; the option stays for comparison.
+- New vertices blend colour, mask and density from their parents by weight; vertices the regrid reuses get theirs back on undo.
+- Coarsen groundwork (not in the UI): at pen-up, a strip of quads a Smooth stroke narrowed can be taken out, its two sides merged. Writing it back and undo are still to do.
+- Dev: `CHISEL_AUTO_QUAD_PAIR`, `CHISEL_AUTO_QDT`, `CHISEL_AUTO_WIRE`, `CHISEL_AUTO_STROKE_LINE`, `CHISEL_QDT_REGRID_LEN` / `_GROW`.
+
 ## 2026-12-05 — Quad dyntopo (experimental, off by default); .chisel keeps quads
 - New "Quad dyntopo (test)" checkbox under the remesh detail slider, with a "cut at" stretch slider. On a quad mesh (a Patch Layout result), a stroke that stretches quads past the bar gets them cut at pen-up, and only ever into quads. Cuts go across the direction that grew; odd ends are paired up by the cheapest run of extra cuts, and an end with no partner waits as a small fan for a later stroke to close. Not live during the stroke yet.
 - Cuts are judged against each quad's neighbourhood density from before any stroke, and only where the area around it grew. Smoothing slides vertices without growing the surface, and judged quad by quad it popped pockets of fine quads.

@@ -1754,6 +1754,12 @@ void draw_settings_menu_items(InputState& input, MultiresInfo mres, bool sync_ta
             if (ImGui::IsItemHovered())
                 ui_skin_menu_tip("A quad is cut once it is this many times its size\n"
                                  "before you started sculpting it. Lower = more quads.");
+            ImGui::Checkbox("Rebuild pulled horns", &input.quad_dyntopo_horns);
+            if (ImGui::IsItemHovered())
+                ui_skin_menu_tip("On: a stroke that pulls out a horn or a finger gets it\n"
+                                 "laid again as clean rings round it, instead of cutting\n"
+                                 "the stretched quads. The rings thin out toward the tip\n"
+                                 "(a band of pole pairs each time) and end in a small cap.");
 
             ImGui::Separator();
 

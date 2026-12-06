@@ -37,6 +37,7 @@ struct Mesh {
     std::vector<Face>             F;
     std::vector<std::vector<int>> vf;   // per vertex: the faces it is on
     std::vector<int>              par;  // 4 per vertex: the vertices it was made between (-1 = none, an original)
+    std::vector<float>            parw; // 4 per vertex: their weights (all 0 = equal shares)
     // 4 corners per quad, plus any faces already waiting (a 5- to 8-gon with its corners marked)
     void build(const std::vector<int>& quads, const std::vector<Face>& extra = {});
     int nv() const { return int(V.size() / 3); }
@@ -61,6 +62,15 @@ struct Params {
     // A cut also needs its patch (the quad and the quads around it) to have grown in AREA by this much. Smoothing
     // slides vertices: single quads swell past `grow` while their neighbours shrink, and the shape hasn't changed.
     float area_gate = 1.5f;
+    // Tube regrid: a pull that grew a tube (a horn) gets its quads replaced by rings and columns instead of cuts.
+    bool  regrid        = false;   // off by default: the plain cuts come out more even (see the cap and ring density)
+    float regrid_growth = 1.5f;   // quads whose area grew past this make the tube (and the sheared ring round its foot)
+    float regrid_length = 1.3f;   // ...and it is a tube if its far end is this many opening radii away (a flat wing pulled sideways is ~1: rings crumple on it)
+    // Coarsen (Smooth strokes): a strip of quads that went narrower than this x its size before any stroke, all of
+    // it inside the stroke, is taken out (its two sides merge). 0 = off. Strips our cuts add close on themselves
+    // round the stroke, so this is their way back out; Crease / Pinch bunch quads on purpose and leave it off.
+    float coarsen       = 0.0f;
+    bool  coarsen_corners = false;   // also merge single quads shrunk both ways corner to corner (adds poles)
 };
 
 // What a stroke has refined so far: the faces it made, and the ones still waiting on an odd side count.
@@ -97,6 +107,42 @@ void square_up_settled(Mesh& m, const std::vector<int>& verts, int rounds, float
 std::vector<int> out_of_shape(const Mesh& m, const std::vector<int>& region, float max_aspect, float max_lean_deg, float& mean_size,
                               const std::vector<float>* before = nullptr);
 
+// Replace a tube a pull grew (a horn: quads stretched past regrid_growth, one opening, long for its width) by a clean
+// grid: rings at even distance from the opening, one column per opening vertex, ring spacing = ring width (square
+// quads), a rectangular cap at the tip. The new vertices are sampled on the surface as it is now (their parents and
+// weights say from which old triangle). The new vertices take the old inner vertices' ids first (`reused`), the rest
+// are appended; inner vertices left over (rare: the grid is denser than the stretched patch) keep their id with no
+// faces (`orphans`). `region` loses the orphans and gains every vertex laid (`made`).
+struct RegridStats {
+    const char*      why = nullptr;   // why it didn't (nullptr = it did)
+    int              rings = 0, columns = 0, cap_a = 0, cap_b = 0, faces_removed = 0, faces_added = 0;
+    int              reductions = 0, tip_columns = 0;   // bands that dropped columns; columns left at the cap
+    int              tubes = 0;                          // pen_up runs it until it declines (mirror pulls two)
+    float            length = 0, opening_radius = 0;
+    double           ms = 0;
+    std::vector<int> orphans, reused, made;
+};
+// `laid` (one flag per vertex, may be shorter than the mesh): vertices an earlier regrid laid, left alone.
+RegridStats regrid_tube(Mesh& m, std::vector<int>& region, const std::vector<float>& pre, const Params& p,
+                        const std::vector<char>* laid = nullptr);
+
+// The pen-up pass on the quad view, after the stroke's positions are in: square up what the stroke bent, cut
+// passes, close the odd ends, square up again. `pre` = positions before the stroke, `sculpted` = after it (3 floats
+// per vertex each); `region` = what the stroke touched, grown by what the cuts made.
+struct PenUp {
+    Stats  refine, close;
+    int    squared = 0;
+    int    nv_refined = 0;
+    double ms_square = 0;
+    RegridStats regrid;   // run first when Params::regrid is on
+    int    chords = 0, chord_quads = 0, chords_refused = 0;   // coarsen: strips taken out, their quads, refused
+    int    diag = 0;                                          // coarsen: single quads merged corner to corner
+    double ms_coarsen = 0;
+    std::vector<int> gone;   // vertices coarsen merged away (no faces left; they sit on the survivor)
+};
+PenUp pen_up(Mesh& q, std::vector<int>& region, const std::vector<float>& pre, const std::vector<float>& sculpted,
+             const Params& p);
+
 }  // namespace quad_dyntopo
 
 #ifndef QDT_STANDALONE
@@ -119,9 +165,15 @@ struct TopoPatch {
     std::vector<float>    add_pos;             // xyz of vertices vc0..vc1
     std::vector<uint32_t> add_color;           // empty if the mesh has no colour
     std::vector<float>    add_mask, add_density;
+    // old vertex ids a tube regrid laid new vertices on: their colour / mask / density before and after (positions
+    // are in moved). Each list is empty when the mesh has no such channel.
+    std::vector<uint32_t> reused, recolor0, recolor1;
+    std::vector<float>    remask0, remask1, reden0, reden1;
     size_t bytes() const {
         return (slots.size() + idx0.size() + idx1.size() + moved.size() + add_color.size()) * 4 + qd0.size() + qd1.size()
-             + (moved0.size() + moved1.size() + add_pos.size() + add_mask.size() + add_density.size()) * 4;
+             + (moved0.size() + moved1.size() + add_pos.size() + add_mask.size() + add_density.size()) * 4
+             + (reused.size() + recolor0.size() + recolor1.size() + remask0.size() + remask1.size() + reden0.size()
+                + reden1.size()) * 4;
     }
 };
 void topo_patch_apply(::Mesh& m, const TopoPatch& p, bool forward);
@@ -153,6 +205,7 @@ struct AppStats {
     int    squared = 0;          // vertices square-up moved (both rounds)
     double ms_patch = 0, ms_wmesh = 0, ms_adj = 0, ms_norm = 0;   // ms_write, broken down
     int    nv_refined = 0;       // vertex count after the cut passes: past it, close() made them
+    RegridStats regrid;
 };
 // Pen-up: refine what the stroke touched and write it into m (indices, quad_diag, new vertices with colour /
 // mask / density from their parents, normals, adjacency). Fills `patch`. False = nothing changed.

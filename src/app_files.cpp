@@ -875,6 +875,35 @@ void app_files_frame(App& a) {
         }
     }
 
+    // Dev hook: CHISEL_AUTO_QUAD_PAIR=1 pairs an imported all-quad OBJ's triangles back into quads (the importer
+    // splits each quad into two consecutive triangles and keeps no pairing), so quad dyntopo can run on it;
+    // CHISEL_AUTO_QDT=1 switches quad dyntopo on, CHISEL_AUTO_WIRE=1 the wireframe. A few frames after the import.
+    {
+        static int qp_wait = 5;
+        if (qp_wait > 0 && --qp_wait == 0) {
+            if (std::getenv("CHISEL_AUTO_QUAD_PAIR")) {
+                Mesh& m = a.scene.active_entity().mesh;
+                const uint32_t tc = m.tri_count();
+                m.quad_diag.assign(tc, 0xFF);
+                uint32_t pairs = 0;
+                for (uint32_t t = 0; t + 1 < tc; t += 2) {
+                    const uint32_t* i = &m.indices[3 * size_t(t)];
+                    const uint32_t* j = &m.indices[3 * size_t(t) + 3];
+                    for (int k = 0; k < 3; ++k) for (int l = 0; l < 3; ++l)
+                        if (i[k] == j[(l + 1) % 3] && i[(k + 1) % 3] == j[l] && m.quad_diag[t] == 0xFF) {
+                            m.quad_diag[t] = uint8_t(k); m.quad_diag[t + 1] = uint8_t(l); ++pairs;
+                        }
+                }
+                std::printf("[auto-quad-pair] %u of %u triangles paired\n", 2 * pairs, tc);
+            }
+            if (const char* q = std::getenv("CHISEL_AUTO_QDT")) {   // "noregrid": horns cut, not relaid
+                input.quad_dyntopo = true;
+                if (!std::strcmp(q, "noregrid")) input.quad_dyntopo_horns = false;
+            }
+            if (std::getenv("CHISEL_AUTO_WIRE")) input.show_debug_mesh = true;
+        }
+    }
+
     // Dev hook: CHISEL_AUTO_EXPORT_OBJ=<path> writes the active mesh (working level, as
     // shown) to an OBJ a few frames after the auto-import, then quits. Lets offline
     // scripts read a .chisel without reimplementing the multires cascade.
