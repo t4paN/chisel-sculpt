@@ -3,6 +3,9 @@
 #ifndef QDT_STANDALONE
 #include "mesh.h"
 #endif
+#if !defined(QDT_STANDALONE) || defined(QDT_LOCAL_LAY)
+#include "patch_layout.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -1609,6 +1612,365 @@ static void coarsen(Mesh& m, std::vector<int>& region, const Params& p, PenUp& s
     st.ms_coarsen = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
+#if !defined(QDT_STANDALONE) || defined(QDT_LOCAL_LAY)
+// ---- Local Patch Layout at pen-up (C5) --------------------------------------------------------------------------
+// The stretched quads, each piece grown to a rectangle of the grid, laid again by patch_layout's local lay. It works
+// on a cut-out: the stretched quads and enough rings round them for the rectangle; the result's laid quads replace
+// the region's in m the way a tube regrid's do (old inside ids first, the rest appended, each new vertex's parents
+// the old triangle it was laid on, for colour / mask / density).
+static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vector<float>& pre, const Params& p) {
+    RegridStats rs;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto done = [&](const std::string& why) {
+        rs.note = why; rs.why = "local lay";
+        rs.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return rs;
+    };
+    const int nold = int(pre.size() / 3);
+    auto PP = [&](int v) { return V3{ pre[3 * size_t(v)], pre[3 * size_t(v) + 1], pre[3 * size_t(v) + 2] }; };
+    auto qarea = [](V3 a, V3 b, V3 c, V3 d) { return 0.5f * len(cross(c - a, d - b)); };
+    auto nbr = [&](int f, int k) { int sb; const Face& F = m.F[f]; return across(m, f, F.v[k], F.v[(k + 1) % F.n], sb); };
+    // 1. the stretched quads (as the tube regrid picks them: a corner touched, every corner old, area past growth)
+    std::unordered_set<int> rset(region.begin(), region.end());
+    std::unordered_set<int> regf;
+    for (int v : region) for (int f : m.vf[v]) regf.insert(f);
+    std::vector<char> inT(m.nf(), 0);
+    int nT = 0;
+    for (int f : regf) {
+        const Face& F = m.F[f];
+        if (F.n != 4) continue;
+        bool ok = true, any = false;
+        for (int k = 0; k < 4; ++k) { ok &= F.v[k] < nold; any |= rset.count(F.v[k]) > 0; }
+        if (!ok || !any) continue;
+        const float a0 = qarea(PP(F.v[0]), PP(F.v[1]), PP(F.v[2]), PP(F.v[3]));
+        const float a1 = qarea(P(m, F.v[0]), P(m, F.v[1]), P(m, F.v[2]), P(m, F.v[3]));
+        if (a0 > 0 && a1 > p.regrid_growth * a0) { inT[f] = 1; ++nT; }
+    }
+    if (nT < 8) return done("nothing stretched that far");
+    // 2. the cut-out: faces within D rings of the stretched ones (D: their own depth, the margin, room to square)
+    std::vector<int> ring(m.nf(), -1), fr;
+    {
+        std::vector<int> depth(m.nf(), -1), in;
+        for (int f = 0; f < m.nf(); ++f) {
+            if (!inT[f]) continue;
+            bool edge = false;
+            for (int k = 0; k < 4 && !edge; ++k) { const int g = nbr(f, k); edge = g < 0 || !inT[g]; }
+            if (edge) { depth[f] = 0; in.push_back(f); }
+        }
+        int dmax = 0;
+        for (size_t i = 0; i < in.size(); ++i) {
+            const int f = in[i]; dmax = std::max(dmax, depth[f]);
+            for (int k = 0; k < 4; ++k) { const int g = nbr(f, k); if (g >= 0 && inT[g] && depth[g] < 0) { depth[g] = depth[f] + 1; in.push_back(g); } }
+        }
+        const int D = dmax + 2 + p.local_margin + 8;
+        for (int f = 0; f < m.nf(); ++f) if (inT[f]) { ring[f] = 0; fr.push_back(f); }
+        for (size_t i = 0; i < fr.size(); ++i) {
+            const int f = fr[i];
+            if (ring[f] >= D) continue;
+            for (int k = 0; k < m.F[f].n; ++k) {
+                const int g = nbr(f, k);
+                if (g >= 0 && ring[g] < 0) { ring[g] = ring[f] + 1; fr.push_back(g); }
+            }
+        }
+    }
+    patch_layout::LocalMesh sub;
+    std::vector<int> gv;                                 // cut-out vertex -> m vertex
+    std::unordered_map<int, int> loc;
+    std::vector<int> tface;                              // cut-out triangle -> m face
+    auto lv = [&](int v) {
+        auto it = loc.find(v);
+        if (it != loc.end()) return it->second;
+        const int id = int(gv.size()); loc.emplace(v, id); gv.push_back(v);
+        for (int k = 0; k < 3; ++k) sub.V.push_back(double(m.V[3 * size_t(v) + k]));
+        return id;
+    };
+    for (int f : fr) {
+        const Face& F = m.F[f];
+        int c[8], nc = 0;
+        for (int k = 0; k < F.n; ++k) c[nc++] = lv(F.v[k]);
+        if (F.n == 4) {   // (a b c) + (a c d), the diagonal a-c: edge 2 of the first, edge 0 of the second
+            const int t[6] = { c[0], c[1], c[2], c[0], c[2], c[3] };
+            sub.F.insert(sub.F.end(), t, t + 6);
+            sub.quad_diag.push_back(2); sub.quad_diag.push_back(0);
+            tface.push_back(f); tface.push_back(f);
+        } else for (int k = 1; k + 1 < nc; ++k) {   // a waiting n-gon: lone triangles (the rectangle stops at them)
+            sub.F.insert(sub.F.end(), { c[0], c[k], c[k + 1] });
+            sub.quad_diag.push_back(0xFF); tface.push_back(f);
+        }
+    }
+    // the cut-out's rim, closed by a fan round each loop's middle (the lay wants a closed mesh; these lone
+    // triangles sit D rings out, past anything the rectangle can reach)
+    {
+        std::unordered_map<uint64_t, int> he;
+        auto ek = [](int x, int y) { return (uint64_t(uint32_t(x)) << 32) | uint32_t(y); };
+        const int nt0 = int(sub.F.size() / 3);
+        for (int t = 0; t < nt0; ++t) for (int k = 0; k < 3; ++k) he[ek(sub.F[3 * t + k], sub.F[3 * t + (k + 1) % 3])] = t;
+        std::unordered_map<int, int> nx;   // rim: the cap runs b -> a where a triangle runs a -> b
+        for (int t = 0; t < nt0; ++t) for (int k = 0; k < 3; ++k) {
+            const int x = sub.F[3 * t + k], y = sub.F[3 * t + (k + 1) % 3];
+            if (he.count(ek(y, x))) continue;
+            if (!nx.emplace(y, x).second) return done("the cut-out's rim pinches");
+        }
+        while (!nx.empty()) {
+            std::vector<int> loop{ nx.begin()->first };
+            for (;;) {
+                auto it = nx.find(loop.back());
+                if (it == nx.end()) return done("the cut-out's rim doesn't close");
+                const int y = it->second; nx.erase(it);
+                if (y == loop[0]) break;
+                loop.push_back(y);
+            }
+            double c[3] = { 0, 0, 0 };
+            for (int v : loop) for (int k = 0; k < 3; ++k) c[k] += sub.V[3 * size_t(v) + k] / double(loop.size());
+            const int cv = int(sub.V.size() / 3);
+            sub.V.insert(sub.V.end(), c, c + 3); gv.push_back(-1);
+            for (size_t i = 0; i < loop.size(); ++i) {
+                sub.F.insert(sub.F.end(), { loop[i], loop[(i + 1) % loop.size()], cv });
+                sub.quad_diag.push_back(0xFF); tface.push_back(-1);
+            }
+        }
+    }
+    const int nsub = int(gv.size()), ntsub = int(sub.F.size() / 3);
+    // 3. each piece of the stretched quads grown to its rectangle
+    std::vector<char> in_r(size_t(ntsub), 0);
+    {
+        std::vector<int> comp(m.nf(), -1);
+        std::vector<int> tri_of_face0(m.nf(), -1);
+        for (int t = 0; t < ntsub; ++t) if (tface[t] >= 0 && tri_of_face0[tface[t]] < 0) tri_of_face0[tface[t]] = t;
+        int ncomp = 0, nrect = 0;
+        for (int s0 : fr) {
+            if (!inT[s0] || comp[s0] >= 0) continue;
+            std::vector<int> pc{ s0 }; comp[s0] = ncomp;
+            for (size_t i = 0; i < pc.size(); ++i)
+                for (int k = 0; k < 4; ++k) { const int g = nbr(pc[i], k); if (g >= 0 && inT[g] && comp[g] < 0) { comp[g] = ncomp; pc.push_back(g); } }
+            ++ncomp;
+            if (pc.size() < 8) continue;
+            // two rings more first: the sheared quads round the foot of a pull grew less than 1.5x but still lean
+            {
+                std::vector<char> inpc(m.nf(), 0);
+                for (int f : pc) inpc[f] = 1;
+                size_t lo = 0;
+                for (int r = 0; r < 2; ++r) {
+                    const size_t hi = pc.size();
+                    for (size_t i = lo; i < hi; ++i) for (int k = 0; k < m.F[pc[i]].n; ++k) {
+                        const int g = nbr(pc[i], k);
+                        if (g >= 0 && !inpc[g] && ring[g] >= 0 && m.F[g].n == 4) { inpc[g] = 1; pc.push_back(g); }
+                    }
+                    lo = hi;
+                }
+            }
+            // and its holes filled (a Draw ridge stretches its flanks, not its crown: the crown is a hole)
+            {
+                std::vector<char> inpc(m.nf(), 0), seen(m.nf(), 0);
+                for (int f : pc) inpc[f] = 1;
+                int far_ring = 0; for (int f : fr) far_ring = std::max(far_ring, ring[f]);
+                const size_t npc = pc.size();
+                for (size_t i = 0; i < npc; ++i) for (int k = 0; k < m.F[pc[i]].n; ++k) {
+                    const int g0 = nbr(pc[i], k);
+                    if (g0 < 0 || inpc[g0] || seen[g0] || ring[g0] < 0) continue;
+                    std::vector<int> hole{ g0 }; seen[g0] = 1;
+                    bool open = false;
+                    for (size_t j = 0; j < hole.size(); ++j) {
+                        const int g = hole[j];
+                        if (ring[g] >= far_ring) open = true;
+                        for (int kk = 0; kk < m.F[g].n; ++kk) {
+                            const int h2 = nbr(g, kk);
+                            if (h2 < 0 || ring[h2] < 0) { open = true; continue; }
+                            if (!inpc[h2] && !seen[h2]) { seen[h2] = 1; hole.push_back(h2); }
+                        }
+                    }
+                    if (!open) for (int g : hole) if (m.F[g].n == 4) { inpc[g] = 1; pc.push_back(g); }
+                }
+            }
+            std::vector<char> one(size_t(ntsub), 0);
+            for (int f : pc) { const int t = tri_of_face0[f]; one[size_t(t)] = one[size_t(t) + 1] = 1; }
+            std::string note;
+            // Only a rectangle of the grid gets laid: a piece that isn't one (a long Draw stroke across a pole, a
+            // curve) laid as it stands came out ~5x too dense and stretched 2:1. Such a piece is left to the cuts.
+            if (!patch_layout::local_rect_region(sub, one, p.local_margin, note)) {
+                std::printf("[quad-dyntopo]   local lay: piece of %zu quads left to the cuts (%s)\n", pc.size(), note.c_str());
+                continue;
+            }
+            ++nrect;
+            for (int t = 0; t < ntsub; ++t) in_r[size_t(t)] |= one[size_t(t)];
+        }
+        rs.pieces = ncomp; rs.tubes = nrect;
+        if (nrect == 0) return done("no piece makes a rectangle of the grid (poles in the way)");
+    }
+    // the region must stay inside the cut-out: none of its faces on the cut-out's edge ring
+    {
+        int far_ring = 0; for (int f : fr) far_ring = std::max(far_ring, ring[f]);
+        for (int t = 0; t < ntsub; ++t) if (in_r[size_t(t)] && (tface[t] < 0 || ring[tface[t]] >= far_ring)) return done("the rectangle reached the edge of the cut-out");
+    }
+    patch_layout::LocalBorder b;
+    if (!patch_layout::local_border(sub, in_r, b) || !b.ok) return done("border: " + b.why);
+    patch_layout::LocalOptions o;
+    o.trace = false;   // one patch: the trace wants the GPU solvers, and a pen-up wants it quick
+    patch_layout::LocalMesh out; patch_layout::LocalStats lst;
+    bool ok;
+    if (p.local_mirror) { patch_layout::MirrorStats msx; ok = patch_layout::local_lay_mirrored(sub, in_r, b, o, out, lst, msx); }
+    else ok = patch_layout::local_lay(sub, in_r, b, o, out, lst);
+    if (!ok || lst.quads <= 0) return done("lay: " + (lst.why.empty() ? std::string("nothing laid") : lst.why));
+    // 4. back into m: which of out's triangles are new (not one of the kept ones), paired into quads
+    std::unordered_set<uint64_t> kept;
+    auto tkey = [](int a, int b2, int c) {   // a triangle, any rotation
+        int v[3] = { a, b2, c }; const int r = int(std::min_element(v, v + 3) - v);
+        return (uint64_t(uint32_t(v[r])) << 42) ^ (uint64_t(uint32_t(v[(r + 1) % 3])) << 21) ^ uint64_t(uint32_t(v[(r + 2) % 3]));
+    };
+    for (int t = 0; t < ntsub; ++t) if (!in_r[size_t(t)]) kept.insert(tkey(sub.F[3 * t], sub.F[3 * t + 1], sub.F[3 * t + 2]));
+    std::vector<int> omate; patch_layout::local_mates(out, omate);
+    const int nto = int(out.F.size() / 3), nvo = int(out.V.size() / 3);
+    std::vector<std::array<int, 4>> laidq;
+    for (int t = 0; t < nto; ++t) {
+        if (kept.count(tkey(out.F[3 * t], out.F[3 * t + 1], out.F[3 * t + 2]))) continue;
+        if (omate[t] < 0) return done("the lay left a lone triangle");
+        if (omate[t] < t) continue;
+        const int d = out.quad_diag[t], u = omate[t];
+        const int32_t* a = &out.F[3 * t];
+        int x = -1;
+        for (int k = 0; k < 3; ++k) { const int w = out.F[3 * u + k]; if (w != a[d] && w != a[(d + 1) % 3]) x = w; }
+        laidq.push_back({ a[(d + 1) % 3], a[(d + 2) % 3], a[d], x });
+    }
+    // the old faces going out, and their inside vertices (no corner on a kept face): ids to use again
+    std::vector<int> T;
+    std::vector<char> outf(m.nf(), 0);
+    for (int t = 0; t < ntsub; ++t) if (in_r[size_t(t)] && !outf[tface[t]]) { outf[tface[t]] = 1; T.push_back(tface[t]); }
+    std::sort(T.begin(), T.end());
+    // where each new point sits on the old surface: its nearest region triangle, by a bucket grid
+    std::vector<int> rtri;
+    for (int t = 0; t < ntsub; ++t) if (in_r[size_t(t)]) rtri.push_back(t);
+    double cs = 0;
+    for (int t : rtri) { const double* A = &sub.V[3 * size_t(sub.F[3 * t])]; const double* B2 = &sub.V[3 * size_t(sub.F[3 * t + 1])];
+        cs += std::sqrt((A[0] - B2[0]) * (A[0] - B2[0]) + (A[1] - B2[1]) * (A[1] - B2[1]) + (A[2] - B2[2]) * (A[2] - B2[2])); }
+    cs = std::max(1e-6, 2 * cs / std::max<size_t>(1, rtri.size()));
+    std::unordered_map<uint64_t, std::vector<int>> grid;
+    auto gk = [&](long i, long j, long k) { return (uint64_t(i & 0x1FFFFF) << 42) | (uint64_t(j & 0x1FFFFF) << 21) | uint64_t(k & 0x1FFFFF); };
+    for (int t : rtri) {
+        double c[3] = { 0, 0, 0 };
+        for (int k = 0; k < 3; ++k) for (int e = 0; e < 3; ++e) c[e] += sub.V[3 * size_t(sub.F[3 * t + k]) + e] / 3;
+        grid[gk(long(std::floor(c[0] / cs)), long(std::floor(c[1] / cs)), long(std::floor(c[2] / cs)))].push_back(t);
+    }
+    auto locate = [&](const double* x, int par[3], float w[3]) {
+        const long gi = long(std::floor(x[0] / cs)), gj = long(std::floor(x[1] / cs)), gk2 = long(std::floor(x[2] / cs));
+        double bd = 1e300;
+        for (int r = 1; r <= 4 && bd == 1e300; ++r)
+            for (long i = gi - r; i <= gi + r; ++i) for (long j = gj - r; j <= gj + r; ++j) for (long k = gk2 - r; k <= gk2 + r; ++k) {
+                auto it = grid.find(gk(i, j, k));
+                if (it == grid.end()) continue;
+                for (int t : it->second) {
+                    // closest point on the triangle (by its barycentrics, clamped)
+                    const double* A = &sub.V[3 * size_t(sub.F[3 * t])]; const double* B2 = &sub.V[3 * size_t(sub.F[3 * t + 1])];
+                    const double* C = &sub.V[3 * size_t(sub.F[3 * t + 2])];
+                    double e0[3], e1[3], v2[3];
+                    for (int a = 0; a < 3; ++a) { e0[a] = B2[a] - A[a]; e1[a] = C[a] - A[a]; v2[a] = x[a] - A[a]; }
+                    const double d00 = e0[0] * e0[0] + e0[1] * e0[1] + e0[2] * e0[2], d01 = e0[0] * e1[0] + e0[1] * e1[1] + e0[2] * e1[2];
+                    const double d11 = e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2];
+                    const double d20 = v2[0] * e0[0] + v2[1] * e0[1] + v2[2] * e0[2], d21 = v2[0] * e1[0] + v2[1] * e1[1] + v2[2] * e1[2];
+                    const double den = d00 * d11 - d01 * d01;
+                    double bv = den != 0 ? (d11 * d20 - d01 * d21) / den : 0, bw = den != 0 ? (d00 * d21 - d01 * d20) / den : 0;
+                    bv = std::max(0.0, bv); bw = std::max(0.0, bw);
+                    if (bv + bw > 1) { const double s2 = bv + bw; bv /= s2; bw /= s2; }
+                    const double bu = 1 - bv - bw;
+                    double dd = 0;
+                    for (int a = 0; a < 3; ++a) { const double q2 = A[a] * bu + B2[a] * bv + C[a] * bw - x[a]; dd += q2 * q2; }
+                    if (dd < bd) {
+                        bd = dd;
+                        for (int k2 = 0; k2 < 3; ++k2) par[k2] = gv[size_t(sub.F[3 * t + k2])];
+                        w[0] = float(bu); w[1] = float(bv); w[2] = float(bw);
+                    }
+                }
+            }
+        return bd < 1e300;
+    };
+    // the region's inside vertices (on no kept face): their ids go to new points first
+    std::vector<char> on_kept(size_t(nsub), 0);
+    for (int t = 0; t < ntsub; ++t) if (!in_r[size_t(t)]) for (int k = 0; k < 3; ++k) on_kept[size_t(sub.F[3 * t + k])] = 1;
+    std::vector<int> pool;
+    for (int t = 0; t < ntsub; ++t) if (in_r[size_t(t)]) for (int k = 0; k < 3; ++k) {
+        const int l = sub.F[3 * t + k];
+        if (!on_kept[size_t(l)]) { on_kept[size_t(l)] = 2; pool.push_back(gv[size_t(l)]); }
+    }
+    std::sort(pool.begin(), pool.end(), std::greater<int>());   // smallest id used first
+    // out's vertex ids -> m's: the kept ones are the cut-out's, the laid ones (out moved or added them) get pool
+    // ids, then new ones. Which out vertices are laid: corners of laid quads that aren't on a kept face.
+    std::vector<int> o2m(size_t(nvo), -1);
+    for (int i = 0; i < std::min(nvo, nsub); ++i) if (on_kept[size_t(i)] == 1) o2m[size_t(i)] = gv[size_t(i)];
+    // every laid point located first: a failure must leave m as it was (the cuts run on it next)
+    struct Put { int ov; int par[3]; float w[3]; };
+    std::vector<Put> puts;
+    {
+        std::vector<char> seen(size_t(nvo), 0);
+        for (const auto& q4 : laidq) for (int ov : q4) {
+            if (o2m[size_t(ov)] >= 0 || seen[size_t(ov)]) continue;
+            seen[size_t(ov)] = 1;
+            Put u{ ov, { -1, -1, -1 }, { 1.f / 3, 1.f / 3, 1.f / 3 } };
+            if (!locate(&out.V[3 * size_t(ov)], u.par, u.w)) return done("a laid point found no old triangle under it");
+            puts.push_back(u);
+        }
+    }
+    std::vector<int> newv;
+    for (const Put& u : puts) {
+        const int ov = u.ov; const int* par = u.par; const float* w = u.w;
+        const double* x = &out.V[3 * size_t(ov)];
+        const V3 pos{ float(x[0]), float(x[1]), float(x[2]) };
+        int v;
+        if (!pool.empty()) {
+            v = pool.back(); pool.pop_back();
+            m.V[3 * size_t(v)] = pos.x; m.V[3 * size_t(v) + 1] = pos.y; m.V[3 * size_t(v) + 2] = pos.z;
+            int* pp = &m.par[4 * size_t(v)];
+            pp[0] = par[0]; pp[1] = par[1]; pp[2] = par[2]; pp[3] = -1;
+            rs.reused.push_back(v);
+        } else v = add_vert(m, pos, par[0], par[1], par[2], -1);
+        for (int k = 0; k < 3; ++k) m.parw[4 * size_t(v) + k] = w[k];
+        m.parw[4 * size_t(v) + 3] = 0;
+        o2m[size_t(ov)] = v; newv.push_back(v);
+    }
+    // 5. swap faces, as the tube regrid does
+    for (int f : T) for (int k = 0; k < m.F[f].n; ++k) {
+        auto& l = m.vf[m.F[f].v[k]];
+        l.erase(std::remove(l.begin(), l.end(), f), l.end());
+    }
+    std::vector<int> slots_free(T.rbegin(), T.rend());
+    for (const auto& q4o : laidq) {
+        Face F;
+        int q4[4];
+        for (int k = 0; k < 4; ++k) q4[k] = F.v[k] = o2m[size_t(q4o[k])];
+        F.n = 4; F.cm = 0xF;
+        const float ar = qarea(P(m, q4[0]), P(m, q4[1]), P(m, q4[2]), P(m, q4[3]));
+        F.ref = std::sqrt(std::max(ar, 1e-20f)); F.a0 = ar;
+        int id;
+        if (!slots_free.empty()) { id = slots_free.back(); slots_free.pop_back(); m.F[id] = F; }
+        else { id = m.nf(); m.F.push_back(F); }
+        for (int k = 0; k < 4; ++k) m.vf[q4[k]].push_back(id);
+    }
+    std::sort(slots_free.begin(), slots_free.end());
+    while (!slots_free.empty()) {
+        const int hole = slots_free.front();
+        const int lastf = m.nf() - 1;
+        auto it = std::find(slots_free.begin(), slots_free.end(), lastf);
+        if (it != slots_free.end()) { slots_free.erase(it); m.F.pop_back(); continue; }
+        slots_free.erase(slots_free.begin());
+        m.F[hole] = m.F[lastf];
+        for (int k = 0; k < m.F[hole].n; ++k) for (int& g : m.vf[m.F[hole].v[k]]) if (g == lastf) g = hole;
+        m.F.pop_back();
+    }
+    rs.orphans = pool; rs.made = newv;
+    {   // the region: the laid points and the orphans leave it (the cuts and square-up keep off what was laid)
+        std::unordered_set<int> gone(rs.orphans.begin(), rs.orphans.end());
+        gone.insert(newv.begin(), newv.end());
+        region.erase(std::remove_if(region.begin(), region.end(), [&](int v) { return gone.count(v) > 0; }), region.end());
+    }
+    rs.faces_removed = int(T.size()); rs.faces_added = int(laidq.size());
+    char buf[240];
+    std::snprintf(buf, sizeof buf, "%d piece(s), %d as rectangles: %d quads out, %d in, %d tips, %d rings, poles inside %d, "
+                  "stretch median %.2f, size vs B %.2f", rs.pieces, rs.tubes, rs.faces_removed, rs.faces_added, lst.tips,
+                  lst.rings, lst.poles_in, lst.stretch_med, lst.size_med);
+    rs.note = buf;
+    rs.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return rs;
+}
+#endif
+
 PenUp pen_up(Mesh& q, std::vector<int>& region, const std::vector<float>& pre0, const std::vector<float>& before0,
              const Params& p) {
     auto ms = [](std::chrono::steady_clock::time_point t) {
@@ -1620,6 +1982,17 @@ PenUp pen_up(Mesh& q, std::vector<int>& region, const std::vector<float>& pre0, 
     std::vector<float> pre_rg, before_rg;
     const std::vector<float>* prep = &pre0;
     const std::vector<float>* befp = &before0;
+#if !defined(QDT_STANDALONE) || defined(QDT_LOCAL_LAY)
+    if (p.local_lay) {
+        RegridStats r = local_relay(q, region, *prep, p);
+        st.regrid = r;
+        if (!r.why && !r.reused.empty()) {   // ids used again have no "before" (as with the tube regrid)
+            pre_rg = pre0; before_rg = before0; prep = &pre_rg; befp = &before_rg;
+            for (int v : r.reused) for (int k = 0; k < 3; ++k)
+                pre_rg[3 * size_t(v) + k] = before_rg[3 * size_t(v) + k] = q.V[3 * size_t(v) + k];
+        }
+    } else
+#endif
     if (p.regrid) {
         std::vector<char> laid;
         for (int pass = 0; pass < 4; ++pass) {

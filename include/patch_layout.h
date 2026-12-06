@@ -112,6 +112,10 @@ struct Options {
     // them is a corner or not by its angle (90 degrees a quad). The result may end there (one quad an edge), its
     // winding is left as the fill made it. Empty = a closed surface, as ever.
     std::vector<std::vector<int>> pin_loops;
+    // Tips the relax must not drain (graph vertex ids: a pulled horn's end). The relax slides points over the surface
+    // toward their neighbours, and on a cone that is down, off the tip; free points within 8 h of one are also pulled
+    // toward the middle of the sculpt nearest them, so they climb back into it. Such a fill relaxes on the CPU.
+    std::vector<int> hold_verts;
 };
 
 struct Result {
@@ -256,6 +260,11 @@ struct LocalBorder {
 // masked stays kept) and fixes odd borders by moving one lone triangle across (all of it changes in_r: that is the
 // selection, before anything is laid), then finds the loops and pieces.
 bool local_border(const LocalMesh& m, std::vector<char>& in_r, LocalBorder& b);
+// C5: in_r (whole quads of it; per triangle, 1 = R) grown to a rectangle of the quad grid: the box of its cells plus
+// margin quads each way, a side kept shorter where it would take a pole in. A rectangle's border has four corners,
+// which the one-patch fill wants. False (in_r untouched, note says why) when the region's own box holds a pole or
+// the grid can't be walked; true with a note of the box's size.
+bool local_rect_region(const LocalMesh& m, std::vector<char>& in_r, int margin, std::string& note);
 // One "[local-layout-audit]" line: K's faces (vertex triples + quad pairing) all still there, K's and B's vertices
 // at their exact positions, the result closed and manifold (every edge two faces, opposite ways), no vertex unused,
 // no new vertex at the origin or not finite. True = clean.
@@ -285,6 +294,12 @@ struct LocalOptions {
     // laying onto it copies the breakage. Only when over 5% of R's inside edges are creased past 25 degrees; 0 = never.
     // Dev: CHISEL_LOCAL_IRON=N forces N rounds (0 = off).
     int         iron = 60;
+    // Tips: where the surface closes round a point (a pulled horn's end), the relax slides the laid points down off
+    // it and the shape comes out blunt and short. A point whose angle deficit, summed over a disc of 2 border edges,
+    // is at least tip_deficit radians (a cone sharper than ~57 degrees half-angle at 1) and the most in 4 border
+    // edges round it is a tip: the laid points within 8 border edges of it are pulled toward the middle of the old
+    // surface nearest them (Options::hold_verts in a traced fill). 0 = off. Dev: CHISEL_LOCAL_TIP=X overrides (0 = off).
+    double      tip_deficit = 1.0;
     CountSolver count_solver = nullptr;
     RelaxSolver relax_solver = nullptr;
     FieldSolver field_solver = nullptr;
@@ -298,6 +313,7 @@ struct LocalStats {
     double size_p10 = 0, size_med = 0, size_p90 = 0;   // new quads' mean edge / B's mean edge (1 = matches)
     int target_quads = 0, rings = 0, tracks = 0;   // C3: quads aimed at; closed rows added (rings both ways, racetracks one way)
     int traced = 0, patches = 0;               // C2: pieces laid by the trace; their patches
+    int tips = 0;                              // tips found and pulled into (LocalOptions::tip_deficit)
     int bad = 0;                               // laid quads stretched past 2:1 or leaning past 35 degrees
     double stretch_med = 0, stretch_p90 = 0, lean_med = 0, lean_p90 = 0;
     std::vector<int> new_faces;                // output face ids (OBJ order of save_obj_local) of the laid quads

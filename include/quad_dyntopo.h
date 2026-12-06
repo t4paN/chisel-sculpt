@@ -19,6 +19,7 @@
 //   Stretch - only the direction that grew: 1 -> 2, the cut running across the stretch.
 #include <array>
 #include <cstdint>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
@@ -72,6 +73,13 @@ struct Params {
     // round the stroke, so this is their way back out; Crease / Pinch bunch quads on purpose and leave it off.
     float coarsen       = 0.0f;
     bool  coarsen_corners = false;   // also merge single quads shrunk both ways corner to corner (adds poles)
+    // Local Patch Layout (local-patch-layout-spec.md C5): the quads a stroke stretched past regrid_growth (area), each
+    // piece grown to a rectangle of the grid (local_margin quads round it, short of poles), laid again as one patch
+    // with rows along any horn and a flat end on its tip. Runs instead of the tube regrid; the cuts and square-up
+    // then leave what it laid alone. The app's build only (it needs patch_layout).
+    bool  local_lay     = false;
+    int   local_margin  = 2;
+    bool  local_mirror  = false;   // mirrored stroke: twin pieces laid once, the better copied across x = 0
 };
 
 // What a stroke has refined so far: the faces it made, and the ones still waiting on an odd side count.
@@ -122,6 +130,8 @@ struct RegridStats {
     float            length = 0, opening_radius = 0;
     double           ms = 0;
     std::vector<int> orphans, reused, made;
+    std::string      note;            // local lay: what it did or why not, one line
+    int              pieces = 0;      // local lay: pieces laid
 };
 // `laid` (one flag per vertex, may be shorter than the mesh): vertices an earlier regrid laid, left alone.
 RegridStats regrid_tube(Mesh& m, std::vector<int>& region, const std::vector<float>& pre, const Params& p,

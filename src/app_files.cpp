@@ -899,6 +899,7 @@ void app_files_frame(App& a) {
             if (const char* q = std::getenv("CHISEL_AUTO_QDT")) {   // "noregrid": horns cut, not relaid
                 input.quad_dyntopo = true;
                 if (!std::strcmp(q, "noregrid")) input.quad_dyntopo_horns = false;
+                if (!std::strcmp(q, "relay")) input.quad_dyntopo_relay = true;
             }
             if (std::getenv("CHISEL_AUTO_WIRE")) input.show_debug_mesh = true;
         }

@@ -1760,6 +1760,13 @@ void draw_settings_menu_items(InputState& input, MultiresInfo mres, bool sync_ta
                                  "laid again as clean rings round it, instead of cutting\n"
                                  "the stretched quads. The rings thin out toward the tip\n"
                                  "(a band of pole pairs each time) and end in a small cap.");
+            ImGui::Checkbox("Re-lay pulled areas (experimental)", &input.quad_dyntopo_relay);
+            if (ImGui::IsItemHovered())
+                ui_skin_menu_tip("On: at pen-up the quads a stroke stretched are laid again\n"
+                                 "as one clean patch of the grid around them: rows along\n"
+                                 "a pulled horn, a flat quad on its tip. Where it can't,\n"
+                                 "the stretched quads are cut as usual.\n"
+                                 "Takes over from Rebuild pulled horns while on.");
 
             ImGui::Separator();
 

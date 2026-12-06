@@ -5,6 +5,8 @@
 #include "patch_layout.h"
 
 #include <algorithm>
+#include <array>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -109,6 +111,131 @@ void local_mates(const LocalMesh& m, std::vector<int>& mate) {
         const int u = s / 3;
         if (m.quad_diag[u] == s % 3) mate[t] = u;
     }
+}
+
+// Local Patch Layout C5: the region grown to a rectangle of the quad grid (patch_layout.h). Each quad gets a
+// grid cell by walking the quads out from the region's deepest one, edge by edge (a quad's edge k points in
+// direction base + k); a pole breaks the walk's agreement, so the box must hold none.
+bool local_rect_region(const LocalMesh& m, std::vector<char>& in_r, int margin, std::string& note) {
+    const int nt = int(m.F.size() / 3), nv = int(m.V.size() / 3);
+    std::vector<int> mate; local_mates(m, mate);
+    HalfEdges H; H.build(m.F);
+    // quads: corners in order round the face (the triangle's, diagonal taken out, the mate's far corner put in)
+    std::vector<std::array<int, 4>> qc; std::vector<std::array<int, 2>> qt; std::vector<int> qof(size_t(nt), -1);
+    for (int t = 0; t < nt; ++t) {
+        if (mate[t] < t) continue;
+        const int d = m.quad_diag[t], u = mate[t];
+        const int32_t* a = &m.F[3 * t];
+        int x = -1;
+        for (int k = 0; k < 3; ++k) { const int w = m.F[3 * u + k]; if (w != a[d] && w != a[(d + 1) % 3]) x = w; }
+        qof[t] = qof[u] = int(qc.size());
+        qc.push_back({a[(d + 1) % 3], a[(d + 2) % 3], a[d], x}); qt.push_back({t, u});
+    }
+    const int nq = int(qc.size());
+    std::vector<char> rq(size_t(nq), 0);
+    int nr = 0;
+    for (int q = 0; q < nq; ++q) if (in_r[size_t(qt[q][0])] && in_r[size_t(qt[q][1])]) { rq[size_t(q)] = 1; ++nr; }
+    if (!nr) { note = "no whole quads in the region"; return false; }
+    // vertex regularity: 4 quads round it, no lone triangle
+    std::vector<int> vq(size_t(nv), 0), vl(size_t(nv), 0);
+    for (int q = 0; q < nq; ++q) for (int v : qc[size_t(q)]) vq[size_t(v)]++;
+    for (int t = 0; t < nt; ++t) if (mate[t] < 0) for (int k = 0; k < 3; ++k) vl[size_t(m.F[3 * t + k])]++;
+    auto across = [&](int q, int e, int& q2, int& e2) {   // the quad over edge e of q, and that edge's index there
+        const int A = qc[size_t(q)][size_t(e)], B = qc[size_t(q)][size_t((e + 1) % 4)];
+        const int h = H.find(B, A);
+        if (h < 0 || qof[size_t(h / 3)] < 0) return false;
+        q2 = qof[size_t(h / 3)];
+        for (int k = 0; k < 4; ++k) if (qc[size_t(q2)][size_t(k)] == B && qc[size_t(q2)][size_t((k + 1) % 4)] == A) { e2 = k; return true; }
+        return false;
+    };
+    // the region's deepest quad: the last reached walking in from its edge
+    std::vector<int> depth(size_t(nq), -1), fr;
+    for (int q = 0; q < nq; ++q) {
+        if (!rq[size_t(q)]) continue;
+        bool edge = false;
+        for (int e = 0; e < 4 && !edge; ++e) { int q2, e2; edge = !across(q, e, q2, e2) || !rq[size_t(q2)]; }
+        if (edge) { depth[size_t(q)] = 0; fr.push_back(q); }
+    }
+    int seed = fr.empty() ? -1 : fr[0];
+    for (size_t i = 0; i < fr.size(); ++i) {
+        const int q = fr[i]; seed = q;
+        for (int e = 0; e < 4; ++e) {
+            int q2, e2;
+            if (across(q, e, q2, e2) && rq[size_t(q2)] && depth[size_t(q2)] < 0) { depth[size_t(q2)] = depth[size_t(q)] + 1; fr.push_back(q2); }
+        }
+    }
+    if (seed < 0) { note = "the region has no inside"; return false; }
+    // grid cells, walking out from the seed as far as the region's reach plus the margin and a little more
+    int reach = 0;
+    std::vector<int> qi(size_t(nq), INT32_MIN), qj(size_t(nq), 0), qb(size_t(nq), 0), dist(size_t(nq), -1);
+    std::vector<int> bfs{seed}; qi[size_t(seed)] = 0; qj[size_t(seed)] = 0; qb[size_t(seed)] = 0; dist[size_t(seed)] = 0;
+    for (size_t i = 0; i < bfs.size(); ++i) if (rq[size_t(bfs[i])]) reach = std::max(reach, dist[size_t(bfs[i])]);
+    const int di[4] = {1, 0, -1, 0}, dj[4] = {0, 1, 0, -1};
+    std::unordered_map<int64_t, int> cell;   // (i, j) -> quad; -2 = two quads claim it (a pole between)
+    auto ck = [](int i, int j) { return (int64_t(i) << 32) ^ int64_t(uint32_t(j)); };
+    cell[ck(0, 0)] = seed;
+    int clash = 0;
+    for (size_t i = 0; i < bfs.size(); ++i) {
+        const int q = bfs[i];
+        if (rq[size_t(q)]) reach = std::max(reach, dist[size_t(q)]);
+        if (dist[size_t(q)] > 2 * reach + margin + 4 && !rq[size_t(q)]) continue;
+        if (dist[size_t(q)] > 4000) break;
+        for (int e = 0; e < 4; ++e) {
+            int q2, e2;
+            if (!across(q, e, q2, e2)) continue;
+            const int D = (qb[size_t(q)] + e) & 3;
+            const int i2 = qi[size_t(q)] + di[D], j2 = qj[size_t(q)] + dj[D], b2 = (D + 2 - e2) & 3;
+            if (qi[size_t(q2)] != INT32_MIN) {
+                if (qi[size_t(q2)] != i2 || qj[size_t(q2)] != j2 || qb[size_t(q2)] != b2) ++clash;
+                continue;
+            }
+            qi[size_t(q2)] = i2; qj[size_t(q2)] = j2; qb[size_t(q2)] = b2; dist[size_t(q2)] = dist[size_t(q)] + 1;
+            auto it = cell.find(ck(i2, j2));
+            if (it == cell.end()) cell[ck(i2, j2)] = q2; else it->second = -2;
+            bfs.push_back(q2);
+        }
+    }
+    int i0 = INT32_MAX, i1 = INT32_MIN, j0 = INT32_MAX, j1 = INT32_MIN;
+    for (int q = 0; q < nq; ++q) {
+        if (!rq[size_t(q)]) continue;
+        if (qi[size_t(q)] == INT32_MIN) { note = "a region quad the walk didn't reach"; return false; }
+        i0 = std::min(i0, qi[size_t(q)]); i1 = std::max(i1, qi[size_t(q)]); j0 = std::min(j0, qj[size_t(q)]); j1 = std::max(j1, qj[size_t(q)]);
+    }
+    // the box: the region's cells plus the margin, a side pulled in where it would take a pole (or a clash) in
+    int m4[4] = {margin, margin, margin, margin};   // -i, +i, -j, +j
+    auto bad_cell = [&](int i, int j, int& why) {
+        auto it = cell.find(ck(i, j));
+        if (it == cell.end()) { why = 0; return true; }
+        if (it->second < 0) { why = 1; return true; }
+        for (int v : qc[size_t(it->second)]) if (vq[size_t(v)] != 4 || vl[size_t(v)]) { why = 2; return true; }
+        return false;
+    };
+    for (int round = 0; round < 4 * (margin + 1) + 1; ++round) {
+        const int a0 = i0 - m4[0], a1 = i1 + m4[1], b0 = j0 - m4[2], b1 = j1 + m4[3];
+        int bi = 0, bj = 0, why = -1;
+        for (int i = a0; i <= a1 && why < 0; ++i) for (int j = b0; j <= b1; ++j) if (bad_cell(i, j, why)) { bi = i; bj = j; break; }
+        if (why < 0) {
+            std::vector<char> out(size_t(nt), 0);
+            int nb = 0;
+            for (int i = a0; i <= a1; ++i) for (int j = b0; j <= b1; ++j) { const int q = cell[ck(i, j)]; out[size_t(qt[q][0])] = out[size_t(qt[q][1])] = 1; ++nb; }
+            in_r.swap(out);
+            char buf[200];
+            std::snprintf(buf, sizeof buf, "%d x %d quads (region %d quads, margins %d %d %d %d%s)", a1 - a0 + 1, b1 - b0 + 1, nr,
+                          m4[0], m4[1], m4[2], m4[3], clash ? ", poles beyond it" : "");
+            note = buf;
+            return true;
+        }
+        // pull in the side the bad cell is nearest, if it is in the margin
+        int side = -1, best = INT32_MAX;
+        const int d4[4] = {bi - a0, a1 - bi, bj - b0, b1 - bj};
+        for (int k = 0; k < 4; ++k) if (d4[k] < m4[k] && d4[k] < best) { best = d4[k]; side = k; }
+        if (side < 0) {
+            const char* w = why == 0 ? "a pole (the grid has a gap there)" : why == 1 ? "a pole (the grid walk disagrees there)" : "a pole";
+            note = std::string("the region's own box holds ") + w; return false;
+        }
+        m4[side] -= best + 1;   // the side moves in just past the bad cell (best < the margin, so it stays >= 0)
+    }
+    note = "no box found"; return false;
 }
 
 bool save_obj_local(const std::string& path, const LocalMesh& m) {

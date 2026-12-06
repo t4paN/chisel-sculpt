@@ -2,6 +2,14 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-07 — Quad dyntopo: re-lay pulled areas (experimental)
+- New "Re-lay pulled areas (experimental)" checkbox under Quad dyntopo: at pen-up, the quads a stroke stretched are grown to a rectangle of the grid around them and laid again as one clean patch, instead of cut. Where no rectangle fits (a pole in the way), those quads are cut as before; a failed lay leaves the mesh untouched and the cuts run.
+- A pulled horn gets rows of loops round it, spaced evenly along its length, and ends on a flat quad facing the pull instead of a spike.
+- A Draw ridge counts its crown too, so a short ridge comes back as one patch with a pole only at each corner.
+- Mirror on: twin pieces are laid once and copied across.
+- Local Patch Layout gained tip detection, the rectangle picker and the horn rows; `chisel-layout ... --rect N` picks the rectangle.
+- Dev: `CHISEL_AUTO_QDT=relay`, `CHISEL_QDT_MARGIN`, `CHISEL_LOCAL_TIP`, `CHISEL_LOCAL_NOCAP`, `CHISEL_LOCAL_NOPULL`, `CHISEL_LOCAL_NOHORN`, `CHISEL_LOCAL_STACKS`.
+
 ## 2026-12-06 — Masked Remesh: mirror, web, Detail; quads survive subdivision
 - Mirror on: an unmasked area with an unmasked twin across the middle is laid on both sides, the better one kept and copied over, so the two sides match vertex for vertex. An area whose twin is masked is laid on its side only, and the notice says so.
 - The web build now traces each unmasked area too, like desktop GL, a slice at a time between frames so the window keeps drawing.

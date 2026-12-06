@@ -420,6 +420,7 @@ struct Layout {
     std::vector<char> pin_v;
     std::vector<std::vector<int>> pin_loops;       // as given; per vertex its loop and place in it (-1: none)
     std::vector<int> pin_lid, pin_idx;
+    std::vector<int> hold;                          // Options::hold_verts
     bool pinned(const Arc& a) const { return !pin_e.empty() && pin_e.count(ekey(a.path[0], a.path[1])) > 0; }
     std::vector<V3> lm;
     KdTree lm_tree;
@@ -1868,6 +1869,118 @@ void log_quad_shape(const char* tag, const std::vector<V3>& X, const std::vector
 
 // Every patch a grid / middle-pole n-gon / row pattern, shared border points welded, then
 // relaxed on the sculpt. False when the counts can't be solved.
+// ---- pulled tips (local Patch Layout C5) -------------------------------------------------------------------------
+// The relax slides points over the sculpt toward their neighbours, and on a pulled tip that is down, off it: the horn
+// came out blunt and a third short. Pinning the laid point nearest the tip made a needle. So a tip gets:
+//  - a flat end: the laid quad nearest it is set square, one quad wide, centred on the tip and facing out along it,
+//    its corners held, so the pull ends on a quad, not a vertex (it needs the horn's rows, local_lay_once 2c: with
+//    too few the quads round it are slivers and the end still reads as a point);
+//  - a Lloyd pull: free points within 8 h are also pulled toward the middle of the sculpt nearest them (area
+//    samples of the triangles round the tip, ~4 per quad, each owned by its nearest point), so the rows below the
+//    end climb up to it instead of draining. Only points and samples within 12 h take part: it costs little.
+struct TipPull {
+    std::vector<V3> smp; std::vector<double> smw;   // samples round the tips
+    std::vector<int> pts; std::vector<double> w;     // the points that take part, and each one's pull
+    std::vector<V3> lc; std::vector<double> lw;      // per round: each point's samples' middle (sum) and weight
+    std::vector<V3> P;
+    bool empty() const { return smp.empty(); }
+    // tips: sculpt points; faces: the sculpt's triangles to sample (one side only: normals along the tip's)
+    void init(const Surf& S, const std::vector<V3>& tips, const std::vector<V3>& tipn, const std::vector<int>& faces,
+              double h, const std::vector<V3>& X, const std::vector<int>& movable) {
+        auto tipd = [&](const V3& x) { double d = 1e300; for (const V3& t : tips) d = std::min(d, norm(x - t)); return d; };
+        for (int f : faces) {
+            const V3 A0 = S.V[size_t(S.F[size_t(f)][0])], A1 = S.V[size_t(S.F[size_t(f)][1])], A2 = S.V[size_t(S.F[size_t(f)][2])];
+            const V3 c = (A0 + A1 + A2) * (1.0 / 3);
+            size_t ti = 0; double td = 1e300;
+            for (size_t i = 0; i < tips.size(); ++i) { const double d = norm(c - tips[i]); if (d < td) { td = d; ti = i; } }
+            if (td > 12 * h || dot(S.fn[size_t(f)], tipn[ti]) <= 0) continue;
+            const double ar = 0.5 * norm(cross(A1 - A0, A2 - A0));
+            const int k = std::max(1, int(std::ceil(std::sqrt(ar / (0.25 * h * h)))));
+            const double wt = ar / (0.5 * k * (k + 1));
+            for (int i = 0; i < k; ++i) for (int j = 0; j < k - i; ++j) {
+                const double u = (i + 1.0 / 3) / k, v = (j + 1.0 / 3) / k;
+                smp.push_back(A0 + (A1 - A0) * u + (A2 - A0) * v); smw.push_back(wt);
+            }
+        }
+        if (smp.empty()) return;
+        for (int v : movable) {
+            const double d = tipd(X[size_t(v)]);
+            if (d > 12 * h) continue;
+            pts.push_back(v); w.push_back(std::max(0.0, std::min(1.0, (8 * h - d) / (4 * h))));
+        }
+        lc.resize(pts.size()); lw.resize(pts.size()); P.resize(pts.size());
+    }
+    // once a round, before the moves
+    void assign(const std::vector<V3>& X) {
+        for (size_t i = 0; i < pts.size(); ++i) P[i] = X[size_t(pts[i])];
+        KdTree t; t.build(P.data(), int(P.size()));
+        std::fill(lc.begin(), lc.end(), V3{}); std::fill(lw.begin(), lw.end(), 0.0);
+        for (size_t si = 0; si < smp.size(); ++si) {
+            const int pi = t.nearest(smp[si]);
+            if (pi < 0) continue;
+            lc[size_t(pi)] = lc[size_t(pi)] + smp[si] * smw[si]; lw[size_t(pi)] += smw[si];
+        }
+    }
+};
+
+// The laid quads' median edge: what a tip's end and pull are sized by (a fill's h and a border's edge can be far off)
+static double quad_edge_median(const std::vector<V3>& X, const std::vector<std::array<int, 4>>& quads) {
+    std::vector<double> e; e.reserve(quads.size());
+    for (const auto& q : quads) e.push_back(0.5 * (norm(X[size_t(q[1])] - X[size_t(q[0])]) + norm(X[size_t(q[2])] - X[size_t(q[1])])));
+    if (e.empty()) return 0;
+    std::nth_element(e.begin(), e.begin() + long(e.size() / 2), e.end());
+    return e[e.size() / 2];
+}
+
+// The sculpt's outward direction at a tip: its triangles' normals within 2 h, by area, those along ref only.
+static V3 tip_normal(const Surf& S, const V3& tip, const V3& ref, const std::vector<int>& faces, double h) {
+    V3 a{};
+    for (int f : faces) {
+        const V3 A0 = S.V[size_t(S.F[size_t(f)][0])], A1 = S.V[size_t(S.F[size_t(f)][1])], A2 = S.V[size_t(S.F[size_t(f)][2])];
+        if (norm((A0 + A1 + A2) * (1.0 / 3) - tip) > 2 * h || dot(S.fn[size_t(f)], ref) <= 0) continue;
+        a = a + S.fn[size_t(f)] * (0.5 * norm(cross(A1 - A0, A2 - A0)));
+    }
+    const double l = norm(a);
+    return l > 0 ? a * (1.0 / l) : ref;
+}
+
+// The flat end: the quad of free points nearest tip (within 3 h) is set square, h wide, centred on the tip and facing
+// along nrm, each corner put on the sculpt. Its corners' held marks are set. False if none is near.
+static bool tip_cap(const Surf& S, const V3& tip, const V3& nrm, double h, const std::vector<std::array<int, 4>>& quads,
+                    const std::vector<char>& movable, std::vector<V3>& X, std::vector<SP>& sp, std::vector<char>& held,
+                    int only_q = -1) {
+    int bq = -1; double bd = 9 * h * h;
+    if (only_q >= 0) { bq = only_q; bd = 0; }
+    for (size_t qi = 0; qi < quads.size() && only_q < 0; ++qi) {
+        const auto& q = quads[qi];
+        bool ok = true;
+        for (int v : q) if (!movable[size_t(v)] || held[size_t(v)]) { ok = false; break; }
+        if (!ok) continue;
+        const V3 c = (X[size_t(q[0])] + X[size_t(q[1])] + X[size_t(q[2])] + X[size_t(q[3])]) * 0.25 - tip;
+        const double d = dot(c, c);
+        if (d < bd) { bd = d; bq = int(qi); }
+    }
+    if (std::getenv("CHISEL_LOCAL_DEBUG")) std::printf("[local-debug] tip end: quad %d, %.2f quad edges off the tip\n", bq, bq >= 0 ? std::sqrt(bd) / h : -1.0);
+    if (bq < 0) return false;
+    const auto& q = quads[size_t(bq)];
+    V3 u = X[size_t(q[1])] - X[size_t(q[0])] + X[size_t(q[2])] - X[size_t(q[3])];
+    u = u - nrm * dot(u, nrm);
+    if (norm(u) <= 0) return false;
+    u = u * (1.0 / norm(u));
+    V3 v = cross(nrm, u);
+    const V3 qn = cross(X[size_t(q[2])] - X[size_t(q[0])], X[size_t(q[3])] - X[size_t(q[1])]);
+    if (dot(qn, nrm) < 0) v = v * -1.0;
+    const double cu[4] = {-1, 1, 1, -1}, cv[4] = {-1, -1, 1, 1};
+    for (int k = 0; k < 4; ++k) {
+        const V3 t = tip + (u * cu[k] + v * cv[k]) * (0.5 * h);
+        const int c = q[size_t(k)];
+        sp[size_t(c)] = S.locate_exact(t);
+        X[size_t(c)] = sp[size_t(c)].f >= 0 ? S.at(sp[size_t(c)]) : S.project_exact(t);
+        held[size_t(c)] = 1;
+    }
+    return true;
+}
+
 bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_price, Filled& out, bool verbose = true,
           bool relax_all = false) {
     const Surf& S = L.S;
@@ -2246,6 +2359,24 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
         for (const auto& pv : pinned_pts) pt_vert[size_t(pv.first)] = pv.second;
         if (!pinned_pts.empty())
             free_.erase(std::remove_if(free_.begin(), free_.end(), [&](int v) { return pt_vert[size_t(v)] >= 0; }), free_.end());
+        // tips (Options::hold_verts): a flat end and a Lloyd pull (TipPull); the relax runs on the CPU then
+        TipPull tp;
+        if (!L.hold.empty() && !free_.empty()) {
+            std::vector<V3> tips, tipn;
+            std::vector<int> allf(S.F.size()); std::iota(allf.begin(), allf.end(), 0);
+            std::vector<char> mov(nx, 0), held(nx, 0);
+            for (int v : free_) mov[size_t(v)] = 1;
+            const double hq = quad_edge_median(X, quads);
+            for (int hv : L.hold) {
+                if (hv < 0 || hv >= int(S.V.size())) continue;
+                tips.push_back(S.V[size_t(hv)]);
+                tipn.push_back(tip_normal(S, S.V[size_t(hv)], S.N[size_t(hv)], allf, hq));
+                if (!std::getenv("CHISEL_LOCAL_NOCAP")) tip_cap(S, tips.back(), tipn.back(), hq, quads, mov, X, sp, held);
+            }
+            free_.erase(std::remove_if(free_.begin(), free_.end(), [&](int v) { return held[size_t(v)] != 0; }), free_.end());
+            tp.init(S, tips, tipn, allf, hq, X, free_);
+            if (verbose) std::printf("   [fill] %zu tip(s): flat end + pull, quad edge %.4f (h %.4f)\n", tips.size(), hq, h);
+        }
         if (!free_.empty() && relax > 0) {
             const auto tr0 = std::chrono::steady_clock::now();
             std::vector<std::vector<int>> nb(nx);
@@ -2262,7 +2393,7 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
             yield_point();
             // the GPU first (the same rounds in floats, layout_gpu.cpp); every point needs its spot for it
             bool gpu_done = false;
-            if (L.relax_solver && std::all_of(sp.begin(), sp.end(), [](const SP& p) { return p.f >= 0; })) {
+            if (L.relax_solver && tp.empty() && std::all_of(sp.begin(), sp.end(), [](const SP& p) { return p.f >= 0; })) {
                 RelaxProblem R;
                 R.V.resize(3 * S.V.size()); R.fn.resize(3 * S.F.size());
                 R.F.resize(3 * S.F.size()); R.fadj.resize(3 * S.F.size());
@@ -2301,7 +2432,10 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
             }
             std::vector<double> A(quads.size()); std::vector<V3> cq(quads.size()), Xn(free_.size());
             std::vector<SP> spn(free_.size());
+            std::vector<int> tpi(tp.empty() ? 0 : nx, -1);   // point -> its slot in tp
+            for (size_t i = 0; i < tp.pts.size(); ++i) tpi[size_t(tp.pts[i])] = int(i);
             for (int it = 0; it < (gpu_done ? 0 : relax); ++it) {
+                if (!tp.empty()) { if ((it & 7) == 0) yield_point(); tp.assign(X); }
                 par_for(int(quads.size()), [&](int a, int b) {
                     for (int i = a; i < b; ++i) {
                         const auto& qq = quads[size_t(i)];
@@ -2320,6 +2454,10 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
                             V3 ws{}; double wa = 0;
                             for (int qi : vq[size_t(v)]) { ws = ws + cq[size_t(qi)] * A[size_t(qi)]; wa += A[size_t(qi)]; }
                             mv = (1 - area_w) * mv + area_w * (ws * (1.0 / wa) - x);
+                        }
+                        if (!tp.empty() && tpi[size_t(v)] >= 0) {
+                            const size_t i = size_t(tpi[size_t(v)]);
+                            if (tp.w[i] > 0 && tp.lw[i] > 0) mv = (1 - tp.w[i]) * mv + tp.w[i] * (tp.lc[i] * (1.0 / tp.lw[i]) - x);
                         }
                         mv = mv - n * dot(mv, n);
                         if (p.f >= 0) { spn[size_t(fi)] = S.walk(p, mv * 0.6); Xn[size_t(fi)] = S.at(spn[size_t(fi)]); }
@@ -3717,6 +3855,7 @@ bool build(const Graph& g, const Options& o, Result& out) {
     if (open) {
         C.pin_v.assign(S.V.size(), 0); C.pin_lid.assign(S.V.size(), -1); C.pin_idx.assign(S.V.size(), -1);
         C.pin_loops = o.pin_loops;
+        C.hold = o.hold_verts;
         for (size_t li = 0; li < o.pin_loops.size(); ++li) {
             const auto& L = o.pin_loops[li];
             for (size_t i = 0; i < L.size(); ++i) {
@@ -4083,6 +4222,67 @@ bool build(const Graph& g, const Options& o, Result& out) {
 }
 
 
+// Tips of a piece (LocalOptions::tip_deficit), mesh vertex ids, strongest first: where the surface closes round a
+// point. Each vertex's angle deficit (2 pi less its triangles' angles there; the piece's border vertices count 0) is
+// summed over the vertices within 2 hb of it (hb = the border's edge, about the laid quads' size), so a cone reads
+// the same however finely it was cut; the sums at least min_def and the biggest within 4 hb are tips.
+static std::vector<int> piece_tips(const LocalMesh& m, const Surf& S, const std::vector<int>& tris, double hb, double min_def) {
+    std::unordered_map<int, int> li;
+    std::vector<int> vid;
+    for (int t : tris) for (int k = 0; k < 3; ++k) {
+        const int v = m.F[size_t(3 * t + k)];
+        if (li.emplace(v, int(vid.size())).second) vid.push_back(v);
+    }
+    const int nv = int(vid.size());
+    std::vector<double> ang(static_cast<size_t>(nv), 0.0);
+    std::vector<std::vector<int>> nb(static_cast<size_t>(nv));
+    std::unordered_map<uint64_t, int> ecount;
+    for (int t : tris) {
+        int l[3]; V3 p[3];
+        for (int k = 0; k < 3; ++k) { l[k] = li[m.F[size_t(3 * t + k)]]; p[k] = S.V[size_t(m.F[size_t(3 * t + k)])]; }
+        for (int k = 0; k < 3; ++k) {
+            const V3 a = p[(k + 1) % 3] - p[k], c = p[(k + 2) % 3] - p[k];
+            const double na = norm(a), nc = norm(c);
+            if (na > 0 && nc > 0) ang[size_t(l[k])] += std::acos(std::max(-1.0, std::min(1.0, dot(a, c) / (na * nc))));
+            const int u = std::min(l[k], l[(k + 1) % 3]), w = std::max(l[k], l[(k + 1) % 3]);
+            if (++ecount[ekey(u, w)] == 1) { nb[size_t(u)].push_back(w); nb[size_t(w)].push_back(u); }
+        }
+    }
+    std::vector<char> bnd(static_cast<size_t>(nv), 0);
+    for (const auto& kv : ecount) if (kv.second == 1) { bnd[size_t(kv.first >> 32)] = 1; bnd[size_t(uint32_t(kv.first))] = 1; }
+    std::vector<double> def(static_cast<size_t>(nv), 0.0), score(static_cast<size_t>(nv), 0.0);
+    for (int i = 0; i < nv; ++i) if (!bnd[size_t(i)]) def[size_t(i)] = 2 * kPi - ang[size_t(i)];
+    auto within = [&](int i, double r, auto&& visit) {   // the vertices joined to i within r of it
+        std::vector<int> st{i}; std::unordered_set<int> seen{i};
+        const V3 c = S.V[size_t(vid[size_t(i)])];
+        while (!st.empty()) {
+            const int u = st.back(); st.pop_back();
+            visit(u);
+            for (int w : nb[size_t(u)])
+                if (!seen.count(w) && norm(S.V[size_t(vid[size_t(w)])] - c) <= r) { seen.insert(w); st.push_back(w); }
+        }
+    };
+    std::vector<int> cand;
+    for (int i = 0; i < nv; ++i) {
+        if (bnd[size_t(i)]) continue;
+        double sum = 0;
+        within(i, 2 * hb, [&](int u) { sum += def[size_t(u)]; });
+        score[size_t(i)] = sum;
+        if (sum >= min_def) cand.push_back(i);
+    }
+    std::sort(cand.begin(), cand.end(), [&](int a, int b) { return score[size_t(a)] != score[size_t(b)] ? score[size_t(a)] > score[size_t(b)] : a < b; });
+    std::vector<char> taken(static_cast<size_t>(nv), 0);
+    std::vector<int> tips;
+    for (int i : cand) {
+        if (taken[size_t(i)]) continue;
+        tips.push_back(vid[size_t(i)]);
+        within(i, 4 * hb, [&](int u) { taken[size_t(u)] = 1; });
+        if (std::getenv("CHISEL_LOCAL_DEBUG"))
+            std::printf("[local-debug] tip at vertex %d: deficit %.2f rad within %.3f\n", vid[size_t(i)], score[size_t(i)], 2 * hb);
+    }
+    return tips;
+}
+
 // ---- Local Patch Layout, C2: a piece traced (local-patch-layout-spec.md) --------------------------------------
 // The tracer wants a closed surface, so it gets the piece as a slab: R, a copy of it one border edge under it, and a
 // wall joining them along B (a disc makes a ball, a ring a doughnut). B goes in as a path laid first and never
@@ -4093,7 +4293,7 @@ bool build(const Graph& g, const Options& o, Result& out) {
 // Out: points 0..bv.size()-1 = B's vertices (bv, the loops in order), the rest new (spt: their spots on S).
 static bool local_trace_piece(const LocalMesh& m, const Surf& S, const std::vector<int>& tris,
                               const std::vector<const LocalBorder::Loop*>& loops, const LocalOptions& o, int want,
-                              std::vector<int32_t>& bv, std::vector<V3>& X, std::vector<SP>& spt,
+                              const std::vector<int>& tips, std::vector<int32_t>& bv, std::vector<V3>& X, std::vector<SP>& spt,
                               std::vector<std::array<int, 4>>& quads, int& patches, std::string& why) {
     std::unordered_map<int, int> loc;
     std::vector<V3> P; std::vector<std::array<int, 3>> T;
@@ -4296,6 +4496,7 @@ static bool local_trace_piece(const LocalMesh& m, const Surf& S, const std::vect
     bo.relax = o.relax >= 0 ? o.relax : relax_rounds(bo.quads);
     bo.count_solver = o.count_solver; bo.relax_solver = o.relax_solver;
     bo.corners = corners; bo.pin_loops = LL;
+    for (int v : tips) { auto it = loc.find(v); if (it != loc.end()) bo.hold_verts.push_back(it->second); }
     Result r;
     bool built = build(g, bo, r);
     if (!built && bo.pair_price > 0) {         // as the app's Rings row: pole pairs left no row counts, so without
@@ -4477,9 +4678,20 @@ static bool local_lay_once(const LocalMesh& m, const std::vector<char>& in_r, co
         ++st.pieces; laidp[size_t(c)] = 1;
     };
 
+    double tip_def = o.tip_deficit;
+    if (const char* e = std::getenv("CHISEL_LOCAL_TIP")) tip_def = std::atof(e);
     for (int c = 0; c < npc; ++c) {
         const auto& C = b.comps[size_t(c)];
         char why[200];
+        // tips the relax would drain (LocalOptions::tip_deficit), sized by the piece's border edge
+        std::vector<int> tips;
+        if (tip_def > 0) {
+            double bl = 0; int bn0 = 0;
+            for (const auto& L : b.loops) if (L.comp == c) { bl += L.length; bn0 += int(L.v.size()); }
+            if (bn0) tips = piece_tips(m, S, pfaces[size_t(c)], bl / bn0, tip_def);
+            if (!tips.empty()) std::printf("[local-lay] piece %d: %zu tip(s), the relax pulled into them\n", c, tips.size());
+            st.tips += int(tips.size());
+        }
         // C2: the piece traced, as the whole-mesh Patch Layout would; C1's one patch below when that fails
         if (o.trace && o.count_solver && C.genus == 0) {
             std::vector<const LocalBorder::Loop*> pl;
@@ -4495,7 +4707,7 @@ static bool local_lay_once(const LocalMesh& m, const std::vector<char>& in_r, co
             std::vector<int32_t> bv; std::vector<V3> X; std::vector<SP> spt; std::vector<std::array<int, 4>> quads;
             int npat = 0; std::string tw;
             const auto tc0 = std::chrono::steady_clock::now();
-            if (local_trace_piece(m, S, pfaces[size_t(c)], pl, o, want, bv, X, spt, quads, npat, tw)) {
+            if (local_trace_piece(m, S, pfaces[size_t(c)], pl, o, want, tips, bv, X, spt, quads, npat, tw)) {
                 stitch(c, bv, X, spt, quads, hb);
                 st.target_quads += want; ++st.traced; st.patches += npat;
                 std::printf("[local-lay] piece %d: traced, %zu border loop(s) (%d edges), %d patches, %zu quads (wanted %d), %zu new points [%.1f s]\n",
@@ -4692,7 +4904,9 @@ static bool local_lay_once(const LocalMesh& m, const std::vector<char>& in_r, co
         const int want = o.detail > 0 ? int(o.detail * area / (hb * hb)) : 0;
         st.target_quads += std::max(want, 0);
         int ga = ((Qg[1] - Qg[0]) % ni + ni) % ni, gb = ((Qg[2] - Qg[1]) % ni + ni) % ni;
-        const double core_want = double(want) - double(quads.size());
+        double core_want = double(want) - double(quads.size());
+        const bool horn_try = !tips.empty() && want > 0 && Qg[0] >= 0 && ga >= 7 && gb >= 7 && !std::getenv("CHISEL_LOCAL_NOHORN");
+        if (horn_try) std::copy(Qg, Qg + 4, Q);
         int ex = 0, ey = 0;
         if (Qg[0] >= 0 && ga >= 3 && gb >= 3 && core_want > 1.15 * ga * gb) {
             const double sc = std::sqrt(core_want / (double(ga) * gb));
@@ -4711,9 +4925,169 @@ static bool local_lay_once(const LocalMesh& m, const std::vector<char>& in_r, co
             ++st.skipped; std::snprintf(why, sizeof why, "piece %d: no fill for sides %d %d %d %d", c, cnt[0], cnt[1], cnt[2], cnt[3]);
             st.why += (st.why.empty() ? "" : "; ") + std::string(why); continue;
         }
+        // 3. the domain and the flattening (here, before the rows: a tip's rows are placed by it)
+        double SL[4];
+        for (int k = 0; k < 4; ++k) SL[k] = arc(ipar[size_t(Q[k])], ipar[size_t(Q[(k + 1) % 4])]);
+        //    the domain: a rectangle as long as the facing sides; B round its edge by length, the ring one cell
+        //    deep, the fill (made in the unit square) scaled inside it
+        const double DW = 0.5 * (SL[0] + SL[2]), DH = 0.5 * (SL[1] + SL[3]);
+        const double del = o.support ? 0.5 * (DW / (0.5 * (cnt[0] + cnt[2]) + 2) + DH / (0.5 * (cnt[1] + cnt[3]) + 2)) : 0.0;
+        using V2 = chords::V2;
+        const V2 corner[4] = {{0, 0}, {DW, 0}, {DW, DH}, {0, DH}};
+        std::vector<std::pair<int, V2>> border;
+        border.reserve(size_t(n));
+        for (int k = 0; k < 4; ++k) {
+            const int pa = ipar[size_t(Q[k])], pb = ipar[size_t(Q[(k + 1) % 4])];
+            for (int i = pa; i != pb; i = W(i + 1)) {
+                const double t = arc(pa, i) / SL[k];
+                border.push_back({Lp.v[size_t(i)], corner[k] + (corner[(k + 1) % 4] - corner[k]) * t});
+            }
+        }
+        Chart ch;
+        if (!ch.build(S, pfaces[size_t(c)], border)) {
+            ++st.skipped; std::snprintf(why, sizeof why, "piece %d: flattening failed", c);
+            st.why += (st.why.empty() ? "" : "; ") + std::string(why); continue;
+        }
+        // 2c. a pulled tip (C5): the grid rows round it are its loops, far too few for a horn (the chart packs the
+        //     horn into a few cells round the tip, so its quads came out long slivers meeting at a point). Extra
+        //     loops go in as ONE stack of rings round the tip's cell, r_c cells out: rings in the same rectangle
+        //     are a cylinder (the horn's shaft) and cost 4 pole pairs however many; the odd block of cells inside
+        //     is the end, a quad on the tip. All the loops are then spread evenly along the horn (the warp in 3b).
+        const int ga2 = cnt[0], gb2 = cnt[1];
+        const double cw = (DW - 2 * del) / ga2, chh = (DH - 2 * del) / gb2;
+        int hcx = -1, hcy = -1, hE = 0, hlev = 0;
+        std::vector<int> hring;   // per level j (the square of 2j+1 cells round the tip's cell): rings hugging it
+        double rho_f = 0;
+        V2 tipd{0, 0}, hc0{0, 0};
+        std::vector<double> prof_r, prof_s;    // chart radius (cells, from the tip) -> surface length out from the tip
+        if (horn_try && ga2 == cnt[2] && gb2 == cnt[3]) {
+            const int tv0 = tips[0];
+            bool found = false;
+            for (size_t i = 0; i < ch.tris.size() && !found; ++i)
+                for (int k = 0; k < 3; ++k)
+                    if (S.F[size_t(ch.tris[i])][size_t(k)] == tv0) { tipd = ch.uv[size_t(ch.lt[i][size_t(k)])]; found = true; break; }
+            if (found) {
+                hcx = std::max(0, std::min(ga2 - 1, int(std::floor((tipd.x - del) / cw))));
+                hcy = std::max(0, std::min(gb2 - 1, int(std::floor((tipd.y - del) / chh))));
+                hc0 = V2{del + (hcx + 0.5) * cw, del + (hcy + 0.5) * chh};
+                const double rho_max = std::min(std::min(hcx, ga2 - 1 - hcx), std::min(hcy, gb2 - 1 - hcy)) - 0.5;
+                const int M = 64; const double dr = 0.25;
+                auto sq = [&](double t) {   // the unit Chebyshev square, by perimeter
+                    t *= 4; const int side = std::min(3, int(t)); const double f = 2 * (t - side) - 1;
+                    return side == 0 ? V2{f, -1} : side == 1 ? V2{1, f} : side == 2 ? V2{-f, 1} : V2{-1, -f};
+                };
+                std::vector<V3> prev(M); std::vector<char> pok(M, 0);
+                double s_acc = 0;
+                std::vector<double> circ;
+                for (double r = 0; r <= rho_max + 1e-9; r += dr) {
+                    std::vector<V3> cur(M); std::vector<char> cok(M, 0);
+                    for (int t = 0; t < M; ++t) {
+                        const V2 q = sq((t + 0.5) / M);
+                        const SP sp0 = ch.eval(V2{tipd.x + q.x * cw * r, tipd.y + q.y * chh * r});
+                        if (sp0.f >= 0) { cur[size_t(t)] = S.at(sp0); cok[size_t(t)] = 1; }
+                    }
+                    if (r > 0) {
+                        double sum = 0; int cntv = 0;
+                        for (int t = 0; t < M; ++t) if (cok[size_t(t)] && pok[size_t(t)]) { sum += norm(cur[size_t(t)] - prev[size_t(t)]); ++cntv; }
+                        if (!cntv) break;
+                        s_acc += sum / cntv;
+                    }
+                    double cl = 0; int cv = 0;
+                    for (int t = 0; t < M; ++t) if (cok[size_t(t)] && cok[size_t((t + 1) % M)]) { cl += norm(cur[size_t((t + 1) % M)] - cur[size_t(t)]); ++cv; }
+                    prof_r.push_back(r); prof_s.push_back(s_acc); circ.push_back(cv ? cl * M / cv : 0);
+                    prev = cur; pok = cok;
+                }
+                // the footprint: out to where the chart stops packing surface in (1.3x a flat cell), plus a cell
+                const double cell = 0.5 * (cw + chh);
+                int last = -1;
+                for (size_t i = 1; i < prof_r.size(); ++i)
+                    if ((prof_s[i] - prof_s[i - 1]) / (dr * cell) > 1.3) last = int(i);
+                if (last > 0) rho_f = std::min(rho_max, prof_r[size_t(last)] + 1.0);
+                if (std::getenv("CHISEL_LOCAL_DEBUG"))
+                    for (size_t i = 0; i < prof_r.size(); i += 4)
+                        std::printf("[local-debug] tip profile: %.1f cells -> %.3f out, girth %.3f (%.1f cells' worth)\n",
+                                    prof_r[i], prof_s[i], circ[i], circ[i] / (0.5 * (cw + chh)));
+                const double hb_t = hb / std::sqrt(o.detail > 0 ? o.detail : 1.0);
+                if (rho_f >= 3.5) {
+                    auto s_at = [&](double r) {   // surface length at chart radius r
+                        size_t i = 1; while (i + 1 < prof_r.size() && prof_r[i] < r) ++i;
+                        const double f = std::max(0.0, std::min(1.0, (r - prof_r[i - 1]) / (prof_r[i] - prof_r[i - 1])));
+                        return prof_s[i - 1] + f * (prof_s[i] - prof_s[i - 1]);
+                    };
+                    const double s_f = s_at(rho_f);
+                    // loops out from the tip, about hb_t apart on the sculpt: grid square j (2j+1 cells round the tip's
+                    // cell) stays where the chart has it, s(j + 0.5) out; the gap to the next square gets the rings
+                    // that space it out. Rings round one square stack for free, each square with some costs 4 pole
+                    // pairs, so they are gathered into a few stacks (CHISEL_LOCAL_STACKS, default 2: 1 left the end coarse, 3+ crammed it), each at the
+                    // square in the middle of its share. Squares past the patch's room squash against its edge.
+                    const int J = int(std::floor(rho_f - 0.5));            // grid squares 0..J inside the footprint
+                    hring.assign(size_t(J + 1), 0);
+                    std::vector<int> want_r(size_t(J + 1), 0);
+                    int tot_r = 0;
+                    for (int j = 0; j <= J; ++j) {
+                        const double gap = (j < J ? s_at(j + 1.5) : s_f) - s_at(j + 0.5);
+                        want_r[size_t(j)] = std::max(0, int(std::lround(gap / hb_t)) - 1);
+                        tot_r += want_r[size_t(j)];
+                    }
+                    const int P = std::max(1, std::min(J + 1, std::getenv("CHISEL_LOCAL_STACKS") ? std::atoi(std::getenv("CHISEL_LOCAL_STACKS")) : 2));
+                    // where the rings go: loop k (k hb_t out) wants the square whose girth (8j + 6 quads) is the
+                    // horn's there; each square's share = the loops that want it, less its own grid loop. The
+                    // squares are cut into P runs of equal share; each run's rings stack on its best-wanted square
+                    // (an average square could be far too wide for the narrow end: its cells crumpled there).
+                    const bool by_girth = std::getenv("CHISEL_LOCAL_STACKGIRTH") != nullptr;   // dev: off, it sent them all out
+                    if (tot_r > 0 && !by_girth) {   // each run's rings on the square at its middle, by ring count
+                        int acc = 0, j0 = 0;
+                        for (int p2 = 0; p2 < P; ++p2) {
+                            const int end = int(std::lround(double(tot_r) * (p2 + 1) / P));
+                            int j1 = j0, cnt2 = 0; double wsum = 0;
+                            while (j1 <= J && (acc + cnt2 < end || p2 == P - 1)) { cnt2 += want_r[size_t(j1)]; wsum += double(j1) * want_r[size_t(j1)]; ++j1; }
+                            if (cnt2 > 0) { hring[size_t(std::lround(wsum / cnt2))] += cnt2; hE += cnt2; }
+                            acc += cnt2; j0 = j1;
+                            if (j0 > J) break;
+                        }
+                    }
+                    if (tot_r > 0 && by_girth) {
+                        std::vector<double> share(size_t(J + 1), 0.0);
+                        const int Nk = int(std::lround(s_f / hb_t));
+                        for (int k = 1; k <= Nk; ++k) {
+                            const double sk = std::min(s_f, k * hb_t);
+                            size_t i = 1; while (i + 1 < prof_s.size() && prof_s[i] < sk) ++i;
+                            const double f = std::max(0.0, std::min(1.0, (sk - prof_s[i - 1]) / std::max(1e-12, prof_s[i] - prof_s[i - 1])));
+                            const double g = (circ[i - 1] + f * (circ[i] - circ[i - 1])) / hb_t;
+                            share[size_t(std::max(0, std::min(J, int(std::lround((g - 6) / 8)))))] += 1;
+                        }
+                        double tot_s = 0;
+                        for (auto& v : share) { v = std::max(0.0, v - 1); tot_s += v; }
+                        if (tot_s <= 0) for (int j = 0; j <= J; ++j) { share[size_t(j)] = want_r[size_t(j)]; tot_s += want_r[size_t(j)]; }
+                        double acc = 0; int j0 = 0, given = 0;
+                        for (int p2 = 0; p2 < P && j0 <= J; ++p2) {
+                            const double end = tot_s * (p2 + 1) / P;
+                            int j1 = j0, best = j0; double got = 0;
+                            while (j1 <= J && (acc + got < end - 1e-9 || p2 == P - 1)) {
+                                if (share[size_t(j1)] > share[size_t(best)]) best = j1;
+                                got += share[size_t(j1)]; ++j1;
+                            }
+                            const int n_r = p2 == P - 1 ? tot_r - given : int(std::lround(tot_r * got / tot_s));
+                            if (n_r > 0) { hring[size_t(best)] += n_r; hE += n_r; given += n_r; }
+                            acc += got; j0 = j1;
+                        }
+                    }
+                    const int Nl = int(std::lround(s_f / hb_t));
+                    for (int j = 0; j <= J; ++j) if (hring[size_t(j)]) { hlev++; core_want -= double(hring[size_t(j)]) * (8 * j + 8); }
+                    std::printf("[local-lay] piece %d: tip in cell (%d %d), %.2f surface out to %.1f cells: %d loops wanted, %d grid squares + %d rings in %d stacks\n",
+                                c, hcx, hcy, s_f, rho_f, Nl, J + 1, hE, hlev);
+                    if (std::getenv("CHISEL_LOCAL_DEBUG")) {
+                        std::printf("[local-debug] rings per square:");
+                        for (int j = 0; j <= J; ++j) std::printf(" %d", hring[size_t(j)]);
+                        std::printf("\n");
+                    }
+                } else rho_f = 0;
+            }
+        }
+        if (hE > 0) ex = ey = 0;   // the tip's stacks are the piece's extra rows (the horn was what was short)
         chords::Fill dense;
         int nring = 0, ntrack = 0;
-        if (ex + ey > 0) {
+        if (ex + ey > 0 || hE > 0) {
             using V2c = chords::V2;
             const int a = cnt[0], bq = cnt[1];
             const int K = std::min(ex, ey) / 2, rv = (ex - 2 * K) / 2, rh = (ey - 2 * K) / 2;
@@ -4769,8 +5143,17 @@ static bool local_lay_once(const LocalMesh& m, const std::vector<char>& in_r, co
                         ++ntrack;
                     }
             };
-            tracks(rv, a, bandx, bq, bandy, true);
-            tracks(rh, bq, bandy, a, bandx, false);
+            if (!hE) {
+                tracks(rv, a, bandx, bq, bandy, true);
+                tracks(rh, bq, bandy, a, bandx, false);
+            }
+            for (int j = int(hring.size()) - 1; j >= 0; --j)   // the tip's rings (2c), outer squares first
+                for (int r = 0; r < hring[size_t(j)]; ++r) {
+                    const int L = int(loops.size());
+                    loops.push_back(std::vector<V2c>(4));
+                    put2(gx, std::max(1, hcx - j), std::min(a - 1, hcx + j + 1), L, 0, 3, 1, 2, 0);
+                    put2(gy, std::max(1, hcy - j), std::min(bq - 1, hcy + j + 1), L, 0, 1, 2, 3, 1);
+                }
             for (int pass = 0; pass < 2; ++pass) {
                 auto& G = pass ? gy : gx; const int N = pass ? bq : a;
                 for (int g = 1; g < N; ++g) {
@@ -4819,34 +5202,12 @@ static bool local_lay_once(const LocalMesh& m, const std::vector<char>& in_r, co
                 }
             }
             if (!okd) {
-                std::printf("[local-lay] piece %d: %d rings + %d racetracks didn't build, plain grid instead\n", c, nring, ntrack);
-                nring = ntrack = 0; dense = chords::Fill();
+                std::printf("[local-lay] piece %d: %d rings + %d racetracks + %d tip rings didn't build, plain grid instead\n", c, nring, ntrack, hE);
+                nring = ntrack = hE = 0; dense = chords::Fill();
             }
         }
         const chords::Fill& fl = dense.UV.empty() ? fb.fill : dense;
-        st.rings += nring; st.tracks += ntrack;
-        double SL[4];
-        for (int k = 0; k < 4; ++k) SL[k] = arc(ipar[size_t(Q[k])], ipar[size_t(Q[(k + 1) % 4])]);
-        // 3. the domain: a rectangle as long as the facing sides; B round its edge by length, the ring one cell
-        //    deep, the fill (made in the unit square) scaled inside it
-        const double DW = 0.5 * (SL[0] + SL[2]), DH = 0.5 * (SL[1] + SL[3]);
-        const double del = o.support ? 0.5 * (DW / (0.5 * (cnt[0] + cnt[2]) + 2) + DH / (0.5 * (cnt[1] + cnt[3]) + 2)) : 0.0;
-        using V2 = chords::V2;
-        const V2 corner[4] = {{0, 0}, {DW, 0}, {DW, DH}, {0, DH}};
-        std::vector<std::pair<int, V2>> border;
-        border.reserve(size_t(n));
-        for (int k = 0; k < 4; ++k) {
-            const int pa = ipar[size_t(Q[k])], pb = ipar[size_t(Q[(k + 1) % 4])];
-            for (int i = pa; i != pb; i = W(i + 1)) {
-                const double t = arc(pa, i) / SL[k];
-                border.push_back({Lp.v[size_t(i)], corner[k] + (corner[(k + 1) % 4] - corner[k]) * t});
-            }
-        }
-        Chart ch;
-        if (!ch.build(S, pfaces[size_t(c)], border)) {
-            ++st.skipped; std::snprintf(why, sizeof why, "piece %d: flattening failed", c);
-            st.why += (st.why.empty() ? "" : "; ") + std::string(why); continue;
-        }
+        st.rings += nring + hE; st.tracks += ntrack;
         // the fill's points: its border is the inner loop, the rest new
         std::vector<int> fid(fl.UV.size(), -1);
         for (const auto& kv : fl.bnd) {
@@ -4858,6 +5219,47 @@ static bool local_lay_once(const LocalMesh& m, const std::vector<char>& in_r, co
         std::vector<V2> dom(static_cast<size_t>(np));
         for (size_t i = 0; i < fid.size(); ++i)
             if (fid[i] >= n) dom[size_t(fid[i])] = V2{del + (DW - 2 * del) * fl.UV[i].x, del + (DH - 2 * del) * fl.UV[i].y};
+        // 3b. a tip's loops (2c), evenly along the horn: every loop round the tip's cell inside the footprint (grid
+        //     and stack alike, each a Chebyshev square) is moved out or in on the chart so that, on the sculpt, they
+        //     are evenly spaced from the tip; the middle cell lands on the tip; outside the footprint nothing moves
+        if (rho_f > 0 && std::getenv("CHISEL_LOCAL_WARP")) {   // dev: off (the relax spreads them better)
+            auto rho_of = [&](const V2& d) { return std::max(std::fabs(d.x - hc0.x) / cw, std::fabs(d.y - hc0.y) / chh); };
+            std::vector<double> lv;
+            for (int i = n; i < np; ++i) { const double r = rho_of(dom[size_t(i)]); if (r > 1e-9 && r < rho_f) lv.push_back(r); }
+            std::sort(lv.begin(), lv.end());
+            std::vector<double> lev;
+            for (double r : lv) if (lev.empty() || r - lev.back() > 1e-6) lev.push_back(r);
+            const double s_f = [&] {
+                size_t i = 1; while (i + 1 < prof_r.size() && prof_r[i] < rho_f) ++i;
+                const double f = std::max(0.0, std::min(1.0, (rho_f - prof_r[i - 1]) / (prof_r[i] - prof_r[i - 1])));
+                return prof_s[i - 1] + f * (prof_s[i] - prof_s[i - 1]);
+            }();
+            const int mL = int(lev.size());
+            std::vector<double> lev2(lev.size());
+            for (int i = 0; i < mL; ++i) {   // level i's surface length, back to a chart radius
+                const double st_ = s_f * (i + 0.5) / (mL + 0.5);
+                size_t j = 1; while (j + 1 < prof_s.size() && prof_s[j] < st_) ++j;
+                const double f = std::max(0.0, std::min(1.0, (st_ - prof_s[j - 1]) / std::max(1e-12, prof_s[j] - prof_s[j - 1])));
+                lev2[size_t(i)] = prof_r[j - 1] + f * (prof_r[j] - prof_r[j - 1]);
+            }
+            for (int i = 1; i < mL; ++i) lev2[size_t(i)] = std::max(lev2[size_t(i)], lev2[size_t(i - 1)] + 1e-4);
+            auto W = [&](double r) {
+                if (r >= rho_f) return r;
+                const auto it = std::lower_bound(lev.begin(), lev.end(), r - 1e-9);
+                const size_t i = size_t(it - lev.begin());
+                const double r0 = i ? lev[i - 1] : 0.0, r1 = i < lev.size() ? lev[i] : rho_f;
+                const double w0 = i ? lev2[i - 1] : 0.0, w1 = i < lev.size() ? lev2[i] : rho_f;
+                return w0 + (w1 - w0) * (r - r0) / std::max(1e-12, r1 - r0);
+            };
+            const V2 shift{tipd.x - hc0.x, tipd.y - hc0.y};
+            for (int i = n; i < np; ++i) {
+                V2& d = dom[size_t(i)];
+                const double r = rho_of(d);
+                if (r >= rho_f) continue;
+                const double r2 = W(r), k = r > 1e-12 ? r2 / r : 0.0, t = 1.0 - r2 / rho_f;
+                d = V2{hc0.x + (d.x - hc0.x) * k + shift.x * t, hc0.y + (d.y - hc0.y) * k + shift.y * t};
+            }
+        }
         for (const auto& fq : fl.Q) quads.push_back({fid[size_t(fq[0])], fid[size_t(fq[1])], fid[size_t(fq[2])], fid[size_t(fq[3])]});
         // 4. onto the old surface, then relax there with B pinned
         std::vector<V3> X(static_cast<size_t>(np));
@@ -4876,10 +5278,49 @@ static bool local_lay_once(const LocalMesh& m, const std::vector<char>& in_r, co
                 }
             for (auto& v : nb) { std::sort(v.begin(), v.end()); v.erase(std::unique(v.begin(), v.end()), v.end()); }
             const int rounds = o.relax >= 0 ? o.relax : relax_rounds(int(quads.size()));
+            // tips (LocalOptions::tip_deficit): a flat end and a Lloyd pull (TipPull)
+            TipPull tp;
+            std::vector<char> held(static_cast<size_t>(np), 0);
+            if (!tips.empty()) {
+                std::vector<V3> tv, tvn;
+                std::vector<char> mov(static_cast<size_t>(np), 0);
+                for (int v = n; v < np; ++v) mov[size_t(v)] = 1;
+                const double hq = quad_edge_median(X, quads);
+                // with the tip's rows (2c) the end is the middle cell of its squares: the quad holding that cell's
+                // middle on the domain (the nearest laid quad can be one of a stack's, and pinning that tangles it)
+                int mid_q = -1;
+                if (rho_f > 0)
+                    for (size_t qi = 0; qi < quads.size() && mid_q < 0; ++qi) {
+                        const auto& q = quads[qi];
+                        bool in = true, anyb = false;
+                        for (int k = 0; k < 4 && in; ++k) {
+                            if (q[size_t(k)] < n) { anyb = true; break; }
+                            const V2 a = dom[size_t(q[size_t(k)])], b2 = dom[size_t(q[size_t((k + 1) % 4)])];
+                            const double cr = (b2.x - a.x) * (hc0.y - a.y) - (b2.y - a.y) * (hc0.x - a.x);
+                            in = cr >= 0;
+                        }
+                        if (!anyb && in) mid_q = int(qi);
+                    }
+                for (size_t ti = 0; ti < tips.size(); ++ti) {
+                    const int t = tips[ti];
+                    tv.push_back(S.V[size_t(t)]);
+                    tvn.push_back(tip_normal(S, tv.back(), S.N[size_t(t)], pfaces[size_t(c)], hq));
+                    if (!std::getenv("CHISEL_LOCAL_NOCAP")) tip_cap(S, tv.back(), tvn.back(), hq, quads, mov, X, spt, held, ti == 0 ? mid_q : -1);
+                }
+                std::vector<int> movable;
+                for (int v = n; v < np; ++v) if (!held[size_t(v)]) movable.push_back(v);
+                // with the tip's rows the flat end alone holds the length and the pull tangled the end (margins 0-3
+                // of the diagonal pull: 40-76 folded quads round the end with it, 7 without), so it is for tips
+                // without rows only
+                if (rho_f <= 0 && !std::getenv("CHISEL_LOCAL_NOPULL")) tp.init(S, tv, tvn, pfaces[size_t(c)], hq, X, movable);
+            }
+            std::vector<int> tpi(tp.empty() ? 0 : static_cast<size_t>(np), -1);
+            for (size_t i = 0; i < tp.pts.size(); ++i) tpi[size_t(tp.pts[i])] = int(i);
             std::vector<double> Aq(quads.size()); std::vector<V3> cq(quads.size()), Xn(static_cast<size_t>(np));
             std::vector<SP> spn(static_cast<size_t>(np));
             for (int it = 0; it < rounds; ++it) {
                 if ((it & 7) == 0) yield_point();
+                if (!tp.empty()) tp.assign(X);
                 par_for(int(quads.size()), [&](int a0, int a1) {
                     for (int i = a0; i < a1; ++i) {
                         const auto& qq = quads[size_t(i)];
@@ -4891,6 +5332,7 @@ static bool local_lay_once(const LocalMesh& m, const std::vector<char>& in_r, co
                     for (int v = n + a0; v < n + a1; ++v) {
                         const V3 x = X[size_t(v)];
                         const SP& p = spt[size_t(v)];
+                        if (held[size_t(v)]) { Xn[size_t(v)] = x; spn[size_t(v)] = p; continue; }
                         const V3& nn = p.f >= 0 ? S.fn[size_t(p.f)] : S.N[size_t(S.tree.nearest(x))];
                         V3 s{}; for (int w : nb[size_t(v)]) s = s + X[size_t(w)];
                         V3 mv = s * (1.0 / double(nb[size_t(v)].size())) - x;
@@ -4898,6 +5340,10 @@ static bool local_lay_once(const LocalMesh& m, const std::vector<char>& in_r, co
                             V3 ws{}; double wa = 0;
                             for (int qi : vq[size_t(v)]) { ws = ws + cq[size_t(qi)] * Aq[size_t(qi)]; wa += Aq[size_t(qi)]; }
                             if (wa > 0) mv = (1 - o.area_w) * mv + o.area_w * (ws * (1.0 / wa) - x);
+                        }
+                        if (!tp.empty() && tpi[size_t(v)] >= 0) {
+                            const size_t i = size_t(tpi[size_t(v)]);
+                            if (tp.w[i] > 0 && tp.lw[i] > 0) mv = (1 - tp.w[i]) * mv + tp.w[i] * (tp.lc[i] * (1.0 / tp.lw[i]) - x);
                         }
                         mv = mv - nn * dot(mv, nn);
                         if (p.f >= 0) { spn[size_t(v)] = S.walk(p, mv * 0.6); Xn[size_t(v)] = S.at(spn[size_t(v)]); }

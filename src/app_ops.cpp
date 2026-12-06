@@ -1792,6 +1792,9 @@ void app_quad_dyntopo_after_stroke(App& a) {
     p.grow = input.quad_dyntopo_grow;
     p.turn_cost = 10.0f;
     p.regrid = input.quad_dyntopo_horns;
+    p.local_lay = input.quad_dyntopo_relay;
+    p.local_mirror = input.mirror_x;
+    if (const char* e = std::getenv("CHISEL_QDT_MARGIN")) p.local_margin = std::atoi(e);   // dev: rectangle margin
     if (const char* e = std::getenv("CHISEL_QDT_REGRID_LEN")) p.regrid_length = float(std::atof(e));   // dev: tube cutoff
     if (const char* e = std::getenv("CHISEL_QDT_REGRID_GROW")) p.regrid_growth = float(std::atof(e));
     if (std::getenv("CHISEL_QDT_BOTH")) p.mode = quad_dyntopo::Split::Both;
@@ -1804,7 +1807,12 @@ void app_quad_dyntopo_after_stroke(App& a) {
                 touched.size(), st.refine.splits + st.close.splits, st.refine.refused + st.close.refused,
                 st.close.paths, st.close.turns, st.close.rotations, st.close.stuck, st.squared, st.refine.gated, st.poles0, changed ? st.poles1 : st.poles0,
                 v0, t0n, m.vertex_count(), m.tri_count());
-    if (p.regrid) {
+    if (p.local_lay) {
+        const quad_dyntopo::RegridStats& rg = st.regrid;
+        if (rg.why) std::printf("[quad-dyntopo]   no local lay (cuts instead): %s, %.1f ms\n", rg.note.c_str(), rg.ms);
+        else std::printf("[quad-dyntopo]   local lay: %s; %zu verts laid (%zu on old ids, %zu left over), %.1f ms\n",
+                         rg.note.c_str(), rg.made.size(), rg.reused.size(), rg.orphans.size(), rg.ms);
+    } else if (p.regrid) {
         const quad_dyntopo::RegridStats& rg = st.regrid;
         if (rg.why) std::printf("[quad-dyntopo]   no regrid: %s (length %.3f, opening radius %.3f)\n", rg.why, rg.length, rg.opening_radius);
         else std::printf("[quad-dyntopo]   regrid: %d tube(s), %d rings, %d -> %d columns in %d bands, cap %dx%d, %d quads out, "
