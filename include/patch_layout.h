@@ -311,4 +311,17 @@ struct LocalStats {
 bool local_lay(const LocalMesh& m, const std::vector<char>& in_r, const LocalBorder& b, const LocalOptions& o,
                LocalMesh& out, LocalStats& st);
 
+// Mirror (local-patch-layout-spec.md, decision 4). A piece of R whose twin across x = 0 is also in R (every one of
+// its triangles' mirror images is a triangle of the twin piece) is laid once and copied mirrored onto the twin, so
+// the two sides match vertex for vertex. A piece crossing x = 0 is laid as it is (the trace keeps it mirrored where
+// it can); one whose twin is kept (masked) is laid alone. Both sides are laid and the better copied (the trace can
+// fail on one twin and not on its mirror image). A piece whose twin is kept (masked) is laid alone: a kept face is never touched to make anything symmetric.
+// Twins are found by position (mutual nearest, within a quarter of R's mean edge: mirrored sculpts drift), then
+// whole faces must line up. Without twin pieces this is local_lay.
+// How bad a lay came out (lower = better): bad quads %, poles per sqrt(quads), distance from the wanted count.
+double local_score(const LocalStats& s);
+struct MirrorStats { int pairs = 0, self = 0, alone = 0, side = 0; };   // side: 0 = the lower twins laid, 1 = the higher
+bool local_lay_mirrored(const LocalMesh& m, const std::vector<char>& in_r, const LocalBorder& b, const LocalOptions& o,
+                        LocalMesh& out, LocalStats& st, MirrorStats& ms);
+
 } // namespace patch_layout

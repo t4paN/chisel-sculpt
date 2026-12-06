@@ -5314,6 +5314,7 @@ static void sdf_gl_check(const char* stage) {
 // cancelled merge can drop the job while the thread finishes on its own copy.
 struct LayoutRun {
     Mesh m;
+    std::function<void()> job;   // set: the fiber runs this instead (web_layout_run_job: masked remesh)
     int rings = 0;          // SdfPatternOpts::quad_rings
     std::string note;
     bool ok = false;
@@ -5382,7 +5383,8 @@ static void web_layout_entry(void*) {
     g_wl.inside = true;
     g_wl.slice_t0 = emscripten_get_now();
     LayoutRun* r = g_wl.run.get();
-    r->ok = patch_layout_remesh(r->m, r->note, true, r->rings);
+    if (r->job) r->job();
+    else r->ok = patch_layout_remesh(r->m, r->note, true, r->rings);
     const double ran = emscripten_get_now() - g_wl.slice_t0;
     if (ran > g_wl.longest) g_wl.longest = ran;
     g_wl.inside = false;
@@ -5427,6 +5429,14 @@ static void web_layout_pump(void*) {                 // timer -> job, one slice
     web_layout_schedule(g_wl_waited ? 1 : 0);
 }
 extern "C" EMSCRIPTEN_KEEPALIVE void web_layout_pump_msg() { web_layout_pump(nullptr); }
+bool web_layout_run_job(std::function<void()> job) {
+    if (g_wl.run) return false;   // one at a time: a merge's layout is running
+    auto run = std::make_shared<LayoutRun>();
+    run->job = std::move(job);
+    layout_gpu::attach(gpu::app_device());
+    web_layout_start(run);
+    return true;
+}
 #endif
 
 struct VoxelMergeJob {

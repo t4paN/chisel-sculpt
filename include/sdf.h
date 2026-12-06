@@ -184,3 +184,10 @@ uint64_t voxel_merge_estimate_tris(double area, float extent, int resolution);
 float voxel_merge_estimate_seconds(int resolution);          // from this session's last merge; 0 = none yet
 
 void voxel_merge_destroy(VoxelMergeJob* job);
+
+#ifdef CHISEL_LAYOUT_GPU_WEB
+#include <functional>
+// The web has no threads: the Patch Layout fiber (sdf.cpp, pumped a slice at a time between frames, the
+// layout's GPU stages on the app's device) runs job instead. False = it's busy (a merge's layout).
+bool web_layout_run_job(std::function<void()> job);
+#endif

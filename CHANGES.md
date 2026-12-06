@@ -2,6 +2,13 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-06 — Masked Remesh: mirror, web, Detail; quads survive subdivision
+- Mirror on: an unmasked area with an unmasked twin across the middle is laid on both sides, the better one kept and copied over, so the two sides match vertex for vertex. An area whose twin is masked is laid on its side only, and the notice says so.
+- The web build now traces each unmasked area too, like desktop GL, a slice at a time between frames so the window keeps drawing.
+- The remesh Detail slider sets how dense the re-laid part comes out.
+- Subdividing a quad mesh keeps it in quads at every level: each quad becomes four. Saving at a higher level and stepping back down keeps the quads at the base too.
+- Dev: `chisel-layout ... local --mirror 1`; a scripted masked remesh (`CHISEL_AUTO_REMESH`) honours `CHISEL_AUTO_QUIT` and `CHISEL_AUTO_SAVE`.
+
 ## 2026-12-06 — Masked Remesh lays quads (Local Patch Layout, test version)
 - Remesh with a mask now re-lays only the unmasked part as quads and stitches it to the masked part exactly; masked faces and vertices never change (a `[local-layout-audit]` line checks it every run). Works on meshes with subdivision levels: they are wiped, with a rescue copy for undo, as the plain remesh does.
 - A support loop runs along the mask edge, and the new quads are sized to the mask edge's own edges, packed in rings toward the middle.

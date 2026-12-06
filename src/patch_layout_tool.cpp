@@ -128,11 +128,12 @@ static int gpu_up(std::string& name) {
 // re-lay. M.txt: one mask value per vertex; a face whose corners are all under 0.5 is in the region (masked = kept).
 // Finds the border, makes the region layable (split quads, pinches, odd borders), lays each disc piece as one patch
 // with a support loop (C1), prints the border, the layout and the audit. OUT = the result, R2 = its laid faces.
-// [--trace 0|1 (C2, default 1; needs the GPU build)] [--support 0|1] [--relax N] [--sharp DEG] [--detail X (C3 size; 0 = border counts only)] [--lay 0] (border + audit only)
+// [--trace 0|1 (C2, default 1; needs the GPU build)] [--support 0|1] [--relax N] [--sharp DEG] [--detail X (C3 size; 0 = border counts only)] [--mirror 1] [--lay 0] (border + audit only)
 static int run_local(int argc, char** argv) {
     std::string region, mask, out = "layout-out.obj", region_out;
     bool audit_test = false;   // --audit-test 1: break the mesh three ways and show the audit catches each
     bool lay = true;           // --lay 0: border + audit only (C0)
+    bool mirror = false;       // --mirror 1: twin pieces laid once and copied across x = 0 (local_lay_mirrored)
     patch_layout::LocalOptions lo;
     for (int i = 3; i + 1 < argc; i += 2) {
         const char* k = argv[i]; const char* v = argv[i + 1];
@@ -147,6 +148,7 @@ static int run_local(int argc, char** argv) {
         else if (!std::strcmp(k, "--sharp")) lo.sharp = std::atof(v);
         else if (!std::strcmp(k, "--detail")) lo.detail = std::atof(v);
         else if (!std::strcmp(k, "--trace")) lo.trace = std::atoi(v) != 0;
+        else if (!std::strcmp(k, "--mirror")) mirror = std::atoi(v) != 0;
         else { std::fprintf(stderr, "local: unknown option %s\n", k); return 2; }
     }
 #ifdef CHISEL_LAYOUT_GPU
@@ -217,7 +219,9 @@ static int run_local(int argc, char** argv) {
     patch_layout::LocalMesh res = m;
     patch_layout::LocalStats ls;
     if (lay && b.ok) {
-        patch_layout::local_lay(m, in_r, b, lo, res, ls);
+        patch_layout::MirrorStats ms;
+        if (mirror) patch_layout::local_lay_mirrored(m, in_r, b, lo, res, ls, ms);
+        else patch_layout::local_lay(m, in_r, b, lo, res, ls);
         std::printf("[local-lay] %d piece(s) laid, %d skipped%s%s | %d quads, %d new points (%d on old ids, %d spare ids) | "
                     "poles inside %d, on B %d | stretch median %.2f p90 %.2f, lean median %.0f p90 %.0f deg | "
                     "size vs B p10 %.2f median %.2f p90 %.2f (wanted %d quads, %d rings + %d racetracks) | %.0f ms\n",

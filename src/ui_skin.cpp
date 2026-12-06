@@ -4079,8 +4079,10 @@ void draw_skin_dialogs(InputState& input, int win_w, int win_h, const DialogInfo
     if (info.remesh_masked && begin_dialog("##dlgRemesh", input.remesh_confirm_pending, win_w, win_h)) {
         dlg_title("Re-lay the unmasked part as quads?");
         dlg_text(UiFont::Sans, 13.0f, kMuted, "Masked parts stay exactly as they are.");
-#ifdef CHISEL_LAYOUT_GPU_APP   // the traced lay needs the layout's GPU stages (app_ops.cpp local_run)
+#if defined(CHISEL_LAYOUT_GPU_APP) || defined(CHISEL_LAYOUT_GPU_WEB)   // the traced lay needs the layout's GPU stages (app_ops.cpp local_run)
         dlg_text(UiFont::Sans, 13.0f, kMuted, "Test version: each unmasked area traced like Quad Patch Layout, meeting the mask edge.");
+        if (input.mirror_x)
+            dlg_text(UiFont::Sans, 13.0f, kMuted, "Mirror is on: an area with an unmasked twin is laid once and copied across.");
         dlg_text(UiFont::Sans, 13.0f, kMuted, "Wipes the subdivision stack.");
 #else
         dlg_text(UiFont::Sans, 13.0f, kMuted, "Test version: one patch per unmasked area, with a loop along the mask edge.");

@@ -1,6 +1,7 @@
 // The frame's one-shot operations and shared helpers, moved out of main.cpp as is.
 #include "bench.h"
 #include "debug_console.h"
+#include "project_file.h"   // the scripted masked remesh saves its result (CHISEL_AUTO_SAVE)
 #include "scene.h"          // first: pulls in glad, which must precede any GL header
 #include <GLFW/glfw3.h>
 #include "app.h"
@@ -31,8 +32,11 @@
 #include "object_xform.h"
 #include "quad_dyntopo.h"
 #include "patch_layout.h"
-#ifdef CHISEL_LAYOUT_GPU_APP
+#if defined(CHISEL_LAYOUT_GPU_APP) || defined(CHISEL_LAYOUT_GPU_WEB)
 #include "layout_gpu.h"
+#endif
+#ifdef CHISEL_LAYOUT_GPU_WEB
+#include "sdf.h"          // web_layout_run_job: the layout's fiber
 #endif
 #include <atomic>
 #include <chrono>
@@ -693,6 +697,7 @@ void app_ops_levels_and_views(App& a) {
         if (delta > 0) mem_peak_reset();
         if (delta != 0 && target >= multires->base_level && target <= max_level) {
             scene.materialize_active_cpu();  // 2b: projection/cascade read disp/base
+            multires_adopt_quads(*multires, *mesh);   // quads paired after the lock reach the levels too
             UndoEntry lvl_e;
             lvl_e.kind       = UndoEntry::Kind::LEVEL;
             lvl_e.from_level = from;
@@ -875,11 +880,12 @@ void app_ops_levels_and_views(App& a) {
 // Remesh and SDF merge: both span frames, one budgeted step each, so their panels
 // show real progress and the window keeps drawing.
 void app_topology_changed(App& a);
-// ---- Masked remesh: Local Patch Layout (local-patch-layout-spec.md, C1 test hook) ----------------------------
-// Remesh with a mask: what is masked (0.5 and up) stays exactly as it is, the rest is re-laid as quads (each
-// unmasked piece that is a disc: one patch with a support loop along the mask edge). Runs on a thread (the web:
-// right away), written back as one TOPO undo entry. Not yet: subdivision levels, UVs, paint layers; rings and
-// pieces with holes (C2).
+// ---- Masked remesh: Local Patch Layout (local-patch-layout-spec.md, C4) ----------------------------------------
+// Remesh with a mask: what is masked (0.5 and up) stays exactly as it is, the rest is re-laid as quads, each
+// unmasked piece both ways (one patch with a support loop along the mask edge; traced like Quad Patch Layout) and
+// the better kept. Mirror on: a piece with an unmasked twin across x = 0 is laid once and copied over. The Detail
+// slider scales the density (x1 = the mask edge's). Runs on a thread (the web: the layout's fiber, a slice
+// between frames), written back as one TOPO undo entry. Not on UVs or paint layers.
 namespace {
 struct LocalRun {
     patch_layout::LocalMesh in, out;
@@ -892,7 +898,10 @@ struct LocalRun {
     uint32_t entity = 0, vc = 0, tc = 0;
     double t0 = 0;
     bool levels = false;      // it had subdivision levels: they go, as with the ordinary remesh (rescue copy for undo)
-    bool gpu = false;         // C2 (each piece traced) needs the layout's GPU stages: native GL only, for now
+    bool gpu = false;         // C2 (each piece traced) needs the layout's GPU stages: native GL and the web
+    bool mirror = false;      // twin pieces laid once, copied across x = 0
+    double detail = 1.0;      // the remesh Detail slider
+    patch_layout::MirrorStats ms;
 };
 std::shared_ptr<LocalRun> g_local;
 
@@ -905,9 +914,17 @@ void local_run(LocalRun& r) {
     if (r.b.ok) {
         patch_layout::LocalOptions lo;
         lo.trace = false;
+        lo.detail = r.detail;
+#ifdef CHISEL_LAYOUT_GPU_WEB
+        if (r.gpu) {   // the fiber's job: the app's own device
+            lo.trace = true;
+            lo.count_solver = layout_gpu::solve_counts; lo.field_solver = layout_gpu::solve_field;
+            lo.loop_solver = layout_gpu::trace_loops; lo.relax_solver = layout_gpu::relax;
+        }
+#endif
 #ifdef CHISEL_LAYOUT_GPU_APP
         // the traced layout (C2) on the GPU, in the hidden window's context Patch Layout uses (layout_gpu.h);
-        // without it, one patch per piece (C1/C3), rings skipped. The web: C1/C3 (its GPU stages want a fiber).
+        // without it, one patch per piece (C1/C3), rings skipped.
         struct Hold { bool on = false; ~Hold() { if (on) layout_gpu::app_end(); } } hold;
         hold.on = r.gpu && layout_gpu::app_begin();
         if (hold.on) {
@@ -916,7 +933,8 @@ void local_run(LocalRun& r) {
             lo.loop_solver = layout_gpu::trace_loops; lo.relax_solver = layout_gpu::relax;
         }
 #endif
-        r.ok = patch_layout::local_lay(r.in, r.in_r, r.b, lo, r.out, r.st);
+        r.ok = r.mirror ? patch_layout::local_lay_mirrored(r.in, r.in_r, r.b, lo, r.out, r.st, r.ms)
+                        : patch_layout::local_lay(r.in, r.in_r, r.b, lo, r.out, r.st);
         if (r.ok) r.clean = patch_layout::local_audit(r.in, r.in_r, r.out, r.audit);
         std::printf("[masked-remesh] %d piece(s) laid, %d skipped%s%s | %d quads, %d new points (%d spare ids) | poles inside %d"
                     " | stretch p90 %.2f, lean p90 %.0f | %.0f ms\n",
@@ -977,6 +995,8 @@ static bool app_masked_remesh_start_on(App& a, bool levels) {
     if (m.mask.size() != vc) return refuse("Masked remesh: the mask was lost on the way (rescue copy)");
     auto run = std::make_shared<LocalRun>();
     run->levels = levels;
+    run->mirror = input.mirror_x;
+    run->detail = input.remesh_detail;
     run->entity = ent.id; run->vc = vc; run->tc = tc;
     run->t0 = glfwGetTime();
     run->in.V.resize(3 * size_t(vc));
@@ -1009,13 +1029,22 @@ static bool app_masked_remesh_start_on(App& a, bool levels) {
     }
 #ifdef CHISEL_LAYOUT_GPU_APP
     run->gpu = layout_gpu::app_context();   // here: the main thread makes windows
+#elif defined(CHISEL_LAYOUT_GPU_WEB)
+    run->gpu = true;
 #endif
-    std::printf("[masked-remesh] %u v / %u t, %d tris unmasked: laying them (%s)\n", vc, tc, nr,
-                run->gpu ? "each piece traced, the mask edge kept" : "one patch per piece, sized to the mask edge");
+    std::printf("[masked-remesh] %u v / %u t, %d tris unmasked: laying them (%s, detail x%.2f%s)\n", vc, tc, nr,
+                run->gpu ? "each piece both ways, the better kept" : "one patch per piece, sized to the mask edge",
+                run->detail, run->mirror ? ", mirror: twins copied" : "");
     input.remesh_in_progress = true;
     input.remesh_progress = 0.5f;
     g_local = run;
-#ifdef __EMSCRIPTEN__
+#ifdef CHISEL_LAYOUT_GPU_WEB
+    // no threads: the layout's fiber, pumped between frames, so the window keeps drawing
+    if (!web_layout_run_job([run]() { local_run(*run); })) {
+        g_local.reset();
+        return refuse("Masked remesh: a Quad Patch Layout is still running, try again when it's done");
+    }
+#elif defined(__EMSCRIPTEN__)
     local_run(*run);          // no threads here: the frame waits
 #else
     std::thread([run]() { local_run(*run); }).detach();
@@ -1027,6 +1056,21 @@ static bool app_masked_remesh_start_on(App& a, bool levels) {
 static void app_masked_remesh_poll(App& a) {
     if (!g_local || !g_local->done.load()) return;
     std::shared_ptr<LocalRun> run = std::move(g_local);
+    // scripted run (CHISEL_AUTO_REMESH + CHISEL_AUTO_QUIT): written back below, then [CHISEL_AUTO_SAVE] and quit
+    struct AutoQuit {
+        App& a;
+        ~AutoQuit() {
+            if (!std::getenv("CHISEL_AUTO_REMESH") || !std::getenv("CHISEL_AUTO_QUIT")) return;
+            if (const char* sp = std::getenv("CHISEL_AUTO_SAVE")) {
+                ProjectData proj;
+                app_build_project(a, proj);
+                std::printf("[auto-save] %s -> %d\n", sp, (int)save_project(sp, proj));
+            }
+            std::fflush(stdout);
+            debug_console::pump();
+            std::_Exit(0);
+        }
+    } auto_quit{a};
     auto& input = a.input;
     auto& scene = a.scene;
     input.remesh_in_progress = false;
@@ -1124,8 +1168,13 @@ static void app_masked_remesh_poll(App& a) {
     scene.mark_edited();
     app_topology_changed(a);
     a.mesh->compute_bounding_sphere(a.mesh_center, a.mesh_radius);
-    say("Masked remesh: %d piece(s) re-laid as %d quads%s%s (%.1f s)", st.pieces, st.quads,
-        st.skipped ? ", skipped: " : "", st.skipped ? st.why.c_str() : "", secs);
+    say("Masked remesh: %d piece(s) re-laid as %d quads%s%s%s (%.1f s)", st.pieces, st.quads,
+        run->ms.pairs ? ", mirrored" : "", st.skipped ? ", skipped: " : "", st.skipped ? st.why.c_str() : "", secs);
+    if (run->mirror && run->ms.alone) {   // decision 4: a kept twin is never touched, so that side stays as it was
+        const size_t at = std::strlen(input.notification);
+        std::snprintf(input.notification + at, sizeof(input.notification) - at,
+                      " | %d area(s) without an unmasked twin: laid on one side only", run->ms.alone);
+    }
 }
 
 void app_ops_remesh_and_merge(App& a) {

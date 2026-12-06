@@ -4995,7 +4995,7 @@ static bool local_lay_once(const LocalMesh& m, const std::vector<char>& in_r, co
 namespace patch_layout {
 // Lower is better: share of quads stretched past 2:1 or leaning past 35 degrees (%), poles inside per sqrt(quads),
 // and how far the count is from the one wanted.
-static double local_score(const LocalStats& s) {
+double local_score(const LocalStats& s) {
     if (s.quads <= 0) return 1e300;
     const double q = double(s.quads), t = double(std::max(s.target_quads, 1));
     return 100.0 * s.bad / q + 50.0 * s.poles_in / std::sqrt(q) + 30.0 * std::fabs(std::log(q / t));

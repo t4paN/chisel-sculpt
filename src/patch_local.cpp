@@ -4,6 +4,7 @@
 // rule everything else leans on: the kept part never changes.
 #include "patch_layout.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -375,6 +376,291 @@ bool local_audit(const LocalMesh& before, const std::vector<char>& in_r, const L
                   range, unused, origin, nonfinite);
     line = w;
     return clean;
+}
+
+bool local_lay_mirrored(const LocalMesh& m, const std::vector<char>& in_r, const LocalBorder& b, const LocalOptions& o,
+                        LocalMesh& out, LocalStats& st, MirrorStats& ms) {
+    ms = MirrorStats{};
+    const int nv = int(m.V.size() / 3), nt = int(m.F.size() / 3), npc = int(b.comps.size());
+    if (!b.ok || npc == 0) return local_lay(m, in_r, b, o, out, st);
+    // R's mean edge: the grid cell, and (/50) how close a twin must sit
+    double el = 0; int ne = 0;
+    std::vector<char> rv(nv, 0);
+    for (int t = 0; t < nt; ++t) {
+        if (!in_r[t]) continue;
+        for (int k = 0; k < 3; ++k) { el += dist(m.V, m.F[3 * t + k], m.F[3 * t + (k + 1) % 3]); ++ne; rv[m.F[3 * t + k]] = 1; }
+    }
+    if (!ne) return local_lay(m, in_r, b, o, out, st);
+    const double h = el / ne, tol2 = (h / 4) * (h / 4);
+    auto cell = [&](double x, double y, double z) {
+        auto q = [&](double c) { return uint64_t(int64_t(std::floor(c / h)) + (1 << 20)) & 0x1FFFFF; };
+        return (q(x) << 42) | (q(y) << 21) | q(z);
+    };
+    std::unordered_map<uint64_t, std::vector<int>> grid;
+    for (int v = 0; v < nv; ++v) if (rv[v]) grid[cell(m.V[3 * v], m.V[3 * v + 1], m.V[3 * v + 2])].push_back(v);
+    std::vector<int> tw(nv, -1);   // R's vertices: the vertex at the mirrored spot
+    for (int v = 0; v < nv; ++v) {
+        if (!rv[v]) continue;
+        const double x = -m.V[3 * v], y = m.V[3 * v + 1], z = m.V[3 * v + 2];
+        double best = tol2;
+        for (int dx = -1; dx <= 1; ++dx) for (int dy = -1; dy <= 1; ++dy) for (int dz = -1; dz <= 1; ++dz) {
+            auto it = grid.find(cell(x + dx * h, y + dy * h, z + dz * h));
+            if (it == grid.end()) continue;
+            for (int u : it->second) {
+                const double ex = m.V[3 * u] - x, ey = m.V[3 * u + 1] - y, ez = m.V[3 * u + 2] - z;
+                const double d2 = ex * ex + ey * ey + ez * ez;
+                if (d2 <= best) { best = d2; tw[v] = u; }
+            }
+        }
+    }
+    // mutual only: a mirrored sculpt drifts (the user's legs: up to 6% of an edge apart), so the match is loose and
+    // must agree both ways; the face check below then wants whole faces to line up
+    for (int v = 0; v < nv; ++v) if (tw[v] >= 0 && tw[tw[v]] != v) tw[v] = -1;
+    // R's faces (a quad = its two triangles, matched by its four corners: a mirrored quad may split along its
+    // other diagonal): the face on the twin vertices. ftw[t] = that face's lower triangle.
+    std::vector<int> mate; local_mates(m, mate);
+    auto rep = [&](int t) { return mate[t] >= 0 ? std::min(t, mate[t]) : t; };
+    auto fkey = [&](int* c, int n) {
+        std::sort(c, c + n);
+        uint64_t h = mix(uint64_t(n) + 0x9e3779b97f4a7c15ull);
+        for (int i = 0; i < n; ++i) h = mix(h ^ uint32_t(c[i]));
+        return h;
+    };
+    auto corners = [&](int t, int* c) {
+        int n = 0;
+        for (int k = 0; k < 3; ++k) c[n++] = m.F[3 * t + k];
+        if (mate[t] >= 0)
+            for (int k = 0; k < 3; ++k) { const int v = m.F[3 * mate[t] + k]; if (v != c[0] && v != c[1] && v != c[2]) c[n++] = v; }
+        return n;
+    };
+    std::unordered_map<uint64_t, int> face_at;
+    for (int t = 0; t < nt; ++t) {
+        if (!in_r[t] || rep(t) != t) continue;
+        int c[4]; const int n = corners(t, c);
+        face_at[fkey(c, n)] = t;
+    }
+    std::vector<int> ftw(nt, -1);
+    for (int t = 0; t < nt; ++t) {
+        if (!in_r[t] || rep(t) != t) continue;
+        int c[4]; const int n = corners(t, c);
+        bool ok = true;
+        for (int i = 0; i < n; ++i) { c[i] = tw[c[i]]; ok &= c[i] >= 0; }
+        if (!ok) continue;
+        auto it = face_at.find(fkey(c, n));
+        if (it != face_at.end()) ftw[t] = it->second;
+    }
+    for (int t = 0; t < nt; ++t) if (in_r[t] && rep(t) != t) ftw[t] = ftw[rep(t)];
+    std::vector<int> ttw(nt, -1);   // per triangle: its face's twin, both ways
+    for (int t = 0; t < nt; ++t) {
+        const int u = ftw[t];
+        if (u >= 0 && ftw[u] == rep(t)) ttw[t] = u;
+    }
+    // a point on the old surface, mirrored: the closest spot on the twin face's triangles (weights per corner)
+    auto twin_spot = [&](int t, const float* w, float* w2) {
+        double q[3] = {0, 0, 0};
+        for (int k = 0; k < 3; ++k) for (int j = 0; j < 3; ++j) q[j] += w[k] * m.V[3 * m.F[3 * t + k] + j];
+        q[0] = -q[0];
+        int best = -1; double bd = 1e300;
+        const int u0 = ttw[t];
+        for (int u : {u0, mate[u0]}) {
+            if (u < 0) continue;
+            const double* A = &m.V[3 * m.F[3 * u]]; const double* Bv = &m.V[3 * m.F[3 * u + 1]]; const double* C = &m.V[3 * m.F[3 * u + 2]];
+            double e0[3], e1[3], d[3];
+            for (int j = 0; j < 3; ++j) { e0[j] = Bv[j] - A[j]; e1[j] = C[j] - A[j]; d[j] = q[j] - A[j]; }
+            const double d00 = e0[0]*e0[0]+e0[1]*e0[1]+e0[2]*e0[2], d01 = e0[0]*e1[0]+e0[1]*e1[1]+e0[2]*e1[2];
+            const double d11 = e1[0]*e1[0]+e1[1]*e1[1]+e1[2]*e1[2];
+            const double d20 = d[0]*e0[0]+d[1]*e0[1]+d[2]*e0[2], d21 = d[0]*e1[0]+d[1]*e1[1]+d[2]*e1[2];
+            const double den = d00 * d11 - d01 * d01;
+            if (!(std::fabs(den) > 0)) continue;
+            double b1 = (d11 * d20 - d01 * d21) / den, b2 = (d00 * d21 - d01 * d20) / den, b0 = 1 - b1 - b2;
+            b0 = std::max(0.0, b0); b1 = std::max(0.0, b1); b2 = std::max(0.0, b2);
+            const double sum = b0 + b1 + b2;
+            b0 /= sum; b1 /= sum; b2 /= sum;
+            double e = 0;
+            for (int j = 0; j < 3; ++j) { const double x = b0 * A[j] + b1 * Bv[j] + b2 * C[j] - q[j]; e += x * x; }
+            if (e < bd) { bd = e; best = u; w2[0] = float(b0); w2[1] = float(b1); w2[2] = float(b2); }
+        }
+        return best;
+    };
+    // pieces: one twin piece for all of a piece's triangles, both ways
+    std::vector<int> ptw(npc, -1);
+    std::vector<char> bad(npc, 0);
+    for (int t = 0; t < nt; ++t) {
+        const int c = in_r[t] ? b.comp[t] : -1;
+        if (c < 0 || bad[c]) continue;
+        const int u = ttw[t];
+        const int c2 = u < 0 ? -1 : b.comp[u];
+        if (c2 < 0 || (ptw[c] >= 0 && ptw[c] != c2)) { bad[c] = 1; ptw[c] = -1; continue; }
+        ptw[c] = c2;
+    }
+    for (int c = 0; c < npc; ++c) {
+        if (bad[c] || ptw[c] < 0 || bad[ptw[c]] || ptw[ptw[c]] != c || b.comps[c].tris != b.comps[ptw[c]].tris) ptw[c] = -1;
+        if (ptw[c] == c) ++ms.self;
+        else if (ptw[c] < 0) ++ms.alone;
+        else if (c < ptw[c]) ++ms.pairs;
+    }
+    {
+        int rvn = 0, rvt = 0, rt = 0, rtt = 0;
+        for (int v = 0; v < nv; ++v) if (rv[v]) { ++rvn; rvt += tw[v] >= 0; }
+        for (int t = 0; t < nt; ++t) if (in_r[t]) { ++rt; rtt += ttw[t] >= 0; }
+        std::printf("[local-mirror] twins: %d of %d points, %d of %d triangles | pieces: %d pair(s), %d crossing, %d alone\n",
+                    rvt, rvn, rtt, rt, ms.pairs, ms.self, ms.alone);
+    }
+    if (!ms.pairs) return local_lay(m, in_r, b, o, out, st);
+    auto lay_side = [&](int side, LocalMesh& out, LocalStats& st, int& copied) -> int {   // 1 laid, 0 failed, -1 no mirror copy
+        // side 0: the lower twin of each pair laid, the higher one K for this run (side 1 the other way round)
+        std::vector<char> in_r2 = in_r;
+        for (int t = 0; t < nt; ++t) {
+            if (!in_r[t]) continue;
+            const int c = b.comp[t], c2 = ptw[c];
+            if (c2 >= 0 && c2 != c && (side ? c2 > c : c2 < c)) in_r2[t] = 0;
+        }
+        const std::vector<char> in_r2_asked = in_r2;
+        LocalBorder b2;
+        local_border(m, in_r2, b2);
+        if (!b2.ok || in_r2 != in_r2_asked) {   // can't happen for a layable R; if it does, lay unmirrored
+            std::printf("[local-mirror] the half didn't stay as it was (%s)\n", b2.ok ? "fixes" : b2.why.c_str());
+            return -1;
+        }
+        if (!local_lay(m, in_r2, b2, o, out, st)) return 0;
+        // the laid faces: whatever in out isn't one of this run's kept faces
+        std::unordered_map<uint64_t, std::vector<int>> kept;   // tri_key -> slots in out
+        const int nt1 = int(out.F.size() / 3);
+        for (int s = 0; s < nt1; ++s) kept[tri_key(out, s)].push_back(s);
+        std::vector<char> laid(nt1, 1);
+        std::vector<int> twin_slots;   // where the higher twins' old faces sit in out
+        for (int t = 0; t < nt; ++t) {
+            if (in_r2[t]) continue;
+            auto it = kept.find(tri_key(m, t));
+            if (it == kept.end() || it->second.empty()) continue;
+            const int s = it->second.back(); it->second.pop_back();
+            laid[s] = 0;
+            if (in_r[t]) twin_slots.push_back(s);
+        }
+        // each laid face's piece: through the vertices it shares (B's and R's old ids say which piece)
+        const int nv1 = int(out.V.size() / 3);
+        std::vector<int> par(nv1);
+        for (int v = 0; v < nv1; ++v) par[v] = v;
+        auto find = [&](int x) { while (par[x] != x) { par[x] = par[par[x]]; x = par[x]; } return x; };
+        for (int s = 0; s < nt1; ++s) {
+            if (!laid[s]) continue;
+            const int a = find(out.F[3 * s]);
+            for (int k = 1; k < 3; ++k) { const int c = find(out.F[3 * s + k]); if (a != c) par[c] = a; }
+        }
+        std::vector<int> vpiece(nv, -1), rootp(nv1, -1);
+        for (int t = 0; t < nt; ++t) if (in_r2[t]) for (int k = 0; k < 3; ++k) vpiece[m.F[3 * t + k]] = b.comp[t];
+        for (int s = 0; s < nt1; ++s) {
+            if (!laid[s]) continue;
+            for (int k = 0; k < 3; ++k) { const int v = out.F[3 * s + k]; if (v < nv && vpiece[v] >= 0) rootp[find(v)] = vpiece[v]; }
+        }
+        // B: a vertex of R that a kept face uses too
+        std::vector<char> onb(nv, 0), kv(nv, 0);
+        for (int t = 0; t < nt; ++t) if (!in_r[t]) for (int k = 0; k < 3; ++k) kv[m.F[3 * t + k]] = 1;
+        for (int v = 0; v < nv; ++v) onb[v] = rv[v] && kv[v];
+        // where each laid vertex came from on the old surface (the app's colour / mask carry)
+        std::unordered_map<int, int> src_of;
+        for (size_t i = 0; i < st.new_ids.size(); ++i) src_of[st.new_ids[i]] = int(i);
+        std::vector<int32_t> T(nv1, -1);   // laid vertex -> its mirror copy's id
+        std::vector<char> taken(nv, 0);
+        std::vector<int32_t> newF; std::vector<uint8_t> newD;
+        int bad_b = 0; copied = 0;
+        for (int s = 0; s < nt1; ++s) {
+            if (!laid[s]) continue;
+            const int r0 = find(out.F[3 * s]);
+            const int p = rootp[r0];
+            if (p < 0 || ptw[p] < 0 || ptw[p] == p) continue;   // not a pair's lower twin
+            int32_t f2[3];
+            for (int k = 0; k < 3; ++k) {
+                const int v = out.F[3 * s + k];
+                if (T[v] < 0) {
+                    if (v < nv && onb[v]) {
+                        T[v] = tw[v];
+                        if (T[v] < 0 || !onb[T[v]]) { ++bad_b; T[v] = v; }
+                    } else {
+                        const int u = v < nv ? tw[v] : -1;
+                        int id;
+                        if (u >= 0 && !onb[u] && !taken[u] && vpiece[u] < 0) { id = u; taken[u] = 1; }   // the twin's own old inside id
+                        else { id = int(out.V.size() / 3); out.V.resize(out.V.size() + 3); }
+                        out.V[3 * id] = -out.V[3 * v]; out.V[3 * id + 1] = out.V[3 * v + 1]; out.V[3 * id + 2] = out.V[3 * v + 2];
+                        T[v] = id;
+                        // its spot on the old surface: the twin of its source's triangle, weights following the corners
+                        auto it = src_of.find(v);
+                        int t2 = -1; float w2[3] = {0, 0, 0};
+                        if (it != src_of.end()) {
+                            const int i = it->second, t = st.src_tri[i];
+                            if (t >= 0 && ttw[t] >= 0) t2 = twin_spot(t, &st.src_bary[3 * i], w2);
+                        }
+                        st.new_ids.push_back(id); st.src_tri.push_back(t2);
+                        st.src_bary.insert(st.src_bary.end(), {w2[0], w2[1], w2[2]});
+                        ++st.new_verts;
+                    }
+                }
+                f2[k] = T[v];
+            }
+            // mirrored: winding flips (a c b), so edge k becomes edge 2 - k
+            newF.insert(newF.end(), {f2[0], f2[2], f2[1]});
+            const uint8_t d = out.quad_diag[s];
+            newD.push_back(d < 3 ? uint8_t(2 - d) : uint8_t(0xFF));
+            if (d < 3) ++copied;
+        }
+        if (bad_b) {
+            std::printf("[local-mirror] %d border points had no twin on the other side's border\n", bad_b);
+            return -1;
+        }
+        // the copy takes the twins' old slots, extras go on the end, unused slots are filled from the end
+        std::sort(twin_slots.begin(), twin_slots.end());
+        const size_t nf = newD.size();
+        for (size_t i = 0; i < nf; ++i) {
+            if (i < twin_slots.size()) {
+                const int s = twin_slots[i];
+                for (int k = 0; k < 3; ++k) out.F[3 * s + k] = newF[3 * i + k];
+                out.quad_diag[s] = newD[i];
+            } else {
+                out.F.insert(out.F.end(), {newF[3 * i], newF[3 * i + 1], newF[3 * i + 2]});
+                out.quad_diag.push_back(newD[i]);
+            }
+        }
+        if (nf < twin_slots.size()) {
+            std::vector<char> gap(out.quad_diag.size(), 0);
+            for (size_t i = nf; i < twin_slots.size(); ++i) gap[twin_slots[i]] = 1;
+            int end = int(out.quad_diag.size());
+            size_t gi = nf;   // twin_slots[gi..]: the gaps, smallest first
+            for (;;) {
+                while (end > 0 && gap[end - 1]) gap[--end] = 0;
+                while (gi < twin_slots.size() && (twin_slots[gi] >= end || !gap[twin_slots[gi]])) ++gi;
+                if (gi == twin_slots.size()) break;
+                const int g = twin_slots[gi++], last = end - 1;
+                for (int k = 0; k < 3; ++k) out.F[3 * g + k] = out.F[3 * last + k];
+                out.quad_diag[g] = out.quad_diag[last];
+                gap[g] = 0;
+                --end;
+            }
+            out.F.resize(3 * size_t(end)); out.quad_diag.resize(end);
+        }
+        return 1;
+    };
+    LocalMesh out0, out1; LocalStats s0, s1; int cp0 = 0, cp1 = 0;
+    std::printf("[local-mirror] side 1 of 2:\n");
+    const int r0 = lay_side(0, out0, s0, cp0);
+    std::printf("[local-mirror] side 2 of 2:\n");
+    const int r1 = r0 < 0 ? -1 : lay_side(1, out1, s1, cp1);
+    if (r0 < 0 || r1 < 0) {
+        std::printf("[local-mirror] laid without the mirror copy\n");
+        ms = MirrorStats{};
+        st = LocalStats{};
+        return local_lay(m, in_r, b, o, out, st);
+    }
+    if (!r0 && !r1) return false;
+    const double c0 = r0 ? local_score(s0) : 1e300, c1 = r1 ? local_score(s1) : 1e300;
+    ms.side = (r1 && (!r0 || s1.pieces > s0.pieces || (s1.pieces == s0.pieces && c1 < c0))) ? 1 : 0;
+    std::printf("[local-mirror] side 1 score %.1f, side 2 score %.1f: side %d copied\n", r0 ? c0 : 0.0, r1 ? c1 : 0.0, ms.side + 1);
+    int copied = ms.side ? cp1 : cp0;
+    if (ms.side) { out = std::move(out1); st = std::move(s1); } else { out = std::move(out0); st = std::move(s0); }
+    st.quads += copied / 2;
+    st.pieces += ms.pairs;
+    std::printf("[local-mirror] %d piece(s) laid once and copied to their twin (%d quads), %d crossing the middle, %d alone\n",
+                ms.pairs, copied / 2, ms.self, ms.alone);
+    return true;
 }
 
 }  // namespace patch_layout

@@ -363,6 +363,8 @@ void multires_sync_paint(MultiresStack& stack, const Mesh& working) {
                 mask_cleared ? " (plane cleared)" : "");
 }
 
+static void quads_clean_base(Mesh& base);   // below, with the quad pairing
+
 void multires_stack_init_from_lock(MultiresStack& stack,
                                    const Mesh& locked_mesh,
                                    int icosphere_level,
@@ -391,6 +393,10 @@ void multires_stack_init_from_lock(MultiresStack& stack,
     stack.base.mask.clear();
     stack.base.density.clear();
     stack.base.paint_layers = PaintLayerStack{};   // the entity's mesh owns them
+    if (!stack.base.quad_diag.empty()) {
+        if (stack.base.quad_diag.size() == stack.base.tri_count()) quads_clean_base(stack.base);
+        else stack.base.quad_diag.clear();
+    }
 
     stack.base_mirror.clear();
     if (!with_mirror) return;
@@ -1077,6 +1083,74 @@ bool multires_reclaim_live_topo(MultiresStack& stack, Mesh& live) {
     return false;
 }
 
+// ---- Quad pairing through subdivision ----
+// A quad is two triangles t, u sharing t's edge k (c_k -> c_k+1). Pass 4 of loop_subdivide splits t into
+// fine 4t+j = (c_j, m_j, m_j+2) for j < 3 and 4t+3 = (m0, m1, m2), m_j = midpoint of edge j, so the
+// diagonal's midpoint m_k is the quad's face point and the 8 children are exactly 2x2 quads:
+//   4t+k   pairs across (c_k, m_k)        -> its edge 0, mate = u's child at c_k
+//   4t+k+1 pairs across (m_k, c_k+1)      -> its edge 2, mate = u's child at c_k+1
+//   4t+k+2 pairs with the middle 4t+3     -> its edge 1; the middle's edge k+1
+// The rule reads only t's own k, and t's mate gets the matching half from its own k. Lone tris stay lone.
+static void quads_up(const std::vector<uint8_t>& c, std::vector<uint8_t>& f) {
+    f.assign(c.size() * 4, 0xFF);
+    for (size_t t = 0; t < c.size(); t++) {
+        const uint8_t k = c[t];
+        if (k > 2) continue;
+        f[4 * t + k] = 0;
+        f[4 * t + (k + 1) % 3] = 2;
+        f[4 * t + (k + 2) % 3] = 1;
+        f[4 * t + 3] = (uint8_t)((k + 1) % 3);
+    }
+}
+
+// The inverse, for a pairing known only at a finer level. False = some four children aren't what
+// quads_up makes of any parent (the pairing was drawn some other way): no base pairing then.
+static bool quads_down(const std::vector<uint8_t>& f, std::vector<uint8_t>& c) {
+    if (f.size() % 4) return false;
+    c.assign(f.size() / 4, 0xFF);
+    for (size_t t = 0; t < c.size(); t++) {
+        const uint8_t m = f[4 * t + 3];
+        if (m > 2) {
+            for (int j = 0; j < 3; j++) if (f[4 * t + j] != 0xFF) return false;
+            continue;
+        }
+        const uint8_t k = (uint8_t)((m + 2) % 3);
+        if (f[4 * t + k] != 0 || f[4 * t + (k + 1) % 3] != 2 || f[4 * t + (k + 2) % 3] != 1) return false;
+        c[t] = k;
+    }
+    return true;
+}
+
+// The base's pairing with orphans (a tri flagging an edge its neighbour doesn't flag back) read as lone,
+// so every derived level pairs both ways. Empty = no pairing.
+static void quads_clean_base(Mesh& base) {
+    std::vector<int32_t> mate;
+    if (!base.quad_mates(mate)) { base.quad_diag.clear(); return; }
+    for (size_t t = 0; t < mate.size(); t++) if (mate[t] < 0) base.quad_diag[t] = 0xFF;
+}
+
+bool multires_adopt_quads(MultiresStack& stack, const Mesh& live) {
+    const uint32_t btc = stack.base.tri_count();
+    if (stack.base.quad_diag.size() == btc && btc) return true;
+    stack.base.quad_diag.clear();
+    const int passes = stack.current_level - stack.base_level;
+    if (passes < 0 || live.quad_diag.size() != live.tri_count() || live.tri_count() != ((size_t)btc << (2 * passes)))
+        return false;
+    std::vector<uint8_t> q = live.quad_diag, c;
+    for (int p = 0; p < passes; p++) {
+        if (!quads_down(q, c)) {
+            std::printf("[quads] the L%d pairing isn't a subdivided one: levels stay triangles\n", stack.current_level);
+            return false;
+        }
+        q.swap(c);
+    }
+    stack.base.quad_diag = std::move(q);
+    quads_clean_base(stack.base);
+    std::printf("[quads] base pairing taken from L%d: %s\n", stack.current_level,
+                stack.base.quad_diag.empty() ? "no pairs" : "ok");
+    return !stack.base.quad_diag.empty();
+}
+
 void cascade_to_level(MultiresStack& stack, Mesh& out, int K, ComputeState* compute,
                       bool out_becomes_live) {
     const int passes = K - stack.base_level;
@@ -1223,6 +1297,15 @@ void cascade_to_level(MultiresStack& stack, Mesh& out, int K, ComputeState* comp
             out.uv.swap(fine);
         }
         if (!out.has_uv()) out.uv.clear();   // the chain isn't what the UVs assume
+    }
+
+    // Quads stay quads: each level's pairing follows from the base's (quads_up).
+    out.quad_diag.clear();
+    if (!stack.base.quad_diag.empty() && stack.base.quad_diag.size() == stack.base.tri_count()) {
+        out.quad_diag = stack.base.quad_diag;
+        std::vector<uint8_t> fine;
+        for (int p = 0; p < passes; p++) { quads_up(out.quad_diag, fine); out.quad_diag.swap(fine); }
+        if (out.quad_diag.size() != out.tri_count()) out.quad_diag.clear();
     }
 
     // [paint-audit] a non-empty plane must be exactly V(L_max) — anything else

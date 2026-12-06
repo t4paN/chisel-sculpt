@@ -149,6 +149,13 @@ void multires_fit_paint_layers(MultiresStack& stack, PaintLayerStack& layers);
 void cascade_to_level(MultiresStack& stack, Mesh& out, int K,
                       ComputeState* compute = nullptr, bool out_becomes_live = false);
 
+// Quad pairing (Mesh::quad_diag) through the levels: base.quad_diag is the source, every
+// cascade derives the level's pairing from it (each quad -> exactly 4 quads). `live` is the
+// working mesh at stack.current_level: if it carries a pairing the base lacks (paired after
+// the lock, or a project file, which saves only the working level's), the base's is derived
+// back down from it. True = the base has a pairing now.
+bool multires_adopt_quads(MultiresStack& stack, const Mesh& live);
+
 // If `live` is the mesh an on_live cache entry belongs to (same vertex + triangle
 // count), move its indices + CSR back into the cache and return true. `live` is left
 // without topology: call only right before it is rebuilt.

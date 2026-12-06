@@ -609,8 +609,11 @@ void Scene::load_entities(std::vector<EntityRecord>& records,
             multires_sync_paint(up->multires, up->mesh);
         }
         if (!saved_quads.empty()) {
-            if (saved_quads.size() == up->mesh.tri_count()) up->mesh.quad_diag = std::move(saved_quads);
-            else std::printf("[load] entity %u: quad pairing is for %zu tris, the mesh has %u: loads as triangles\n",
+            if (saved_quads.size() == up->mesh.tri_count()) {
+                up->mesh.quad_diag = std::move(saved_quads);
+                // the file keeps only this level's pairing: the base's is derived back from it
+                if (up->multires.locked) multires_adopt_quads(up->multires, up->mesh);
+            } else std::printf("[load] entity %u: quad pairing is for %zu tris, the mesh has %u: loads as triangles\n",
                              up->id, saved_quads.size(), up->mesh.tri_count());
         }
         up->mesh.recompute_normals();
