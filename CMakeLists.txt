@@ -298,6 +298,7 @@ add_executable(chisel
     src/sdf.cpp
     src/patch_layout.cpp
     src/patch_trace.cpp
+    src/patch_local.cpp
     src/ui_overlay.cpp
     src/ui_skin.cpp
     src/ui_icons.cpp
@@ -495,7 +496,7 @@ endif()
 # through the GL backend in a hidden window. On a native webgpu tree the same tool runs them through wgpu-native on a
 # headless device (step W1 of the web layout: WebGPU-only problems show up here, where they're easy to debug).
 if(CHISEL_GPU_BACKEND STREQUAL "webgpu" AND NOT EMSCRIPTEN)
-    add_executable(chisel-layout src/patch_layout_tool.cpp src/patch_layout.cpp src/patch_trace.cpp
+    add_executable(chisel-layout src/patch_layout_tool.cpp src/patch_layout.cpp src/patch_trace.cpp src/patch_local.cpp
                    src/layout_gpu.cpp src/gpu/webgpu_backend.cpp)
     target_include_directories(chisel-layout PRIVATE include ${CHISEL_GENERATED_DIR})
     find_package(Threads REQUIRED)
@@ -505,7 +506,7 @@ if(CHISEL_GPU_BACKEND STREQUAL "webgpu" AND NOT EMSCRIPTEN)
     add_dependencies(chisel-layout chisel_shaders)
 endif()
 if(CHISEL_GPU_BACKEND STREQUAL "gl" AND NOT EMSCRIPTEN)
-    add_executable(chisel-layout src/patch_layout_tool.cpp src/patch_layout.cpp src/patch_trace.cpp)
+    add_executable(chisel-layout src/patch_layout_tool.cpp src/patch_layout.cpp src/patch_trace.cpp src/patch_local.cpp)
     target_include_directories(chisel-layout PRIVATE include)
     find_package(Threads REQUIRED)
     target_link_libraries(chisel-layout PRIVATE Threads::Threads)

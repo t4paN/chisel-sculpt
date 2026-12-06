@@ -793,8 +793,12 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
         }
     });
     std::vector<double> idx(static_cast<size_t>(nv)); double isum = 0;
+    // the indices sum to the Euler characteristic (2 for a sphere); the jumps' sign is whichever gets there. Was
+    // tested against 2 alone: right for every closed sculpt so far (tunnels get closed first), wrong for a torus
+    // (the local layout's doubled ring, 2026-12-06)
+    const int euler = nv - NE + nf;
     for (int v = 0; v < nv; ++v) { idx[size_t(v)] = (Js[size_t(v)] + KV[size_t(v)]) / (2 * kPi); isum += idx[size_t(v)]; }
-    if (std::abs(isum - 2) > 0.5) for (int v = 0; v < nv; ++v) idx[size_t(v)] = (-Js[size_t(v)] + KV[size_t(v)]) / (2 * kPi);
+    if (std::abs(isum - euler) > 0.5) for (int v = 0; v < nv; ++v) idx[size_t(v)] = (-Js[size_t(v)] + KV[size_t(v)]) / (2 * kPi);
     std::vector<int> Q4(static_cast<size_t>(nv)); std::vector<uint8_t> sing(static_cast<size_t>(nv));
     std::vector<int> sv; double qfit = 0; int q3 = 0, q5 = 0, qo = 0, qsum = 0;
     for (int v = 0; v < nv; ++v) {
@@ -1462,6 +1466,18 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
     };
     auto plus_half = [&](int v) { return !SYM || V[size_t(v)].x >= -1e-6; };
 
+    // the given paths first (TraceOptions::fixed_loops), ids 0..nfixed-1: nothing drops them
+    int nfixed = 0;
+    for (const auto& L : o.fixed_loops) {
+        Path p; p.closed = true;
+        for (size_t i = 0; i < L.size(); ++i) {
+            const int v = L[i], w = L[(i + 1) % L.size()];
+            if (v < 0 || v >= nv || w < 0 || w >= nv) { p.nodes.clear(); break; }
+            p.nodes.push_back(4 * v + label(v, V[size_t(w)] - V[size_t(v)]));
+        }
+        if (p.nodes.size() >= 3) { add(p); ++nfixed; }
+    }
+    if (nfixed) std::printf("[trace] %d fixed path(s) laid first\n", nfixed);
     // round A: loops from evenly spread seeds
     {
         std::vector<int> half;
@@ -1631,7 +1647,7 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
         std::vector<Saved> saved;
         std::vector<int> ids; for (const auto& kv : paths) ids.push_back(kv.first);
         for (auto it = ids.rbegin(); it != ids.rend(); ++it) {
-            if (!paths.count(*it)) continue;
+            if (!paths.count(*it) || *it < nfixed) continue;
             update_labels();                                   // only after a full pass: catch up
             const auto grp = twin_group(*it);
             // the patches either side of the paths going, before
@@ -1967,7 +1983,7 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
             std::sort(pids.begin(), pids.end()); pids.erase(std::unique(pids.begin(), pids.end()), pids.end());
             for (auto it = pids.rbegin(); it != pids.rend(); ++it) {
                 yield_point();
-                if (!paths.count(*it)) continue;
+                if (!paths.count(*it) || *it < nfixed) continue;
                 const auto grp = twin_group(*it);
                 std::map<int, Path> keep; for (int g : grp) { keep[g] = paths.at(g); paths.erase(g); }
                 const int n1 = live_bad();
@@ -2038,6 +2054,10 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
                 skip.insert(f_lo); continue;
             }
             if (SYM) { const std::set<int> d0 = drop; for (int id : d0) for (int g : twin_group(id)) drop.insert(g); }
+            if (!drop.empty() && *drop.begin() < nfixed) {
+                std::printf("   [ring] patch %d left alone (a fixed path inside)\n", r);
+                skip.insert(f_lo); continue;
+            }
             for (int id : drop) paths.erase(id);
             std::printf("   [ring] patch %d swallows the tip it wraps (%.2f%% of the surface): %zu paths dropped\n", r,
                         100.0 * sarea[size_t(sm)] / TOTA, drop.size());
@@ -2374,7 +2394,7 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
         if (const int nfl = orient_faces(F, pool); nfl > 0) std::printf("[trace] %d faces were wound against their neighbours: flipped\n", nfl);
     }
     std::vector<double> Vclosed;               // the input with its tiny tunnels closed (out.V carries it); empty: none
-    close_tiny_tunnels(Vd, F, Vclosed);
+    if (!o.keep_tunnels) close_tiny_tunnels(Vd, F, Vclosed);
     const std::vector<double>& V = Vclosed.empty() ? Vd : Vclosed;
     int broken = 0;
     if (!trace_once(V, F, o, out, corners_out, broken)) return false;

@@ -367,6 +367,11 @@ void app_render_frame(App& a, int win_w, int win_h, bool imgui_wants_mouse) {
     DialogInfo dlg;
     if (input.remesh_confirm_pending || input.voxel_merge_confirm_pending)
         dlg.levels_to_bake = snapshot_levels_to_bake(scene);
+    if (input.remesh_confirm_pending) {   // the same test app_masked_remesh_start makes
+        const Mesh& am = scene.active_mesh();
+        if (am.mask.size() == am.vertex_count())
+            for (float x : am.mask) if (x >= 0.5f) { dlg.remesh_masked = true; break; }
+    }
     // Walks every selected triangle, so once per opening. The selection can't change
     // behind a modal prompt.
     static bool     s_merge_was_open = false;

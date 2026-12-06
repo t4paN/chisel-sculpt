@@ -4076,7 +4076,24 @@ void draw_skin_dialogs(InputState& input, int win_w, int win_h, const DialogInfo
     }
 
     // ---- Remesh: confirm ----
-    if (begin_dialog("##dlgRemesh", input.remesh_confirm_pending, win_w, win_h)) {
+    if (info.remesh_masked && begin_dialog("##dlgRemesh", input.remesh_confirm_pending, win_w, win_h)) {
+        dlg_title("Re-lay the unmasked part as quads?");
+        dlg_text(UiFont::Sans, 13.0f, kMuted, "Masked parts stay exactly as they are.");
+#ifdef CHISEL_LAYOUT_GPU_APP   // the traced lay needs the layout's GPU stages (app_ops.cpp local_run)
+        dlg_text(UiFont::Sans, 13.0f, kMuted, "Test version: each unmasked area traced like Quad Patch Layout, meeting the mask edge.");
+        dlg_text(UiFont::Sans, 13.0f, kMuted, "Wipes the subdivision stack.");
+#else
+        dlg_text(UiFont::Sans, 13.0f, kMuted, "Test version: one patch per unmasked area, with a loop along the mask edge.");
+        dlg_text(UiFont::Sans, 13.0f, kMuted, "Rings and areas with holes are skipped for now. Wipes the subdivision stack.");
+#endif
+        ImGui::Dummy(ImVec2(0.0f, 2.0f));
+        if (dlg_button("##rmY", "Re-lay", "Y", true)) press_dialog_key(GLFW_KEY_Y);
+        dlg_tip("Lay new quads on the unmasked part");
+        ImGui::SameLine();
+        if (dlg_button("##rmN", "Cancel", "N", false)) press_dialog_key(GLFW_KEY_N);
+        dlg_tip("Close, change nothing");
+        end_dialog();
+    } else if (begin_dialog("##dlgRemesh", input.remesh_confirm_pending, win_w, win_h)) {
         dlg_title("Remesh stretched regions?");
         dlg_text(UiFont::Sans, 13.0f, kMuted, "Evens out stretched triangles. Wipes the subdivision stack.");
         dlg_text(UiFont::Sans, 13.0f, kMuted, input.mirror_x

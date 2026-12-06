@@ -107,6 +107,11 @@ struct Options {
     // at that vert, on the patch holding that face. Taken as given, like quad_corners.
     std::string corners_file;
     std::vector<std::pair<int, int>> corners;   // the same, in memory (trace_layout's output)
+    // Local Patch Layout (C2): the open surface's border loops (graph vertex ids, in order), pinned: each of their
+    // edges is one cell, their vertices are the result's points as they are (never relaxed), and every node on
+    // them is a corner or not by its angle (90 degrees a quad). The result may end there (one quad an edge), its
+    // winding is left as the fill made it. Empty = a closed surface, as ever.
+    std::vector<std::vector<int>> pin_loops;
 };
 
 struct Result {
@@ -115,6 +120,7 @@ struct Result {
     std::vector<int32_t> qpatch;   // region per quad
     int    poles  = 0;
     double spread = 0.0;           // std / mean of quad areas
+    std::vector<int> pt_vert;      // per point: the pinned graph vertex it is (Options::pin_loops), -1 = new
 };
 
 // Graph building (layout.py build_graph): islands by curvature + facing, their borders as
@@ -183,6 +189,11 @@ struct TraceOptions {
     double min_cells = 9;      // ...patches under this many cells merge away in the clean-up
     double iso       = 1.7;    // 4 sides: real area vs side lengths' product outside [1/iso, iso] splits
     std::string dump_prefix;   // dev: PREFIX-graph.txt / -corners.txt / -labels.txt / -sing.txt
+    // paths laid before any is traced and never dropped: closed vertex loops (the local layout's mask edge, the seam
+    // of its doubled region), so every patch ends at them
+    std::vector<std::vector<int>> fixed_loops;
+    bool   keep_tunnels = false;   // trace the surface as given: no tiny-tunnel closing (the local layout's doubled
+                                   // region is a torus when the region is a ring, and its vertex ids must stay put)
     FieldSolver field_solver = nullptr;   // set: the field's linear solve there first (the CPU when it gives up)
     LoopSolver loop_solver = nullptr;     // set: the loops round's searches there first (likewise)
 };
@@ -199,5 +210,105 @@ inline int relax_rounds(int quads) {
 }
 // Runs the whole pipeline; progress goes to stdout as "[stage] ..." lines.
 bool build(const Graph& g, const Options& o, Result& out);
+
+// ---- Local Patch Layout (patch_local.cpp; spec: local-patch-layout-spec.md in the CHISEL root) ----
+// Re-lay a region R of a mesh and stitch it into the rest, K, which never changes: no K vertex moves, no K face is
+// rewritten or re-paired, no K id changes. B = the border between them, loops of edges with R on one side and K
+// on the other.
+//
+// The mesh as the app holds it: triangles, paired into quads by quad_diag (Mesh::quad_diag).
+struct LocalMesh {
+    std::vector<double>  V;          // xyz per vertex
+    std::vector<int32_t> F;          // 3 per triangle
+    std::vector<uint8_t> quad_diag;  // per triangle: its edge k (F[3t+k] -> F[3t+(k+1)%3]) shared with its quad mate, 0xFF = lone
+};
+// OBJ polygons in order: a quad (a b c d) -> (a b c) + (a c d) as the app splits it, a triangle as is, bigger
+// polygons fanned into lone triangles. face_tri[f] .. face_tri[f + 1] = OBJ face f's triangles.
+bool load_obj_local(const std::string& path, LocalMesh& m, std::vector<int>& face_tri, std::string& err);
+// Quads where both halves flag the same edge, lone triangles as they are, in triangle order.
+bool save_obj_local(const std::string& path, const LocalMesh& m);
+// mate[t] = the triangle sharing t's diagonal, or -1 (quad_diag that the mate doesn't flag back reads as lone)
+void local_mates(const LocalMesh& m, std::vector<int>& mate);
+
+struct LocalBorder {
+    struct Loop {
+        std::vector<int32_t> v;      // closed, R on the left: v[i] -> v[(i + 1) % n], one entry per edge
+        int    comp = -1;            // the R component it bounds
+        double length = 0, min_edge = 0, max_edge = 0;
+    };
+    struct Comp {                    // one connected piece of R
+        int tris = 0, quads = 0, verts = 0, edges = 0;
+        int loops = 0, border_edges = 0;
+        int euler = 0, genus = 0;    // V - E + F of the piece; genus = (2 - loops - euler) / 2
+    };
+    std::vector<Loop> loops;
+    std::vector<Comp> comps;
+    std::vector<int>  comp;          // per triangle: its R component, -1 = K
+    int open_edges = 0, bad_edges = 0;   // input: edges with one face; edges with 3+ faces or both faces one way
+    int pulled_halves = 0;           // quads R split in two: the R half given back to K
+    int pinch_fixes = 0;             // vertices where B touched itself: the R faces round them given back to K
+    int parity_moves = 0;            // lone triangles moved across B to make a piece's border even
+    int pinches = 0;                 // left after fixing
+    bool        ok = false;          // every piece a disc or an annulus (or more loops) with no handle, B even
+    std::string why;                 // when not ok
+};
+// in_r: per triangle, 1 = R. Gives split quads and the faces at pinches back to K (R only shrinks there: what was
+// masked stays kept) and fixes odd borders by moving one lone triangle across (all of it changes in_r: that is the
+// selection, before anything is laid), then finds the loops and pieces.
+bool local_border(const LocalMesh& m, std::vector<char>& in_r, LocalBorder& b);
+// One "[local-layout-audit]" line: K's faces (vertex triples + quad pairing) all still there, K's and B's vertices
+// at their exact positions, the result closed and manifold (every edge two faces, opposite ways), no vertex unused,
+// no new vertex at the origin or not finite. True = clean.
+bool local_audit(const LocalMesh& before, const std::vector<char>& in_r, const LocalMesh& after, std::string& line);
+
+// C1 (patch_layout.cpp): each piece of R that is a disc laid as ONE patch: a support loop (a ring of quads along
+// B, one per B edge; a corner quad where B turns sharply out, an extra one where it turns sharply in), then one
+// grid inside it, corners picked so facing sides match and cells come out square. Placed through the region's
+// own surface flattened onto a rectangle (Chart), relaxed on the old surface with B pinned. B keeps its ids; new
+// vertices take R's old inside ids first, then append (any left over stay unused: the audit allows exactly
+// those). Triangle slots stay put where they can (the app's undo records only changed slots): new triangles fill
+// R's old slots first, then append; when there are fewer, the last triangles move into the gaps.
+struct LocalOptions {
+    bool   support = true;     // the support loop; false = the grid meets B directly (corners on B)
+    int    relax   = -1;       // relax rounds; < 0 = relax_rounds(quads)
+    double area_w  = 1.0;      // as Options::area_w
+    double sharp   = 45.0;     // B turning this many degrees or more (either way) at a vertex = a corner for the loop
+    // C3 size: the region gets about (its area / B's mean edge squared) x detail quads; when its border alone gives
+    // fewer, rings and racetracks (closed rows, 3/5 pole pairs where they turn) add the rest inside. 0 = off.
+    double detail  = 1.0;
+    // C2: each piece traced (the whole-mesh Patch Layout on the region inside the support loop) and filled with the
+    // loop's inner edge pinned; a piece where that fails falls back to C1's one patch (discs only). Needs the GPU
+    // row counts (count_solver); the others are optional, as for build() / trace_layout().
+    bool        trace = true;
+    // Iron: before laying, the unmasked part's own points are smoothed this many rounds (Taubin, so it doesn't
+    // shrink), B held still: a pull that stretched too few polygons leaves a jagged, unevenly spaced surface, and
+    // laying onto it copies the breakage. Only when over 5% of R's inside edges are creased past 25 degrees; 0 = never.
+    // Dev: CHISEL_LOCAL_IRON=N forces N rounds (0 = off).
+    int         iron = 60;
+    CountSolver count_solver = nullptr;
+    RelaxSolver relax_solver = nullptr;
+    FieldSolver field_solver = nullptr;
+    LoopSolver  loop_solver  = nullptr;
+};
+struct LocalStats {
+    int pieces = 0, skipped = 0;               // laid; not discs (C2)
+    int quads = 0, new_verts = 0, reused_ids = 0, spare_ids = 0;
+    int poles_in = 0, poles_b = 0;             // valence != 4 inside the new quads; on B (quad meshes only)
+    int corners_out = 0, corners_in = 0;       // support-loop corner quads (B turning out / in)
+    double size_p10 = 0, size_med = 0, size_p90 = 0;   // new quads' mean edge / B's mean edge (1 = matches)
+    int target_quads = 0, rings = 0, tracks = 0;   // C3: quads aimed at; closed rows added (rings both ways, racetracks one way)
+    int traced = 0, patches = 0;               // C2: pieces laid by the trace; their patches
+    int bad = 0;                               // laid quads stretched past 2:1 or leaning past 35 degrees
+    double stretch_med = 0, stretch_p90 = 0, lean_med = 0, lean_p90 = 0;
+    std::vector<int> new_faces;                // output face ids (OBJ order of save_obj_local) of the laid quads
+    // each laid vertex (output id) and its spot on the old surface (an input triangle, -1 = none; 3 weights), so
+    // the app can carry colour / mask / density over
+    std::vector<int> new_ids, src_tri;
+    std::vector<float> src_bary;
+    std::string why;                           // skipped pieces, or why nothing was laid
+    double ms = 0;
+};
+bool local_lay(const LocalMesh& m, const std::vector<char>& in_r, const LocalBorder& b, const LocalOptions& o,
+               LocalMesh& out, LocalStats& st);
 
 } // namespace patch_layout

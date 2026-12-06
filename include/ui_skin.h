@@ -68,6 +68,7 @@ struct DialogInfo {
     int   n_selected     = 0;    // meshes the merge welds
     int   n_unselected   = 0;    // red meshes a subtract merge would carve away
     bool  has_density    = false;
+    bool  remesh_masked  = false; // the active mesh has a mask: Remesh re-lays only the unmasked part as quads
     float merge_progress = 0.0f; // 0..1 while a merge runs
     double   merge_area   = 0.0;    // the selection, measured when the prompt opens
     float    merge_extent = 0.0f;

@@ -30,8 +30,16 @@
 #include "scene_snapshot.h"
 #include "object_xform.h"
 #include "quad_dyntopo.h"
+#include "patch_layout.h"
+#ifdef CHISEL_LAYOUT_GPU_APP
+#include "layout_gpu.h"
+#endif
+#include <atomic>
 #include <chrono>
 #include <memory>
+#ifndef __EMSCRIPTEN__
+#include <thread>
+#endif
 #if defined(__EMSCRIPTEN__)
 #include <emscripten/heap.h>
 #include <malloc.h>
@@ -866,6 +874,260 @@ void app_ops_levels_and_views(App& a) {
 
 // Remesh and SDF merge: both span frames, one budgeted step each, so their panels
 // show real progress and the window keeps drawing.
+void app_topology_changed(App& a);
+// ---- Masked remesh: Local Patch Layout (local-patch-layout-spec.md, C1 test hook) ----------------------------
+// Remesh with a mask: what is masked (0.5 and up) stays exactly as it is, the rest is re-laid as quads (each
+// unmasked piece that is a disc: one patch with a support loop along the mask edge). Runs on a thread (the web:
+// right away), written back as one TOPO undo entry. Not yet: subdivision levels, UVs, paint layers; rings and
+// pieces with holes (C2).
+namespace {
+struct LocalRun {
+    patch_layout::LocalMesh in, out;
+    std::vector<char> in_r;
+    patch_layout::LocalBorder b;
+    patch_layout::LocalStats st;
+    std::string audit;
+    bool ok = false, clean = false;
+    std::atomic<bool> done{false};
+    uint32_t entity = 0, vc = 0, tc = 0;
+    double t0 = 0;
+    bool levels = false;      // it had subdivision levels: they go, as with the ordinary remesh (rescue copy for undo)
+    bool gpu = false;         // C2 (each piece traced) needs the layout's GPU stages: native GL only, for now
+};
+std::shared_ptr<LocalRun> g_local;
+
+void local_run(LocalRun& r) {
+    r.ok = false;
+    patch_layout::local_border(r.in, r.in_r, r.b);
+    std::printf("[masked-remesh] border: %s%s | %zu loop(s), %zu piece(s) | fixes: %d split quads, %d pinches, %d parity\n",
+                r.b.ok ? "ok" : "NOT LAYABLE: ", r.b.ok ? "" : r.b.why.c_str(), r.b.loops.size(), r.b.comps.size(),
+                r.b.pulled_halves, r.b.pinch_fixes, r.b.parity_moves);
+    if (r.b.ok) {
+        patch_layout::LocalOptions lo;
+        lo.trace = false;
+#ifdef CHISEL_LAYOUT_GPU_APP
+        // the traced layout (C2) on the GPU, in the hidden window's context Patch Layout uses (layout_gpu.h);
+        // without it, one patch per piece (C1/C3), rings skipped. The web: C1/C3 (its GPU stages want a fiber).
+        struct Hold { bool on = false; ~Hold() { if (on) layout_gpu::app_end(); } } hold;
+        hold.on = r.gpu && layout_gpu::app_begin();
+        if (hold.on) {
+            lo.trace = true;
+            lo.count_solver = layout_gpu::solve_counts; lo.field_solver = layout_gpu::solve_field;
+            lo.loop_solver = layout_gpu::trace_loops; lo.relax_solver = layout_gpu::relax;
+        }
+#endif
+        r.ok = patch_layout::local_lay(r.in, r.in_r, r.b, lo, r.out, r.st);
+        if (r.ok) r.clean = patch_layout::local_audit(r.in, r.in_r, r.out, r.audit);
+        std::printf("[masked-remesh] %d piece(s) laid, %d skipped%s%s | %d quads, %d new points (%d spare ids) | poles inside %d"
+                    " | stretch p90 %.2f, lean p90 %.0f | %.0f ms\n",
+                    r.st.pieces, r.st.skipped, r.st.why.empty() ? "" : ": ", r.st.why.c_str(), r.st.quads, r.st.new_verts,
+                    r.st.spare_ids, r.st.poles_in, r.st.stretch_p90, r.st.lean_p90, r.st.ms);
+        if (r.ok) std::printf("%s\n", r.audit.c_str());
+    }
+    r.done.store(true);
+}
+}  // namespace
+
+static bool app_masked_remesh_start_on(App& a, bool levels);
+// The Remesh key with a mask lands here instead of the triangle remesher. True = taken (started or refused).
+static bool app_masked_remesh_start(App& a) {
+    auto& input = a.input;
+    auto& scene = a.scene;
+    MeshEntity& ent = scene.active_entity();
+    Mesh& m = ent.mesh;
+    const uint32_t vc = m.vertex_count(), tc = m.tri_count();
+    bool kept = false, free_ = false;
+    for (float x : m.mask) { if (x >= 0.5f) kept = true; else free_ = true; }
+    if (m.mask.size() != vc || !kept) return false;          // no mask: the ordinary remesh
+    auto refuse = [&](const char* why) {
+        std::snprintf(input.notification, sizeof(input.notification), "%s", why);
+        input.notification_timer = 6.0f;
+        std::printf("[masked-remesh] refused: %s\n", why);
+        input.remesh_in_progress = false;
+        return true;
+    };
+    if (!free_) return refuse("Masked remesh: everything is masked, nothing to re-lay");
+    if (m.has_uv() || m.texture || m.normal_map) return refuse("Masked remesh: not on a mesh with UVs yet");
+    if (!m.paint_layers.empty()) return refuse("Masked remesh: not on a mesh with paint layers yet");
+    if (g_local) return true;
+    // Subdivision levels: the level on screen is re-laid and the stack goes, as with the ordinary remesh (its
+    // dialog says so); Undo reaches the rescue copy taken here, which keeps the levels.
+    const bool levels = ent.multires.locked && (!ent.multires.disp.empty() || ent.multires.current_level != ent.multires.base_level);
+    if (levels) {
+        app_take_rescue(a, "masked remesh");
+        return app_masked_remesh_start_on(a, true);
+    }
+    return app_masked_remesh_start_on(a, false);
+}
+
+static bool app_masked_remesh_start_on(App& a, bool levels) {
+    auto& input = a.input;
+    auto& scene = a.scene;
+    scene.materialize_active_cpu();   // the rescue may have rebuilt the scene: read it again
+    MeshEntity& ent = scene.active_entity();
+    Mesh& m = ent.mesh;
+    const uint32_t vc = m.vertex_count(), tc = m.tri_count();
+    auto refuse = [&](const char* why) {
+        std::snprintf(input.notification, sizeof(input.notification), "%s", why);
+        input.notification_timer = 6.0f;
+        std::printf("[masked-remesh] refused: %s\n", why);
+        input.remesh_in_progress = false;
+        return true;
+    };
+    if (m.mask.size() != vc) return refuse("Masked remesh: the mask was lost on the way (rescue copy)");
+    auto run = std::make_shared<LocalRun>();
+    run->levels = levels;
+    run->entity = ent.id; run->vc = vc; run->tc = tc;
+    run->t0 = glfwGetTime();
+    run->in.V.resize(3 * size_t(vc));
+    for (uint32_t v = 0; v < vc; ++v) { run->in.V[3 * v] = m.pos_x[v]; run->in.V[3 * v + 1] = m.pos_y[v]; run->in.V[3 * v + 2] = m.pos_z[v]; }
+    run->in.F.assign(m.indices.begin(), m.indices.end());
+    if (m.quad_diag.size() == tc) run->in.quad_diag = m.quad_diag;
+    else run->in.quad_diag.assign(tc, 0xFF);
+    // the region: a triangle whose face (its quad, or itself) has every corner under 0.5
+    std::vector<int32_t> mate;
+    if (!m.quad_mates(mate)) mate.assign(tc, -1);
+    auto free_tri = [&](int32_t t) {
+        for (int k = 0; k < 3; ++k) if (m.mask[m.indices[3 * size_t(t) + k]] >= 0.5f) return false;
+        return true;
+    };
+    run->in_r.assign(tc, 0);
+    int nr = 0;
+    for (uint32_t t = 0; t < tc; ++t)
+        if (free_tri(int32_t(t)) && (mate[t] < 0 || free_tri(mate[t]))) { run->in_r[t] = 1; ++nr; }
+    if (!nr) return refuse("Masked remesh: no whole unmasked face to re-lay");
+    // dev: CHISEL_LOCAL_DUMP=PREFIX saves what the layout gets, for chisel-layout MESH local --mask (PREFIX.obj,
+    // PREFIX-mask.txt; chisel-debug.sh sets it): a failed hand test replays headless
+    if (const char* dp = std::getenv("CHISEL_LOCAL_DUMP")) {
+        const std::string pre(dp);
+        const bool ok = patch_layout::save_obj_local(pre + ".obj", run->in);
+        if (FILE* f = std::fopen((pre + "-mask.txt").c_str(), "w")) {
+            for (uint32_t v = 0; v < vc; ++v) std::fprintf(f, "%g\n", double(m.mask[v]));
+            std::fclose(f);
+        }
+        std::printf("[masked-remesh] dev: input saved to %s.obj / -mask.txt%s\n", pre.c_str(), ok ? "" : " (obj FAILED)");
+    }
+#ifdef CHISEL_LAYOUT_GPU_APP
+    run->gpu = layout_gpu::app_context();   // here: the main thread makes windows
+#endif
+    std::printf("[masked-remesh] %u v / %u t, %d tris unmasked: laying them (%s)\n", vc, tc, nr,
+                run->gpu ? "each piece traced, the mask edge kept" : "one patch per piece, sized to the mask edge");
+    input.remesh_in_progress = true;
+    input.remesh_progress = 0.5f;
+    g_local = run;
+#ifdef __EMSCRIPTEN__
+    local_run(*run);          // no threads here: the frame waits
+#else
+    std::thread([run]() { local_run(*run); }).detach();
+#endif
+    return true;
+}
+
+// Each frame: a finished run is written into the mesh (if it's still the mesh it was made from).
+static void app_masked_remesh_poll(App& a) {
+    if (!g_local || !g_local->done.load()) return;
+    std::shared_ptr<LocalRun> run = std::move(g_local);
+    auto& input = a.input;
+    auto& scene = a.scene;
+    input.remesh_in_progress = false;
+    MeshEntity& ent = scene.active_entity();
+    Mesh& m = ent.mesh;
+    const double secs = glfwGetTime() - run->t0;
+    auto say = [&](const char* fmt, auto... args) {
+        std::snprintf(input.notification, sizeof(input.notification), fmt, args...);
+        input.notification_timer = 8.0f;
+        std::printf("[masked-remesh] %s\n", input.notification);
+    };
+    if (ent.id != run->entity || m.vertex_count() != run->vc || m.tri_count() != run->tc) {
+        say("%s", "Masked remesh: the mesh changed while it ran, nothing written");
+        return;
+    }
+    if (!run->b.ok) { say("Masked remesh: %s", run->b.why.c_str()); return; }
+    if (!run->ok) { say("Masked remesh: nothing laid (%s)", run->st.why.c_str()); return; }
+    if (!run->clean) { say("%s", "Masked remesh: the kept part would change (audit), nothing written"); return; }
+    const patch_layout::LocalMesh& o = run->out;
+    const uint32_t vc0 = run->vc, tc0 = run->tc;
+    const uint32_t vc1 = uint32_t(o.V.size() / 3), tc1 = uint32_t(o.quad_diag.size());
+    auto patch = std::make_shared<quad_dyntopo::TopoPatch>();
+    quad_dyntopo::TopoPatch& p = *patch;
+    p.vc0 = vc0; p.vc1 = vc1; p.tc0 = tc0; p.tc1 = tc1;
+    for (uint32_t sl = 0; sl < std::max(tc0, tc1); ++sl) {
+        bool same = sl < tc0 && sl < tc1 && m.quad_diag.size() == tc0 && m.quad_diag[sl] == o.quad_diag[sl];
+        for (int k = 0; k < 3 && same; ++k) same = m.indices[3 * size_t(sl) + k] == uint32_t(o.F[3 * size_t(sl) + k]);
+        if (same) continue;
+        p.slots.push_back(sl);
+        for (int k = 0; k < 3; ++k) {
+            p.idx0.push_back(sl < tc0 ? m.indices[3 * size_t(sl) + k] : 0);
+            p.idx1.push_back(sl < tc1 ? uint32_t(o.F[3 * size_t(sl) + k]) : 0);
+        }
+        p.qd0.push_back(sl < tc0 && m.quad_diag.size() == tc0 ? m.quad_diag[sl] : 0xFF);
+        p.qd1.push_back(sl < tc1 ? o.quad_diag[sl] : 0xFF);
+    }
+    // the laid vertices: colour / mask / density from the old surface where they landed
+    const bool has_c = m.color.size() == vc0, has_m = m.mask.size() == vc0, has_d = m.density.size() == vc0;
+    if (vc1 > vc0) {
+        p.add_pos.resize(3 * size_t(vc1 - vc0));
+        if (has_c) p.add_color.assign(vc1 - vc0, 0xFFFFFFFFu);
+        if (has_m) p.add_mask.assign(vc1 - vc0, 0.0f);
+        if (has_d) p.add_density.assign(vc1 - vc0, 0.5f);
+    }
+    const auto& st = run->st;
+    for (size_t i = 0; i < st.new_ids.size(); ++i) {
+        const uint32_t v = uint32_t(st.new_ids[i]);
+        const float x = float(o.V[3 * size_t(v)]), y = float(o.V[3 * size_t(v) + 1]), z = float(o.V[3 * size_t(v) + 2]);
+        uint32_t col = 0xFFFFFFFFu; float mk = 0.0f, dn = 0.5f;
+        const int t = st.src_tri[i];
+        if (t >= 0) {
+            const uint32_t* c = &m.indices[3 * size_t(t)];
+            const float* w = &st.src_bary[3 * i];
+            if (has_c) {
+                float ch[4] = {0, 0, 0, 0};
+                for (int k = 0; k < 3; ++k)
+                    for (int j = 0; j < 4; ++j) ch[j] += w[k] * float((m.color[c[k]] >> (8 * j)) & 0xFF);
+                col = 0;
+                for (int j = 0; j < 4; ++j) col |= uint32_t(std::min(255.0f, std::max(0.0f, ch[j] + 0.5f))) << (8 * j);
+            }
+            if (has_m) { mk = 0; for (int k = 0; k < 3; ++k) mk += w[k] * m.mask[c[k]]; }
+            if (has_d) { dn = 0; for (int k = 0; k < 3; ++k) dn += w[k] * m.density[c[k]]; }
+        }
+        if (v >= vc0) {
+            const size_t k = v - vc0;
+            p.add_pos[3 * k] = x; p.add_pos[3 * k + 1] = y; p.add_pos[3 * k + 2] = z;
+            if (has_c) p.add_color[k] = col;
+            if (has_m) p.add_mask[k] = mk;
+            if (has_d) p.add_density[k] = dn;
+        } else {   // an old inside id taken over
+            p.moved.push_back(v);
+            p.moved0.insert(p.moved0.end(), {m.pos_x[v], m.pos_y[v], m.pos_z[v]});
+            p.moved1.insert(p.moved1.end(), {x, y, z});
+            p.reused.push_back(v);
+            if (has_c) { p.recolor0.push_back(m.color[v]); p.recolor1.push_back(col); }
+            if (has_m) { p.remask0.push_back(m.mask[v]); p.remask1.push_back(mk); }
+            if (has_d) { p.reden0.push_back(m.density[v]); p.reden1.push_back(dn); }
+        }
+    }
+    quad_dyntopo::topo_patch_apply(m, p, true);
+    const int level = run->levels ? 0 : ent.multires.base_level;
+    ent.multires = MultiresStack{};
+    multires_stack_init_from_lock(ent.multires, m, level, false);
+    if (run->levels) {
+        // the stack went: no stroke in the history fits the new topology, Undo reaches the rescue copy
+        ent.subdiv_level = 0;
+        scene.active_undo().clear(&a.compute);
+    } else {
+        UndoEntry e;
+        e.kind  = UndoEntry::Kind::TOPO;
+        e.topo  = patch;
+        e.level = level;
+        scene.active_undo().push(std::move(e));
+    }
+    scene.mark_edited();
+    app_topology_changed(a);
+    a.mesh->compute_bounding_sphere(a.mesh_center, a.mesh_radius);
+    say("Masked remesh: %d piece(s) re-laid as %d quads%s%s (%.1f s)", st.pieces, st.quads,
+        st.skipped ? ", skipped: " : "", st.skipped ? st.why.c_str() : "", secs);
+}
+
 void app_ops_remesh_and_merge(App& a) {
     auto& input = a.input;
     auto& scene = a.scene;
@@ -900,7 +1162,11 @@ void app_ops_remesh_and_merge(App& a) {
         input.remesh_in_progress = true;
 
         scene.materialize_active_cpu();  // 2b: remesh reads the live surface (mesh.pos)
+        mesh = &scene.active_mesh();
+        multires = &scene.active_multires();
 
+        // A mask: the masked part stays exactly as it is, the rest is re-laid as quads (app_masked_remesh_start)
+        if (remesh_chained_from_merge || !app_masked_remesh_start(a)) {
         // Adaptive-remesh guard (density spec Q2): a red-heavy field at a
         // small fine-mult can explode tri counts the same way keymashed
         // subdivision does. Same predicted-size check, same refusal toast.
@@ -963,7 +1229,9 @@ void app_ops_remesh_and_merge(App& a) {
                 std::_Exit(3);
             }
         }
+        }   // not a masked remesh
     }
+    app_masked_remesh_poll(a);
 
     // ---- Rebuild levels ----
     // A dense mesh with no levels gets a stack under it, in three phases a frame or
@@ -1400,6 +1668,7 @@ void app_ops_remesh_and_merge(App& a) {
 }
 
 // ---- Quad dyntopo -------------------------------------------------------------
+
 
 namespace {
 quad_dyntopo::Cache g_qdt;

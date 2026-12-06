@@ -2,6 +2,14 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-06 — Masked Remesh lays quads (Local Patch Layout, test version)
+- Remesh with a mask now re-lays only the unmasked part as quads and stitches it to the masked part exactly; masked faces and vertices never change (a `[local-layout-audit]` line checks it every run). Works on meshes with subdivision levels: they are wiped, with a rescue copy for undo, as the plain remesh does.
+- A support loop runs along the mask edge, and the new quads are sized to the mask edge's own edges, packed in rings toward the middle.
+- Desktop GL: each unmasked area is also traced like Quad Patch Layout (the area thickened into a closed slab, the mask edge a path the trace keeps), filled with the mask edge pinned; the result with fewer stretched quads and poles is kept. Rings (an unmasked belt between two masked parts) lay only this way, including belts whose two edges differ in length. WebGPU builds lay one patch per area and skip rings.
+- A region whose surface is creased (a pull over too few polygons) is smoothed before laying, the mask edge held still.
+- A speck of mask inside the unmasked area makes nothing lay there for now: wipe stray mask first.
+- Dev: `chisel-layout MESH local --mask|--region`, `CHISEL_LOCAL_DUMP=prefix` saves the app's input, `CHISEL_LOCAL_PICK`, `CHISEL_LOCAL_IRON`, `CHISEL_LOCAL_RINGS`, `CHISEL_LOCAL_DEBUG`, `CHISEL_LOCAL_GRAPH`.
+
 ## 2026-12-06 — Quad dyntopo: row cuts
 - Stretched quads are now cut a whole row at a time instead of one quad at a time, so a pull no longer leaves patches of mixed density.
 
