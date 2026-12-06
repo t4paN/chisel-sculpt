@@ -50,6 +50,7 @@ struct Params {
     float grow         = 1.5f;   // split a quad side pair once it is this many times its ref
     float min_len      = 0.0f;   // never split below this extent
     Split mode         = Split::Stretch;
+    float chord_lo     = 0.75f;  // Stretch: cut whole rows of quads; a row's cut runs on while it is over this x the bar (0 = quad by quad)
     float turn_cost    = 4.0f;   // close: a turn (a pole pair) costs this many straight quads
     int   pair_reach   = 4000;   // close: search states before an end gives up
     int   relax_rounds = 2;      // per pass, on the new quads

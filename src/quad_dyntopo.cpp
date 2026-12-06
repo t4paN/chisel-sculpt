@@ -626,6 +626,78 @@ void vertex_normal(const Mesh& m, int v, float n[3]) {
     n[0] = r.x; n[1] = r.y; n[2] = r.z;
 }
 
+// Decide the cuts a row of quads at a time. A cut across sides k and k+2 of a quad runs on into the quads across
+// those sides: a whole row of quads (a chord) is cut, or the cut stops, and every stop is an odd face that close()
+// must pair up, at the price of a pole pair or two. Decided quad by quad, a stretch diagonal to the grid (both
+// directions near the bar) cut a patchwork: rows stopping and starting every few quads, neighbours cut the other
+// way, then the stops paired up across each other (user's diagonal horn, 2026-12-06: 204 -> 1245 poles).
+// So: walk each row through the quads that are over the bar, cut the run while it stays over chord_lo x the bar
+// (hysteresis: a row doesn't stop for a quad just under), close gaps of up to 2 quads, and skip a run of a single
+// quad that is only just over (two stops side by side for one cut).
+static void chord_cuts(const Mesh& m, const std::unordered_map<int, std::array<float, 2>>& val, const Params& p,
+                       std::vector<std::pair<int, int>>& todo) {
+    std::unordered_set<int64_t> seen;   // face * 2 + direction
+    // the quad across side k of fi, and its side that is: -1 if none (open edge, a side split already)
+    auto step = [&](int fi, int k, int& gk) {
+        const Face& f = m.F[fi];
+        if (split(f, k)) return -1;
+        int c[4]; cpos(f, c);
+        int sb, g = across(m, fi, f.v[c[k & 3]], f.v[c[(k + 1) & 3]], sb);
+        if (g < 0) return -1;
+        const Face& G = m.F[g];
+        if (!(G.cm >> sb & 1) || !(G.cm >> ((sb + 1) % G.n) & 1)) return -1;
+        int gc[4]; cpos(G, gc);
+        gk = 0;
+        while (gk < 4 && gc[gk] != sb) ++gk;
+        return gk < 4 ? g : -1;
+    };
+    std::vector<std::pair<int, int>> row, back;   // (face, direction)
+    std::vector<float> r;
+    std::vector<char> cut;
+    for (const auto& [f0, v0] : val) for (int d0 = 0; d0 < 2; ++d0) {
+        if (v0[d0] <= 1.0f || seen.count(int64_t(f0) * 2 + d0)) continue;
+        // walk both ways out of (f0, d0): out through side d+2, then back out through side d
+        row.clear(); back.clear();
+        seen.insert(int64_t(f0) * 2 + d0);
+        for (int way = 0; way < 2; ++way) {
+            auto& out = way == 0 ? row : back;
+            int f = f0, k = way == 0 ? d0 + 2 : d0;
+            for (;;) {
+                int gk, g = step(f, k, gk);
+                if (g < 0) break;
+                auto it = val.find(g);
+                if (it == val.end()) break;
+                const int gd = gk & 1;
+                if (!seen.insert(int64_t(g) * 2 + gd).second) break;   // round on itself, or met another row
+                out.push_back({ g, gd });
+                f = g; k = (gk + 2) & 3;
+            }
+        }
+        std::reverse(back.begin(), back.end());
+        back.push_back({ f0, d0 });
+        back.insert(back.end(), row.begin(), row.end());
+        const int n = int(back.size());
+        r.resize(n); cut.assign(n, 0);
+        for (int i = 0; i < n; ++i) { r[i] = val.at(back[i].first)[back[i].second]; cut[i] = r[i] > 1.0f; }
+        // hysteresis: runs grow out over quads still past chord_lo
+        for (int i = 1; i < n; ++i) if (!cut[i] && cut[i - 1] && r[i] > p.chord_lo) cut[i] = 1;
+        for (int i = n - 2; i >= 0; --i) if (!cut[i] && cut[i + 1] && r[i] > p.chord_lo) cut[i] = 1;
+        // gaps of 1 or 2 between runs
+        for (int i = 1; i < n - 1; ++i) {
+            if (cut[i] || !cut[i - 1]) continue;
+            if (cut[i + 1]) cut[i] = 1;
+            else if (i + 2 < n && cut[i + 2]) cut[i] = cut[i + 1] = 1;
+        }
+        // a run of one, only just over
+        for (int i = 0; i < n; ++i)
+            if (cut[i] && (i == 0 || !cut[i - 1]) && (i == n - 1 || !cut[i + 1]) && r[i] < 1.25f) cut[i] = 0;
+        for (int i = 0; i < n; ++i) if (cut[i]) {
+            todo.push_back({ back[i].first, back[i].second });
+            todo.push_back({ back[i].first, back[i].second + 2 });
+        }
+    }
+}
+
 Stats refine(Mesh& m, Session& s, const std::vector<int>& region, const Params& p) {
     auto t0 = std::chrono::steady_clock::now();
     Stats st;
@@ -637,6 +709,7 @@ Stats refine(Mesh& m, Session& s, const std::vector<int>& region, const Params& 
     }
     // decide on the shapes as they are, then split
     std::vector<std::pair<int, int>> todo;
+    std::unordered_map<int, std::array<float, 2>> val;   // chords: per face, each direction's extent / bar
     for (int fi : cand) {
         const Face& f = m.F[fi];
         float e[4];
@@ -654,11 +727,14 @@ Stats refine(Mesh& m, Session& s, const std::vector<int>& region, const Params& 
         if (p.mode == Split::Both) {
             float x = std::max(x0, x1);
             if (x > bar && x > p.min_len) for (int k = 0; k < 4; ++k) todo.push_back({ fi, k });
+        } else if (p.chord_lo > 0) {
+            val[fi] = { x0 > p.min_len ? x0 / bar : 0.0f, x1 > p.min_len ? x1 / bar : 0.0f };
         } else {
             if (x0 > bar && x0 > p.min_len) { todo.push_back({ fi, 0 }); todo.push_back({ fi, 2 }); }
             if (x1 > bar && x1 > p.min_len) { todo.push_back({ fi, 1 }); todo.push_back({ fi, 3 }); }
         }
     }
+    if (!val.empty()) chord_cuts(m, val, p, todo);
     for (auto [fi, k] : todo) split_side(m, s, fi, k, st);
     // fill now what can't change its mind: a straight cut or a full split. Turns and odd ends wait for pen-up.
     std::vector<int> w(s.waiting.begin(), s.waiting.end());
