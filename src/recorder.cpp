@@ -161,8 +161,11 @@ long g_end_iv = 0;
 int g_rw = 0, g_rh = 0, g_rmax = 0;
 std::vector<std::string> g_rargv; std::vector<char*> g_rargv_p;
 std::vector<double> g_iv_time;                       // the clock at each interval's first reading
-bool g_pace = false; double g_pace_real0 = -1, g_pace_rec0 = 0;
+bool g_pace = false, g_pace_all = false; double g_pace_real0 = -1, g_pace_rec0 = 0;   // PACE=1 from Record on, PACE=2 from launch
 std::string g_save_path; bool g_quit = false;
+// CHISEL_REPLAY_VIDEO=<file.mp4>: the replay's frames from Record on, at 30 fps of recorded time, piped to ffmpeg
+std::string g_vid_path; FILE* g_vid = nullptr; double g_vid_next = -1; int g_vid_w = 0, g_vid_h = 0;
+long g_vid_frames = 0; bool g_vid_failed = false;
 // fallback state when a read runs past what was recorded
 double g_last_t = 0;
 double g_cx = 0, g_cy = 0;
@@ -273,6 +276,11 @@ void dispatch(bool pen) {
 void finish() {
     g_replay = false;
     g_just_finished = true;
+    if (g_vid) {
+        const int rc = pclose(g_vid); g_vid = nullptr;
+        std::printf("[replay] video: %ld frames (%.0f s at 30 fps) -> %s%s\n", g_vid_frames, g_vid_frames / 30.0,
+                    g_vid_path.c_str(), rc == 0 ? "" : " (ffmpeg reported an error)");
+    }
     long miss = 0;
     std::string misses;
     for (auto& kv : g_vq) if (kv.second.miss) { miss += kv.second.miss; misses += " " + kv.first + "=" + std::to_string(kv.second.miss); }
@@ -298,7 +306,7 @@ void boundary() {
     }
     if (g_replay) {
         if (g_iv > g_end_iv) { finish(); return; }
-        if (g_pace && g_mark_iv >= 0 && g_iv >= g_mark_iv && size_t(g_iv) < g_iv_time.size()) {
+        if (g_pace && (g_pace_all || (g_mark_iv >= 0 && g_iv >= g_mark_iv)) && size_t(g_iv) < g_iv_time.size()) {
             const double rec = g_iv_time[size_t(g_iv)];
             if (g_pace_real0 < 0) { g_pace_real0 = __real_glfwGetTime(); g_pace_rec0 = rec; }
             const double wait = (rec - g_pace_rec0) - (__real_glfwGetTime() - g_pace_real0);
@@ -375,9 +383,11 @@ void init(int& argc, char**& argv) {
             g_replay = g_replay_proc = true;
             g_rout = g_rdir + "/replay-out";
             std::error_code ec; fs::create_directories(g_rout, ec);
-            g_pace = std::getenv("CHISEL_REPLAY_PACE") && std::getenv("CHISEL_REPLAY_PACE")[0] == '1';
+            g_pace_all = std::getenv("CHISEL_REPLAY_PACE") && std::getenv("CHISEL_REPLAY_PACE")[0] == '2';
+            g_pace = g_pace_all || (std::getenv("CHISEL_REPLAY_PACE") && std::getenv("CHISEL_REPLAY_PACE")[0] == '1');
             if (const char* sp = std::getenv("CHISEL_REPLAY_SAVE")) g_save_path = sp;
             g_quit = std::getenv("CHISEL_REPLAY_QUIT") && std::getenv("CHISEL_REPLAY_QUIT")[0] == '1';
+            if (const char* vp = std::getenv("CHISEL_REPLAY_VIDEO")) g_vid_path = vp;
             // the recorded environment: CHISEL_* as it was (the replay's own switches stay)
             std::vector<std::string> drop;
             for (char** e = environ; *e; ++e) {
@@ -687,6 +697,42 @@ void frame_state(long verts, long tris, int level, long edits) {
     L("z %ld %ld %d %ld", verts, tris, level, edits);
 }
 
+// How many copies of this frame the video wants: it runs on the recorded clock, so a slow replayed frame is one
+// frame and a recorded pause repeats the last one (pauses held to 2 s: an idle minute isn't worth watching).
+int video_frames_due() {
+    if (!g_replay || g_vid_path.empty() || g_vid_failed || !on_main()) return 0;
+    if (g_mark_iv >= 0 && g_iv < g_mark_iv) return 0;   // before Record: not part of the recording
+    if (g_iv < 0 || size_t(g_iv) >= g_iv_time.size()) return 0;
+    const double t = g_iv_time[size_t(g_iv)];
+    if (g_vid_next < 0) g_vid_next = t;
+    int n = 0;
+    while (g_vid_next <= t && n < 60) { g_vid_next += 1.0 / 30; ++n; }
+    if (g_vid_next <= t) g_vid_next = t + 1.0 / 30;
+    return n;
+}
+
+void video_write(const unsigned char* rgba, int w, int h, int copies) {
+    if (copies <= 0 || g_vid_failed) return;
+    if (!g_vid) {
+        g_vid_w = w; g_vid_h = h;
+        std::string q;   // the path, single-quoted for the shell
+        for (char c : g_vid_path) { if (c == '\'') q += "'\\''"; else q += c; }
+        char cmd[1024];
+        std::snprintf(cmd, sizeof cmd, "ffmpeg -loglevel error -y -f rawvideo -pix_fmt rgba -s %dx%d -r 30 -i - "
+                      "-vf 'vflip,scale=trunc(iw/2)*2:trunc(ih/2)*2' -c:v libx264 -preset veryfast -crf 20 -pix_fmt yuv420p '%s'",
+                      w, h, q.c_str());
+        g_vid = popen(cmd, "w");
+        if (!g_vid) { g_vid_failed = true; std::printf("[replay] video: can't start ffmpeg\n"); return; }
+        std::printf("[replay] video: %dx%d at 30 fps -> %s\n", w, h, g_vid_path.c_str());
+    }
+    if (w != g_vid_w || h != g_vid_h) return;   // the window was resized: those frames are left out
+    const size_t bytes = size_t(w) * h * 4;
+    for (int i = 0; i < copies; ++i) {
+        if (std::fwrite(rgba, 1, bytes, g_vid) != bytes) { g_vid_failed = true; std::printf("[replay] video: ffmpeg stopped taking frames\n"); return; }
+        ++g_vid_frames;
+    }
+}
+
 bool replay_just_finished(std::string& save_path, bool& quit) {
     if (!g_just_finished) return false;
     g_just_finished = false;
@@ -842,6 +888,8 @@ void strings(const char*, std::vector<std::string>&) {}
 bool job_done(const char*, const std::atomic<bool>& done) { return done.load(); }
 void frame_state(long, long, int, long) {}
 bool replay_just_finished(std::string&, bool&) { return false; }
+int  video_frames_due() { return 0; }
+void video_write(const unsigned char*, int, int, int) {}
 void emit_cursor_pos(GLFWwindow*, double, double) {}
 void emit_cursor_enter(GLFWwindow*, int) {}
 void emit_mouse_button(GLFWwindow*, int, int, int) {}

@@ -2,6 +2,10 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-07 — Session recorder: replay to video (dev)
+- `CHISEL_REPLAY_VIDEO=<file.mp4>` writes a replay's frames from the Record mark on as a 30 fps video through ffmpeg (native GL build), on the recorded clock; pauses are held to 2 s.
+- `CHISEL_REPLAY_PACE=2` plays at recorded speed from launch, not only from the Record mark.
+
 ## 2026-12-07 — Quad dyntopo: re-lay Clay walls and crossings, refuse bad lays
 - Horn-tip handling only for a stroke that pulled something out: a ridge crossing earlier ridges no longer drags the quads into a knot where they meet.
 - Quads drawn out one way and squeezed the other count as stretched, not only ones whose area grew.

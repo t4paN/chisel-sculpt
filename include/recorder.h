@@ -13,10 +13,11 @@
 // reads from elsewhere (the pen, the settings file, the recents list) goes through value() / strings().
 //
 // Replay: CHISEL_REPLAY=<recording folder> chisel. Plays as fast as frames go (CHISEL_REPLAY_PACE=1: at the
-// recorded speed from the Record mark on), then hands the window back to live input. Every write outside
+// recorded speed from the Record mark on; =2: from launch), then hands the window back to live input. Every write outside
 // <folder>/replay-out/ is skipped (the writer is told it worked). CHISEL_REPLAY_SAVE=<path.chisel>: save the
 // scene when it ends; CHISEL_REPLAY_QUIT=1: then quit. The scene's vertex / triangle count after every change
 // is checked against the recording: the first difference is printed as "[replay] DIVERGED".
+// CHISEL_REPLAY_VIDEO=<file.mp4> (GL build, needs ffmpeg): the frames from Record on, as a video.
 #include <atomic>
 #include <string>
 #include <vector>
@@ -58,6 +59,10 @@ void frame_state(long verts, long tris, int level, long edits);
 // True on the one frame a replay runs out of recording; save_path = CHISEL_REPLAY_SAVE ("" = none),
 // quit = CHISEL_REPLAY_QUIT. The caller saves, then quits.
 bool replay_just_finished(std::string& save_path, bool& quit);
+// CHISEL_REPLAY_VIDEO=<file.mp4> (GL build): the finished frame, before the swap, goes to ffmpeg. video_frames_due()
+// says how many copies the video wants of this one (0 = don't read it back); video_write() takes the RGBA pixels.
+int  video_frames_due();
+void video_write(const unsigned char* rgba, int w, int h, int copies);
 
 // The native-Wayland pen's events, which tablet.cpp hands straight to the window callbacks: through here.
 void emit_cursor_pos(GLFWwindow* w, double x, double y);

@@ -8,6 +8,7 @@
 #include <emscripten.h>
 #endif
 #include "app.h"
+#include "recorder.h"
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -665,6 +666,16 @@ void app_render_frame(App& a, int win_w, int win_h, bool imgui_wants_mouse) {
 #else
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
 
+    if (const int copies = recorder::video_frames_due()) {   // a replay making a video: this frame, read back
+        int fw = 0, fh = 0; glfwGetFramebufferSize(window, &fw, &fh);
+        static std::vector<unsigned char> px;
+        px.resize(size_t(fw) * fh * 4);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        glReadBuffer(GL_BACK);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glReadPixels(0, 0, fw, fh, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        recorder::video_write(px.data(), fw, fh, copies);
+    }
     glfwSwapBuffers(window);
 #endif
 }
