@@ -1824,6 +1824,14 @@ void app_quad_dyntopo_pen_down(App& a) {
     }
 }
 
+void app_quad_dyntopo_after_smooth(App& a) {
+    if (!g_qdt_ok) return;
+    g_qdt_ok = false;
+    MeshEntity& ent = a.scene.active_entity();
+    a.scene.materialize_active_cpu();
+    quad_dyntopo::cache_sync_positions(g_qdt, ent.mesh, ent.id);
+}
+
 void app_quad_dyntopo_after_stroke(App& a) {
     auto& input = a.input;
     auto& scene = a.scene;

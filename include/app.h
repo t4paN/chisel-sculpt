@@ -93,6 +93,7 @@ void app_arm_geometry_handoff(App& a, const Mesh& m);
 bool app_quad_dyntopo_ask_collapse(App& a);
 void app_quad_dyntopo_pen_down(App& a);
 void app_quad_dyntopo_after_stroke(App& a);
+void app_quad_dyntopo_after_smooth(App& a);   // a Smooth stroke: no re-lay, the cache just follows the positions
 // The active mesh's topology changed under an undo / redo of such an entry (or the pass
 // itself): mirror map, GPU buffers, residency, pick buffers.
 void app_topology_changed(App& a);

@@ -2,6 +2,10 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-07 — Quad dyntopo: Smooth leaves topology alone, coarser re-lay
+- Smooth strokes (Shift or the Smooth brush) no longer re-lay: smoothing evens quads out, the re-lay read that as stretch and laid the area again finer each time.
+- New quads in a re-laid area fill at 1.2x the size of the quads around them: fewer to sculpt and cheaper to run.
+
 ## 2026-12-07 — Quad dyntopo: stroke dump (dev)
 - `CHISEL_QDT_DUMP=prefix` saves each quad dyntopo pen-up's input (the last 16) so a real stroke can be replayed offline in the dyntopo test harness.
 

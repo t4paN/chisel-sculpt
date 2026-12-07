@@ -814,6 +814,7 @@ int main(int argc, char* argv[]) {
     Camera   camera_at_press;
     bool     touch_undo_on_commit   = false;
     uint64_t pushes_at_stroke_start = 0;
+    bool stroke_was_smooth = false;   // quad dyntopo skips Smooth strokes (Shift held at pen-down, or the Smooth brush)
     bool     pen_up_pending = false;   // the release frame laid its tail; finalize next
 
     std::string default_browse_path = ".";
@@ -2199,6 +2200,7 @@ int main(int argc, char* argv[]) {
             brush_stroke.walk_carry = 0.0f;
             g_stroke_speed = g_hover_speed;   // updated just above, this frame: a running start
             pushes_at_stroke_start = UndoStack::global_pushes;
+            stroke_was_smooth = input.is_smooth_active() || input.current_brush == BrushType::SMOOTH;
             app_state = AppState::SCULPTING;
         }
 
@@ -2247,8 +2249,12 @@ int main(int argc, char* argv[]) {
                 }
                 // Quad dyntopo: refine what the stroke stretched. After the pose block
                 // (which ties the lever to the stroke's own entry), before a tap-undo.
-                if (input.quad_dyntopo && UndoStack::global_pushes > pushes_at_stroke_start)
-                    app_quad_dyntopo_after_stroke(app);
+                // Not after Smooth (2026-12-07): smoothing evens the quads out, and the re-lay read
+                // that as stretch and laid it again, finer each time.
+                if (input.quad_dyntopo && UndoStack::global_pushes > pushes_at_stroke_start) {
+                    if (stroke_was_smooth) app_quad_dyntopo_after_smooth(app);
+                    else app_quad_dyntopo_after_stroke(app);
+                }
                 if (touch_undo_on_commit) {
                     touch_undo_on_commit = false;
                     if (UndoStack::global_pushes > pushes_at_stroke_start)

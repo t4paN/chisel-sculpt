@@ -1814,6 +1814,7 @@ static bool lay_blocks(const patch_layout::LocalMesh& sub, const std::vector<std
         patch_layout::LocalBorder b;
         if (!patch_layout::local_border(cur, in_w, b) || !b.ok) { why = "wave " + std::to_string(c) + " border: " + b.why; return false; }
         patch_layout::LocalOptions o;
+        o.detail = 1.0 / (double(p.local_size) * p.local_size);
         o.trace = false;
         patch_layout::LocalMesh o_w; patch_layout::LocalStats s_w;
         bool ok;
@@ -2093,6 +2094,7 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
         patch_layout::LocalBorder b;
         if (!patch_layout::local_border(sub, in_r, b) || !b.ok) return done("border: " + b.why);
         patch_layout::LocalOptions o;
+        o.detail = 1.0 / (double(p.local_size) * p.local_size);
         o.trace = false;   // one patch: the trace wants the GPU solvers, and a pen-up wants it quick
         bool ok;
         if (p.local_mirror) { patch_layout::MirrorStats msx; ok = patch_layout::local_lay_mirrored(sub, in_r, b, o, out, lst, msx); }
@@ -2383,13 +2385,14 @@ bool load_pen_up(const char* path, Mesh& q, std::vector<int>& region, std::vecto
     FILE* f = std::fopen(path, "rb");
     if (!f) return false;
     uint32_t head[3] = {};
-    bool ok = std::fread(head, 4, 3, f) == 3 && head[0] == 0x44544451u && head[1] == 1u && head[2] == sizeof(Params)
-           && std::fread(&p, sizeof(Params), 1, f) == 1;
+    bool ok = std::fread(head, 4, 3, f) == 3 && head[0] == 0x44544451u && head[1] == 1u && (head[2] == sizeof(Params) || head[2] == sizeof(Params) - 4)
+           && std::fread(&p, head[2], 1, f) == 1;
     std::vector<int> cnt, ids;
     ok = ok && get(f, q.V) && get(f, q.F) && get(f, q.par) && get(f, q.parw) && get(f, cnt) && get(f, ids)
             && get(f, region) && get(f, pre) && get(f, sculpted);
     std::fclose(f);
     if (!ok) return false;
+    if (head[2] == sizeof(Params) - 4) p.local_size = Params().local_size;   // dumps from before local_size
     q.vf.assign(cnt.size(), {});
     size_t at = 0;
     for (size_t v = 0; v < cnt.size(); ++v) {
@@ -2439,6 +2442,12 @@ int count_poles(const Mesh& q) {
     return n;
 }
 }  // namespace
+
+void cache_sync_positions(Cache& c, const ::Mesh& m, uint32_t entity) {
+    if (!matches(c, m, entity)) return;
+    const uint32_t n = std::min<uint32_t>(m.vertex_count(), uint32_t(c.q.nv()));
+    for (uint32_t v = 0; v < n; ++v) { c.q.V[3 * v] = m.pos_x[v]; c.q.V[3 * v + 1] = m.pos_y[v]; c.q.V[3 * v + 2] = m.pos_z[v]; }
+}
 
 bool cache_ensure(Cache& c, const ::Mesh& m, uint32_t entity, const char*& why) {
     why = nullptr;

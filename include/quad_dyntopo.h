@@ -87,6 +87,9 @@ struct Params {
     // ends). PARKED 2026-12-07: the re-lay does better, and a piece it can't lay is left stretched rather than
     // cut. The code stays for a revival; CHISEL_QDT_CUTS=1 runs it again (after the re-lay, as before).
     bool  cuts          = false;
+    // Laid quads' size vs the quads round them (2026-12-07: a bit coarser, cheaper and easier to shape). Only what a
+    // pull grew is filled at this size: a lay never takes quads out of the rectangle it re-lays.
+    float local_size    = 1.2f;
 };
 
 // What a stroke has refined so far: the faces it made, and the ones still waiting on an odd side count.
@@ -222,6 +225,9 @@ struct Cache {
 bool cache_ensure(Cache& c, const ::Mesh& m, uint32_t entity, const char*& why);
 // The mesh's topology was rebuilt without changing (an upload that redid adjacency): keep the cache.
 void cache_stamp(Cache& c, const ::Mesh& m, uint32_t entity);
+// A stroke the pen-up skips (Smooth): the cache takes the mesh's positions as they are now, so the next stroke's
+// "before" is this one's result, not the last pen-up's.
+void cache_sync_positions(Cache& c, const ::Mesh& m, uint32_t entity);
 
 struct AppStats {
     Stats  refine, close;
