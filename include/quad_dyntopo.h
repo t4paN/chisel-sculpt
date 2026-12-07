@@ -90,6 +90,23 @@ struct Params {
     // Laid quads' size vs the quads round them (2026-12-07: a bit coarser, cheaper and easier to shape). Only what a
     // pull grew is filled at this size: a lay never takes quads out of the rectangle it re-lays.
     float local_size    = 1.2f;
+    // Horn tips (the lay's flat end + pull into the point) only for a stroke that pulled something OUT: its furthest
+    // move at least this x the radius of the stretched area (as a disc, before the stroke). Draw ridges measured 0.6-1.1,
+    // pulls 1.19-3.6 (shallow bumps up to horns); a ridge across earlier ridges otherwise finds a "tip" on the dome where they cross and drags
+    // the quads into it (2026-12-07).
+    float local_tip_pull = 1.15f;
+    // A quad also counts as stretched when it went this many times more elongated (its long side pair vs its short
+    // one) and ended past 1.8:1, its area grown or not. 0 = area only.
+    float local_elong   = 1.8f;
+    // Or grown too big outright, however little this stroke added: area past this x the lay's target (the median
+    // quad round the stroke x local_size^2), or past local_abs + 0.7 to 1 elongated. Clay builds a wall a little per stroke,
+    // so no single stroke stretches it past regrid_growth while the wall's quads end up 3x tall. Only a quad this
+    // stroke grew by 10%: one an earlier lay left coarse beside finer ones isn't stretched. 0 = off.
+    float local_abs     = 1.5f;
+    // A lay (or one chop wave) with more than this share of its quads bad (past 2:1 or leaning past 35 degrees), 8 or
+    // more, is thrown away and the stroke left as it is: a swirled block folds under itself where the raw stroke was
+    // fine. 0 = keep whatever comes out.
+    float local_bad     = 0.2f;
 };
 
 // What a stroke has refined so far: the faces it made, and the ones still waiting on an odd side count.

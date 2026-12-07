@@ -1630,7 +1630,7 @@ static uint64_t tri_order_key(int a, int b, int c) {   // a triangle, any rotati
     return (uint64_t(uint32_t(v[r])) << 42) ^ (uint64_t(uint32_t(v[(r + 1) % 3])) << 21) ^ uint64_t(uint32_t(v[(r + 2) % 3]));
 }
 static bool lay_blocks(const patch_layout::LocalMesh& sub, const std::vector<std::vector<char>>& rects,
-                       const std::vector<int>& gv, const std::vector<float>& pre, int nold, const Params& p,
+                       const std::vector<int>& gv, const std::vector<float>& pre, int nold, const Params& p, bool tips,
                        patch_layout::LocalMesh& out, patch_layout::LocalStats& lst, std::string& why) {
     const int nt = int(sub.F.size() / 3), nv = int(sub.V.size() / 3), nr = int(rects.size());
     // per triangle its block; overlapping rectangles (two pieces' margins) merge and lay as one
@@ -1815,6 +1815,7 @@ static bool lay_blocks(const patch_layout::LocalMesh& sub, const std::vector<std
         if (!patch_layout::local_border(cur, in_w, b) || !b.ok) { why = "wave " + std::to_string(c) + " border: " + b.why; return false; }
         patch_layout::LocalOptions o;
         o.detail = 1.0 / (double(p.local_size) * p.local_size);
+        if (!tips) { o.tip_deficit = 0; o.iron = 0; }   // ironing is for a pull's jagged sides: on a ridge or a Clay wall the creases ARE the shape
         o.trace = false;
         patch_layout::LocalMesh o_w; patch_layout::LocalStats s_w;
         bool ok;
@@ -1823,7 +1824,11 @@ static bool lay_blocks(const patch_layout::LocalMesh& sub, const std::vector<std
         if (!ok || s_w.quads <= 0) { why = "wave " + std::to_string(c) + " lay: " + (s_w.why.empty() ? std::string("nothing laid") : s_w.why); return false; }
         std::printf("[quad-dyntopo]   chop wave %d: %d quads, %d tips, %d rings, %d poles inside, stretch %.2f/%.2f, lean %.0f/%.0f (median/p90), %d bad\n",
                     c, s_w.quads, s_w.tips, s_w.rings, s_w.poles_in, s_w.stretch_med, s_w.stretch_p90, s_w.lean_med, s_w.lean_p90, s_w.bad);
-        lst.quads += s_w.quads; lst.tips += s_w.tips; lst.rings += s_w.rings; lst.poles_in += s_w.poles_in;
+        if (p.local_bad > 0 && s_w.bad >= 8 && s_w.bad > p.local_bad * s_w.quads) {
+            why = "wave " + std::to_string(c) + " came out " + std::to_string(s_w.bad) + " of " + std::to_string(s_w.quads) + " quads bad";
+            return false;
+        }
+        lst.quads += s_w.quads; lst.tips += s_w.tips; lst.rings += s_w.rings; lst.poles_in += s_w.poles_in; lst.bad += s_w.bad;
         stretch_w += s_w.stretch_med * s_w.quads; size_w += s_w.size_med * s_w.quads;
         cur = std::move(o_w);
     }
@@ -1850,6 +1855,30 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
     for (int v : region) for (int f : m.vf[v]) regf.insert(f);
     std::vector<char> inT(m.nf(), 0);
     int nT = 0;
+    // the size the lay aims at: the quads round the stroke (untouched, sharing a corner with a touched one), as the
+    // lay sizes against its border, x local_size^2. Not the whole mesh's: quad size varies across a model by 2x.
+    float big = 0, big_el = 0;
+    int n_grew = 0, n_drawn = 0, n_big = 0, n_long = 0;
+    if (p.local_abs > 0) {
+        std::vector<float> ar;
+        std::unordered_set<int> seen;
+        for (int f : regf) {
+            const Face& F = m.F[f];
+            for (int k = 0; k < F.n; ++k) {
+                if (rset.count(F.v[k])) continue;
+                for (int g : m.vf[F.v[k]]) {
+                    if (regf.count(g) || !seen.insert(g).second) continue;
+                    const Face& G = m.F[g];
+                    if (G.n == 4) ar.push_back(qarea(P(m, G.v[0]), P(m, G.v[1]), P(m, G.v[2]), P(m, G.v[3])));
+                }
+            }
+        }
+        if (ar.size() >= 8) {
+            std::nth_element(ar.begin(), ar.begin() + ar.size() / 2, ar.end());
+            big = p.local_abs * p.local_size * p.local_size * ar[ar.size() / 2];
+            big_el = p.local_abs + 0.7f;
+        }
+    }
     for (int f : regf) {
         const Face& F = m.F[f];
         if (F.n != 4) continue;
@@ -1858,9 +1887,45 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
         if (!ok || !any) continue;
         const float a0 = qarea(PP(F.v[0]), PP(F.v[1]), PP(F.v[2]), PP(F.v[3]));
         const float a1 = qarea(P(m, F.v[0]), P(m, F.v[1]), P(m, F.v[2]), P(m, F.v[3]));
-        if (a0 > 0 && a1 > p.regrid_growth * a0) { inT[f] = 1; ++nT; }
+        if (a0 > 0 && a1 > p.regrid_growth * a0) { inT[f] = 1; ++nT; ++n_grew; continue; }
+        // or drawn out one way and squeezed the other (the rim of a dome where a ridge crosses earlier ones: the
+        // area hardly grows, the quads go 2:1)
+        if (p.local_elong > 0) {
+            auto elong = [&](V3 a, V3 b, V3 c, V3 d) {
+                const float s0 = len(b - a) + len(c - d), s1 = len(c - b) + len(d - a);
+                return std::max(s0, s1) / std::max(1e-12f, std::min(s0, s1));
+            };
+            const float e0 = elong(PP(F.v[0]), PP(F.v[1]), PP(F.v[2]), PP(F.v[3]));
+            const float e1 = elong(P(m, F.v[0]), P(m, F.v[1]), P(m, F.v[2]), P(m, F.v[3]));
+            if (e1 > p.local_elong * e0 && e1 > 1.8f) { inT[f] = 1; ++nT; ++n_drawn; continue; }
+        }
+        if (big > 0) {
+            const V3 a = P(m, F.v[0]), b = P(m, F.v[1]), c = P(m, F.v[2]), d = P(m, F.v[3]);
+            const float s0 = len(b - a) + len(c - d), s1 = len(c - b) + len(d - a);
+            const float el = std::max(s0, s1) / std::max(1e-12f, std::min(s0, s1));
+            // and this stroke added to it: a quad an earlier lay left coarse, next to finer ones, isn't stretched
+            const float t0 = len(PP(F.v[1]) - PP(F.v[0])) + len(PP(F.v[2]) - PP(F.v[3]));
+            const float t1 = len(PP(F.v[2]) - PP(F.v[1])) + len(PP(F.v[3]) - PP(F.v[0]));
+            const float el0 = std::max(t0, t1) / std::max(1e-12f, std::min(t0, t1));
+            if (a1 > big && a1 > 1.1f * a0) { inT[f] = 1; ++nT; ++n_big; }
+            else if (el > big_el && el > 1.1f * el0) { inT[f] = 1; ++nT; ++n_long; }
+        }
     }
+    if (nT > 0)
+        std::printf("[quad-dyntopo]   local lay: %d stretched (%d grew this stroke, %d drawn out, %d too big, %d too long)\n",
+                    nT, n_grew, n_drawn, n_big, n_long);
     if (nT < 8) return done("nothing stretched that far");
+    // a pull or not (Params::local_tip_pull): the furthest move vs the stretched area's radius, as a disc, before
+    bool tips = true;
+    {
+        double a0 = 0, maxd = 0;
+        for (int f = 0; f < m.nf(); ++f)
+            if (inT[f]) a0 += qarea(PP(m.F[f].v[0]), PP(m.F[f].v[1]), PP(m.F[f].v[2]), PP(m.F[f].v[3]));
+        for (int v : region) if (v < nold) maxd = std::max(maxd, double(len(P(m, v) - PP(v))));
+        const double r0 = std::sqrt(a0 / 3.14159265);
+        tips = r0 > 0 && maxd >= p.local_tip_pull * r0;
+        std::printf("[quad-dyntopo]   local lay: horn tips %s (moved %.3f, %.2f x the stretched area's radius)\n", tips ? "on" : "off", maxd, maxd / std::max(1e-9, r0));
+    }
     // 2. the cut-out: faces within D rings of the stretched ones (D: their own depth, the margin, room to square)
     std::vector<int> ring(m.nf(), -1), fr;
     {
@@ -2089,17 +2154,20 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
     patch_layout::LocalMesh out; patch_layout::LocalStats lst;
     if (chopped) {   // the blocks laid wave by wave (lay_blocks); the rest below reads only sub, in_r and out
         std::string why;
-        if (!lay_blocks(sub, rects, gv, pre, nold, p, out, lst, why)) return done("chop: " + why);
+        if (!lay_blocks(sub, rects, gv, pre, nold, p, tips, out, lst, why)) return done("chop: " + why);
     } else {
         patch_layout::LocalBorder b;
         if (!patch_layout::local_border(sub, in_r, b) || !b.ok) return done("border: " + b.why);
         patch_layout::LocalOptions o;
         o.detail = 1.0 / (double(p.local_size) * p.local_size);
+        if (!tips) { o.tip_deficit = 0; o.iron = 0; }   // ironing is for a pull's jagged sides: on a ridge or a Clay wall the creases ARE the shape
         o.trace = false;   // one patch: the trace wants the GPU solvers, and a pen-up wants it quick
         bool ok;
         if (p.local_mirror) { patch_layout::MirrorStats msx; ok = patch_layout::local_lay_mirrored(sub, in_r, b, o, out, lst, msx); }
         else ok = patch_layout::local_lay(sub, in_r, b, o, out, lst);
         if (!ok || lst.quads <= 0) return done("lay: " + (lst.why.empty() ? std::string("nothing laid") : lst.why));
+        if (p.local_bad > 0 && lst.bad >= 8 && lst.bad > p.local_bad * lst.quads)
+            return done("the lay came out " + std::to_string(lst.bad) + " of " + std::to_string(lst.quads) + " quads bad");
     }
     // 4. back into m: which of out's triangles are new (not one of the kept ones), paired into quads
     std::unordered_set<uint64_t> kept;
@@ -2385,14 +2453,15 @@ bool load_pen_up(const char* path, Mesh& q, std::vector<int>& region, std::vecto
     FILE* f = std::fopen(path, "rb");
     if (!f) return false;
     uint32_t head[3] = {};
-    bool ok = std::fread(head, 4, 3, f) == 3 && head[0] == 0x44544451u && head[1] == 1u && (head[2] == sizeof(Params) || head[2] == sizeof(Params) - 4)
+    // fields are only ever added at the end: an older dump's Params is a prefix, the rest keeps this build's defaults
+    p = Params();
+    bool ok = std::fread(head, 4, 3, f) == 3 && head[0] == 0x44544451u && head[1] == 1u && head[2] >= 64 && head[2] <= sizeof(Params)
            && std::fread(&p, head[2], 1, f) == 1;
     std::vector<int> cnt, ids;
     ok = ok && get(f, q.V) && get(f, q.F) && get(f, q.par) && get(f, q.parw) && get(f, cnt) && get(f, ids)
             && get(f, region) && get(f, pre) && get(f, sculpted);
     std::fclose(f);
     if (!ok) return false;
-    if (head[2] == sizeof(Params) - 4) p.local_size = Params().local_size;   // dumps from before local_size
     q.vf.assign(cnt.size(), {});
     size_t at = 0;
     for (size_t v = 0; v < cnt.size(); ++v) {

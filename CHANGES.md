@@ -2,6 +2,14 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-07 — Quad dyntopo: re-lay Clay walls and crossings, refuse bad lays
+- Horn-tip handling only for a stroke that pulled something out: a ridge crossing earlier ridges no longer drags the quads into a knot where they meet.
+- Quads drawn out one way and squeezed the other count as stretched, not only ones whose area grew.
+- Quads grown too big or too long next to the ones around the stroke get re-laid even when no single stroke stretched them far: Clay builds a wall a little at a time.
+- The pre-lay smoothing runs for pulls only; on ridges and Clay walls it sanded the creases away.
+- A re-lay with over a fifth of its quads bad is thrown away and the stroke kept as sculpted, instead of folding under itself.
+- The stroke dump loader reads dumps from before a setting was added.
+
 ## 2026-12-07 — Quad dyntopo: Smooth leaves topology alone, coarser re-lay
 - Smooth strokes (Shift or the Smooth brush) no longer re-lay: smoothing evens quads out, the re-lay read that as stretch and laid the area again finer each time.
 - New quads in a re-laid area fill at 1.2x the size of the quads around them: fewer to sculpt and cheaper to run.
