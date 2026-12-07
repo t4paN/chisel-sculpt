@@ -2344,6 +2344,62 @@ PenUp pen_up(Mesh& q, std::vector<int>& region, const std::vector<float>& pre0, 
     return st;
 }
 
+// ---- pen-up input dump (offline replay of a real stroke) ----
+namespace {
+template <class T> void put(FILE* f, const std::vector<T>& v) {
+    const uint64_t n = v.size();
+    std::fwrite(&n, 8, 1, f);
+    if (n) std::fwrite(v.data(), sizeof(T), n, f);
+}
+template <class T> bool get(FILE* f, std::vector<T>& v) {
+    uint64_t n = 0;
+    if (std::fread(&n, 8, 1, f) != 1 || n > (uint64_t(1) << 32)) return false;
+    v.resize(size_t(n));
+    return !n || std::fread(v.data(), sizeof(T), size_t(n), f) == size_t(n);
+}
+}  // namespace
+
+bool dump_pen_up(const char* path, const Mesh& q, const std::vector<int>& region, const std::vector<float>& pre,
+                 const std::vector<float>& sculpted, const Params& p) {
+    FILE* f = std::fopen(path, "wb");
+    if (!f) return false;
+    const uint32_t head[3] = { 0x44544451u /* QDTD */, 1u, uint32_t(sizeof(Params)) };
+    std::fwrite(head, 4, 3, f);
+    std::fwrite(&p, sizeof(Params), 1, f);
+    put(f, q.V); put(f, q.F); put(f, q.par); put(f, q.parw);
+    // the face lists as they are (their order steers some walks; a fresh build could order them differently)
+    std::vector<int> cnt, ids;
+    cnt.reserve(q.vf.size());
+    for (const auto& l : q.vf) { cnt.push_back(int(l.size())); ids.insert(ids.end(), l.begin(), l.end()); }
+    put(f, cnt); put(f, ids);
+    put(f, region); put(f, pre); put(f, sculpted);
+    const bool ok = std::ferror(f) == 0;
+    std::fclose(f);
+    return ok;
+}
+
+bool load_pen_up(const char* path, Mesh& q, std::vector<int>& region, std::vector<float>& pre,
+                 std::vector<float>& sculpted, Params& p) {
+    FILE* f = std::fopen(path, "rb");
+    if (!f) return false;
+    uint32_t head[3] = {};
+    bool ok = std::fread(head, 4, 3, f) == 3 && head[0] == 0x44544451u && head[1] == 1u && head[2] == sizeof(Params)
+           && std::fread(&p, sizeof(Params), 1, f) == 1;
+    std::vector<int> cnt, ids;
+    ok = ok && get(f, q.V) && get(f, q.F) && get(f, q.par) && get(f, q.parw) && get(f, cnt) && get(f, ids)
+            && get(f, region) && get(f, pre) && get(f, sculpted);
+    std::fclose(f);
+    if (!ok) return false;
+    q.vf.assign(cnt.size(), {});
+    size_t at = 0;
+    for (size_t v = 0; v < cnt.size(); ++v) {
+        if (at + size_t(cnt[v]) > ids.size()) return false;
+        q.vf[v].assign(ids.begin() + long(at), ids.begin() + long(at + size_t(cnt[v])));
+        at += size_t(cnt[v]);
+    }
+    return true;
+}
+
 }  // namespace quad_dyntopo
 
 #ifndef QDT_STANDALONE
@@ -2656,6 +2712,16 @@ bool after_stroke(Cache& c, ::Mesh& m, uint32_t entity, const std::vector<uint32
     if (region.empty()) return false;
     st.poles0 = count_poles(q);
     const std::vector<float> before(q.V.begin(), q.V.begin() + size_t(vc0) * 3);
+    // dev: CHISEL_QDT_DUMP=prefix saves this pen-up's input as prefix-NN.bin (the last 16 strokes, numbered from
+    // launch), for quad-dyntopo-harness/qdt_draw --replay.
+    if (const char* dp = std::getenv("CHISEL_QDT_DUMP")) {
+        static int n = 0;
+        char path[1024];
+        std::snprintf(path, sizeof path, "%s-%02d.bin", dp, n % 16);
+        const bool saved = dump_pen_up(path, q, region, pre, before, p);
+        std::printf("[quad-dyntopo] stroke %d: input %s %s\n", n, saved ? "saved to" : "NOT saved to", path);
+        ++n;
+    }
     const PenUp pu = pen_up(q, region, pre, before, p);
     st.refine = pu.refine; st.close = pu.close; st.squared = pu.squared; st.nv_refined = pu.nv_refined;
     st.ms_square = pu.ms_square;

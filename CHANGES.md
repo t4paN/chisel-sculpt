@@ -2,6 +2,9 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-07 — Quad dyntopo: stroke dump (dev)
+- `CHISEL_QDT_DUMP=prefix` saves each quad dyntopo pen-up's input (the last 16) so a real stroke can be replayed offline in the dyntopo test harness.
+
 ## 2026-12-07 — Quad dyntopo: collapse levels prompt
 - The first stroke with quad dyntopo on a quad mesh that has subdivision levels asks to collapse them instead of refusing: Y keeps the level on screen as the mesh and drops the others, then quad dyntopo works on it. That stroke is dropped.
 - Undo reaches a rescue copy that keeps the levels. Cancel keeps them and isn't asked again for that mesh until quad dyntopo is switched off and on.

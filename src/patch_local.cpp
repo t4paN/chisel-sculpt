@@ -262,6 +262,9 @@ bool grid_box(const QuadView& G, const GridWalk& W, const std::vector<std::array
         const int d4[4] = {bi - a0, a1 - bi, bj - b0, b1 - bj};
         for (int k = 0; k < 4; ++k) if (d4[k] < m4[k] && d4[k] < best) { best = d4[k]; side = k; }
         if (side < 0) {
+            if (std::getenv("CHISEL_CHOP_DEBUG"))
+                std::printf("[chop-debug] bad cell (%d %d) why %d in box i %d..%d j %d..%d (cells i %d..%d j %d..%d), clash %d, %zu cells walked\n",
+                            bi, bj, why, a0, a1, b0, b1, i0, i1, j0, j1, W.clash, W.cell.size());
             const char* w = why == 0 ? "a pole (the grid has a gap there)" : why == 1 ? "a pole (the grid walk disagrees there)"
                           : why == 2 ? "a pole" : "a cut";
             note = std::string("the region's own box holds ") + w; return false;

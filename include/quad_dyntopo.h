@@ -161,6 +161,13 @@ struct PenUp {
 PenUp pen_up(Mesh& q, std::vector<int>& region, const std::vector<float>& pre, const std::vector<float>& sculpted,
              const Params& p);
 
+// A pen-up's whole input, to replay a real stroke offline (the app: CHISEL_QDT_DUMP=prefix keeps the last 16;
+// quad-dyntopo-harness: qdt_draw --replay FILE OUT.obj). Binary, this build's Params layout.
+bool dump_pen_up(const char* path, const Mesh& q, const std::vector<int>& region, const std::vector<float>& pre,
+                 const std::vector<float>& sculpted, const Params& p);
+bool load_pen_up(const char* path, Mesh& q, std::vector<int>& region, std::vector<float>& pre,
+                 std::vector<float>& sculpted, Params& p);
+
 }  // namespace quad_dyntopo
 
 #ifndef QDT_STANDALONE
