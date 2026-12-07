@@ -1,4 +1,5 @@
 #include "file_browser.h"
+#include "recorder.h"
 
 #include <cctype>
 #include <cstdio>
@@ -114,7 +115,7 @@ void store_load() {
 
 void store_save() {
     const std::string p = store_path();
-    if (p.empty()) return;
+    if (p.empty() || !recorder::may_write(p.c_str())) return;
     const std::string tmp = p + ".tmp";
     std::error_code ec;
     {

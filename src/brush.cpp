@@ -1,4 +1,5 @@
 #include "brush.h"
+#include "recorder.h"
 #include "mesh_entity.h"
 #include "scene.h"
 #include "bench.h"
@@ -1319,6 +1320,7 @@ void BrushStroke::begin(Renderer& renderer, const Camera& cam,
         static uint32_t strokes = 0;
         uint64_t t = (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count();
         uint32_t seed = (uint32_t)(t ^ (t >> 32)) ^ (++strokes * 0x9E3779B9u);
+        seed = (uint32_t)recorder::value("stipple_seed", (double)seed);   // a replay scatters the same dots
         stipple_rng = seed ? seed : 0x9E3779B9u;
     }
     stipple_stamp_n = stipple_rng & 1u;

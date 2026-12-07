@@ -1,4 +1,5 @@
 #include "sdf.h"
+#include "recorder.h"
 #include "scene.h"
 #include "mesh_entity.h"
 #include "compute.h"
@@ -6333,8 +6334,9 @@ static bool merge_tick_budget_left(ComputeState& cs, const gpu::Buffer& fence,
     constexpr double kTickGpuMs = 40.0;
     uint32_t sink = 0;
     gpu::read_buffer(cs.gpu_dev, fence, 0, sizeof(sink), &sink);   // waits for the slices so far
-    return std::chrono::duration<double, std::milli>(
-               std::chrono::steady_clock::now() - t0).count() < kTickGpuMs;
+    const bool left = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0).count() < kTickGpuMs;
+    return recorder::value("sdf_tick", left ? 1.0 : 0.0) != 0.0;   // a replay splits the work as the recording did
 #endif
 }
 
@@ -7049,7 +7051,7 @@ VoxelMergeStatus voxel_merge_tick(Scene& scene, ComputeState& cs,
     }
     case Phase::Layout: {
         // the patch layout's thread (the web: its fiber's pump): wait for it a frame at a time, the window stays live
-        if (!j.layout || !j.layout->done.load()) return done(VoxelMergeStatus::Working);
+        if (!j.layout || !recorder::job_done("sdf_layout", j.layout->done)) return done(VoxelMergeStatus::Working);
         std::shared_ptr<LayoutRun> run = std::move(j.layout);
         if (!run->note.empty()) j.res.note = run->note;   // failure, or what the layout dropped
         Mesh welded = std::move(run->m);
@@ -7136,7 +7138,7 @@ bool voxel_merge_waiting(const VoxelMergeJob& j) {
     // the orc's layout took 19.8 s, drawing 8.5 s (Chromium 6.6 s either way; 2026-12-04, W3).
     (void)j; return false;
 #endif
-    return j.phase == VoxelMergeJob::Phase::Layout && j.layout && !j.layout->done.load();
+    return j.phase == VoxelMergeJob::Phase::Layout && j.layout && !recorder::job_done("sdf_layout", j.layout->done);
 }
 
 float voxel_merge_progress(const VoxelMergeJob& j) {

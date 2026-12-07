@@ -1,4 +1,5 @@
 #include "tablet.h"
+#include "recorder.h"
 
 #if defined(__EMSCRIPTEN__)
 
@@ -241,12 +242,19 @@ WlPen* g_wl = nullptr;                   // for tablet_set_relative / _supported
 // GLFW has no getter for a callback. Setting one returns the previous, so swap and
 // restore. Whatever is installed is called: ImGui chains in front of the app's own, so
 // both get the pen.
+// With the session recorder built in, it hands them over instead (and keeps a copy).
 void wl_emit_pos(GLFWwindow* w, double x, double y) {
+#if defined(CHISEL_RECORDER)
+    recorder::emit_cursor_pos(w, x, y); return;
+#endif
     GLFWcursorposfun cb = glfwSetCursorPosCallback(w, nullptr);
     glfwSetCursorPosCallback(w, cb);
     if (cb) cb(w, x, y);
 }
 void wl_emit_enter(GLFWwindow* w, int entered) {
+#if defined(CHISEL_RECORDER)
+    recorder::emit_cursor_enter(w, entered); return;
+#endif
     GLFWcursorenterfun cb = glfwSetCursorEnterCallback(w, nullptr);
     glfwSetCursorEnterCallback(w, cb);
     if (cb) cb(w, entered);
@@ -254,11 +262,14 @@ void wl_emit_enter(GLFWwindow* w, int entered) {
 void wl_emit_button(GLFWwindow* w, int button, int action) {
     // The pen carries no modifier state; the keyboard's is what a mouse click would get.
     int mods = 0;
-    auto down = [w](int k) { return glfwGetKey(w, k) == GLFW_PRESS; };
+    auto down = [w](int k) { return recorder::real_key(w, k) == GLFW_PRESS; };
     if (down(GLFW_KEY_LEFT_SHIFT)   || down(GLFW_KEY_RIGHT_SHIFT))   mods |= GLFW_MOD_SHIFT;
     if (down(GLFW_KEY_LEFT_CONTROL) || down(GLFW_KEY_RIGHT_CONTROL)) mods |= GLFW_MOD_CONTROL;
     if (down(GLFW_KEY_LEFT_ALT)     || down(GLFW_KEY_RIGHT_ALT))     mods |= GLFW_MOD_ALT;
     if (down(GLFW_KEY_LEFT_SUPER)   || down(GLFW_KEY_RIGHT_SUPER))   mods |= GLFW_MOD_SUPER;
+#if defined(CHISEL_RECORDER)
+    recorder::emit_mouse_button(w, button, action, mods); return;
+#endif
     GLFWmousebuttonfun cb = glfwSetMouseButtonCallback(w, nullptr);
     glfwSetMouseButtonCallback(w, cb);
     if (cb) cb(w, button, action, mods);
@@ -349,7 +360,7 @@ constexpr double kRelSettleStep    = 40.0;   // px in one report: faster than a 
 // drags never get here: the pen has to be in proximity, and nobody holds both.
 void wl_begin_drag(WlPen* p) {
     p->drag = true;
-    glfwGetCursorPos(p->win, &p->drag_vx, &p->drag_vy);
+    recorder::real_cursor_pos(p->win, &p->drag_vx, &p->drag_vy);   // live, not a recorded read
     // Anchor on the last position the app saw, not this event's: that's where the drag
     // began, and this event's own motion then counts instead of being eaten.
     p->drag_lx = p->ex;
@@ -760,9 +771,11 @@ bool tablet_relative_supported() { return g_wl != nullptr; }
 // to be there for the mouse before that. A pen that reports no height (some drivers pass
 // none) leaves it without effect; the user keeps the switch off there.
 bool tablet_lift_supported() { return g_wl != nullptr; }
-float tablet_pen_height() { return g_wl && g_wl->active && g_wl->has_distance ? g_wl->distance : -1.0f; }
+float tablet_pen_height() {
+    return (float)recorder::value("ph", g_wl && g_wl->active && g_wl->has_distance ? g_wl->distance : -1.0f);
+}
 bool tablet_pen_cursor_locked() {
-    return g_wl && (g_wl->lock == WlPen::Lock::REQUESTED || g_wl->lock == WlPen::Lock::HELD);
+    return recorder::value("pl", g_wl && (g_wl->lock == WlPen::Lock::REQUESTED || g_wl->lock == WlPen::Lock::HELD)) != 0.0;
 }
 void tablet_set_relative(float gain, float lift, bool mouse_drove, double cx, double cy) {
     if (!g_wl) return;
@@ -859,8 +872,10 @@ void wl_pointer_warp_init(GLFWwindow* win) {
 bool wl_pointer_warp_available() { return g_wl_warp != nullptr; }
 
 bool wl_pointer_warp(double x, double y) {
+    // A replay leaves the real pointer alone, and answers as the recorded run's warp did.
+    if (recorder::replaying()) return recorder::value("ww", 1.0) != 0.0;
     WlWarp* w = g_wl_warp;
-    if (!w || !w->entered) return false;
+    if (!w || !w->entered) return recorder::value("ww", 0.0) != 0.0;
     // Outside the surface the request is refused; keep it a pixel inside.
     int ww = 0, wh = 0;
     glfwGetWindowSize(w->win, &ww, &wh);
@@ -869,7 +884,7 @@ bool wl_pointer_warp(double x, double y) {
     wp_pointer_warp_v1_warp_pointer(w->warp, w->surface, w->pointer, wl_fixed_from_double(x),
                                     wl_fixed_from_double(y), w->enter_serial);
     wl_display_flush(w->dpy);
-    return true;
+    return recorder::value("ww", 1.0) != 0.0;
 }
 
 void wl_pointer_warp_dispatch() {
@@ -1134,6 +1149,7 @@ bool Tablet::Impl::init_xinput() {
 }
 
 void Tablet::poll(bool stroke_active) {
+    recorder::tablet_poll_point();   // a replay's pen events (the live pen is dropped while it runs)
     if (!impl) return;
     Impl* m = impl;
     // hidraw first: once it has delivered a pen report it is the authority on pressure,
@@ -1200,24 +1216,31 @@ void Tablet::poll(bool stroke_active) {
     if (stroke_active && xi_writes_pressure) m->query_pressure();
 }
 
+// The recorder keeps what these return; a replay gets the recorded pen back.
 float Tablet::pressure() const {
-    if (!available()) return 1.0f;
+    float p = 1.0f;
+    if (impl && (impl->has_device || impl->hid_seen || impl->wl_seen())) {
+        p = impl->last_pressure;
 #if defined(CHISEL_WL_TABLET)
-    if (impl->wl_seen()) return impl->wl->pressure;
+        if (impl->wl_seen()) p = impl->wl->pressure;
 #endif
-    return impl->last_pressure;
+    }
+    return (float)recorder::value("pp", p);
 }
 
 bool Tablet::available() const {
-    return impl && (impl->has_device || impl->hid_seen || impl->wl_seen());
+    return recorder::value("pa", impl && (impl->has_device || impl->hid_seen || impl->wl_seen())) != 0.0;
 }
 
 unsigned long Tablet::sample_count() const {
-    if (!impl) return 0;
+    unsigned long n = 0;
+    if (impl) {
+        n = impl->samples;
 #if defined(CHISEL_WL_TABLET)
-    if (impl->wl) return impl->samples + impl->wl->samples;
+        if (impl->wl) n += impl->wl->samples;
 #endif
-    return impl->samples;
+    }
+    return (unsigned long)recorder::value("ps", (double)n);
 }
 
 // No proximity source wired on Linux yet (XI2 proximity events would be it).

@@ -606,6 +606,7 @@ struct InputState {
     // Riding on quit_requested keeps every modal gate working without a new flag.
     bool quit_to_new = false;
     bool new_project_requested = false;   // File > New, answered: start the fresh sphere
+    bool rec_stop_requested = false;      // File > Stop recording: save the end scene, write the recording
     // File > About. Modal.
     bool about_open = false;
     // A close asked from outside the app's own keys (title-bar X, the desktop's

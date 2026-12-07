@@ -37,6 +37,7 @@
 #include "brush_alpha.h"
 #include "project_file.h"
 #include "session_files.h"
+#include "recorder.h"
 #include "scene_snapshot.h"
 #include "object_xform.h"
 #include <filesystem>
@@ -607,7 +608,8 @@ void app_files_frame(App& a) {
     // Opens as Unsaved Project, so Ctrl+S asks where and never writes into the autosave
     // folder, and dirty, so closing still asks. The autosave itself is deleted once this
     // session holds its own copy (session_files.h).
-    auto do_recover = [&](const std::string& path) {
+    auto do_recover = [&](const std::string& path_asked) {
+        const std::string path = recorder::file_in(path_asked);   // the session recorder's copy (recorder.h)
         ProjectData proj;
         LoadResult lr = load_project(path.c_str(), proj);
         if (lr != LoadResult::OK || proj.entities.empty()) {
@@ -655,7 +657,8 @@ void app_files_frame(App& a) {
     };
 
     // ---- Open/import a path (shared by the native dialog and the web picker) ----
-    auto do_import_path = [&](const std::string& path) {
+    auto do_import_path = [&](const std::string& path_asked) {
+        const std::string path = recorder::file_in(path_asked);   // the session recorder's copy (recorder.h)
         auto dot = path.find_last_of('.');
         std::string ext = (dot != std::string::npos) ? path.substr(dot + 1) : "";
         for (char& ch : ext) ch = (char)std::tolower((unsigned char)ch);
@@ -862,8 +865,11 @@ void app_files_frame(App& a) {
                                   ? std::getenv("CHISEL_AUTO_IMPORT")
                                   : cli_open_path.c_str();
             if (auto_path) {
-                if (FILE* tf = std::fopen(auto_path, "rb")) {
-                    std::fclose(tf);
+                // A replay opens the recording's copy (do_import_path asks the recorder), whether or not
+                // the original is still there.
+                FILE* tf = recorder::replaying() ? nullptr : std::fopen(auto_path, "rb");
+                if (tf || recorder::replaying()) {
+                    if (tf) std::fclose(tf);
                     std::printf("[auto-import] loading %s\n", auto_path);
                     do_import_path(auto_path);
                 } else {
@@ -1529,6 +1535,36 @@ void app_files_frame(App& a) {
         } else                  do_import_path(input.drop_path);
         input.drop_recover = false;
         input.drop_append = false;
+    }
+
+    // ---- Session recorder (File > Stop recording; special projects) ----
+    if (input.rec_stop_requested) {
+        input.rec_stop_requested = false;
+        const std::string ep = recorder::end_scene_path();
+        if (!ep.empty()) {   // the scene as it ended, for comparing a replay's end with
+            ProjectData proj;
+            app_build_project(a, proj);
+            save_project(ep.c_str(), proj);
+        }
+        std::string msg;
+        const bool ok = recorder::stop(msg);
+        std::snprintf(input.notification, sizeof(input.notification), "%s%.400s",
+                      ok ? "Recording saved: " : "", msg.c_str());
+        input.notification_timer = 5.0f;
+    }
+    {
+        std::string sp;
+        bool quit = false;
+        if (recorder::replay_just_finished(sp, quit)) {
+            if (!sp.empty()) {
+                ProjectData proj;
+                app_build_project(a, proj);
+                const SaveResult sr = save_project(sp.c_str(), proj);
+                std::printf("[replay] scene saved to %s: %s\n", sp.c_str(), result_string(sr));
+            }
+            if (quit) glfwSetWindowShouldClose(window, GLFW_TRUE);
+            std::fflush(stdout);
+        }
     }
 
     if (input.save_requested) {

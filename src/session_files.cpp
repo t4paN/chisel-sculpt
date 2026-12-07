@@ -26,6 +26,7 @@ void autosave_shutdown() {}
 #include <filesystem>
 #include <fstream>
 #include <thread>
+#include "recorder.h"
 
 // Last, after every project header: windows.h defines macros (near, far, ...) that
 // would bite code included after it.
@@ -141,6 +142,7 @@ std::vector<AutosaveFile> list_all(bool include_live) {
 // Keep the newest 3 files of ended sessions; live sessions' files are never touched.
 // Also clears .tmp halves that a crash mid-write left behind.
 void rotate() {
+    if (!recorder::may_write(autosave_dir().c_str())) return;   // a replay leaves the user's autosaves be
     std::vector<AutosaveFile> ended = list_all(false);
     for (size_t i = 3; i < ended.size(); i++) {
         std::error_code ec;
@@ -207,6 +209,7 @@ void recents_add(const std::string& path) {
     const std::string d = settings_dir();
     if (d.empty()) return;
     const std::string target = d + recents_file_name, tmp = target + ".tmp";
+    if (!recorder::may_write(target.c_str())) return;
     {
         std::ofstream f(tmp, std::ios::trunc);
         for (const std::string& s : list) f << s << "\n";
@@ -243,7 +246,7 @@ bool autosave_busy() { return g_job != nullptr; }
 
 void autosave_start(ProjectData* proj) {
     const std::string& path = session_path();
-    if (g_job || path.empty()) { delete proj; return; }
+    if (g_job || path.empty() || !recorder::may_write(path.c_str())) { delete proj; return; }
     Job* j = new Job;
     j->proj = proj;
     j->path = path;
@@ -301,7 +304,7 @@ void autosave_drop_session() {
         g_session_written = false;
     }
     if (!g_recovered.empty()) {
-        fs::remove(g_recovered, ec);
+        if (recorder::may_write(g_recovered.c_str())) fs::remove(g_recovered, ec);
         g_recovered.clear();
     }
 }

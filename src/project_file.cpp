@@ -1,5 +1,6 @@
 #include "project_file.h"
 #include "project_file_v1.h"
+#include "recorder.h"
 #include <fstream>
 #include <cstdio>
 #include <cstring>
@@ -495,6 +496,7 @@ static void write_mlyr_chunk(std::ofstream& f, const EntityRecord& e) {
 }
 
 SaveResult save_project(const char* path, const ProjectData& data) {
+    if (!recorder::may_write(path)) return SaveResult::OK;   // a replay "saves" without touching the user's file
     std::ofstream f(path, std::ios::binary);
     if (!f.is_open()) return SaveResult::ERR_OPEN;
 

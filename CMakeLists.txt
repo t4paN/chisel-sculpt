@@ -309,6 +309,7 @@ add_executable(chisel
     src/project_file_v1.cpp
     src/window_icon.cpp
     src/tablet.cpp
+    src/recorder.cpp
 )
 
 target_include_directories(chisel PRIVATE include external ${CHISEL_GENERATED_DIR})
@@ -424,6 +425,19 @@ if(MSVC)
 endif()
 if(NOT WIN32 AND NOT EMSCRIPTEN)
     target_link_libraries(chisel PRIVATE m dl)
+endif()
+# Session recorder (src/recorder.cpp, File > Record in special projects): the linker sends every GLFW input
+# call and fopen/rename/remove through it, so it sees all input and a replay can hand the same back and block
+# writes. GNU ld's --wrap: native Linux only (MSVC has no such switch; the browser has its own GLFW).
+if(UNIX AND NOT APPLE AND NOT EMSCRIPTEN)
+    target_compile_definitions(chisel PRIVATE CHISEL_RECORDER)
+    set(CHISEL_REC_WRAP glfwPollEvents glfwWaitEvents glfwWaitEventsTimeout glfwGetTime glfwGetKey
+        glfwGetMouseButton glfwGetCursorPos glfwSetCursorPos glfwGetWindowAttrib glfwSetCursorPosCallback
+        glfwSetMouseButtonCallback glfwSetScrollCallback glfwSetKeyCallback glfwSetCharCallback
+        glfwSetCursorEnterCallback glfwSetWindowFocusCallback glfwSetDropCallback fopen rename remove)
+    foreach(fn ${CHISEL_REC_WRAP})
+        target_link_options(chisel PRIVATE "LINKER:--wrap=${fn}")
+    endforeach()
 endif()
 # The autosave writer (session_files.cpp) runs on a std::thread. Native only: the web
 # build skips autosave entirely and links no thread runtime.

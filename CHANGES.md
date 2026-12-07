@@ -2,6 +2,13 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-07 — Session recorder (special projects, native Linux)
+- File > Record / Stop recording / Play back last recording, shown with `CHISEL_SPECIAL=1` (the debug launcher sets it).
+- Input is kept in memory from launch; Record marks where the part to keep starts and Stop writes the session to `~/.local/share/chisel/recordings/<date_time>/`: the input as text, copies of the files opened, and the scene at Stop. A crash while recording still writes it.
+- `CHISEL_REPLAY=<folder>` plays it back exactly: mouse, keys, pen and its pressure, clock, settings, the File menu's lists, and when background jobs (SDF layout, masked remesh) finished. Each change of the scene is checked against the recording and the first difference printed as `[replay] DIVERGED`.
+- A replay writes nothing outside its own `replay-out/` folder. `CHISEL_REPLAY_PACE=1` plays at recorded speed, `CHISEL_REPLAY_SAVE` / `_QUIT` save the end scene and close, `CHISEL_REPLAY_SET="NAME=value,..."` replays with dev switches flipped.
+- Works by routing GLFW's input calls through the recorder at link time; Windows and the web build don't have it.
+
 ## 2026-12-07 — Quad dyntopo: chop at poles; re-lay on by default, row cuts parked
 - A stretched piece no single rectangle fits (a long, slanted or across-pole stroke) is chopped along grid lines out of the poles into blocks, each laid as its own patch. Blocks are laid in waves; touching ones never in the same wave.
 - Where two blocks meet, the shared edge is split back toward its size before the stroke, its new points on a curve through the neighbours, so the seam follows the sculpt.

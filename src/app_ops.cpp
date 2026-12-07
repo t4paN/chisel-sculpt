@@ -5,6 +5,7 @@
 #include "scene.h"          // first: pulls in glad, which must precede any GL header
 #include <GLFW/glfw3.h>
 #include "app.h"
+#include "recorder.h"
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -1054,7 +1055,7 @@ static bool app_masked_remesh_start_on(App& a, bool levels) {
 
 // Each frame: a finished run is written into the mesh (if it's still the mesh it was made from).
 static void app_masked_remesh_poll(App& a) {
-    if (!g_local || !g_local->done.load()) return;
+    if (!g_local || !recorder::job_done("local_remesh", g_local->done)) return;
     std::shared_ptr<LocalRun> run = std::move(g_local);
     // scripted run (CHISEL_AUTO_REMESH + CHISEL_AUTO_QUIT): written back below, then [CHISEL_AUTO_SAVE] and quit
     struct AutoQuit {

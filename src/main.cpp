@@ -73,6 +73,7 @@
 #include "web_bridge.h"
 #include "gpu/wgpu_surface.h"
 #include "app.h"
+#include "recorder.h"
 #include "ui_backdrop.h"
 #include "debug_console.h"
 #include "bench.h"
@@ -339,6 +340,7 @@ static volatile std::sig_atomic_t g_quit_signal = 0;
 
 
 int main(int argc, char* argv[]) {
+    recorder::init(argc, argv);   // first: a replay swaps in the recorded command line and CHISEL_* switches
     debug_console::init();
     bench::init();
     bool cli_use_topology = true;
@@ -507,6 +509,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     set_window_icon(window);
+    recorder::window_created(window);
 
 #ifdef CHISEL_BACKEND_WEBGPU
     // ---- WebGPU: instance -> surface(X11) -> adapter -> device -> seam ----
@@ -649,7 +652,7 @@ int main(int argc, char* argv[]) {
             std::string dir = base + "/chisel";
             std::error_code ec;
             std::filesystem::create_directories(dir, ec);  // harmless if it already exists
-            imgui_ini = dir + "/imgui.ini";
+            imgui_ini = recorder::imgui_ini(dir + "/imgui.ini");   // a replay starts from the recorded layout
             ImGui::GetIO().IniFilename = imgui_ini.c_str();
         }
         // else (no config dir resolvable): leave ImGui's default ("imgui.ini" in the CWD).
@@ -2905,6 +2908,8 @@ int main(int argc, char* argv[]) {
         bench::pd_mark("dabs + everything before render");
         bench::copy_test(renderer.gpu_dev, renderer.vbo_pos,
                          (uint64_t)mesh->vertex_count() * 3 * sizeof(float), multires->current_level);
+        recorder::frame_state((long)mesh->vertex_count(), (long)mesh->tri_count(), multires->current_level,
+                              (long)scene.edit_mark());
         app_render_frame(app, win_w, win_h, imgui_wants_mouse);   // app_render.cpp: draw, UI, present
         bench::pd_mark("render + present");
         bench::pd_frame();
@@ -2933,6 +2938,10 @@ int main(int argc, char* argv[]) {
         [](void* p) { (*static_cast<decltype(frame)*>(p))(); }, &frame, 0, true);
 #else
     while (!glfwWindowShouldClose(window)) frame();
+    if (recorder::recording()) {   // closed mid-recording: keep what there is
+        std::string msg;
+        recorder::stop(msg);
+    }
 #endif
 
     // Closing with everything saved: this session's autosave has nothing left to

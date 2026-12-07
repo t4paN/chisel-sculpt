@@ -1,5 +1,6 @@
 #include "gpu/gpu.h"
 #include "settings.h"
+#include "recorder.h"
 #include "input.h"
 #include "brush_alpha.h"   // fill_patterns()
 #include "sdf.h"           // the SDF dialog's Pattern rows
@@ -127,21 +128,26 @@ std::string config_path(bool make_dir) {
 }
 
 std::string storage_read() {
-    std::string path = config_path(false);
-    if (path.empty()) return std::string();
-    FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) return std::string();
     std::string out;
-    char buf[4096];
-    size_t n;
-    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
-    std::fclose(f);
-    return out;
+    std::string path = config_path(false);
+    if (!path.empty()) {
+        if (FILE* f = std::fopen(path.c_str(), "rb")) {
+            char buf[4096];
+            size_t n;
+            while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
+            std::fclose(f);
+        }
+    }
+    // The session recorder keeps a copy; a replay gets the recorded settings, not today's.
+    std::vector<std::string> keep{ out };
+    recorder::strings("settings", keep);
+    return keep.empty() ? std::string() : keep[0];
 }
 
 bool storage_write(const std::string& blob) {
     std::string path = config_path(true);
     if (path.empty()) return false;
+    if (!recorder::may_write(path.c_str())) return true;
     // Write-and-rename so a crash mid-write cannot leave a half-file that parses into
     // a nonsense half-configured app.
     std::string tmp = path + ".tmp";

@@ -1,5 +1,6 @@
 #include "ui_skin.h"
 #include "session_files.h"
+#include "recorder.h"
 #include "sdf.h"
 #include "ui_icons.h"
 #include "ui_backdrop.h"
@@ -1749,10 +1750,29 @@ void file_menu(InputState& input, const SkinStats& st, ImVec2 at) {
     static std::vector<std::string> recents;
     static std::vector<AutosaveFile> leftovers;
     static bool was_open = false;
+    static bool have_recs = false;
     const bool open = ImGui::IsPopupOpen("##filemenu");
     if (open && !was_open) {
         recents = recents_list();
         leftovers = autosave_leftovers();
+        have_recs = recorder::value("have_recs", recorder::available() && recorder::have_recordings()) != 0.0;
+        // A replay shows the lists as they were (a click lands on the same row).
+        recorder::strings("recents", recents);
+        std::vector<std::string> lo;
+        for (const AutosaveFile& f : leftovers) lo.push_back(f.path + "\t" + std::to_string(f.mtime) + "\t" + f.label);
+        recorder::strings("leftovers", lo);
+        if (recorder::replaying()) {
+            leftovers.clear();
+            for (const std::string& s : lo) {
+                AutosaveFile f;
+                const size_t a = s.find('\t'), b = s.find('\t', a + 1);
+                if (a == std::string::npos || b == std::string::npos) continue;
+                f.path = s.substr(0, a);
+                f.mtime = std::atoll(s.substr(a + 1, b - a - 1).c_str());
+                std::snprintf(f.label, sizeof(f.label), "%s", s.c_str() + b + 1);
+                leftovers.push_back(f);
+            }
+        }
     }
     was_open = open;
     auto open_path = [&](const std::string& path, bool recover) {
@@ -1802,6 +1822,26 @@ void file_menu(InputState& input, const SkinStats& st, ImVec2 at) {
             ImGui::PopID();
         }
         ImGui::EndMenu();
+    }
+    // Session recorder (special projects): input since launch, kept for a replay that shows a bug as it happened.
+    if (recorder::available()) {
+        ImGui::Separator();
+        if (!recorder::recording()) {
+            if (ImGui::MenuItem("Record")) {
+                recorder::start();
+                std::snprintf(input.notification, sizeof(input.notification), "Recording: File > Stop recording to save it");
+                input.notification_timer = 3.0f;
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Records everything from here until Stop (and from launch, so a replay\n"
+                                  "starts from the same state). Saved under ~/.local/share/chisel/recordings");
+        } else if (ImGui::MenuItem("Stop recording")) input.rec_stop_requested = true;
+        if (have_recs && ImGui::MenuItem("Play back last recording")) {
+            std::string msg;
+            const bool ok = recorder::play_last(msg);
+            std::snprintf(input.notification, sizeof(input.notification), "%s%.400s", ok ? "Replaying in a new window: " : "", msg.c_str());
+            input.notification_timer = 4.0f;
+        }
     }
 #endif
     ImGui::Separator();
