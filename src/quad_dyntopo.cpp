@@ -2136,13 +2136,41 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
             }
             if (copied) std::printf("[quad-dyntopo]   local lay: %d piece(s) given their twin's rectangles, mirrored\n", copied);
         }
-        for (auto& pr : pieces) {
+        // Rectangles of two pieces that overlap (their margins) are laid as one block: fine while together they're
+        // still a rectangle, but an L or a T laid as one grid comes out twice as dense and swirls under itself (the
+        // user's teeth, 2026-12-07: 699 quads where 348 were wanted). Biggest piece first; one that would make such a
+        // shape with what's taken is left for a later stroke.
+        std::vector<size_t> order(pieces.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return pieces[a].nq > pieces[b].nq; });
+        int dropped = 0, dropped_q = 0;
+        for (size_t oi : order) {
+            auto& pr = pieces[oi];
+            bool fits = true;
+            for (const auto& r : pr.rects) {
+                std::vector<char> u = r;
+                bool over = false;
+                for (const auto& q : rects) {
+                    bool hit = false;
+                    for (int t = 0; t < ntsub && !hit; ++t) hit = r[size_t(t)] && q[size_t(t)];
+                    if (!hit) continue;
+                    over = true;
+                    for (int t = 0; t < ntsub; ++t) u[size_t(t)] |= q[size_t(t)];
+                }
+                if (!over) continue;
+                std::vector<char> box = u; std::string bn;
+                if (!patch_layout::local_rect_region(sub, box, 0, bn) || box != u) { fits = false; break; }
+            }
+            if (!fits) { ++dropped; dropped_q += pr.nq; --nrect; continue; }
             chopped |= pr.chopped;
             for (auto& r : pr.rects) {
                 for (int t = 0; t < ntsub; ++t) in_r[size_t(t)] |= r[size_t(t)];
                 rects.push_back(std::move(r));
             }
         }
+        if (dropped)
+            std::printf("[quad-dyntopo]   local lay: %d piece(s) (%d quads) left for later: their rectangle overlaps a bigger one's into an L\n",
+                        dropped, dropped_q);
         rs.pieces = ncomp; rs.tubes = nrect;
         if (nrect == 0) return done("no piece makes a rectangle of the grid (poles in the way)");
     }
@@ -2792,15 +2820,29 @@ bool after_stroke(Cache& c, ::Mesh& m, uint32_t entity, const std::vector<uint32
     const std::vector<float> before(q.V.begin(), q.V.begin() + size_t(vc0) * 3);
     // dev: CHISEL_QDT_DUMP=prefix saves this pen-up's input as prefix-NN.bin (the last 16 strokes, numbered from
     // launch), for quad-dyntopo-harness/qdt_draw --replay.
+    // CHISEL_QDT_DUMP_BAD=1: every stroke numbered (no wrap), kept only when its re-lay was refused as bad (a
+    // whole recorded session replayed leaves just the ones to look at).
+    const bool dump_bad = std::getenv("CHISEL_QDT_DUMP_BAD") && std::getenv("CHISEL_QDT_DUMP_BAD")[0] == '1';
+    char dump_path[1024] = "";
     if (const char* dp = std::getenv("CHISEL_QDT_DUMP")) {
         static int n = 0;
-        char path[1024];
-        std::snprintf(path, sizeof path, "%s-%02d.bin", dp, n % 16);
-        const bool saved = dump_pen_up(path, q, region, pre, before, p);
-        std::printf("[quad-dyntopo] stroke %d: input %s %s\n", n, saved ? "saved to" : "NOT saved to", path);
+        if (dump_bad) std::snprintf(dump_path, sizeof dump_path, "%s-%04d.bin", dp, n);
+        else std::snprintf(dump_path, sizeof dump_path, "%s-%02d.bin", dp, n % 16);
+        const bool saved = dump_pen_up(dump_path, q, region, pre, before, p);
+        if (!dump_bad) std::printf("[quad-dyntopo] stroke %d: input %s %s\n", n, saved ? "saved to" : "NOT saved to", dump_path);
         ++n;
     }
     const PenUp pu = pen_up(q, region, pre, before, p);
+    if (dump_bad && dump_path[0]) {
+        // CHISEL_QDT_DUMP_RANGE=A-B: strokes A..B kept as well, refused or not
+        static int dn = -1; ++dn;
+        int ra = -1, rb = -1;
+        if (const char* rg = std::getenv("CHISEL_QDT_DUMP_RANGE")) std::sscanf(rg, "%d-%d", &ra, &rb);
+        const bool in_range = dn >= ra && dn <= rb;
+        if (in_range) std::printf("[quad-dyntopo] stroke kept (in range): %s\n", dump_path);
+        else if (pu.regrid.note.find("quads bad") == std::string::npos) std::remove(dump_path);
+        else std::printf("[quad-dyntopo] refused stroke kept: %s\n", dump_path);
+    }
     st.refine = pu.refine; st.close = pu.close; st.squared = pu.squared; st.nv_refined = pu.nv_refined;
     st.ms_square = pu.ms_square;
     st.regrid = pu.regrid;

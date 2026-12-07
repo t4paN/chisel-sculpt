@@ -2,6 +2,10 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-08 — Quad dyntopo: no L-shaped re-lays
+- Two stretched pieces whose rectangles overlap into an L or a T are no longer laid as one block (one grid in an L came out twice as dense and folded under itself): the bigger piece is laid, the other waits for a later stroke.
+- Dev: `CHISEL_QDT_DUMP_BAD=1` keeps only the dumps of strokes whose re-lay was refused, numbered without the 16-stroke wrap; `CHISEL_QDT_DUMP_RANGE=A-B` keeps strokes A..B as well. With `CHISEL_REPLAY_SET` a recorded session gives back its bad strokes.
+
 ## 2026-12-07 — Session recorder: replay to video (dev)
 - `CHISEL_REPLAY_VIDEO=<file.mp4>` writes a replay's frames from the Record mark on as a 30 fps video through ffmpeg (native GL build), on the recorded clock; pauses are held to 2 s.
 - `CHISEL_REPLAY_PACE=2` plays at recorded speed from launch, not only from the Record mark.
