@@ -2,6 +2,10 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-07 — Quad dyntopo: collapse levels prompt
+- The first stroke with quad dyntopo on a quad mesh that has subdivision levels asks to collapse them instead of refusing: Y keeps the level on screen as the mesh and drops the others, then quad dyntopo works on it. That stroke is dropped.
+- Undo reaches a rescue copy that keeps the levels. Cancel keeps them and isn't asked again for that mesh until quad dyntopo is switched off and on.
+
 ## 2026-12-07 — Session recorder (special projects, native Linux)
 - File > Record / Stop recording / Play back last recording, shown with `CHISEL_SPECIAL=1` (the debug launcher sets it).
 - Input is kept in memory from launch; Record marks where the part to keep starts and Stop writes the session to `~/.local/share/chisel/recordings/<date_time>/`: the input as text, copies of the files opened, and the scene at Stop. A crash while recording still writes it.

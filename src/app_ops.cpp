@@ -1178,8 +1178,14 @@ static void app_masked_remesh_poll(App& a) {
     }
 }
 
+static void app_quad_dyntopo_collapse(App& a);   // quad dyntopo section below
+
 void app_ops_remesh_and_merge(App& a) {
     auto& input = a.input;
+    if (input.qdt_collapse_requested) {
+        input.qdt_collapse_requested = false;
+        app_quad_dyntopo_collapse(a);
+    }
     auto& scene = a.scene;
     auto& mesh = a.mesh;
     auto& multires = a.multires;
@@ -1744,6 +1750,53 @@ void app_topology_changed(App& a) {
     a.brush_stroke.phase = StrokePhase::NONE;
 }
 
+bool app_quad_dyntopo_ask_collapse(App& a) {
+    auto& input = a.input;
+    static uint32_t asked = 0xFFFFFFFFu;   // the mesh already asked about (Cancel = don't ask again)
+    static bool was_on = false;
+    if (!input.quad_dyntopo) { was_on = false; return false; }
+    if (!was_on) { was_on = true; asked = 0xFFFFFFFFu; }   // switched on again: ask afresh
+    if (input.interaction_mode != InputState::InteractionMode::EDIT || input.paint_mode) return false;
+    MeshEntity& ent = a.scene.active_entity();
+    const MultiresStack& mr = ent.multires;
+    if (!(mr.locked && (!mr.disp.empty() || mr.current_level != mr.base_level))) return false;
+    if (asked == ent.id) return false;
+    // Only where collapsing is all it takes: a quad mesh (its levels are quads too), no UVs, no paint layers.
+    const Mesh& m = ent.mesh;
+    if (m.quad_diag.size() != m.tri_count() || m.has_uv() || m.texture || m.normal_map || !m.paint_layers.empty())
+        return false;
+    asked = ent.id;
+    input.qdt_collapse_level = mr.current_level;
+    input.qdt_collapse_quads = m.tri_count() / 2;
+    input.qdt_collapse_confirm_pending = true;
+    std::printf("[quad-dyntopo] mesh %u has subdivision levels: asking to collapse at L%d\n", ent.id, mr.current_level);
+    return true;
+}
+
+// The prompt's Y: the level on screen becomes the mesh, the stack goes (as after a remesh). Undo reaches the
+// rescue copy taken first, which keeps the levels.
+static void app_quad_dyntopo_collapse(App& a) {
+    auto& scene = a.scene;
+    auto& input = a.input;
+    app_take_rescue(a, "collapse levels");
+    scene.materialize_active_cpu();   // the rescue may have rebuilt the scene: read it again
+    MeshEntity& ent = scene.active_entity();
+    Mesh& m = ent.mesh;
+    const int level = ent.multires.current_level, top = ent.multires.base_level + int(ent.multires.disp.size());
+    ent.multires = MultiresStack{};
+    multires_stack_init_from_lock(ent.multires, m, 0, false);
+    ent.subdiv_level = 0;
+    scene.active_undo().clear(&a.compute);   // no entry in it fits the stack that went
+    scene.mark_edited();
+    app_topology_changed(a);
+    a.mesh->compute_bounding_sphere(a.mesh_center, a.mesh_radius);
+    std::printf("[quad-dyntopo] collapsed levels L0..L%d at L%d: %u verts, %u quads\n",
+                top, level, m.vertex_count(), m.tri_count() / 2);
+    std::snprintf(input.notification, sizeof(input.notification),
+                  "Levels collapsed: L%d is the mesh now - quad dyntopo is on", level);
+    input.notification_timer = 3.0f;
+}
+
 void app_quad_dyntopo_pen_down(App& a) {
     auto& input = a.input;
     auto& scene = a.scene;
@@ -1814,7 +1867,8 @@ void app_quad_dyntopo_after_stroke(App& a) {
                 v0, t0n, m.vertex_count(), m.tri_count());
     if (p.local_lay) {
         const quad_dyntopo::RegridStats& rg = st.regrid;
-        if (rg.why) std::printf("[quad-dyntopo]   no local lay (cuts instead): %s, %.1f ms\n", rg.note.c_str(), rg.ms);
+        if (rg.why) std::printf("[quad-dyntopo]   no local lay (%s): %s, %.1f ms\n", p.cuts ? "cuts instead" : "left as it is",
+                                rg.note.c_str(), rg.ms);
         else std::printf("[quad-dyntopo]   local lay: %s; %zu verts laid (%zu on old ids, %zu left over), %.1f ms\n",
                          rg.note.c_str(), rg.made.size(), rg.reused.size(), rg.orphans.size(), rg.ms);
     } else if (p.regrid) {

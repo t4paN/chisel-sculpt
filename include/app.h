@@ -88,6 +88,9 @@ void app_arm_geometry_handoff(App& a, const Mesh& m);
 // Quad dyntopo (quad_dyntopo.h). Pen-down: check the mesh can take it and keep the quad
 // view current. After a committed sculpt stroke: refine what it touched, push the undo
 // entry that rides with the stroke's own.
+// Pen-down with quad dyntopo on a quad mesh that has subdivision levels: opens the "collapse them?" prompt
+// (once per mesh while quad dyntopo stays on) and returns true; the caller drops that stroke.
+bool app_quad_dyntopo_ask_collapse(App& a);
 void app_quad_dyntopo_pen_down(App& a);
 void app_quad_dyntopo_after_stroke(App& a);
 // The active mesh's topology changed under an undo / redo of such an entry (or the pass

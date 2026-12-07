@@ -3968,6 +3968,35 @@ void draw_skin_dialogs(InputState& input, int win_w, int win_h, const DialogInfo
         end_dialog();
     }
 
+    // ---- Quad dyntopo on a mesh with levels: collapse them? ---- Centred, Cancel is the default.
+    if (begin_dialog("##dlgQdtCollapse", input.qdt_collapse_confirm_pending, win_w, win_h)) {
+        const float avail = ImGui::GetContentRegionAvail().x;
+        auto centre = [&](float w) {
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, (avail - w) * 0.5f));
+        };
+        const char* title = "Collapse subdivision levels?";
+        const char* l1 = "Quad dyntopo works on a single level.";
+        char l2[96];
+        std::snprintf(l2, sizeof l2, "L%d (%u quads) becomes the mesh; the other levels go.",
+                      input.qdt_collapse_level, input.qdt_collapse_quads);
+        centre(text_size(UiFont::SansSemibold, 16.0f, title_case(title)).x);
+        dlg_title(title);
+        centre(text_size(UiFont::Sans, 13.0f, l1).x);
+        dlg_text(UiFont::Sans, 13.0f, kMuted, l1);
+        centre(text_size(UiFont::Sans, 13.0f, l2).x);
+        dlg_text(UiFont::Sans, 13.0f, kMuted, l2);
+        dlg_rescue_line(info.levels_to_bake);
+        ImGui::Dummy(ImVec2(0.0f, 2.0f));
+        const float sp = ImGui::GetStyle().ItemSpacing.x;
+        centre(dlg_button_w("Collapse", "Y") + dlg_button_w("Cancel", "N") + sp);
+        if (dlg_button("##qcY", "Collapse", "Y", false, true)) press_dialog_key(GLFW_KEY_Y);
+        dlg_tip("Keep this level as the mesh and sculpt it with quad dyntopo");
+        ImGui::SameLine();
+        if (dlg_button("##qcN", "Cancel", "N", true)) press_dialog_key(GLFW_KEY_N);
+        dlg_tip("Keep the levels; quad dyntopo stays off on this mesh (Esc works too)");
+        end_dialog();
+    }
+
     // ---- Subdivision past the heavy line: confirm ---- Centred, Nope is the default.
     if (begin_dialog("##dlgSubdiv", input.subdiv_confirm_pending, win_w, win_h)) {
         const float avail = ImGui::GetContentRegionAvail().x;

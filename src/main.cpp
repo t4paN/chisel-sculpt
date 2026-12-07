@@ -2170,6 +2170,11 @@ int main(int argc, char* argv[]) {
             }
         }
 
+        // Quad dyntopo's first stroke on a mesh with levels asks to collapse them; that stroke is dropped.
+        if (app_state == AppState::IDLE && input.drag_mode == InputState::DragMode::SCULPT
+            && app_quad_dyntopo_ask_collapse(app))
+            input.drag_mode = InputState::DragMode::NONE;
+
         // IDLE → SCULPTING
         if (app_state == AppState::IDLE && input.drag_mode == InputState::DragMode::SCULPT) {
             input.sculpting = true;

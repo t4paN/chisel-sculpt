@@ -493,6 +493,12 @@ struct InputState {
     bool     subdiv_confirm_pending = false;
     bool     subdiv_confirmed = false;
     uint64_t subdiv_confirm_tris = 0;     // what the level would make, for the prompt
+    // Quad dyntopo's first stroke on a mesh with subdivision levels: asks to collapse them at the
+    // current level (Y), which then becomes the mesh dyntopo works on. The stroke itself is dropped.
+    bool     qdt_collapse_confirm_pending = false;
+    bool     qdt_collapse_requested = false;
+    int      qdt_collapse_level = 0;      // for the prompt: the level that stays
+    uint32_t qdt_collapse_quads = 0;      // ...and its quads
     bool reset_settings_requested = false;
     bool drop_level_requested = false;
 

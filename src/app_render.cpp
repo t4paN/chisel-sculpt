@@ -72,7 +72,7 @@ void app_render_frame(App& a, int win_w, int win_h, bool imgui_wants_mouse) {
     bool non_edit_mode = input.interaction_mode != InputState::InteractionMode::EDIT
                       && !retopo_mode;
     // Hide the OS cursor while sculpting (we draw our own brush cursor).
-    bool show_os_cursor = input.quit_requested || input.export_dialog_active || input.import_dialog_active || input.save_dialog_active || input.remesh_confirm_pending || input.voxel_merge_confirm_pending || input.drop_confirm_pending || input.reset_confirm_pending || input.subdiv_confirm_pending || input.help_popup_open || input.keybind_menu_open || input.brush_props_open || imgui_wants_mouse || non_edit_mode;
+    bool show_os_cursor = input.quit_requested || input.export_dialog_active || input.import_dialog_active || input.save_dialog_active || input.remesh_confirm_pending || input.voxel_merge_confirm_pending || input.drop_confirm_pending || input.reset_confirm_pending || input.subdiv_confirm_pending || input.qdt_collapse_confirm_pending || input.help_popup_open || input.keybind_menu_open || input.brush_props_open || imgui_wants_mouse || non_edit_mode;
 #ifndef __EMSCRIPTEN__
     // A slider drag owns the cursor mode while it runs: it holds GLFW_CURSOR_DISABLED
     // to capture the pointer. This line ran unconditionally every frame and put the
@@ -263,7 +263,7 @@ void app_render_frame(App& a, int win_w, int win_h, bool imgui_wants_mouse) {
     }
 
     // Brush cursor — draw at locked position during slider, normal position otherwise
-    if (!input.quit_requested && !input.export_dialog_active && !input.import_dialog_active && !input.save_dialog_active && !input.remesh_confirm_pending && !input.voxel_merge_confirm_pending && !input.drop_confirm_pending && !input.reset_confirm_pending && !input.subdiv_confirm_pending && !input.help_popup_open && !input.keybind_menu_open && !input.brush_props_open && !imgui_wants_mouse && !non_edit_mode) {
+    if (!input.quit_requested && !input.export_dialog_active && !input.import_dialog_active && !input.save_dialog_active && !input.remesh_confirm_pending && !input.voxel_merge_confirm_pending && !input.drop_confirm_pending && !input.reset_confirm_pending && !input.subdiv_confirm_pending && !input.qdt_collapse_confirm_pending && !input.help_popup_open && !input.keybind_menu_open && !input.brush_props_open && !imgui_wants_mouse && !non_edit_mode) {
         float cursor_x, cursor_y;
         // An absolute pen's slider drag moves the ring with the tip (input.cpp
         // g_slider_pen_abs); everything else holds it on the grab point.
@@ -365,7 +365,7 @@ void app_render_frame(App& a, int win_w, int win_h, bool imgui_wants_mouse) {
     // here. The classic skin draws them as bitmap text right below; every other
     // skin draws real dialogs (draw_skin_dialogs, after the skin's UI).
     DialogInfo dlg;
-    if (input.remesh_confirm_pending || input.voxel_merge_confirm_pending)
+    if (input.remesh_confirm_pending || input.voxel_merge_confirm_pending || input.qdt_collapse_confirm_pending)
         dlg.levels_to_bake = snapshot_levels_to_bake(scene);
     if (input.remesh_confirm_pending) {   // the same test app_masked_remesh_start makes
         const Mesh& am = scene.active_mesh();
@@ -415,6 +415,9 @@ void app_render_frame(App& a, int win_w, int win_h, bool imgui_wants_mouse) {
         draw_reset_confirm(text, win_w, win_h);
     if (bitmap_dialogs && input.subdiv_confirm_pending)
         draw_subdiv_confirm(text, input.subdiv_confirm_tris, glfwGetTime(), win_w, win_h);
+    if (bitmap_dialogs && input.qdt_collapse_confirm_pending)
+        draw_qdt_collapse_confirm(text, input.qdt_collapse_level, input.qdt_collapse_quads, dlg.levels_to_bake,
+                                  win_w, win_h);
     if (bitmap_dialogs && input.voxel_merge_confirm_pending)
         draw_voxel_merge_confirm(text, input.voxel_merge_resolution, input.voxel_merge_close_holes,
                                  dlg.n_selected, dlg.n_unselected,
