@@ -2,6 +2,14 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-07 — Quad dyntopo: chop at poles; re-lay on by default, row cuts parked
+- A stretched piece no single rectangle fits (a long, slanted or across-pole stroke) is chopped along grid lines out of the poles into blocks, each laid as its own patch. Blocks are laid in waves; touching ones never in the same wave.
+- Where two blocks meet, the shared edge is split back toward its size before the stroke, its new points on a curve through the neighbours, so the seam follows the sculpt.
+- Mirror on: a chopped piece's twin gets the same blocks, mirrored, and they come out symmetric.
+- "Re-lay pulled areas" is on by default and no longer marked experimental.
+- The row cuts are parked: a spot the re-lay can't lay stays stretched instead of cut, and the "cut at x stretch" slider is hidden. Dev: `CHISEL_QDT_CUTS=1` brings them back.
+- Dev: `CHISEL_QDT_CHOP=0` (no chop), `CHISEL_QDT_RELAY=0/1`, `CHISEL_CHOP_DEBUG=1` (the split tree and walls).
+
 ## 2026-12-07 — Quad dyntopo: re-lay pulled areas (experimental)
 - New "Re-lay pulled areas (experimental)" checkbox under Quad dyntopo: at pen-up, the quads a stroke stretched are grown to a rectangle of the grid around them and laid again as one clean patch, instead of cut. Where no rectangle fits (a pole in the way), those quads are cut as before; a failed lay leaves the mesh untouched and the cuts run.
 - A pulled horn gets rows of loops round it, spaced evenly along its length, and ends on a flat quad facing the pull instead of a spike.

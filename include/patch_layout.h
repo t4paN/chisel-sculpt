@@ -265,6 +265,12 @@ bool local_border(const LocalMesh& m, std::vector<char>& in_r, LocalBorder& b);
 // which the one-patch fill wants. False (in_r untouched, note says why) when the region's own box holds a pole or
 // the grid can't be walked; true with a note of the box's size.
 bool local_rect_region(const LocalMesh& m, std::vector<char>& in_r, int margin, std::string& note);
+// C5 chop: a piece no one rectangle fits (a pole in its box: a long Draw stroke across a pole) cut along grid lines
+// traced out of the poles near it into pole-free blocks, each block's share grown to its own rectangle (walls: the
+// lines; margin as above; a pole may sit on a rectangle's corner). rects: per block, a triangle mask (1 = R). False
+// (note says why) when a block's share isn't a rectangle of its block.
+bool local_chop_region(const LocalMesh& m, const std::vector<char>& in_r, int margin,
+                       std::vector<std::vector<char>>& rects, std::string& note);
 // One "[local-layout-audit]" line: K's faces (vertex triples + quad pairing) all still there, K's and B's vertices
 // at their exact positions, the result closed and manifold (every edge two faces, opposite ways), no vertex unused,
 // no new vertex at the origin or not finite. True = clean.

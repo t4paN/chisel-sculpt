@@ -14,6 +14,7 @@
 #include <fstream>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace patch_layout {
 
@@ -116,44 +117,71 @@ void local_mates(const LocalMesh& m, std::vector<int>& mate) {
 // Local Patch Layout C5: the region grown to a rectangle of the quad grid (patch_layout.h). Each quad gets a
 // grid cell by walking the quads out from the region's deepest one, edge by edge (a quad's edge k points in
 // direction base + k); a pole breaks the walk's agreement, so the box must hold none.
-bool local_rect_region(const LocalMesh& m, std::vector<char>& in_r, int margin, std::string& note) {
-    const int nt = int(m.F.size() / 3), nv = int(m.V.size() / 3);
-    std::vector<int> mate; local_mates(m, mate);
-    HalfEdges H; H.build(m.F);
-    // quads: corners in order round the face (the triangle's, diagonal taken out, the mate's far corner put in)
-    std::vector<std::array<int, 4>> qc; std::vector<std::array<int, 2>> qt; std::vector<int> qof(size_t(nt), -1);
-    for (int t = 0; t < nt; ++t) {
-        if (mate[t] < t) continue;
-        const int d = m.quad_diag[t], u = mate[t];
-        const int32_t* a = &m.F[3 * t];
-        int x = -1;
-        for (int k = 0; k < 3; ++k) { const int w = m.F[3 * u + k]; if (w != a[d] && w != a[(d + 1) % 3]) x = w; }
-        qof[t] = qof[u] = int(qc.size());
-        qc.push_back({a[(d + 1) % 3], a[(d + 2) % 3], a[d], x}); qt.push_back({t, u});
+namespace {
+struct QuadView {
+    const LocalMesh& m;
+    std::vector<int> mate;
+    HalfEdges H;
+    std::vector<std::array<int, 4>> qc;   // corners in order round the face
+    std::vector<std::array<int, 2>> qt;   // its two triangles
+    std::vector<int> qof;                 // triangle -> quad, -1 = lone
+    std::vector<int> vq, vl;              // per vertex: quads round it, lone triangles round it
+    explicit QuadView(const LocalMesh& mm) : m(mm) {
+        const int nt = int(m.F.size() / 3), nv = int(m.V.size() / 3);
+        local_mates(m, mate);
+        H.build(m.F);
+        qof.assign(size_t(nt), -1);
+        for (int t = 0; t < nt; ++t) {   // the triangle's corners, diagonal taken out, the mate's far corner put in
+            if (mate[t] < t) continue;
+            const int d = m.quad_diag[t], u = mate[t];
+            const int32_t* a = &m.F[3 * t];
+            int x = -1;
+            for (int k = 0; k < 3; ++k) { const int w = m.F[3 * u + k]; if (w != a[d] && w != a[(d + 1) % 3]) x = w; }
+            qof[t] = qof[u] = int(qc.size());
+            qc.push_back({a[(d + 1) % 3], a[(d + 2) % 3], a[d], x}); qt.push_back({t, u});
+        }
+        vq.assign(size_t(nv), 0); vl.assign(size_t(nv), 0);
+        for (const auto& c : qc) for (int v : c) vq[size_t(v)]++;
+        for (int t = 0; t < nt; ++t) if (mate[t] < 0) for (int k = 0; k < 3; ++k) vl[size_t(m.F[3 * t + k])]++;
     }
-    const int nq = int(qc.size());
-    std::vector<char> rq(size_t(nq), 0);
-    int nr = 0;
-    for (int q = 0; q < nq; ++q) if (in_r[size_t(qt[q][0])] && in_r[size_t(qt[q][1])]) { rq[size_t(q)] = 1; ++nr; }
-    if (!nr) { note = "no whole quads in the region"; return false; }
-    // vertex regularity: 4 quads round it, no lone triangle
-    std::vector<int> vq(size_t(nv), 0), vl(size_t(nv), 0);
-    for (int q = 0; q < nq; ++q) for (int v : qc[size_t(q)]) vq[size_t(v)]++;
-    for (int t = 0; t < nt; ++t) if (mate[t] < 0) for (int k = 0; k < 3; ++k) vl[size_t(m.F[3 * t + k])]++;
-    auto across = [&](int q, int e, int& q2, int& e2) {   // the quad over edge e of q, and that edge's index there
+    int nq() const { return int(qc.size()); }
+    bool regular(int v) const { return vq[size_t(v)] == 4 && !vl[size_t(v)]; }
+    // the quad over edge e of q, and that edge's index there
+    bool across(int q, int e, int& q2, int& e2) const {
         const int A = qc[size_t(q)][size_t(e)], B = qc[size_t(q)][size_t((e + 1) % 4)];
         const int h = H.find(B, A);
         if (h < 0 || qof[size_t(h / 3)] < 0) return false;
         q2 = qof[size_t(h / 3)];
         for (int k = 0; k < 4; ++k) if (qc[size_t(q2)][size_t(k)] == B && qc[size_t(q2)][size_t((k + 1) % 4)] == A) { e2 = k; return true; }
         return false;
+    }
+};
+inline uint64_t ukey(int a, int b) { return a < b ? ekey(a, b) : ekey(b, a); }
+
+// Grid cells (i, j) for the quads round rq, walking out from rq's deepest quad. fence (optional): edges the walk
+// never crosses (grid lines out of poles: the chop's block walls).
+struct GridWalk {
+    std::unordered_map<int64_t, int> cell;   // (i, j) -> quad; -2 = two quads claim it (a pole between)
+    std::vector<int> qi, qj;
+    int clash = 0, nr = 0;
+    static int64_t ck(int i, int j) { return (int64_t(i) << 32) ^ int64_t(uint32_t(j)); }
+};
+bool grid_walk(const QuadView& G, const std::vector<char>& rq, int margin, const std::unordered_set<uint64_t>* fence,
+               GridWalk& W, std::string& note) {
+    const int nq = G.nq();
+    W.nr = 0;
+    for (int q = 0; q < nq; ++q) W.nr += rq[size_t(q)] != 0;
+    if (!W.nr) { note = "no whole quads in the region"; return false; }
+    auto step = [&](int q, int e, int& q2, int& e2) {
+        if (!G.across(q, e, q2, e2)) return false;
+        return !fence || !fence->count(ukey(G.qc[size_t(q)][size_t(e)], G.qc[size_t(q)][size_t((e + 1) % 4)]));
     };
     // the region's deepest quad: the last reached walking in from its edge
     std::vector<int> depth(size_t(nq), -1), fr;
     for (int q = 0; q < nq; ++q) {
         if (!rq[size_t(q)]) continue;
         bool edge = false;
-        for (int e = 0; e < 4 && !edge; ++e) { int q2, e2; edge = !across(q, e, q2, e2) || !rq[size_t(q2)]; }
+        for (int e = 0; e < 4 && !edge; ++e) { int q2, e2; edge = !step(q, e, q2, e2) || !rq[size_t(q2)]; }
         if (edge) { depth[size_t(q)] = 0; fr.push_back(q); }
     }
     int seed = fr.empty() ? -1 : fr[0];
@@ -161,53 +189,59 @@ bool local_rect_region(const LocalMesh& m, std::vector<char>& in_r, int margin, 
         const int q = fr[i]; seed = q;
         for (int e = 0; e < 4; ++e) {
             int q2, e2;
-            if (across(q, e, q2, e2) && rq[size_t(q2)] && depth[size_t(q2)] < 0) { depth[size_t(q2)] = depth[size_t(q)] + 1; fr.push_back(q2); }
+            if (step(q, e, q2, e2) && rq[size_t(q2)] && depth[size_t(q2)] < 0) { depth[size_t(q2)] = depth[size_t(q)] + 1; fr.push_back(q2); }
         }
     }
     if (seed < 0) { note = "the region has no inside"; return false; }
     // grid cells, walking out from the seed as far as the region's reach plus the margin and a little more
     int reach = 0;
-    std::vector<int> qi(size_t(nq), INT32_MIN), qj(size_t(nq), 0), qb(size_t(nq), 0), dist(size_t(nq), -1);
-    std::vector<int> bfs{seed}; qi[size_t(seed)] = 0; qj[size_t(seed)] = 0; qb[size_t(seed)] = 0; dist[size_t(seed)] = 0;
-    for (size_t i = 0; i < bfs.size(); ++i) if (rq[size_t(bfs[i])]) reach = std::max(reach, dist[size_t(bfs[i])]);
+    W.qi.assign(size_t(nq), INT32_MIN); W.qj.assign(size_t(nq), 0);
+    std::vector<int> qb(size_t(nq), 0), dist(size_t(nq), -1);
+    std::vector<int> bfs{seed}; W.qi[size_t(seed)] = 0; W.qj[size_t(seed)] = 0; dist[size_t(seed)] = 0;
     const int di[4] = {1, 0, -1, 0}, dj[4] = {0, 1, 0, -1};
-    std::unordered_map<int64_t, int> cell;   // (i, j) -> quad; -2 = two quads claim it (a pole between)
-    auto ck = [](int i, int j) { return (int64_t(i) << 32) ^ int64_t(uint32_t(j)); };
-    cell[ck(0, 0)] = seed;
-    int clash = 0;
+    W.cell.clear(); W.cell[GridWalk::ck(0, 0)] = seed;
+    W.clash = 0;
+    int found = 0;   // region quads reached: the walk goes on past its reach until it has them all (a block's
+                     // share can be two bits joined only the long way round)
     for (size_t i = 0; i < bfs.size(); ++i) {
         const int q = bfs[i];
-        if (rq[size_t(q)]) reach = std::max(reach, dist[size_t(q)]);
-        if (dist[size_t(q)] > 2 * reach + margin + 4 && !rq[size_t(q)]) continue;
+        if (rq[size_t(q)]) { reach = std::max(reach, dist[size_t(q)]); ++found; }
+        if (found == W.nr && dist[size_t(q)] > 2 * reach + margin + 4 && !rq[size_t(q)]) continue;
         if (dist[size_t(q)] > 4000) break;
         for (int e = 0; e < 4; ++e) {
             int q2, e2;
-            if (!across(q, e, q2, e2)) continue;
+            if (!step(q, e, q2, e2)) continue;
             const int D = (qb[size_t(q)] + e) & 3;
-            const int i2 = qi[size_t(q)] + di[D], j2 = qj[size_t(q)] + dj[D], b2 = (D + 2 - e2) & 3;
-            if (qi[size_t(q2)] != INT32_MIN) {
-                if (qi[size_t(q2)] != i2 || qj[size_t(q2)] != j2 || qb[size_t(q2)] != b2) ++clash;
+            const int i2 = W.qi[size_t(q)] + di[D], j2 = W.qj[size_t(q)] + dj[D], b2 = (D + 2 - e2) & 3;
+            if (W.qi[size_t(q2)] != INT32_MIN) {
+                if (W.qi[size_t(q2)] != i2 || W.qj[size_t(q2)] != j2 || qb[size_t(q2)] != b2) ++W.clash;
                 continue;
             }
-            qi[size_t(q2)] = i2; qj[size_t(q2)] = j2; qb[size_t(q2)] = b2; dist[size_t(q2)] = dist[size_t(q)] + 1;
-            auto it = cell.find(ck(i2, j2));
-            if (it == cell.end()) cell[ck(i2, j2)] = q2; else it->second = -2;
+            W.qi[size_t(q2)] = i2; W.qj[size_t(q2)] = j2; qb[size_t(q2)] = b2; dist[size_t(q2)] = dist[size_t(q)] + 1;
+            auto it = W.cell.find(GridWalk::ck(i2, j2));
+            if (it == W.cell.end()) W.cell[GridWalk::ck(i2, j2)] = q2; else it->second = -2;
             bfs.push_back(q2);
         }
     }
+    for (int q = 0; q < nq; ++q) if (rq[size_t(q)] && W.qi[size_t(q)] == INT32_MIN) { note = "a region quad the walk didn't reach"; return false; }
+    return true;
+}
+
+// The box of the cells' extent plus the margin, a side pulled in where it would take a pole (or a clash, or a gap,
+// or a cell past lim: i0 i1 j0 j1, inclusive) in. ok_pole (optional, per vertex): an irregular vertex that may sit on
+// the box (a block's corner pole). True: box = the quads.
+bool grid_box(const QuadView& G, const GridWalk& W, const std::vector<std::array<int, 2>>& cells, const int lim[4], int margin,
+              const std::vector<char>* ok_pole, std::vector<int>& box, std::string& note) {
     int i0 = INT32_MAX, i1 = INT32_MIN, j0 = INT32_MAX, j1 = INT32_MIN;
-    for (int q = 0; q < nq; ++q) {
-        if (!rq[size_t(q)]) continue;
-        if (qi[size_t(q)] == INT32_MIN) { note = "a region quad the walk didn't reach"; return false; }
-        i0 = std::min(i0, qi[size_t(q)]); i1 = std::max(i1, qi[size_t(q)]); j0 = std::min(j0, qj[size_t(q)]); j1 = std::max(j1, qj[size_t(q)]);
-    }
-    // the box: the region's cells plus the margin, a side pulled in where it would take a pole (or a clash) in
+    for (const auto& c : cells) { i0 = std::min(i0, c[0]); i1 = std::max(i1, c[0]); j0 = std::min(j0, c[1]); j1 = std::max(j1, c[1]); }
     int m4[4] = {margin, margin, margin, margin};   // -i, +i, -j, +j
     auto bad_cell = [&](int i, int j, int& why) {
-        auto it = cell.find(ck(i, j));
-        if (it == cell.end()) { why = 0; return true; }
+        if (i < lim[0] || i > lim[1] || j < lim[2] || j > lim[3]) { why = 3; return true; }
+        auto it = W.cell.find(GridWalk::ck(i, j));
+        if (it == W.cell.end()) { why = 0; return true; }
         if (it->second < 0) { why = 1; return true; }
-        for (int v : qc[size_t(it->second)]) if (vq[size_t(v)] != 4 || vl[size_t(v)]) { why = 2; return true; }
+        for (int v : G.qc[size_t(it->second)])
+            if (!G.regular(v) && !(ok_pole && (*ok_pole)[size_t(v)])) { why = 2; return true; }
         return false;
     };
     for (int round = 0; round < 4 * (margin + 1) + 1; ++round) {
@@ -215,13 +249,11 @@ bool local_rect_region(const LocalMesh& m, std::vector<char>& in_r, int margin, 
         int bi = 0, bj = 0, why = -1;
         for (int i = a0; i <= a1 && why < 0; ++i) for (int j = b0; j <= b1; ++j) if (bad_cell(i, j, why)) { bi = i; bj = j; break; }
         if (why < 0) {
-            std::vector<char> out(size_t(nt), 0);
-            int nb = 0;
-            for (int i = a0; i <= a1; ++i) for (int j = b0; j <= b1; ++j) { const int q = cell[ck(i, j)]; out[size_t(qt[q][0])] = out[size_t(qt[q][1])] = 1; ++nb; }
-            in_r.swap(out);
+            box.clear();
+            for (int i = a0; i <= a1; ++i) for (int j = b0; j <= b1; ++j) box.push_back(W.cell.at(GridWalk::ck(i, j)));
             char buf[200];
-            std::snprintf(buf, sizeof buf, "%d x %d quads (region %d quads, margins %d %d %d %d%s)", a1 - a0 + 1, b1 - b0 + 1, nr,
-                          m4[0], m4[1], m4[2], m4[3], clash ? ", poles beyond it" : "");
+            std::snprintf(buf, sizeof buf, "%d x %d quads (region %zu quads, margins %d %d %d %d%s)", a1 - a0 + 1, b1 - b0 + 1, cells.size(),
+                          m4[0], m4[1], m4[2], m4[3], W.clash ? ", poles beyond it" : "");
             note = buf;
             return true;
         }
@@ -230,12 +262,206 @@ bool local_rect_region(const LocalMesh& m, std::vector<char>& in_r, int margin, 
         const int d4[4] = {bi - a0, a1 - bi, bj - b0, b1 - bj};
         for (int k = 0; k < 4; ++k) if (d4[k] < m4[k] && d4[k] < best) { best = d4[k]; side = k; }
         if (side < 0) {
-            const char* w = why == 0 ? "a pole (the grid has a gap there)" : why == 1 ? "a pole (the grid walk disagrees there)" : "a pole";
+            const char* w = why == 0 ? "a pole (the grid has a gap there)" : why == 1 ? "a pole (the grid walk disagrees there)"
+                          : why == 2 ? "a pole" : "a cut";
             note = std::string("the region's own box holds ") + w; return false;
         }
         m4[side] -= best + 1;   // the side moves in just past the bad cell (best < the margin, so it stays >= 0)
     }
     note = "no box found"; return false;
+}
+
+// A block's share of the piece as rectangles: one box if it fits and the share fills it well enough, else cut along
+// the grid line that leaves the least box area on the two sides, each side boxed (and cut) the same way, never past
+// the cut (lim). A Draw stroke over a cube corner leaves the third face an L-shaped strip down two of its sides:
+// one box would re-lay the whole corner of that face (or run off the cut-out); two strips is what it is.
+bool grid_split(const QuadView& G, const GridWalk& W, const std::vector<std::array<int, 2>>& cells, const int lim[4], int margin,
+                const std::vector<char>* ok_pole, int depth, std::vector<std::vector<int>>& boxes, std::string& note) {
+    std::vector<int> box;
+    const bool ok = grid_box(G, W, cells, lim, margin, ok_pole, box, note);
+    auto area = [](const std::vector<std::array<int, 2>>& cs, int ax, int lo, int hi) {   // bbox area of cs with cs[ax] in [lo, hi]
+        int a0 = INT32_MAX, a1 = INT32_MIN, b0 = INT32_MAX, b1 = INT32_MIN; long n = 0;
+        for (const auto& c : cs) {
+            if (c[size_t(ax)] < lo || c[size_t(ax)] > hi) continue;
+            a0 = std::min(a0, c[0]); a1 = std::max(a1, c[0]); b0 = std::min(b0, c[1]); b1 = std::max(b1, c[1]); ++n;
+        }
+        return n ? long(a1 - a0 + 1) * long(b1 - b0 + 1) : 0L;
+    };
+    const long whole = area(cells, 0, INT32_MIN, INT32_MAX);
+    const double fill = double(cells.size()) / double(std::max(1L, whole));
+    if (std::getenv("CHISEL_CHOP_DEBUG"))
+        std::printf("[chop-debug] %*sdepth %d: %zu cells, box %ld, fill %.2f, %s\n", 2 * depth, "", depth, cells.size(), whole, fill, ok ? note.c_str() : ("NO: " + note).c_str());
+    if (ok && (fill >= 0.4 || depth >= 4)) { boxes.push_back(box); return true; }
+    if (depth >= 4) return false;
+    int bax = -1, bk = 0; long bc = whole;
+    for (int ax = 0; ax < 2; ++ax) {
+        int lo = INT32_MAX, hi = INT32_MIN;
+        for (const auto& c : cells) { lo = std::min(lo, c[size_t(ax)]); hi = std::max(hi, c[size_t(ax)]); }
+        for (int k = lo; k < hi; ++k) {
+            const long a = area(cells, ax, INT32_MIN, k), b = area(cells, ax, k + 1, INT32_MAX);
+            if (a && b && a + b < bc) { bc = a + b; bax = ax; bk = k; }
+        }
+    }
+    if (bax >= 0 && double(bc) < 0.8 * double(whole)) {
+        std::vector<std::array<int, 2>> A, B;
+        for (const auto& c : cells) (c[size_t(bax)] <= bk ? A : B).push_back(c);
+        int la[4] = {lim[0], lim[1], lim[2], lim[3]}, lb[4] = {lim[0], lim[1], lim[2], lim[3]};
+        la[2 * bax + 1] = std::min(la[2 * bax + 1], bk); lb[2 * bax] = std::max(lb[2 * bax], bk + 1);
+        std::vector<std::vector<int>> sub;
+        std::string na, nb;
+        if (grid_split(G, W, A, la, margin, ok_pole, depth + 1, sub, na) && grid_split(G, W, B, lb, margin, ok_pole, depth + 1, sub, nb)) {
+            boxes.insert(boxes.end(), sub.begin(), sub.end());
+            note = na + " | " + nb;
+            return true;
+        }
+    }
+    if (ok) { boxes.push_back(box); return true; }
+    return false;
+}
+}  // namespace
+
+bool local_rect_region(const LocalMesh& m, std::vector<char>& in_r, int margin, std::string& note) {
+    const QuadView G(m);
+    std::vector<char> rq(size_t(G.nq()), 0);
+    for (int q = 0; q < G.nq(); ++q) rq[size_t(q)] = in_r[size_t(G.qt[size_t(q)][0])] && in_r[size_t(G.qt[size_t(q)][1])];
+    GridWalk W;
+    if (!grid_walk(G, rq, margin, nullptr, W, note)) return false;
+    std::vector<std::array<int, 2>> cells;
+    for (int q = 0; q < G.nq(); ++q) if (rq[size_t(q)]) cells.push_back({W.qi[size_t(q)], W.qj[size_t(q)]});
+    const int nolim[4] = {INT32_MIN, INT32_MAX, INT32_MIN, INT32_MAX};
+    std::vector<int> box;
+    if (!grid_box(G, W, cells, nolim, margin, nullptr, box, note)) return false;
+    std::vector<char> out(in_r.size(), 0);
+    for (int q : box) out[size_t(G.qt[size_t(q)][0])] = out[size_t(G.qt[size_t(q)][1])] = 1;
+    in_r.swap(out);
+    return true;
+}
+
+// The chop (patch_layout.h). Grid lines are traced straight out of every pole near the piece, all at once one
+// step a round (a line stops at a pole, at the cut-out's rim, or where another line already passed: lines that
+// meet in the same round all stop, so a mirrored mesh chops mirrored). The lines cut the grid into blocks with
+// no pole inside, each pole at blocks' corners; each block's share of the piece is grown to its own rectangle,
+// with the lines as walls it can't cross.
+bool local_chop_region(const LocalMesh& m, const std::vector<char>& in_r, int margin,
+                       std::vector<std::vector<char>>& rects, std::string& note) {
+    const QuadView G(m);
+    const int nq = G.nq(), nv = int(m.V.size() / 3);
+    std::vector<char> rq(size_t(nq), 0);
+    int nr = 0;
+    for (int q = 0; q < nq; ++q) { rq[size_t(q)] = in_r[size_t(G.qt[size_t(q)][0])] && in_r[size_t(G.qt[size_t(q)][1])]; nr += rq[size_t(q)]; }
+    if (!nr) { note = "no whole quads in the region"; return false; }
+    // per vertex: its quads, and its neighbours along quad edges
+    std::vector<std::vector<int>> vqs(static_cast<size_t>(nv));
+    for (int q = 0; q < nq; ++q) for (int v : G.qc[size_t(q)]) vqs[size_t(v)].push_back(q);
+    // the poles that count: on the piece or within margin + 1 rings of it
+    std::vector<char> near(size_t(nq), 0), src(size_t(nv), 0);
+    {
+        std::vector<int> fr, d(size_t(nq), -1);
+        for (int q = 0; q < nq; ++q) if (rq[size_t(q)]) { d[size_t(q)] = 0; fr.push_back(q); }
+        for (size_t i = 0; i < fr.size(); ++i) {
+            const int q = fr[i]; near[size_t(q)] = 1;
+            if (d[size_t(q)] > margin) continue;
+            for (int v : G.qc[size_t(q)]) for (int q2 : vqs[size_t(v)]) if (d[size_t(q2)] < 0) { d[size_t(q2)] = d[size_t(q)] + 1; fr.push_back(q2); }
+        }
+    }
+    int nsrc = 0;
+    for (int q = 0; q < nq; ++q) if (near[size_t(q)]) for (int v : G.qc[size_t(q)]) if (!G.regular(v) && !src[size_t(v)]) { src[size_t(v)] = 1; ++nsrc; }
+    // no pole near: no lines, the piece only cut into strips (a diagonal or curved stroke's box is mostly untouched
+    // quads, or runs off the cut-out)
+    // the lines
+    std::unordered_set<uint64_t> fence;
+    std::vector<char> online(src);
+    struct Line { int prev, at; bool live; };
+    std::vector<Line> lines;
+    for (int v = 0; v < nv; ++v) {
+        if (!src[size_t(v)]) continue;
+        std::vector<int> nb;
+        for (int q : vqs[size_t(v)]) {
+            const auto& c = G.qc[size_t(q)];
+            for (int k = 0; k < 4; ++k) if (c[size_t(k)] == v) { nb.push_back(c[size_t((k + 1) % 4)]); nb.push_back(c[size_t((k + 3) % 4)]); }
+        }
+        std::sort(nb.begin(), nb.end()); nb.erase(std::unique(nb.begin(), nb.end()), nb.end());
+        for (int w : nb) lines.push_back({v, w, true});
+    }
+    // next vertex straight on from (u -> w) at a regular w: the one of its 4 neighbours that shares no quad with u
+    auto straight = [&](int u, int w) {
+        std::vector<int> side{u};
+        for (int q : vqs[size_t(w)]) {
+            const auto& c = G.qc[size_t(q)];
+            for (int k = 0; k < 4; ++k) if (c[size_t(k)] == w) {
+                const int a = c[size_t((k + 1) % 4)], b = c[size_t((k + 3) % 4)];
+                if (a == u) side.push_back(b);
+                if (b == u) side.push_back(a);
+            }
+        }
+        for (int q : vqs[size_t(w)]) {
+            const auto& c = G.qc[size_t(q)];
+            for (int k = 0; k < 4; ++k) if (c[size_t(k)] == w)
+                for (int x : {c[size_t((k + 1) % 4)], c[size_t((k + 3) % 4)]})
+                    if (std::find(side.begin(), side.end(), x) == side.end()) return x;
+        }
+        return -1;
+    };
+    for (int round = 0; round < 4 * nv; ++round) {
+        // every live line steps onto its `at` vertex this round: mark its edge, then decide who goes on
+        std::unordered_map<int, int> arrivals;
+        int live = 0;
+        for (auto& L : lines) if (L.live) { fence.insert(ukey(L.prev, L.at)); arrivals[L.at]++; ++live; }
+        if (!live) break;
+        for (auto& L : lines) {
+            if (!L.live) continue;
+            if (online[size_t(L.at)] || arrivals[L.at] > 1 || !G.regular(L.at)) { L.live = false; continue; }
+        }
+        for (auto& L : lines) if (L.live) online[size_t(L.at)] = 1;
+        for (auto& L : lines) {
+            if (!L.live) continue;
+            const int nx = straight(L.prev, L.at);
+            if (nx < 0) { L.live = false; continue; }
+            L.prev = L.at; L.at = nx;
+        }
+    }
+    // blocks: quads joined across edges that aren't lines; one rectangle per block holding piece quads
+    std::vector<int> blk(size_t(nq), -1);
+    int nblk = 0;
+    for (int s = 0; s < nq; ++s) {
+        if (!rq[size_t(s)] || blk[size_t(s)] >= 0) continue;
+        std::vector<int> fr{s}; blk[size_t(s)] = nblk;
+        for (size_t i = 0; i < fr.size(); ++i) for (int e = 0; e < 4; ++e) {
+            int q2, e2;
+            const int q = fr[i];
+            if (!G.across(q, e, q2, e2) || blk[size_t(q2)] >= 0) continue;
+            if (fence.count(ukey(G.qc[size_t(q)][size_t(e)], G.qc[size_t(q)][size_t((e + 1) % 4)]))) continue;
+            blk[size_t(q2)] = nblk; fr.push_back(q2);
+        }
+        ++nblk;
+    }
+    rects.clear();
+    std::string notes;
+    for (int b = 0; b < nblk; ++b) {
+        std::vector<char> rb(size_t(nq), 0);
+        for (int q = 0; q < nq; ++q) rb[size_t(q)] = rq[size_t(q)] && blk[size_t(q)] == b;
+        GridWalk W; std::string nb;
+        std::vector<std::vector<int>> boxes;
+        std::vector<std::array<int, 2>> cells;
+        const int nolim[4] = {INT32_MIN, INT32_MAX, INT32_MIN, INT32_MAX};
+        bool ok = grid_walk(G, rb, margin, &fence, W, nb);
+        if (ok) {
+            for (int q = 0; q < nq; ++q) if (rb[size_t(q)]) cells.push_back({W.qi[size_t(q)], W.qj[size_t(q)]});
+            ok = grid_split(G, W, cells, nolim, margin, &src, 0, boxes, nb);
+        }
+        if (!ok) {
+            note = "block " + std::to_string(b) + " of " + std::to_string(nblk) + ": " + nb;
+            rects.clear(); return false;
+        }
+        for (const auto& box : boxes) {
+            std::vector<char> r(in_r.size(), 0);
+            for (int q : box) r[size_t(G.qt[size_t(q)][0])] = r[size_t(G.qt[size_t(q)][1])] = 1;
+            rects.push_back(std::move(r));
+        }
+        notes += (notes.empty() ? "" : ", ") + std::to_string(boxes.size()) + " rect(s) [" + nb + "]";
+    }
+    note = std::to_string(nsrc) + " pole(s), " + std::to_string(nblk) + " blocks, " + std::to_string(rects.size()) + " rects: " + notes;
+    return true;
 }
 
 bool save_obj_local(const std::string& path, const LocalMesh& m) {

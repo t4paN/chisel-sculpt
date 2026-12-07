@@ -1742,31 +1742,36 @@ void draw_settings_menu_items(InputState& input, MultiresInfo mres, bool sync_ta
 
             ImGui::Checkbox("Quad dyntopo (test)", &input.quad_dyntopo);
             if (ImGui::IsItemHovered())
-                ui_skin_menu_tip("On: after every sculpt stroke, quads the stroke stretched\n"
-                                 "are cut across the stretch, into quads only. Where a cut\n"
-                                 "ends it leaves a 3/5 pole pair.\n\n"
+                ui_skin_menu_tip("On: after every sculpt stroke, the quads the stroke\n"
+                                 "stretched are laid again as clean patches of the grid\n"
+                                 "around them, quads only.\n\n"
                                  "Needs an all-quad mesh (Quad Patch Layout) with no\n"
                                  "subdivision levels, UVs or paint layers.\n"
                                  "Mirror works in World Space while it is on.\n"
                                  "Not saved - it is off at every launch.");
-            ImGui::SetNextItemWidth(mw);
-            ImGui::SliderFloat("##qdtGrow", &input.quad_dyntopo_grow, 1.2f, 3.0f, "cut at x%.2f stretch");
+            // The row cuts are parked (quad_dyntopo.h Params::cuts); their bar shows only when they're back on.
+            static const bool cuts_on = std::getenv("CHISEL_QDT_CUTS") && std::atoi(std::getenv("CHISEL_QDT_CUTS")) != 0;
+            if (cuts_on) {
+                ImGui::SetNextItemWidth(mw);
+                ImGui::SliderFloat("##qdtGrow", &input.quad_dyntopo_grow, 1.2f, 3.0f, "cut at x%.2f stretch");
+                if (ImGui::IsItemHovered())
+                    ui_skin_menu_tip("A quad is cut once it is this many times its size\n"
+                                     "before you started sculpting it. Lower = more quads.");
+            }
+            ImGui::Checkbox("Re-lay pulled areas", &input.quad_dyntopo_relay);
             if (ImGui::IsItemHovered())
-                ui_skin_menu_tip("A quad is cut once it is this many times its size\n"
-                                 "before you started sculpting it. Lower = more quads.");
+                ui_skin_menu_tip("On (default): at pen-up the quads a stroke stretched are\n"
+                                 "laid again as clean patches of the grid around them: rows\n"
+                                 "along a pulled horn, a flat quad on its tip. A long or\n"
+                                 "slanted stroke, or one across a pole, is split into\n"
+                                 "several patches. A spot it can't lay stays stretched.\n"
+                                 "Off: only Rebuild pulled horns below changes the quads.");
             ImGui::Checkbox("Rebuild pulled horns", &input.quad_dyntopo_horns);
             if (ImGui::IsItemHovered())
-                ui_skin_menu_tip("On: a stroke that pulls out a horn or a finger gets it\n"
-                                 "laid again as clean rings round it, instead of cutting\n"
-                                 "the stretched quads. The rings thin out toward the tip\n"
-                                 "(a band of pole pairs each time) and end in a small cap.");
-            ImGui::Checkbox("Re-lay pulled areas (experimental)", &input.quad_dyntopo_relay);
-            if (ImGui::IsItemHovered())
-                ui_skin_menu_tip("On: at pen-up the quads a stroke stretched are laid again\n"
-                                 "as one clean patch of the grid around them: rows along\n"
-                                 "a pulled horn, a flat quad on its tip. Where it can't,\n"
-                                 "the stretched quads are cut as usual.\n"
-                                 "Takes over from Rebuild pulled horns while on.");
+                ui_skin_menu_tip("With Re-lay pulled areas off: a stroke that pulls out a\n"
+                                 "horn or a finger gets it laid again as clean rings round\n"
+                                 "it. The rings thin out toward the tip (a band of pole\n"
+                                 "pairs each time) and end in a small cap.");
 
             ImGui::Separator();
 

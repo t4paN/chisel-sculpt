@@ -15,6 +15,7 @@
 #include <functional>
 #include <cmath>
 #include <cstdio>
+#include <map>
 #include <queue>
 #include <unordered_map>
 
@@ -1618,6 +1619,218 @@ static void coarsen(Mesh& m, std::vector<int>& region, const Params& p, PenUp& s
 // on a cut-out: the stretched quads and enough rings round them for the rectangle; the result's laid quads replace
 // the region's in m the way a tube regrid's do (old inside ids first, the rest appended, each new vertex's parents
 // the old triangle it was laid on, for colour / mask / density).
+// The chop's blocks (patch_layout::local_chop_region), laid a wave at a time: blocks that share a vertex never go in
+// the same wave (the shared point would pinch the border), and a mirrored block goes in its twin's wave so the two
+// are laid once and copied. A wall between two laid blocks is old edges the stroke stretched, and a lay keeps its
+// border as it is, so first each such edge gets points added along the surface its end normals describe, as many as
+// bring it back to its length before the stroke (one block's border must stay even: a wall's total is). Each wave
+// then lays on the last one's output, the waves before it kept, so neighbours meet on the same points.
+static uint64_t tri_order_key(int a, int b, int c) {   // a triangle, any rotation
+    int v[3] = { a, b, c }; const int r = int(std::min_element(v, v + 3) - v);
+    return (uint64_t(uint32_t(v[r])) << 42) ^ (uint64_t(uint32_t(v[(r + 1) % 3])) << 21) ^ uint64_t(uint32_t(v[(r + 2) % 3]));
+}
+static bool lay_blocks(const patch_layout::LocalMesh& sub, const std::vector<std::vector<char>>& rects,
+                       const std::vector<int>& gv, const std::vector<float>& pre, int nold, const Params& p,
+                       patch_layout::LocalMesh& out, patch_layout::LocalStats& lst, std::string& why) {
+    const int nt = int(sub.F.size() / 3), nv = int(sub.V.size() / 3), nr = int(rects.size());
+    // per triangle its block; overlapping rectangles (two pieces' margins) merge and lay as one
+    std::vector<int> uf(static_cast<size_t>(nr));
+    for (int r = 0; r < nr; ++r) uf[size_t(r)] = r;
+    std::function<int(int)> root = [&](int r) { return uf[size_t(r)] == r ? r : uf[size_t(r)] = root(uf[size_t(r)]); };
+    std::vector<int> rid(size_t(nt), -1);
+    for (int r = 0; r < nr; ++r) for (int t = 0; t < nt; ++t) if (rects[size_t(r)][size_t(t)]) {
+        if (rid[size_t(t)] < 0) rid[size_t(t)] = r; else uf[size_t(root(r))] = root(rid[size_t(t)]);
+    }
+    for (int& r : rid) if (r >= 0) r = root(r);
+    auto SV = [&](int v) { return V3{ float(sub.V[3 * size_t(v)]), float(sub.V[3 * size_t(v) + 1]), float(sub.V[3 * size_t(v) + 2]) }; };
+    // walls: edges with a different block each side, and how many pieces each becomes
+    std::unordered_map<uint64_t, int> he;
+    auto ek = [](int x, int y) { return (uint64_t(uint32_t(x)) << 32) | uint32_t(y); };
+    for (int t = 0; t < nt; ++t) for (int k = 0; k < 3; ++k) he[ek(sub.F[3 * t + k], sub.F[3 * t + (k + 1) % 3])] = t;
+    struct Wall { int a, b, n; float ratio; };   // a < b
+    std::unordered_map<uint64_t, size_t> wall_of;
+    std::vector<Wall> walls;
+    std::map<std::pair<int, int>, std::vector<size_t>> by_pair;
+    for (int t = 0; t < nt; ++t) for (int k = 0; k < 3; ++k) {
+        const int a = sub.F[3 * t + k], b = sub.F[3 * t + (k + 1) % 3];
+        if (a > b) continue;
+        auto it = he.find(ek(b, a));
+        if (it == he.end()) continue;
+        const int r0 = rid[size_t(t)], r1 = rid[size_t(it->second)];
+        if (r0 < 0 || r1 < 0 || r0 == r1) continue;
+        const float now = len(SV(b) - SV(a));
+        float was = 0;
+        const int ga = gv[size_t(a)], gb = gv[size_t(b)];
+        if (ga >= 0 && gb >= 0 && ga < nold && gb < nold) {
+            const V3 pa{ pre[3 * size_t(ga)], pre[3 * size_t(ga) + 1], pre[3 * size_t(ga) + 2] };
+            const V3 pb{ pre[3 * size_t(gb)], pre[3 * size_t(gb) + 1], pre[3 * size_t(gb) + 2] };
+            was = len(pb - pa);
+        }
+        const int n = was > 0 ? std::clamp(int(std::lround(now / was)), 1, 8) : 1;
+        wall_of[ek(a, b)] = walls.size();
+        by_pair[{ std::min(r0, r1), std::max(r0, r1) }].push_back(walls.size());
+        walls.push_back({ a, b, n, was > 0 ? now / was : 1.f });
+    }
+    int added = 0;
+    for (auto& kv : by_pair) {
+        int extra = 0; size_t worst = kv.second[0];
+        for (size_t w : kv.second) {
+            extra += walls[w].n - 1;
+            if (walls[w].ratio / walls[w].n > walls[worst].ratio / walls[worst].n) worst = w;
+        }
+        if (extra & 1) { walls[worst].n++; ++extra; }
+        added += extra;
+    }
+    if (std::getenv("CHISEL_CHOP_DEBUG")) for (const Wall& W : walls) if (W.n > 1) {
+        const V3 c = (SV(W.a) + SV(W.b)) * 0.5f;
+        std::printf("[chop-debug] wall %+.4f %.4f %.4f n %d ratio %.3f\n", c.x, c.y, c.z, W.n, W.ratio);
+    }
+    // the points: a cubic from a to b leaving each end along its tangent plane (normals: the triangles round it)
+    patch_layout::LocalMesh s = sub;
+    std::vector<V3> vn(size_t(nv), V3{ 0, 0, 0 });
+    for (int t = 0; t < nt; ++t) {
+        const int a = sub.F[3 * t], b = sub.F[3 * t + 1], c = sub.F[3 * t + 2];
+        const V3 n = cross(SV(b) - SV(a), SV(c) - SV(a));
+        vn[size_t(a)] = vn[size_t(a)] + n; vn[size_t(b)] = vn[size_t(b)] + n; vn[size_t(c)] = vn[size_t(c)] + n;
+    }
+    std::vector<std::vector<int>> pts(walls.size());   // from a to b
+    for (size_t w = 0; w < walls.size(); ++w) {
+        const Wall& W = walls[w];
+        if (W.n < 2) continue;
+        const V3 pa = SV(W.a), pb = SV(W.b), d = pb - pa;
+        const float L = len(d);
+        const V3 na = unit(vn[size_t(W.a)]), nb = unit(vn[size_t(W.b)]);
+        V3 ta = d - na * dot(d, na), tb = d - nb * dot(d, nb);
+        ta = len(ta) > 1e-12f ? unit(ta) * L : d; tb = len(tb) > 1e-12f ? unit(tb) * L : d;
+        for (int i = 1; i < W.n; ++i) {
+            const float u = float(i) / float(W.n), u2 = u * u, u3 = u2 * u;
+            const V3 x = pa * (2 * u3 - 3 * u2 + 1) + ta * (u3 - 2 * u2 + u) + pb * (-2 * u3 + 3 * u2) + tb * (u3 - u2);
+            pts[w].push_back(int(s.V.size() / 3));
+            s.V.push_back(x.x); s.V.push_back(x.y); s.V.push_back(x.z);
+        }
+    }
+    // each face on a split wall (a quad: both its triangles, so which diagonal it had doesn't matter and mirrored
+    // twins stay twins): its outline with the points in, fanned round its middle
+    std::vector<int> srid = rid;
+    std::vector<int> mate; patch_layout::local_mates(sub, mate);
+    for (int t = 0; t < nt; ++t) {
+        const int u = mate[size_t(t)];
+        if (u >= 0 && u < t) continue;
+        std::vector<int> corner;
+        if (u >= 0) {   // the quad's corners in order, as patch_local's QuadView takes them
+            const int d = sub.quad_diag[size_t(t)];
+            const int32_t* a = &sub.F[3 * size_t(t)];
+            int x = -1;
+            for (int k = 0; k < 3; ++k) { const int w = sub.F[3 * size_t(u) + k]; if (w != a[d] && w != a[(d + 1) % 3]) x = w; }
+            corner = { a[(d + 1) % 3], a[(d + 2) % 3], a[d], x };
+        } else corner = { sub.F[3 * size_t(t)], sub.F[3 * size_t(t) + 1], sub.F[3 * size_t(t) + 2] };
+        std::vector<int> poly;
+        bool split = false;
+        for (size_t k = 0; k < corner.size(); ++k) {
+            const int a = corner[k], b = corner[(k + 1) % corner.size()];
+            poly.push_back(a);
+            auto it = wall_of.find(ek(std::min(a, b), std::max(a, b)));
+            if (it == wall_of.end() || pts[it->second].empty()) continue;
+            split = true;
+            const auto& P = pts[it->second];
+            if (a < b) poly.insert(poly.end(), P.begin(), P.end()); else poly.insert(poly.end(), P.rbegin(), P.rend());
+        }
+        if (!split) continue;
+        V3 c{ 0, 0, 0 };
+        for (int v : poly) c = c + V3{ float(s.V[3 * size_t(v)]), float(s.V[3 * size_t(v) + 1]), float(s.V[3 * size_t(v) + 2]) };
+        c = c * (1.f / float(poly.size()));
+        const int cv = int(s.V.size() / 3);
+        s.V.push_back(c.x); s.V.push_back(c.y); s.V.push_back(c.z);
+        for (size_t i = 0; i < poly.size(); ++i) {
+            const int f3[3] = { poly[i], poly[(i + 1) % poly.size()], cv };
+            const int slot = i == 0 ? t : (i == 1 && u >= 0) ? u : -1;   // the face's own slots first
+            if (slot >= 0) { for (int k = 0; k < 3; ++k) s.F[3 * size_t(slot) + k] = f3[k]; s.quad_diag[size_t(slot)] = 0xFF; continue; }
+            s.F.insert(s.F.end(), f3, f3 + 3); s.quad_diag.push_back(0xFF); srid.push_back(rid[size_t(t)]);
+        }
+    }
+    const int ns = int(s.F.size() / 3), nsv = int(s.V.size() / 3);
+    // blocks: their triangles by key, who touches whom, mirror twins, waves
+    std::vector<int> gid(size_t(nr), -1);
+    int ng = 0;
+    for (int t = 0; t < ns; ++t) if (srid[size_t(t)] >= 0 && gid[size_t(srid[size_t(t)])] < 0) gid[size_t(srid[size_t(t)])] = ng++;
+    std::unordered_map<uint64_t, int> key_g;
+    std::vector<V3> cen(size_t(ng), V3{ 0, 0, 0 });
+    std::vector<int> cnt(size_t(ng), 0);
+    std::vector<std::vector<int>> vg(static_cast<size_t>(nsv));
+    double esum = 0; int ecnt = 0;
+    for (int t = 0; t < ns; ++t) {
+        if (srid[size_t(t)] < 0) continue;
+        const int g = gid[size_t(srid[size_t(t)])];
+        const int a = s.F[3 * t], b = s.F[3 * t + 1], c = s.F[3 * t + 2];
+        key_g[tri_order_key(a, b, c)] = g;
+        for (int v : { a, b, c }) {
+            const V3 x{ float(s.V[3 * size_t(v)]), float(s.V[3 * size_t(v) + 1]), float(s.V[3 * size_t(v) + 2]) };
+            cen[size_t(g)] = cen[size_t(g)] + x; ++cnt[size_t(g)];
+            if (std::find(vg[size_t(v)].begin(), vg[size_t(v)].end(), g) == vg[size_t(v)].end()) vg[size_t(v)].push_back(g);
+        }
+        esum += len(SV(b) - SV(a)) * (a < nv && b < nv); ecnt += a < nv && b < nv;
+    }
+    for (int g = 0; g < ng; ++g) cen[size_t(g)] = cen[size_t(g)] * (1.f / float(std::max(1, cnt[size_t(g)])));
+    std::vector<std::vector<char>> touch(size_t(ng), std::vector<char>(size_t(ng), 0));
+    for (const auto& l : vg) for (int x : l) for (int y : l) if (x != y) touch[size_t(x)][size_t(y)] = 1;
+    const float tol = 2.f * float(esum / std::max(1, ecnt));
+    std::vector<int> twin(size_t(ng), -1);
+    if (p.local_mirror) for (int g = 0; g < ng; ++g) {
+        const V3 mc{ -cen[size_t(g)].x, cen[size_t(g)].y, cen[size_t(g)].z };
+        float bd = tol; int bt = -1;
+        for (int h = 0; h < ng; ++h) { const float d = len(cen[size_t(h)] - mc); if (d < bd) { bd = d; bt = h; } }
+        twin[size_t(g)] = bt;
+    }
+    std::vector<int> colour(size_t(ng), -1);
+    int nwaves = 0;
+    for (int g = 0; g < ng; ++g) {
+        if (colour[size_t(g)] >= 0) continue;
+        int tw = twin[size_t(g)];
+        if (tw == g || (tw >= 0 && (twin[size_t(tw)] != g || colour[size_t(tw)] >= 0 || touch[size_t(g)][size_t(tw)]))) tw = -1;
+        for (int c = 0;; ++c) {
+            bool clash = false;
+            for (int h = 0; h < ng && !clash; ++h)
+                clash = colour[size_t(h)] == c && (touch[size_t(g)][size_t(h)] || (tw >= 0 && touch[size_t(tw)][size_t(h)]));
+            if (clash) continue;
+            colour[size_t(g)] = c; if (tw >= 0) colour[size_t(tw)] = c;
+            nwaves = std::max(nwaves, c + 1);
+            break;
+        }
+    }
+    std::printf("[quad-dyntopo]   chop: %d blocks, %zu wall edges, %d points added on them, %d waves\n", ng, walls.size(), added, nwaves);
+    // the waves
+    patch_layout::LocalMesh cur = std::move(s);
+    lst = patch_layout::LocalStats();
+    double stretch_w = 0, size_w = 0;
+    for (int c = 0; c < nwaves; ++c) {
+        const int ntc = int(cur.F.size() / 3);
+        std::vector<char> in_w(size_t(ntc), 0);
+        int nin = 0;
+        for (int t = 0; t < ntc; ++t) {
+            auto it = key_g.find(tri_order_key(cur.F[3 * t], cur.F[3 * t + 1], cur.F[3 * t + 2]));
+            if (it != key_g.end() && colour[size_t(it->second)] == c) { in_w[size_t(t)] = 1; ++nin; }
+        }
+        if (!nin) continue;
+        patch_layout::LocalBorder b;
+        if (!patch_layout::local_border(cur, in_w, b) || !b.ok) { why = "wave " + std::to_string(c) + " border: " + b.why; return false; }
+        patch_layout::LocalOptions o;
+        o.trace = false;
+        patch_layout::LocalMesh o_w; patch_layout::LocalStats s_w;
+        bool ok;
+        if (p.local_mirror) { patch_layout::MirrorStats msx; ok = patch_layout::local_lay_mirrored(cur, in_w, b, o, o_w, s_w, msx); }
+        else ok = patch_layout::local_lay(cur, in_w, b, o, o_w, s_w);
+        if (!ok || s_w.quads <= 0) { why = "wave " + std::to_string(c) + " lay: " + (s_w.why.empty() ? std::string("nothing laid") : s_w.why); return false; }
+        std::printf("[quad-dyntopo]   chop wave %d: %d quads, %d tips, %d rings, %d poles inside, stretch %.2f/%.2f, lean %.0f/%.0f (median/p90), %d bad\n",
+                    c, s_w.quads, s_w.tips, s_w.rings, s_w.poles_in, s_w.stretch_med, s_w.stretch_p90, s_w.lean_med, s_w.lean_p90, s_w.bad);
+        lst.quads += s_w.quads; lst.tips += s_w.tips; lst.rings += s_w.rings; lst.poles_in += s_w.poles_in;
+        stretch_w += s_w.stretch_med * s_w.quads; size_w += s_w.size_med * s_w.quads;
+        cur = std::move(o_w);
+    }
+    lst.stretch_med = stretch_w / std::max(1, lst.quads); lst.size_med = size_w / std::max(1, lst.quads);
+    out = std::move(cur);
+    return true;
+}
+
 static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vector<float>& pre, const Params& p) {
     RegridStats rs;
     const auto t0 = std::chrono::steady_clock::now();
@@ -1662,7 +1875,8 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
             const int f = in[i]; dmax = std::max(dmax, depth[f]);
             for (int k = 0; k < 4; ++k) { const int g = nbr(f, k); if (g >= 0 && inT[g] && depth[g] < 0) { depth[g] = depth[f] + 1; in.push_back(g); } }
         }
-        const int D = dmax + 2 + p.local_margin + 8;
+        // (x3: a diagonal stroke's strips have boxes whose corners stand off the stroke by about its width)
+        const int D = 3 * dmax + 2 + p.local_margin + 8;
         for (int f = 0; f < m.nf(); ++f) if (inT[f]) { ring[f] = 0; fr.push_back(f); }
         for (size_t i = 0; i < fr.size(); ++i) {
             const int f = fr[i];
@@ -1731,13 +1945,17 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
         }
     }
     const int nsub = int(gv.size()), ntsub = int(sub.F.size() / 3);
-    // 3. each piece of the stretched quads grown to its rectangle
+    // 3. each piece of the stretched quads grown to its rectangle (or chopped into several)
     std::vector<char> in_r(size_t(ntsub), 0);
+    std::vector<std::vector<char>> rects;
+    bool chopped = false;
     {
         std::vector<int> comp(m.nf(), -1);
         std::vector<int> tri_of_face0(m.nf(), -1);
         for (int t = 0; t < ntsub; ++t) if (tface[t] >= 0 && tri_of_face0[tface[t]] < 0) tri_of_face0[tface[t]] = t;
         int ncomp = 0, nrect = 0;
+        struct Piece { std::vector<std::vector<char>> rects; V3 mid; int nq; bool chopped; };
+        std::vector<Piece> pieces;
         for (int s0 : fr) {
             if (!inT[s0] || comp[s0] >= 0) continue;
             std::vector<int> pc{ s0 }; comp[s0] = ncomp;
@@ -1785,14 +2003,79 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
             std::vector<char> one(size_t(ntsub), 0);
             for (int f : pc) { const int t = tri_of_face0[f]; one[size_t(t)] = one[size_t(t) + 1] = 1; }
             std::string note;
-            // Only a rectangle of the grid gets laid: a piece that isn't one (a long Draw stroke across a pole, a
-            // curve) laid as it stands came out ~5x too dense and stretched 2:1. Such a piece is left to the cuts.
-            if (!patch_layout::local_rect_region(sub, one, p.local_margin, note)) {
-                std::printf("[quad-dyntopo]   local lay: piece of %zu quads left to the cuts (%s)\n", pc.size(), note.c_str());
-                continue;
+            // Only rectangles of the grid get laid: a piece that isn't one (a long Draw stroke across a pole, a
+            // curve) laid as it stands came out ~5x too dense and stretched 2:1. Such a piece is chopped at the
+            // poles into blocks, a rectangle each; one that can't be is left to the cuts.
+            std::vector<std::vector<char>> blocks;
+            bool chopped_now = false;
+            if (patch_layout::local_rect_region(sub, one, p.local_margin, note)) blocks.push_back(std::move(one));
+            else {
+                std::string chop_note = "off";
+                if (!p.local_chop || !patch_layout::local_chop_region(sub, one, p.local_margin, blocks, chop_note)) {
+                    std::printf("[quad-dyntopo]   local lay: piece of %zu quads left to the cuts (%s; chop: %s)\n", pc.size(), note.c_str(), chop_note.c_str());
+                    continue;
+                }
+                std::printf("[quad-dyntopo]   local lay: piece of %zu quads chopped at the poles (%s)\n", pc.size(), chop_note.c_str());
+                chopped_now = true;
             }
             ++nrect;
-            for (int t = 0; t < ntsub; ++t) in_r[size_t(t)] |= one[size_t(t)];
+            V3 c{ 0, 0, 0 };
+            for (int f : pc) for (int k = 0; k < 4; ++k) c = c + P(m, m.F[f].v[k]);
+            pieces.push_back({ std::move(blocks), c * (1.f / float(4 * pc.size())), int(pc.size()), chopped_now });
+        }
+        // Mirror: a piece's rectangles are copied onto its twin across x = 0 (the box finder scans in grid order, and
+        // a mirrored grid runs the other way round, so each side alone can come out a quad or two different and the
+        // twins would no longer be laid once and copied). Faces are matched by their middles.
+        if (p.local_mirror && pieces.size() > 1) {
+            double hs = 0; int hn = 0;
+            for (int f : fr) if (m.F[f].n == 4) { hs += len(P(m, m.F[f].v[1]) - P(m, m.F[f].v[0])); ++hn; }
+            const float h = float(hs / std::max(1, hn)), tol = 0.25f * h;
+            auto fmid = [&](int f) { V3 c{ 0, 0, 0 }; for (int k = 0; k < m.F[f].n; ++k) c = c + P(m, m.F[f].v[k]); return c * (1.f / float(m.F[f].n)); };
+            std::unordered_map<uint64_t, std::vector<int>> grid;
+            auto gk = [&](V3 x) { return (uint64_t(int64_t(std::floor(x.x / h)) & 0x1FFFFF) << 42) | (uint64_t(int64_t(std::floor(x.y / h)) & 0x1FFFFF) << 21) | uint64_t(int64_t(std::floor(x.z / h)) & 0x1FFFFF); };
+            for (int f : fr) if (m.F[f].n == 4) grid[gk(fmid(f))].push_back(f);
+            auto twin_face = [&](int f) {
+                V3 x = fmid(f); x.x = -x.x;
+                int best = -1; float bd = tol;
+                for (int dx = -1; dx <= 1; ++dx) for (int dy = -1; dy <= 1; ++dy) for (int dz = -1; dz <= 1; ++dz) {
+                    auto it = grid.find(gk(V3{ x.x + dx * h, x.y + dy * h, x.z + dz * h }));
+                    if (it == grid.end()) continue;
+                    for (int g : it->second) { const float d = len(fmid(g) - x); if (d < bd) { bd = d; best = g; } }
+                }
+                return best;
+            };
+            int copied = 0;
+            for (size_t a = 0; a < pieces.size(); ++a) {
+                if (pieces[a].mid.x <= 0) continue;
+                for (size_t b = 0; b < pieces.size(); ++b) {
+                    if (b == a || pieces[b].nq != pieces[a].nq) continue;
+                    const V3 mm{ -pieces[a].mid.x, pieces[a].mid.y, pieces[a].mid.z };
+                    if (len(pieces[b].mid - mm) > 2 * h) continue;
+                    std::vector<std::vector<char>> copy;
+                    bool ok = true;
+                    for (const auto& r : pieces[a].rects) {
+                        std::vector<char> r2(size_t(ntsub), 0);
+                        for (int t = 0; t < ntsub && ok; ++t) {
+                            if (!r[size_t(t)] || tface[t] < 0) continue;
+                            const int g = twin_face(tface[t]);
+                            if (g < 0) { ok = false; break; }
+                            const int t0 = tri_of_face0[g];
+                            r2[size_t(t0)] = r2[size_t(t0) + 1] = 1;
+                        }
+                        copy.push_back(std::move(r2));
+                    }
+                    if (ok) { pieces[b].rects = std::move(copy); pieces[b].chopped = pieces[a].chopped; ++copied; }
+                    break;
+                }
+            }
+            if (copied) std::printf("[quad-dyntopo]   local lay: %d piece(s) given their twin's rectangles, mirrored\n", copied);
+        }
+        for (auto& pr : pieces) {
+            chopped |= pr.chopped;
+            for (auto& r : pr.rects) {
+                for (int t = 0; t < ntsub; ++t) in_r[size_t(t)] |= r[size_t(t)];
+                rects.push_back(std::move(r));
+            }
         }
         rs.pieces = ncomp; rs.tubes = nrect;
         if (nrect == 0) return done("no piece makes a rectangle of the grid (poles in the way)");
@@ -1802,15 +2085,20 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
         int far_ring = 0; for (int f : fr) far_ring = std::max(far_ring, ring[f]);
         for (int t = 0; t < ntsub; ++t) if (in_r[size_t(t)] && (tface[t] < 0 || ring[tface[t]] >= far_ring)) return done("the rectangle reached the edge of the cut-out");
     }
-    patch_layout::LocalBorder b;
-    if (!patch_layout::local_border(sub, in_r, b) || !b.ok) return done("border: " + b.why);
-    patch_layout::LocalOptions o;
-    o.trace = false;   // one patch: the trace wants the GPU solvers, and a pen-up wants it quick
     patch_layout::LocalMesh out; patch_layout::LocalStats lst;
-    bool ok;
-    if (p.local_mirror) { patch_layout::MirrorStats msx; ok = patch_layout::local_lay_mirrored(sub, in_r, b, o, out, lst, msx); }
-    else ok = patch_layout::local_lay(sub, in_r, b, o, out, lst);
-    if (!ok || lst.quads <= 0) return done("lay: " + (lst.why.empty() ? std::string("nothing laid") : lst.why));
+    if (chopped) {   // the blocks laid wave by wave (lay_blocks); the rest below reads only sub, in_r and out
+        std::string why;
+        if (!lay_blocks(sub, rects, gv, pre, nold, p, out, lst, why)) return done("chop: " + why);
+    } else {
+        patch_layout::LocalBorder b;
+        if (!patch_layout::local_border(sub, in_r, b) || !b.ok) return done("border: " + b.why);
+        patch_layout::LocalOptions o;
+        o.trace = false;   // one patch: the trace wants the GPU solvers, and a pen-up wants it quick
+        bool ok;
+        if (p.local_mirror) { patch_layout::MirrorStats msx; ok = patch_layout::local_lay_mirrored(sub, in_r, b, o, out, lst, msx); }
+        else ok = patch_layout::local_lay(sub, in_r, b, o, out, lst);
+        if (!ok || lst.quads <= 0) return done("lay: " + (lst.why.empty() ? std::string("nothing laid") : lst.why));
+    }
     // 4. back into m: which of out's triangles are new (not one of the kept ones), paired into quads
     std::unordered_set<uint64_t> kept;
     auto tkey = [](int a, int b2, int c) {   // a triangle, any rotation
@@ -2032,7 +2320,7 @@ PenUp pen_up(Mesh& q, std::vector<int>& region, const std::vector<float>& pre0, 
     if (p.coarsen > 0) coarsen(q, region, p, st);
     // One pass cuts each quad once; a stroke that stretched it 3x needs more. Repeat on the touched area plus
     // what the last pass made, until nothing is left past the bar (a pen-up pass sees the whole stretch at once).
-    for (int pass = 0; pass < 4; ++pass) {
+    for (int pass = 0; pass < (p.cuts ? 4 : 0); ++pass) {
         const int nv_before = q.nv();
         Stats r = refine(q, s, region, p);
         st.refine.splits += r.splits; st.refine.refused += r.refused; st.refine.ms += r.ms;
@@ -2042,8 +2330,10 @@ PenUp pen_up(Mesh& q, std::vector<int>& region, const std::vector<float>& pre0, 
     }
     st.nv_refined = q.nv();
     // faces an earlier stroke left waiting (odd, unpaired) near this one get another chance to pair
-    for (int v : region) for (int f : q.vf[v]) if (q.F[f].n > 4) s.waiting.insert(f);
-    st.close = close(q, s, p);
+    if (p.cuts) {
+        for (int v : region) for (int f : q.vf[v]) if (q.F[f].n > 4) s.waiting.insert(f);
+        st.close = close(q, s, p);
+    }
     if (p.square_rounds > 0) {
         ts = std::chrono::steady_clock::now();
         std::vector<int> sq2 = out_of_shape(q, region, p.square_aspect, p.square_lean, qsize, &pre);

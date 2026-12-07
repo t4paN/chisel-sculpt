@@ -77,9 +77,16 @@ struct Params {
     // piece grown to a rectangle of the grid (local_margin quads round it, short of poles), laid again as one patch
     // with rows along any horn and a flat end on its tip. Runs instead of the tube regrid; the cuts and square-up
     // then leave what it laid alone. The app's build only (it needs patch_layout).
-    bool  local_lay     = false;
+    bool  local_lay     = true;
     int   local_margin  = 2;
     bool  local_mirror  = false;   // mirrored stroke: twin pieces laid once, the better copied across x = 0
+    // A piece no one rectangle fits (a pole in its box: a long Draw stroke across one) is chopped along grid lines out
+    // of the poles into blocks, each laid as its own rectangle; off = such a piece is left to the cuts.
+    bool  local_chop    = true;
+    // The row cuts (refine + close: cut a stretched quad's rows across the stretch, a 3/5 pole pair where a cut
+    // ends). PARKED 2026-12-07: the re-lay does better, and a piece it can't lay is left stretched rather than
+    // cut. The code stays for a revival; CHISEL_QDT_CUTS=1 runs it again (after the re-lay, as before).
+    bool  cuts          = false;
 };
 
 // What a stroke has refined so far: the faces it made, and the ones still waiting on an odd side count.
