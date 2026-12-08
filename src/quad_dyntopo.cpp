@@ -1629,8 +1629,24 @@ static uint64_t tri_order_key(int a, int b, int c) {   // a triangle, any rotati
     int v[3] = { a, b, c }; const int r = int(std::min_element(v, v + 3) - v);
     return (uint64_t(uint32_t(v[r])) << 42) ^ (uint64_t(uint32_t(v[(r + 1) % 3])) << 21) ^ uint64_t(uint32_t(v[(r + 2) % 3]));
 }
+// The lay's own "bad" (patch_layout::quad_shape): stretched past 2:1 (side pairs) or a corner more than 35 degrees off square.
+static bool quad_bad(const V3 q[4]) {
+    float e[4];
+    for (int k = 0; k < 4; ++k) e[k] = len(q[(k + 1) % 4] - q[k]);
+    const float a = e[0] + e[2], b = e[1] + e[3];
+    if (std::max(a, b) > 2.f * std::max(1e-30f, std::min(a, b))) return true;
+    for (int k = 0; k < 4; ++k) {
+        const V3 u = q[(k + 1) % 4] - q[k], v = q[(k + 3) % 4] - q[k];
+        const float nu = len(u), nv = len(v);
+        if (nu < 1e-30f || nv < 1e-30f) return true;
+        if (std::fabs(dot(u, v) / (nu * nv)) > 0.5736f) return true;   // cos(55): off square by more than 35
+    }
+    return false;
+}
+
 static bool lay_blocks(const patch_layout::LocalMesh& sub, const std::vector<std::vector<char>>& rects,
                        const std::vector<int>& gv, const std::vector<float>& pre, int nold, const Params& p, bool tips,
+                       const std::vector<signed char>& tbad,
                        patch_layout::LocalMesh& out, patch_layout::LocalStats& lst, std::string& why) {
     const int nt = int(sub.F.size() / 3), nv = int(sub.V.size() / 3), nr = int(rects.size());
     // per triangle its block; overlapping rectangles (two pieces' margins) merge and lay as one
@@ -1771,6 +1787,13 @@ static bool lay_blocks(const patch_layout::LocalMesh& sub, const std::vector<std
         esum += len(SV(b) - SV(a)) * (a < nv && b < nv); ecnt += a < nv && b < nv;
     }
     for (int g = 0; g < ng; ++g) cen[size_t(g)] = cen[size_t(g)] * (1.f / float(std::max(1, cnt[size_t(g)])));
+    // each block's quads as the stroke left them, and how many of those were bad (triangles, two to a quad)
+    std::vector<int> raw_n(size_t(ng), 0), raw_bad(size_t(ng), 0);
+    for (int t = 0; t < nt; ++t) {
+        if (rid[size_t(t)] < 0 || tbad[size_t(t)] < 0 || gid[size_t(rid[size_t(t)])] < 0) continue;
+        const int g = gid[size_t(rid[size_t(t)])];
+        ++raw_n[size_t(g)]; raw_bad[size_t(g)] += tbad[size_t(t)];
+    }
     std::vector<std::vector<char>> touch(size_t(ng), std::vector<char>(size_t(ng), 0));
     for (const auto& l : vg) for (int x : l) for (int y : l) if (x != y) touch[size_t(x)][size_t(y)] = 1;
     const float tol = 2.f * float(esum / std::max(1, ecnt));
@@ -1811,6 +1834,8 @@ static bool lay_blocks(const patch_layout::LocalMesh& sub, const std::vector<std
             if (it != key_g.end() && colour[size_t(it->second)] == c) { in_w[size_t(t)] = 1; ++nin; }
         }
         if (!nin) continue;
+        int wraw = 0, wraw_bad = 0;
+        for (int g = 0; g < ng; ++g) if (colour[size_t(g)] == c) { wraw += raw_n[size_t(g)]; wraw_bad += raw_bad[size_t(g)]; }
         patch_layout::LocalBorder b;
         if (!patch_layout::local_border(cur, in_w, b) || !b.ok) { why = "wave " + std::to_string(c) + " border: " + b.why; return false; }
         patch_layout::LocalOptions o;
@@ -1823,9 +1848,11 @@ static bool lay_blocks(const patch_layout::LocalMesh& sub, const std::vector<std
         if (p.local_mirror) { patch_layout::MirrorStats msx; ok = patch_layout::local_lay_mirrored(cur, in_w, b, o, o_w, s_w, msx); }
         else ok = patch_layout::local_lay(cur, in_w, b, o, o_w, s_w);
         if (!ok || s_w.quads <= 0) { why = "wave " + std::to_string(c) + " lay: " + (s_w.why.empty() ? std::string("nothing laid") : s_w.why); return false; }
-        std::printf("[quad-dyntopo]   chop wave %d: %d quads, %d tips, %d rings, %d poles inside, stretch %.2f/%.2f, lean %.0f/%.0f (median/p90), %d bad\n",
-                    c, s_w.quads, s_w.tips, s_w.rings, s_w.poles_in, s_w.stretch_med, s_w.stretch_p90, s_w.lean_med, s_w.lean_p90, s_w.bad);
-        if (p.local_bad > 0 && s_w.bad >= 8 && s_w.bad > p.local_bad * s_w.quads) {
+        std::printf("[quad-dyntopo]   chop wave %d: %d quads, %d tips, %d rings, %d poles inside, stretch %.2f/%.2f, lean %.0f/%.0f (median/p90), %d bad (%.0f%%; the stroke left %.0f%% of its %d bad)\n",
+                    c, s_w.quads, s_w.tips, s_w.rings, s_w.poles_in, s_w.stretch_med, s_w.stretch_p90, s_w.lean_med, s_w.lean_p90, s_w.bad,
+                    100.0 * s_w.bad / std::max(1, s_w.quads), 100.0 * wraw_bad / std::max(1, wraw), wraw / 2);
+        if (p.local_bad > 0 && s_w.bad >= 8 && s_w.bad > p.local_bad * s_w.quads
+            && !(wraw > 0 && double(s_w.bad) / s_w.quads <= p.local_better * double(wraw_bad) / wraw)) {
             why = "wave " + std::to_string(c) + " came out " + std::to_string(s_w.bad) + " of " + std::to_string(s_w.quads) + " quads bad";
             return false;
         }
@@ -1880,6 +1907,15 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
             big_el = p.local_abs + 0.7f;
         }
     }
+    // How drawn out a quad is: its long side pair over its short one, or its long diagonal over its short one,
+    // whichever is worse. Sides alone miss a stretch that runs corner to corner: the squares go diamonds with four
+    // equal sides (the front of a pulled neck, 2026-12-08, never re-laid).
+    auto elong = [](V3 a, V3 b, V3 c, V3 d) {
+        const float s0 = len(b - a) + len(c - d), s1 = len(c - b) + len(d - a);
+        const float d0 = len(c - a), d1 = len(d - b);
+        return std::max(std::max(s0, s1) / std::max(1e-12f, std::min(s0, s1)),
+                        std::max(d0, d1) / std::max(1e-12f, std::min(d0, d1)));
+    };
     for (int f : regf) {
         const Face& F = m.F[f];
         if (F.n != 4) continue;
@@ -1892,22 +1928,14 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
         // or drawn out one way and squeezed the other (the rim of a dome where a ridge crosses earlier ones: the
         // area hardly grows, the quads go 2:1)
         if (p.local_elong > 0) {
-            auto elong = [&](V3 a, V3 b, V3 c, V3 d) {
-                const float s0 = len(b - a) + len(c - d), s1 = len(c - b) + len(d - a);
-                return std::max(s0, s1) / std::max(1e-12f, std::min(s0, s1));
-            };
             const float e0 = elong(PP(F.v[0]), PP(F.v[1]), PP(F.v[2]), PP(F.v[3]));
             const float e1 = elong(P(m, F.v[0]), P(m, F.v[1]), P(m, F.v[2]), P(m, F.v[3]));
             if (e1 > p.local_elong * e0 && e1 > 1.8f) { inT[f] = 1; ++nT; ++n_drawn; continue; }
         }
         if (big > 0) {
-            const V3 a = P(m, F.v[0]), b = P(m, F.v[1]), c = P(m, F.v[2]), d = P(m, F.v[3]);
-            const float s0 = len(b - a) + len(c - d), s1 = len(c - b) + len(d - a);
-            const float el = std::max(s0, s1) / std::max(1e-12f, std::min(s0, s1));
+            const float el = elong(P(m, F.v[0]), P(m, F.v[1]), P(m, F.v[2]), P(m, F.v[3]));
             // and this stroke added to it: a quad an earlier lay left coarse, next to finer ones, isn't stretched
-            const float t0 = len(PP(F.v[1]) - PP(F.v[0])) + len(PP(F.v[2]) - PP(F.v[3]));
-            const float t1 = len(PP(F.v[2]) - PP(F.v[1])) + len(PP(F.v[3]) - PP(F.v[0]));
-            const float el0 = std::max(t0, t1) / std::max(1e-12f, std::min(t0, t1));
+            const float el0 = elong(PP(F.v[0]), PP(F.v[1]), PP(F.v[2]), PP(F.v[3]));
             if (a1 > big && a1 > 1.1f * a0) { inT[f] = 1; ++nT; ++n_big; }
             else if (el > big_el && el > 1.1f * el0) { inT[f] = 1; ++nT; ++n_long; }
         }
@@ -2180,10 +2208,20 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
         int far_ring = 0; for (int f : fr) far_ring = std::max(far_ring, ring[f]);
         for (int t = 0; t < ntsub; ++t) if (in_r[size_t(t)] && (tface[t] < 0 || ring[tface[t]] >= far_ring)) return done("the rectangle reached the edge of the cut-out");
     }
+    // which quads the stroke left bad, per triangle (-1 = not one of the stroke's quads): the lay is judged against them
+    std::vector<signed char> tbad(static_cast<size_t>(ntsub), -1);
+    int raw = 0, raw_bad = 0;
+    for (int t = 0; t < ntsub; ++t) {
+        if (tface[t] < 0 || m.F[tface[t]].n != 4) continue;
+        const Face& F = m.F[tface[t]];
+        V3 q[4]; for (int k = 0; k < 4; ++k) q[k] = P(m, F.v[k]);
+        tbad[size_t(t)] = quad_bad(q) ? 1 : 0;
+        if (in_r[size_t(t)]) { ++raw; raw_bad += tbad[size_t(t)]; }
+    }
     patch_layout::LocalMesh out; patch_layout::LocalStats lst;
     if (chopped) {   // the blocks laid wave by wave (lay_blocks); the rest below reads only sub, in_r and out
         std::string why;
-        if (!lay_blocks(sub, rects, gv, pre, nold, p, tips, out, lst, why)) return done("chop: " + why);
+        if (!lay_blocks(sub, rects, gv, pre, nold, p, tips, tbad, out, lst, why)) return done("chop: " + why);
     } else {
         patch_layout::LocalBorder b;
         if (!patch_layout::local_border(sub, in_r, b) || !b.ok) return done("border: " + b.why);
@@ -2196,7 +2234,10 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
         if (p.local_mirror) { patch_layout::MirrorStats msx; ok = patch_layout::local_lay_mirrored(sub, in_r, b, o, out, lst, msx); }
         else ok = patch_layout::local_lay(sub, in_r, b, o, out, lst);
         if (!ok || lst.quads <= 0) return done("lay: " + (lst.why.empty() ? std::string("nothing laid") : lst.why));
-        if (p.local_bad > 0 && lst.bad >= 8 && lst.bad > p.local_bad * lst.quads)
+        std::printf("[quad-dyntopo]   lay: %d of %d quads bad (%.0f%%); the stroke left %.0f%% of its %d bad\n", lst.bad, lst.quads,
+                    100.0 * lst.bad / std::max(1, lst.quads), 100.0 * raw_bad / std::max(1, raw), raw / 2);
+        if (p.local_bad > 0 && lst.bad >= 8 && lst.bad > p.local_bad * lst.quads
+            && !(raw > 0 && double(lst.bad) / lst.quads <= p.local_better * double(raw_bad) / raw))
             return done("the lay came out " + std::to_string(lst.bad) + " of " + std::to_string(lst.quads) + " quads bad");
     }
     // 4. back into m: which of out's triangles are new (not one of the kept ones), paired into quads

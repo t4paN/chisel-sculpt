@@ -29,6 +29,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <thread>
 
@@ -150,6 +151,7 @@ struct Ev {
 struct Queue { std::vector<long> iv; std::vector<double> v; size_t pos = 0; long miss = 0; };
 struct SQueue { std::vector<long> iv; std::vector<std::vector<std::string>> v; size_t pos = 0; long miss = 0; };
 std::string g_rdir, g_rout;
+std::set<std::string> g_written;   // a replay: paths it skipped writing (the session wrote them then)
 std::vector<Ev> g_evs; size_t g_ev_pos = 0, g_pen_pos = 0;
 std::map<std::string, Queue> g_vq;
 std::map<std::string, SQueue> g_sq;
@@ -166,6 +168,7 @@ std::string g_save_path; bool g_quit = false;
 // CHISEL_REPLAY_VIDEO=<file.mp4>: the replay's frames from Record on, at 30 fps of recorded time, piped to ffmpeg
 std::string g_vid_path; FILE* g_vid = nullptr; double g_vid_next = -1; int g_vid_w = 0, g_vid_h = 0;
 long g_vid_frames = 0; bool g_vid_failed = false;
+bool g_vid_all = false;   // CHISEL_REPLAY_VIDEO_ALL=1: from launch, not from the Record mark (Record pressed only to save)
 // fallback state when a read runs past what was recorded
 double g_last_t = 0;
 double g_cx = 0, g_cy = 0;
@@ -388,6 +391,7 @@ void init(int& argc, char**& argv) {
             if (const char* sp = std::getenv("CHISEL_REPLAY_SAVE")) g_save_path = sp;
             g_quit = std::getenv("CHISEL_REPLAY_QUIT") && std::getenv("CHISEL_REPLAY_QUIT")[0] == '1';
             if (const char* vp = std::getenv("CHISEL_REPLAY_VIDEO")) g_vid_path = vp;
+            if (const char* va = std::getenv("CHISEL_REPLAY_VIDEO_ALL")) g_vid_all = std::atoi(va) != 0;
             // the recorded environment: CHISEL_* as it was (the replay's own switches stay)
             std::vector<std::string> drop;
             for (char** e = environ; *e; ++e) {
@@ -621,7 +625,39 @@ bool may_write(const char* path) {
     const std::string p = path;
     if (p.rfind(g_rout + "/", 0) == 0 || (!g_save_path.empty() && p == g_save_path) || p == "/dev/null") return true;
     std::printf("[replay] write skipped: %s\n", path);
+    g_written.insert(fs::path(p).lexically_normal().string());   // from here on, file_seen() counts it as there
     return false;
+}
+
+// The session's start on the wall clock: the folder is named for the moment Record was pressed, less the
+// recorded clock at that frame. 0 = can't tell (a renamed folder): the replay then sees the disk as it is.
+static double launch_wall() {
+    static double w = -1;
+    if (w >= 0) return w;
+    w = 0;
+    const std::string name = fs::path(g_rdir).filename().string();
+    int Y, Mo, D, h, mi, s;
+    if (g_mark_iv >= 0 && size_t(g_mark_iv) < g_iv_time.size()
+        && std::sscanf(name.c_str(), "%4d-%2d-%2d_%2d%2d%2d", &Y, &Mo, &D, &h, &mi, &s) == 6) {
+        std::tm tm{};
+        tm.tm_year = Y - 1900; tm.tm_mon = Mo - 1; tm.tm_mday = D; tm.tm_hour = h; tm.tm_min = mi; tm.tm_sec = s;
+        tm.tm_isdst = -1;
+        w = double(std::mktime(&tm)) - g_iv_time[size_t(g_mark_iv)];
+    }
+    return w;
+}
+
+bool file_seen(const std::string& path) {
+    if (!g_replay_proc || path.empty()) return true;
+    const std::string p = fs::path(path).lexically_normal().string();
+    if (p.rfind(g_rdir + "/", 0) == 0 || g_written.count(p)) return true;   // the recording's own copies; saved by now
+    const double lw = launch_wall();
+    struct statx sx;
+    if (lw <= 0 || statx(AT_FDCWD, p.c_str(), 0, STATX_BTIME | STATX_MTIME, &sx) != 0) return true;
+    // Made after the session started (born, not modified: a save writes over a file in place, so an old file
+    // overwritten since keeps its birth time; without one, the last change stands in).
+    const statx_timestamp& t = (sx.stx_mask & STATX_BTIME) ? sx.stx_btime : sx.stx_mtime;
+    return double(t.tv_sec) + t.tv_nsec * 1e-9 < lw;
 }
 
 double value(const char* name, double v) {
@@ -701,7 +737,7 @@ void frame_state(long verts, long tris, int level, long edits) {
 // frame and a recorded pause repeats the last one (pauses held to 2 s: an idle minute isn't worth watching).
 int video_frames_due() {
     if (!g_replay || g_vid_path.empty() || g_vid_failed || !on_main()) return 0;
-    if (g_mark_iv >= 0 && g_iv < g_mark_iv) return 0;   // before Record: not part of the recording
+    if (g_mark_iv >= 0 && g_iv < g_mark_iv && !g_vid_all) return 0;   // before Record: not part of the recording
     if (g_iv < 0 || size_t(g_iv) >= g_iv_time.size()) return 0;
     const double t = g_iv_time[size_t(g_iv)];
     if (g_vid_next < 0) g_vid_next = t;
@@ -883,6 +919,7 @@ bool play_last(std::string& msg) { msg = "Not available in this build"; return f
 bool have_recordings() { return false; }
 std::string file_in(const std::string& path) { return path; }
 bool may_write(const char*) { return true; }
+bool file_seen(const std::string&) { return true; }
 double value(const char*, double v) { return v; }
 void strings(const char*, std::vector<std::string>&) {}
 bool job_done(const char*, const std::atomic<bool>& done) { return done.load(); }

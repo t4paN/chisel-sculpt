@@ -2,6 +2,14 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-08 — Quad dyntopo: detail slider, slanted stretches; replays fast and past the save dialog
+- A "re-laid quads ×" slider under Re-lay pulled areas sets how big the re-laid quads are against the quads around the stroke: lower gives finer detail (nostrils, ears), higher fewer, bigger quads.
+- A quad stretched along its diagonal counts as stretched: its four sides stay equal, so the side test alone missed the slanted bands a pull leaves on a neck.
+- The re-lay log says how bad the stroke had left the area next to how bad the lay came out. Dev: `CHISEL_QDT_BETTER=x` keeps a lay whose bad share is at most x times the stroke's own; off by default, as such lays swirl against the grid around them.
+- Replays run as fast as frames go: they no longer wait out the idle pauses or the screen's refresh.
+- A replay sees files as the session did: ones made after the session started stay out of the save dialog's list and its overwrite check until the replay saves them, so a save no longer stops on an "overwrite?" the session never saw.
+- Dev: `CHISEL_REPLAY_VIDEO_ALL=1` writes the video from launch, not from the Record mark.
+
 ## 2026-12-08 — Quad dyntopo: graded re-lay edges, second try for refused lays
 - A re-laid area's quads grade from the size of the quads around it to their own over a few rows, instead of the rows along its edge coming out squeezed.
 - A re-lay laid in blocks that the bad-lay check throws away is tried once more as one piece, and kept if that passes: small blocks on Clay walls came out sheared where the whole piece is clean.

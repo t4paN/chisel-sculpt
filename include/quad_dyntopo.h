@@ -107,6 +107,12 @@ struct Params {
     // more, is thrown away and the stroke left as it is: a swirled block folds under itself where the raw stroke was
     // fine. 0 = keep whatever comes out.
     float local_bad     = 0.2f;
+    // ...unless it beats what the stroke left: its bad share at most this x the share of the stroke's own quads there.
+    // Round a pulled neck the kept quads are 2:1 already, the lay's rim rows can't do better than them, and the quads
+    // it replaced were nearly all past 2:1 (2026-12-08: 23% bad laid where the stroke left 94%). 0 = judge on local_bad
+    // alone. OFF: what it lets through has squarer quads but swirls against the kept grid or laddered a thin strip,
+    // where the stroke had left an even 2:1 grid (CHISEL_QDT_BETTER=0.6 tries it).
+    float local_better  = 0.0f;
 };
 
 // What a stroke has refined so far: the faces it made, and the ones still waiting on an odd side count.

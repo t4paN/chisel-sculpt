@@ -2148,6 +2148,9 @@ void IGFD::FileManager::ScanDir(const FileDialogInternal& vFileDialogInternal, c
 
         const auto& files = m_FileSystemPtr->ScanDirectory(path);
         for (const auto& file : files) {
+#ifdef IGFD_FILE_SEEN
+            if (file.fileNameExt != ".." && !IGFD_FILE_SEEN(path + IGFD::Utils::GetPathSeparator() + file.fileNameExt)) continue;
+#endif
             m_AddFile(vFileDialogInternal, path, file.fileNameExt, file.fileType);
         }
 
@@ -2168,6 +2171,9 @@ void IGFD::FileManager::m_ScanDirForPathSelection(const FileDialogInternal& vFil
         const auto& files = m_FileSystemPtr->ScanDirectory(path);
         for (const auto& file : files) {
             if (file.fileType.isDir()) {
+#ifdef IGFD_FILE_SEEN
+                if (file.fileNameExt != ".." && !IGFD_FILE_SEEN(path + IGFD::Utils::GetPathSeparator() + file.fileNameExt)) continue;
+#endif
                 m_AddPath(vFileDialogInternal, path, file.fileNameExt, file.fileType);
             }
         }
@@ -4840,7 +4846,12 @@ bool IGFD::FileDialog::m_Confirm_Or_OpenOverWriteFileDialog_IfNeeded(bool vLastA
     if ((m_FileDialogInternal.okResultToConfirm || (m_FileDialogInternal.isOk && vLastAction)) && (m_FileDialogInternal.getDialogConfig().flags & ImGuiFileDialogFlags_ConfirmOverwrite)) {
         if (m_FileDialogInternal.isOk)  // catched only one time
         {
-            if (!m_FileDialogInternal.fileManager.GetFileSystemInstance()->IsFileExist(GetFilePathName()))  // not existing => quit dialog
+            const std::string fpn = GetFilePathName();
+            bool exists = m_FileDialogInternal.fileManager.GetFileSystemInstance()->IsFileExist(fpn);
+#ifdef IGFD_FILE_SEEN
+            exists = exists && IGFD_FILE_SEEN(fpn);
+#endif
+            if (!exists)  // not existing => quit dialog
             {
                 m_QuitFrame();
                 return true;

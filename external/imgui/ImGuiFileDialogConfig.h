@@ -1,5 +1,11 @@
 #pragma once
 
+// Chisel: a session replay asks the recorder whether a file was there when the session ran
+// (recorder::file_seen), so the list and the "overwrite?" check come out as they did then.
+#include <string>
+namespace recorder { bool file_seen(const std::string& path); }
+#define IGFD_FILE_SEEN(path) recorder::file_seen(path)
+
 // Chisel: dialogs start sorted newest first (Date, descending); the user's own pick is then
 // remembered in imgui.ini (see the fixed table id in m_DrawFileListView).
 #define defaultSortField FIELD_DATE

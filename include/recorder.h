@@ -17,7 +17,8 @@
 // <folder>/replay-out/ is skipped (the writer is told it worked). CHISEL_REPLAY_SAVE=<path.chisel>: save the
 // scene when it ends; CHISEL_REPLAY_QUIT=1: then quit. The scene's vertex / triangle count after every change
 // is checked against the recording: the first difference is printed as "[replay] DIVERGED".
-// CHISEL_REPLAY_VIDEO=<file.mp4> (GL build, needs ffmpeg): the frames from Record on, as a video.
+// CHISEL_REPLAY_VIDEO=<file.mp4> (GL build, needs ffmpeg): the frames from Record on, as a video
+// (CHISEL_REPLAY_VIDEO_ALL=1: from launch, for a session saved by pressing Record and Stop at its end).
 #include <atomic>
 #include <string>
 #include <vector>
@@ -44,6 +45,10 @@ bool have_recordings();
 std::string file_in(const std::string& path);
 // False in a replay for a path outside its own folder: the caller skips the write and carries on as if it worked.
 bool may_write(const char* path);
+// For a file that exists now: false in a replay if it didn't exist when the session ran (made after it started,
+// and not yet saved by the replay itself). The save dialog's list and its "overwrite?" check ask this, so a replay
+// meets the same dialogs the session did.
+bool file_seen(const std::string& path);
 // Things the app reads from outside its input: recorded in order; a replay returns the recorded ones.
 double value(const char* name, double v);
 void   strings(const char* name, std::vector<std::string>& v);

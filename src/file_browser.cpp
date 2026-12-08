@@ -43,7 +43,7 @@ std::string next_incremental_path(const std::string& path, const std::string& ex
         std::snprintf(suffix, sizeof(suffix), "_%03d", i);
         const std::string cand = stem + suffix + ext;
         std::error_code ec;
-        if (!std::filesystem::exists(cand, ec)) return cand;
+        if (!std::filesystem::exists(cand, ec) || !recorder::file_seen(cand)) return cand;   // a replay: as the session saw it
     }
     return stem + "_9999" + ext;   // series exhausted: overwrite the last one
 }

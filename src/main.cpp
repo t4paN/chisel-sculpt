@@ -523,7 +523,8 @@ int main(int argc, char* argv[]) {
     std::printf("Chisel Weasel %s (WebGPU)\n", CHISEL_VERSION);
 #else
     glfwMakeContextCurrent(window);
-    glfwSwapInterval(bench::vsync() ? 1 : 0); // vsync (off only for a CHISEL_PERF_VSYNC=0 run)
+    // vsync (off for a CHISEL_PERF_VSYNC=0 run, and for a replay: it plays as fast as frames go)
+    glfwSwapInterval(bench::vsync() && !recorder::replaying() ? 1 : 0);
 
     // Load OpenGL
     if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress)) {
@@ -1020,7 +1021,8 @@ int main(int argc, char* argv[]) {
         // After an idle (skipped) frame, sleep until an event instead of spinning; the
         // timeout keeps the signal/close checks and settings autosave ticking. The web
         // can't block — the browser's rAF paces it and a skipped frame costs ~nothing.
-        if (idle_last_frame) glfwWaitEventsTimeout(0.1);
+        // A replay's input doesn't come through GLFW, so it would sleep the whole timeout on every idle frame.
+        if (idle_last_frame && !recorder::replaying()) glfwWaitEventsTimeout(0.1);
         else
 #endif
         glfwPollEvents();

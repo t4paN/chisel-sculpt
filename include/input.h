@@ -447,6 +447,7 @@ struct InputState {
     float quad_dyntopo_grow = 1.5f;
     bool  quad_dyntopo_horns = false;  // lay a pulled-out tube again as rings instead of cutting it (off by default)
     bool  quad_dyntopo_relay = true;   // lay the stretched area again as patches of the grid (local Patch Layout); the row cuts are parked
+    float quad_dyntopo_size = 1.2f;    // re-laid quads' size against the quads round them (Params::local_size): lower = more detail
 
     // Viewport projection. Orthographic is the default and stays that way: it is what
     // every version shipped and what the brush feel was tuned against. Perspective is
