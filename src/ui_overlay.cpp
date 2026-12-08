@@ -1783,12 +1783,12 @@ void draw_settings_menu_items(InputState& input, MultiresInfo mres, bool sync_ta
                                  "Off: only Rebuild pulled horns below changes the quads.");
             if (input.quad_dyntopo_relay) {
                 ImGui::SetNextItemWidth(mw);
-                ImGui::SliderFloat("##qdtSize", &input.quad_dyntopo_size, 0.5f, 2.0f, "re-laid quads x%.2f");
+                ImGui::SliderFloat("##qdtSize", &input.quad_dyntopo_size, 1.0f, 2.9f, "re-laid quads x%.2f");
                 if (ImGui::IsItemHovered())
                     ui_skin_menu_tip("How big the re-laid quads are against the quads\n"
-                                     "around the stroke. Lower = smaller quads, more detail\n"
-                                     "(nostrils, ears); higher = fewer, bigger quads.\n"
-                                     "x1 = the same size. Ctrl+click to type a value.");
+                                     "around the stroke: x1 = the same size, higher = fewer,\n"
+                                     "bigger quads. Same setting as the brush panel's\n"
+                                     "Dynamic topology meter. Ctrl+click to type a value.");
             }
             ImGui::Checkbox("Rebuild pulled horns", &input.quad_dyntopo_horns);
             if (ImGui::IsItemHovered())

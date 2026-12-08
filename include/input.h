@@ -1,6 +1,7 @@
 #pragma once
 #include <cctype>
 #include <cstring>
+#include <cmath>
 #include <GLFW/glfw3.h>
 #include <cstdint>
 #include <string>
@@ -448,6 +449,29 @@ struct InputState {
     bool  quad_dyntopo_horns = false;  // lay a pulled-out tube again as rings instead of cutting it (off by default)
     bool  quad_dyntopo_relay = true;   // lay the stretched area again as patches of the grid (local Patch Layout); the row cuts are parked
     float quad_dyntopo_size = 1.2f;    // re-laid quads' size against the quads round them (Params::local_size): lower = more detail
+    // The brush panel's "Dynamic topology" meter, 0..1: 0 = off; on, it sets the re-laid quads' size on a log scale:
+    // 50% = x1.2 (the default), 100% = x1.0 (the quads round the stroke), near 0 = x2.9 (coarsest). Finer than x1
+    // waits for density steps along the lay's rim: the rings that add quads now stack poles at its corners.
+    // Same switch as the menu's.
+    float dyntopo_feel() const {
+        if (!quad_dyntopo) return 0.0f;
+        const float s = quad_dyntopo_size;
+        const float t = s <= 1.2f ? 0.5f + 0.5f * std::log(s / 1.2f) / std::log(1.0f / 1.2f)
+                                  : 0.5f - 0.5f * std::log(s / 1.2f) / std::log(2.9f / 1.2f);
+        return t < 0.01f ? 0.01f : (t > 1.0f ? 1.0f : t);
+    }
+    void set_dyntopo_feel(float t) {
+        quad_dyntopo = t >= 0.01f;
+        if (!quad_dyntopo) return;
+        t = t > 1.0f ? 1.0f : t;
+        quad_dyntopo_size = t >= 0.5f ? 1.2f * std::pow(1.0f / 1.2f, (t - 0.5f) / 0.5f)
+                                      : 1.2f * std::pow(2.9f / 1.2f, (0.5f - t) / 0.5f);
+    }
+    // Brushes that change the shape, so dyntopo follows their strokes: the meter shows for these.
+    bool dyntopo_brush() const {
+        return interaction_mode == InteractionMode::EDIT && current_brush != BrushType::PAINT
+            && current_brush != BrushType::STIPPLE && current_brush != BrushType::MASK;
+    }
 
     // Viewport projection. Orthographic is the default and stays that way: it is what
     // every version shipped and what the brush feel was tuned against. Perspective is

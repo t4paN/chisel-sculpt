@@ -1855,7 +1855,7 @@ void app_quad_dyntopo_after_stroke(App& a) {
     p.turn_cost = 10.0f;
     p.regrid = input.quad_dyntopo_horns;
     p.local_lay = input.quad_dyntopo_relay;
-    p.local_size = input.quad_dyntopo_size;
+    p.local_size = std::max(1.0f, input.quad_dyntopo_size);   // finer waits for density steps on the rim (input.h)
     p.local_mirror = input.mirror_x;
     if (const char* e = std::getenv("CHISEL_QDT_MARGIN")) p.local_margin = std::atoi(e);   // dev: rectangle margin
     if (const char* e = std::getenv("CHISEL_QDT_CHOP")) p.local_chop = std::atoi(e) != 0;   // dev: 0 = no chop at poles

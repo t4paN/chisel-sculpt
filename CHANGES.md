@@ -3,7 +3,8 @@
 Short, chronological log of notable changes. Newest on top.
 
 ## 2026-12-08 — Quad dyntopo: detail slider, slanted stretches; replays fast and past the save dialog
-- A "re-laid quads ×" slider under Re-lay pulled areas sets how big the re-laid quads are against the quads around the stroke: lower gives finer detail (nostrils, ears), higher fewer, bigger quads.
+- A Dynamic topology meter in the brush panel, for the brushes that change the shape: 0 turns quad dyntopo off, above 0 turns it on and sets how big the re-laid quads are against the quads around the stroke (100% = the same size, lower = fewer, bigger quads). The same setting shows as "re-laid quads ×" under Re-lay pulled areas.
+- Finer than the quads around the stroke is held back for now: the rings that would add the extra quads stack poles at the lay's corners, and most such lays came out too bad to keep.
 - A quad stretched along its diagonal counts as stretched: its four sides stay equal, so the side test alone missed the slanted bands a pull leaves on a neck.
 - The re-lay log says how bad the stroke had left the area next to how bad the lay came out. Dev: `CHISEL_QDT_BETTER=x` keeps a lay whose bad share is at most x times the stroke's own; off by default, as such lays swirl against the grid around them.
 - Replays run as fast as frames go: they no longer wait out the idle pauses or the screen's refresh.

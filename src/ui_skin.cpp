@@ -2069,15 +2069,17 @@ void meter_widget(const char* id, InputState& in, int which, float w, float k = 
     const bool dragging = held && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 2.0f);
     if (held) set_feel(in, which, (ImGui::GetIO().MousePos.x - p.x) / w);
 
-    static const char* keys[6]   = {"S", "W", "A", "O", "A", "W"};
-    static const char* labels[6] = {"Size", "Strength", "Hardness", "Spacing", "Rings", "Density"};
-    const float vals[6] = {in.brush_size / 500.0f, in.brush_strength,
+    static const char* keys[7]   = {"S", "W", "A", "O", "A", "W", ""};
+    static const char* labels[7] = {"Size", "Strength", "Hardness", "Spacing", "Rings", "Density", "Dynamic topology"};
+    const float vals[7] = {in.brush_size / 500.0f, in.brush_strength,
                            in.brush_hardness, in.brush_spacing,
-                           (float)(in.retopo_rings - 1) / 7.0f, (in.retopo_density - 0.1f) / 1.9f};
+                           (float)(in.retopo_rings - 1) / 7.0f, (in.retopo_density - 0.1f) / 1.9f,
+                           in.dyntopo_feel()};
     char value[16];
     if (which == 0)      std::snprintf(value, sizeof value, "%.0f", in.brush_size);
     else if (which == 4) std::snprintf(value, sizeof value, "%d", in.retopo_rings);
     else if (which == 5) std::snprintf(value, sizeof value, "%.1fx", in.retopo_density);
+    else if (which == 6 && !in.quad_dyntopo) std::snprintf(value, sizeof value, "Off");
     else                 std::snprintf(value, sizeof value, "%.0f%%", vals[which] * 100.0f);
 
     if (g_dos) {
@@ -2093,13 +2095,17 @@ void meter_widget(const char* id, InputState& in, int which, float w, float k = 
         text_at(dl, UiFont::Mono, fpx, ImVec2(p.x + w - v.x, ty), cga::light_green, value);
         return;
     }
-    // key badge
-    ImVec2 b0(p.x, p.y + 2.0f * k), b1(p.x + 16.0f * k, p.y + 18.0f * k);
-    dl->AddRect(b0, b1, IM_COL32(255, 255, 255, 51), 4.0f * k);
-    ImVec2 ks = text_size(UiFont::Mono, 10.0f * k, keys[which]);
-    text_at(dl, UiFont::Mono, 10.0f * k, ImVec2(b0.x + (16.0f * k - ks.x) * 0.5f, b0.y + (16.0f * k - ks.y) * 0.5f), kText, keys[which]);
+    // key badge (none for a meter without a hold key: its label starts at the edge)
+    float lx = p.x;
+    if (keys[which][0]) {
+        ImVec2 b0(p.x, p.y + 2.0f * k), b1(p.x + 16.0f * k, p.y + 18.0f * k);
+        dl->AddRect(b0, b1, IM_COL32(255, 255, 255, 51), 4.0f * k);
+        ImVec2 ks = text_size(UiFont::Mono, 10.0f * k, keys[which]);
+        text_at(dl, UiFont::Mono, 10.0f * k, ImVec2(b0.x + (16.0f * k - ks.x) * 0.5f, b0.y + (16.0f * k - ks.y) * 0.5f), kText, keys[which]);
+        lx += 24.0f * k;
+    }
     ImVec2 ls = text_size(UiFont::Sans, 13.0f * k, labels[which]);
-    text_at(dl, UiFont::Sans, 13.0f * k, ImVec2(p.x + 24.0f * k, p.y + 10.0f * k - ls.y * 0.5f), kText, labels[which]);
+    text_at(dl, UiFont::Sans, 13.0f * k, ImVec2(lx, p.y + 10.0f * k - ls.y * 0.5f), kText, labels[which]);
     ImVec2 vs = text_size(UiFont::Mono, 13.0f * k, value);
     text_at(dl, UiFont::Mono, 13.0f * k, ImVec2(p.x + w - vs.x, p.y + 10.0f * k - vs.y * 0.5f), kText, value);
     const float target = std::max(0.0f, std::min(1.0f, vals[which]));
@@ -2107,7 +2113,7 @@ void meter_widget(const char* id, InputState& in, int which, float w, float k = 
     if (dragging) spring_reset(sid, target);
     // A hold-key (S/W/A/O) drag leaves the bar where it was; on release it springs to
     // the new value at twice the click speed (4x the stiffness, same damping).
-    static bool after_key[6] = {};
+    static bool after_key[7] = {};
     float pct;
     if (in.slider_mode != InputState::SliderMode::NONE && g_springs[sid].init) {
         after_key[which] = true;
@@ -2281,6 +2287,7 @@ float brush_panel(InputState& input, int win_h) {
         heading(input.brush_name(), " - Tool Options");
         static const char* ids[4] = {"##mS", "##mW", "##mA", "##mO"};
         for (int i = 0; i < 4; i++) meter_widget(ids[i], input, i, w, k, !can_grow || big);
+        if (input.dyntopo_brush()) meter_widget("##mDyn", input, 6, w, k, !can_grow || big);
     }
     if (can_grow) {
         const ImGuiIO& io = ImGui::GetIO();
@@ -2706,6 +2713,7 @@ void set_feel(InputState& in, int which, float t) {
                 in.per_brush[(int)slot].spacing = in.brush_spacing; break;
         case 4: in.retopo_rings = 1 + (int)std::lround(t * 7.0f); break;
         case 5: in.retopo_density = 0.1f + std::round(t * 19.0f) / 10.0f; break;
+        case 6: in.set_dyntopo_feel(t); break;
     }
 }
 
@@ -2823,6 +2831,18 @@ void y2k_top(InputState& in, int W, const SkinStats& st) {
         // Retopo and the seam brush draw with the brush ring, so Size (only) stays live there.
         const bool retopo_size = i == 0 && in.interaction_mode == InputState::InteractionMode::RETOPO;
         if (t >= 0.0f && (editing || retopo_size)) set_feel(in, i, t);
+        x += sw + 14.0f;
+    }
+    // Dynamic topology, for the brushes that change the shape (no hold key: set_feel's slot 6).
+    if (in.dyntopo_brush() && x + 168.0f <= w - 10.0f) {
+        const float sw = 168.0f;
+        char val[12];
+        if (in.quad_dyntopo) std::snprintf(val, sizeof val, "%.0f", in.dyntopo_feel() * 100.0f);
+        else                 std::snprintf(val, sizeof val, "Off");
+        ytext(dl, true, 11.0f, ImVec2(x, cy - 17), y2k::text, "Dynamic topology");
+        ytext(dl, true, 11.0f, ImVec2(x + sw - ysize(true, 11.0f, val).x, cy - 17), y2k::value, val);
+        const float t = y2k_track("##ysDyn", dl, ImVec2(x, cy + 1), sw, 14.0f, in.dyntopo_feel(), nullptr);
+        if (t >= 0.0f) set_feel(in, 6, t);
         x += sw + 14.0f;
     }
     // Autosmooth checkbox.
