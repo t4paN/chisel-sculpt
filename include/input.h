@@ -450,13 +450,13 @@ struct InputState {
     bool  quad_dyntopo_relay = true;   // lay the stretched area again as patches of the grid (local Patch Layout); the row cuts are parked
     float quad_dyntopo_size = 1.2f;    // re-laid quads' size against the quads round them (Params::local_size): lower = more detail
     // The brush panel's "Dynamic topology" meter, 0..1: 0 = off; on, it sets the re-laid quads' size on a log scale:
-    // 50% = x1.2 (the default), 100% = x1.0 (the quads round the stroke), near 0 = x2.9 (coarsest). Finer than x1
-    // waits for density steps along the lay's rim: the rings that add quads now stack poles at its corners.
+    // 50% = x1.2 (the default), 100% = x0.5 (finest: the lay's rim steps the density up with Pi joins),
+    // near 0 = x2.9 (coarsest).
     // Same switch as the menu's.
     float dyntopo_feel() const {
         if (!quad_dyntopo) return 0.0f;
         const float s = quad_dyntopo_size;
-        const float t = s <= 1.2f ? 0.5f + 0.5f * std::log(s / 1.2f) / std::log(1.0f / 1.2f)
+        const float t = s <= 1.2f ? 0.5f + 0.5f * std::log(s / 1.2f) / std::log(0.5f / 1.2f)
                                   : 0.5f - 0.5f * std::log(s / 1.2f) / std::log(2.9f / 1.2f);
         return t < 0.01f ? 0.01f : (t > 1.0f ? 1.0f : t);
     }
@@ -464,7 +464,7 @@ struct InputState {
         quad_dyntopo = t >= 0.01f;
         if (!quad_dyntopo) return;
         t = t > 1.0f ? 1.0f : t;
-        quad_dyntopo_size = t >= 0.5f ? 1.2f * std::pow(1.0f / 1.2f, (t - 0.5f) / 0.5f)
+        quad_dyntopo_size = t >= 0.5f ? 1.2f * std::pow(0.5f / 1.2f, (t - 0.5f) / 0.5f)
                                       : 1.2f * std::pow(2.9f / 1.2f, (0.5f - t) / 0.5f);
     }
     // Brushes that change the shape, so dyntopo follows their strokes: the meter shows for these.

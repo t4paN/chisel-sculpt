@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-08 — Quad dyntopo: Π joins for finer lays, refused lays leave the stroke alone
+- A lay finer than the quads around it steps up in density at its rim: a second ring just inside the border where one quad meets two through a fan quad (a Π join), spread evenly along each side and kept off the corners, with facing sides given the same number so the middle is one plain finer grid. Before, the extra quads came from rings inside the patch whose poles all stacked at its corners. Dev: `CHISEL_LOCAL_NOJOINS=1` brings the rings back.
+- The Dynamic topology meter goes finer again: 100% = half the size of the quads around the stroke.
+- With the re-lay on, a stroke whose lay is refused (or that stretched nothing far enough) is left as sculpted: the square-up no longer runs on its own and slides the stretched quads about. Dev: `CHISEL_QDT_SQUARE_UNLAID=1` squares up anyway.
+
 ## 2026-12-08 — Quad dyntopo: detail slider, slanted stretches; replays fast and past the save dialog
 - A Dynamic topology meter in the brush panel, for the brushes that change the shape: 0 turns quad dyntopo off, above 0 turns it on and sets how big the re-laid quads are against the quads around the stroke (100% = the same size, lower = fewer, bigger quads). The same setting shows as "re-laid quads ×" under Re-lay pulled areas.
 - Finer than the quads around the stroke is held back for now: the rings that would add the extra quads stack poles at the lay's corners, and most such lays came out too bad to keep.

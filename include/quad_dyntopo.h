@@ -113,6 +113,10 @@ struct Params {
     // alone. OFF: what it lets through has squarer quads but swirls against the kept grid or laddered a thin strip,
     // where the stroke had left an even 2:1 grid (CHISEL_QDT_BETTER=0.6 tries it).
     float local_better  = 0.0f;
+    // With the re-lay on and no lay kept (refused, or nothing stretched that far), square-up is skipped too: the
+    // stroke stays as sculpted. Squaring alone slid the stretched quads about and read as "it only smoothed"
+    // (user, 2026-12-08). true = square up anyway (the old way; CHISEL_QDT_SQUARE_UNLAID=1).
+    bool  square_unlaid = false;
 };
 
 // What a stroke has refined so far: the faces it made, and the ones still waiting on an odd side count.

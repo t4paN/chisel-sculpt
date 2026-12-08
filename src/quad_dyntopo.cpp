@@ -2457,6 +2457,9 @@ PenUp pen_up(Mesh& q, std::vector<int>& region, const std::vector<float>& pre0, 
     }
     const std::vector<float>& pre = *prep;
     const std::vector<float>& before = *befp;
+#if !defined(QDT_STANDALONE) || defined(QDT_LOCAL_LAY)
+    if (p.local_lay && st.regrid.why && !p.square_unlaid) return st;   // no lay kept: the stroke as sculpted (Params)
+#endif
     // Square up first: a pull diagonal to the grid makes diamonds, and cutting a diamond only makes smaller
     // diamonds. Squares first, then the cuts restore the density, then square up what the cuts made.
     float qsize = 0;

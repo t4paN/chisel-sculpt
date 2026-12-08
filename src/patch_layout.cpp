@@ -4786,6 +4786,11 @@ static bool local_lay_once(const LocalMesh& m, const std::vector<char>& in_r, co
         //    inward one: an extra quad fills it; else 1), the inner loop as it comes out, the ring's quads
         std::vector<int> sp(static_cast<size_t>(n), 1);
         std::vector<int> ipar;                         // inner loop: each point's B vertex (its corner, for a turn)
+        // With Pi joins, a second ring: the support ring's inner loop (ring 1, n1 points, ids encoded -1 - e until
+        // the fill's ids are known) carries the joins, and ring 2's inner loop is what the patch fills.
+        std::vector<int> l1par;                        // ring 1's points' B vertices
+        std::vector<std::array<int, 3>> l1kids;        // ring 1 point -> its ring 2 points (first, last, -)
+        int n1 = 0;
         std::vector<std::array<int, 4>> quads;
         int c_out = 0, c_in = 0;
         if (o.support) {
@@ -4825,7 +4830,7 @@ static bool local_lay_once(const LocalMesh& m, const std::vector<char>& in_r, co
         } else {
             for (int i = 0; i < n; ++i) ipar.push_back(i);
         }
-        const int ni = int(ipar.size());
+        int ni = int(ipar.size());   // grows with the Pi joins' ring (2a)
         auto inner_id = [&](int e) { return o.support ? n + e : e; };
         if (ni < 4 || (ni & 1)) {
             ++st.skipped; std::snprintf(why, sizeof why, "piece %d: inner loop of %d points", c, ni);
@@ -4848,7 +4853,7 @@ static bool local_lay_once(const LocalMesh& m, const std::vector<char>& in_r, co
             }
             if (std::fabs(L[0] + L[1] + L[2] + L[3] - tot) > 1e-6 * tot) return kInf;
             double cost = std::pow((L[0] - L[2]) / (L[0] + L[2]), 2) + std::pow((L[1] - L[3]) / (L[1] + L[3]), 2);
-            const double ra = 0.5 * (cnt[0] + cnt[2]) + (o.support ? 2 : 0), rb = 0.5 * (cnt[1] + cnt[3]) + (o.support ? 2 : 0);
+            const double ra = 0.5 * (cnt[0] + cnt[2]) + (o.support ? (n1 ? 4 : 2) : 0), rb = 0.5 * (cnt[1] + cnt[3]) + (o.support ? (n1 ? 4 : 2) : 0);
             const V3 M0 = arc_mid(ipar[size_t(q[0])], L[0]), M1 = arc_mid(ipar[size_t(q[1])], L[1]);
             const V3 M2 = arc_mid(ipar[size_t(q[2])], L[2]), M3 = arc_mid(ipar[size_t(q[3])], L[3]);
             const double c02 = std::log(((L[0] + L[2]) / (2 * ra)) / std::max(1e-300, norm(M0 - M2) / rb));
@@ -4861,7 +4866,7 @@ static bool local_lay_once(const LocalMesh& m, const std::vector<char>& in_r, co
             cost += 0.15 * (std::abs(cnt[0] - cnt[2]) + std::abs(cnt[1] - cnt[3]));
             return cost;
         };
-        const int half = ni / 2;
+        int half = ni / 2;
         double bestc = kInf; int Q[4] = {-1, -1, -1, -1};
         for (int q0 = 0; q0 < ni; ++q0)          // facing sides equal: a plain grid
             for (int a = 1; a < half; ++a) {
@@ -4890,6 +4895,55 @@ static bool local_lay_once(const LocalMesh& m, const std::vector<char>& in_r, co
         if (Q[0] < 0) {
             ++st.skipped; std::snprintf(why, sizeof why, "piece %d: no patch corners fit", c);
             st.why += (st.why.empty() ? "" : "; ") + std::string(why); continue;
+        }
+        // 2a. Pi joins: a lay finer than B (detail > 1) gets its extra rows from a second ring here, not from rings
+        //     inside the patch (2b), whose pole pairs all sit at its corners, stacked there or strung down its
+        //     diagonals (user, 2026-12-08: "the poles get the brunt"). The support ring's inner loop (ring 1)
+        //     plays B for ring 2: one point in per ring-1 point, three at a join (a fan quad: the ring-1 point and
+        //     its three; 2 fine edges where 1 was, a 5 on ring 1 and a 3 on ring 2 once relaxed). Picked per side
+        //     of the patch just chosen, so its corners stay where they are and facing sides come out the same
+        //     count (a plain grid); evenly along each side, 2 or more apart, off the corners. Ring 1's points get
+        //     their ids once the fill's are known (encoded -1 - e till then).
+        if (o.support && o.detail > 1.05 && !std::getenv("CHISEL_LOCAL_NOJOINS")) {
+            const double ratio = std::sqrt(o.detail);
+            int cn[4];
+            for (int k = 0; k < 4; ++k) cn[k] = ((Q[(k + 1) % 4] - Q[k]) % ni + ni) % ni;
+            std::vector<char> jn(static_cast<size_t>(ni), 0);
+            int nj = 0, nwant = 0;
+            for (int pr = 0; pr < 2; ++pr) {
+                const int tgt = int(std::lround(0.5 * (cn[pr] + cn[pr + 2]) * ratio));
+                for (int k : {pr, pr + 2}) {
+                    const int w = std::max(0, int(std::lround(0.5 * (tgt - cn[k]))));
+                    const int jk = std::min(w, (cn[k] - 1) / 2);
+                    nwant += w;
+                    for (int i = 0; i < jk; ++i) {
+                        const int e = (Q[k] + 1 + int((i + 0.5) * (cn[k] - 1) / jk)) % ni;
+                        if (!jn[size_t(e)]) { jn[size_t(e)] = 1; ++nj; }
+                    }
+                }
+            }
+            if (nj > 0) {
+                l1par = ipar; n1 = ni;
+                for (auto& qd : quads) for (int& v : qd) if (v >= n) v = -1 - (v - n);
+                ipar.clear();
+                l1kids.assign(static_cast<size_t>(n1), {-1, -1, -1});
+                auto newI2 = [&](int par) { ipar.push_back(par); return n + int(ipar.size()) - 1; };
+                auto L1 = [&](int e) { return -1 - ((e % n1 + n1) % n1); };
+                for (int e = 0; e < n1; ++e) {
+                    const int par = l1par[size_t(e)];
+                    const int a = newI2(par);
+                    int z = a;
+                    if (jn[size_t(e)]) { const int mid = newI2(par); z = newI2(par); quads.push_back({a, L1(e), z, mid}); }
+                    l1kids[size_t(e)] = {a, z, 0};
+                    if (e > 0) quads.push_back({L1(e - 1), L1(e), a, l1kids[size_t(e - 1)][1]});
+                }
+                quads.push_back({L1(n1 - 1), L1(0), l1kids[0][0], l1kids[size_t(n1 - 1)][1]});
+                for (int k = 0; k < 4; ++k) Q[k] = l1kids[size_t(Q[k])][0] - n;   // the corners, one ring in
+                ni = int(ipar.size()); half = ni / 2;
+                std::copy(Q, Q + 4, Qg);
+                std::printf("[local-lay] piece %d: %d Pi joins (wanted %d; patch sides %d %d %d %d one ring out, detail %.2f)\n",
+                            c, nj, nwant, cn[0], cn[1], cn[2], cn[3], o.detail);
+            }
         }
         // 2b. size (C3): how many quads the region wants at B's own spacing; the border alone gives the support loop
         //     plus a x b. Short of that, the patch is a plain grid with closed rows added inside it: rings (a row
@@ -4970,7 +5024,8 @@ static bool local_lay_once(const LocalMesh& m, const std::vector<char>& in_r, co
         //    the domain: a rectangle as long as the facing sides; B round its edge by length, the ring one cell
         //    deep, the fill (made in the unit square) scaled inside it
         const double DW = 0.5 * (SL[0] + SL[2]), DH = 0.5 * (SL[1] + SL[3]);
-        const double del = o.support ? 0.5 * (DW / (0.5 * (cnt[0] + cnt[2]) + 2) + DH / (0.5 * (cnt[1] + cnt[3]) + 2)) : 0.0;
+        const int rr = n1 ? 2 : 1;   // rings between B and the fill (2 with Pi joins)
+        const double del = o.support ? rr * 0.5 * (DW / (0.5 * (cnt[0] + cnt[2]) + 2 * rr) + DH / (0.5 * (cnt[1] + cnt[3]) + 2 * rr)) : 0.0;
         using V2 = chords::V2;
         const V2 corner[4] = {{0, 0}, {DW, 0}, {DW, DH}, {0, DH}};
         std::vector<std::pair<int, V2>> border;
@@ -5300,6 +5355,22 @@ static bool local_lay_once(const LocalMesh& m, const std::vector<char>& in_r, co
             }
         }
         for (const auto& fq : fl.Q) quads.push_back({fid[size_t(fq[0])], fid[size_t(fq[1])], fid[size_t(fq[2])], fid[size_t(fq[3])]});
+        if (n1) {
+            std::vector<V2> bdom(static_cast<size_t>(n));
+            for (const auto& bp : border) {
+                const auto it = bidx.find(bp.first);
+                if (it != bidx.end()) bdom[size_t(it->second)] = bp.second;
+            }
+            const int base = np;
+            np += n1;
+            dom.resize(size_t(np));
+            for (int e = 0; e < n1; ++e) {
+                const auto& kk = l1kids[size_t(e)];
+                const V2 a = dom[size_t(kk[0])], z = dom[size_t(kk[1])], b = bdom[size_t(l1par[size_t(e)])];
+                dom[size_t(base + e)] = V2{0.5 * b.x + 0.25 * (a.x + z.x), 0.5 * b.y + 0.25 * (a.y + z.y)};
+            }
+            for (auto& qd : quads) for (int& v : qd) if (v < 0) v = base + (-1 - v);
+        }
         // 4. onto the old surface, then relax there with B pinned
         std::vector<V3> X(static_cast<size_t>(np));
         std::vector<SP> spt(static_cast<size_t>(np));
