@@ -4918,12 +4918,51 @@ static bool local_lay_once(const LocalMesh& m, const std::vector<char>& in_r, co
             }
             if (ex + ey > 0) std::copy(Qg, Qg + 4, Q);
         }
+        // Corner turns (LocalOptions::turns), the rings' opposite: when the region wants FEWER quads than B's
+        // spacing gives, K rows at every corner turn from one side out of the next instead of crossing, so the
+        // core is (a - 2K) x (b - 2K) and its rows fan out from B. A 3/5 pole pair at each turn, stacked along the
+        // four diagonals (step-downs strung the same poles along the rim, 2026-12-08).
+        int kturn = 0;
+        {
+            bool turns = o.turns;
+            if (const char* e = std::getenv("CHISEL_LOCAL_TURNS")) turns = std::atoi(e) != 0;
+            if (turns && !horn_try && tips.empty() && ex + ey == 0 && Qg[0] >= 0 && ga >= 7 && gb >= 7
+                && core_want > 0 && core_want < 0.87 * ga * gb) {
+                // (a - 2K)(b - 2K) = the core's want
+                const double s2 = 0.5 * (ga + gb), disc = s2 * s2 - double(ga) * gb + core_want;
+                kturn = int(std::lround(0.5 * (s2 - std::sqrt(std::max(0.0, disc)))));
+                kturn = std::max(0, std::min(kturn, (std::min(ga, gb) - 3) / 2));   // a core of 3+ rows, room for the offsets
+                if (kturn > 0) std::copy(Qg, Qg + 4, Q);
+            }
+        }
         chords::N4 cnt;
         for (int k = 0; k < 4; ++k) cnt[size_t(k)] = ((Q[(k + 1) % 4] - Q[k]) % ni + ni) % ni;
         const chords::Best& fb = chords::fill_patch(cnt, chords::N4{-1, -1, -1, -1}, false);
         if (!fb.ok) {
             ++st.skipped; std::snprintf(why, sizeof why, "piece %d: no fill for sides %d %d %d %d", c, cnt[0], cnt[1], cnt[2], cnt[3]);
             st.why += (st.why.empty() ? "" : "; ") + std::string(why); continue;
+        }
+        chords::Fill turned;   // the corner-turn fill: every offset that fits tried, the best score kept
+        int turn_offs = -1;
+        if (kturn > 0) {
+            const chords::N4 t{kturn, kturn, kturn, kturn};
+            const int omax = (std::min(cnt[0], cnt[1]) - 2 * kturn) / 2;   // the two corners' turns on a side mustn't meet
+            int oforce = -1;
+            if (const char* e = std::getenv("CHISEL_LOCAL_TURN_OFFS")) oforce = std::atoi(e);
+            std::tuple<int, int, double> bs{0, 0, 0.0};
+            for (int off = 1; off <= omax; ++off) {
+                if (oforce >= 0 && off != std::min(oforce, omax)) continue;
+                std::vector<chords::Chord> chs;
+                if (!chords::chord_plan(cnt, t, chords::N4{off, off, off, off}, chs)) continue;
+                chords::Fill tf;
+                if (!chords::build(cnt, chs, tf)) continue;
+                const auto sc = chords::score(tf);
+                if (turn_offs < 0 || sc < bs) { bs = sc; turned = std::move(tf); turn_offs = off; }
+            }
+            if (turn_offs < 0) {
+                std::printf("[local-lay] piece %d: %d corner turns didn't build, plain grid instead\n", c, kturn);
+                kturn = 0;
+            }
         }
         // 3. the domain and the flattening (here, before the rows: a tip's rows are placed by it)
         double SL[4];
@@ -5206,7 +5245,7 @@ static bool local_lay_once(const LocalMesh& m, const std::vector<char>& in_r, co
                 nring = ntrack = hE = 0; dense = chords::Fill();
             }
         }
-        const chords::Fill& fl = dense.UV.empty() ? fb.fill : dense;
+        const chords::Fill& fl = !dense.UV.empty() ? dense : kturn > 0 ? turned : fb.fill;
         st.rings += nring + hE; st.tracks += ntrack;
         // the fill's points: its border is the inner loop, the rest new
         std::vector<int> fid(fl.UV.size(), -1);
@@ -5318,6 +5357,25 @@ static bool local_lay_once(const LocalMesh& m, const std::vector<char>& in_r, co
             for (size_t i = 0; i < tp.pts.size(); ++i) tpi[size_t(tp.pts[i])] = int(i);
             std::vector<double> Aq(quads.size()); std::vector<V3> cq(quads.size()), Xn(static_cast<size_t>(np));
             std::vector<SP> spn(static_cast<size_t>(np));
+            // Sized relax (LocalOptions::sized = D rings): each quad's area pull divided by its target area, B's cell
+            // by B up to the lay's cell D rings in
+            std::vector<double> Tq(quads.size(), 1.0);
+            {
+                const double sz = o.detail > 0 && o.detail < 1 ? 1.0 / std::sqrt(o.detail) : 1.0;
+                int D = o.sized;
+                if (const char* e = std::getenv("CHISEL_LOCAL_SIZED")) D = std::atoi(e);
+                if (D > 0 && sz > 1.05) {
+                    std::vector<int> dv(static_cast<size_t>(np), -1), fr;
+                    for (int v = 0; v < n; ++v) { dv[size_t(v)] = 0; fr.push_back(v); }
+                    for (size_t h = 0; h < fr.size(); ++h)
+                        for (int w : nb[size_t(fr[h])]) if (dv[size_t(w)] < 0) { dv[size_t(w)] = dv[size_t(fr[h])] + 1; fr.push_back(w); }
+                    for (size_t i = 0; i < quads.size(); ++i) {
+                        double d = 0; for (int v : quads[i]) d += std::max(0, dv[size_t(v)]);
+                        const double t = std::min(1.0, std::max(0.0, (0.25 * d - 0.5) / D));
+                        Tq[i] = 1.0 + (sz * sz - 1.0) * t;
+                    }
+                }
+            }
             for (int it = 0; it < rounds; ++it) {
                 if ((it & 7) == 0) yield_point();
                 if (!tp.empty()) tp.assign(X);
@@ -5338,7 +5396,7 @@ static bool local_lay_once(const LocalMesh& m, const std::vector<char>& in_r, co
                         V3 mv = s * (1.0 / double(nb[size_t(v)].size())) - x;
                         if (o.area_w > 0) {
                             V3 ws{}; double wa = 0;
-                            for (int qi : vq[size_t(v)]) { ws = ws + cq[size_t(qi)] * Aq[size_t(qi)]; wa += Aq[size_t(qi)]; }
+                            for (int qi : vq[size_t(v)]) { const double aw = Aq[size_t(qi)] / Tq[size_t(qi)]; ws = ws + cq[size_t(qi)] * aw; wa += aw; }
                             if (wa > 0) mv = (1 - o.area_w) * mv + o.area_w * (ws * (1.0 / wa) - x);
                         }
                         if (!tp.empty() && tpi[size_t(v)] >= 0) {
@@ -5356,6 +5414,7 @@ static bool local_lay_once(const LocalMesh& m, const std::vector<char>& in_r, co
         // 5. stitch (B keeps its ids, new points take R's old inside ids first, then append)
         stitch(c, Lp.v, X, spt, quads, hb);
         st.corners_out += c_out; st.corners_in += c_in;
+        if (kturn) std::printf("[local-lay] piece %d: %d rows turn at each corner (%d in from it), core %d x %d\n", c, kturn, turn_offs, cnt[0] - 2 * kturn, cnt[1] - 2 * kturn);
         std::printf("[local-lay] piece %d: border %d -> support loop %s (%d out / %d in corner quads), inner loop %d, patch sides %d %d %d %d (%s), %d rings + %d racetracks inside, %zu quads (wanted %d), %d new points\n",
                     c, n, o.support ? "on" : "off", c_out, c_in, ni, cnt[0], cnt[1], cnt[2], cnt[3],
                     cnt[0] == cnt[2] && cnt[1] == cnt[3] ? "grid" : "with pole pairs", nring, ntrack, quads.size(), want, np - n);

@@ -291,6 +291,16 @@ struct LocalOptions {
     // C3 size: the region gets about (its area / B's mean edge squared) x detail quads; when its border alone gives
     // fewer, rings and racetracks (closed rows, 3/5 pole pairs where they turn) add the rest inside. 0 = off.
     double detail  = 1.0;
+    // Sized relax: a lay coarser than B (detail < 1) meets B at B's spacing, and the relax's area pull evens every
+    // quad to one size, so the change squeezed into the rows by B (0.75 x 1 cells there, 2026-12-08). With
+    // sized > 0 each quad's pull is weighed against a target area: B's cell at B, the lay's cell `sized` rings in,
+    // a straight ramp between. Topology unchanged. 0 = off; CHISEL_LOCAL_SIZED=N overrides.
+    int    sized   = 0;
+    // Corner turns (parked 2026-12-08, off): where the region wants fewer quads than B's spacing gives, K rows at each of the
+    // patch's corners turn from one side out of the next, so the core is (a - 2K) x (b - 2K) and fans out from B;
+    // the 3/5 pole pairs stack along the diagonals instead of along the rim. CHISEL_LOCAL_TURNS=0|1 overrides,
+    // CHISEL_LOCAL_TURN_OFFS=N forces how far in from the corner they turn.
+    bool   turns   = false;
     // C2: each piece traced (the whole-mesh Patch Layout on the region inside the support loop) and filled with the
     // loop's inner edge pinned; a piece where that fails falls back to C1's one patch (discs only). Needs the GPU
     // row counts (count_solver); the others are optional, as for build() / trace_layout().

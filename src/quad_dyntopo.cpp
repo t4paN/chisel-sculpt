@@ -1815,6 +1815,7 @@ static bool lay_blocks(const patch_layout::LocalMesh& sub, const std::vector<std
         if (!patch_layout::local_border(cur, in_w, b) || !b.ok) { why = "wave " + std::to_string(c) + " border: " + b.why; return false; }
         patch_layout::LocalOptions o;
         o.detail = 1.0 / (double(p.local_size) * p.local_size);
+        o.sized = 6;   // grade from B's cells to the lay's over 6 rings, not squeezed into the rows by B
         if (!tips) { o.tip_deficit = 0; o.iron = 0; }   // ironing is for a pull's jagged sides: on a ridge or a Clay wall the creases ARE the shape
         o.trace = false;
         patch_layout::LocalMesh o_w; patch_layout::LocalStats s_w;
@@ -2188,6 +2189,7 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
         if (!patch_layout::local_border(sub, in_r, b) || !b.ok) return done("border: " + b.why);
         patch_layout::LocalOptions o;
         o.detail = 1.0 / (double(p.local_size) * p.local_size);
+        o.sized = 6;   // grade from B's cells to the lay's over 6 rings, not squeezed into the rows by B
         if (!tips) { o.tip_deficit = 0; o.iron = 0; }   // ironing is for a pull's jagged sides: on a ridge or a Clay wall the creases ARE the shape
         o.trace = false;   // one patch: the trace wants the GPU solvers, and a pen-up wants it quick
         bool ok;
@@ -2371,6 +2373,15 @@ PenUp pen_up(Mesh& q, std::vector<int>& region, const std::vector<float>& pre0, 
 #if !defined(QDT_STANDALONE) || defined(QDT_LOCAL_LAY)
     if (p.local_lay) {
         RegridStats r = local_relay(q, region, *prep, p);
+        // A chopped lay the net refused, once more unchopped: small blocks come out sheared where the piece laid
+        // whole is clean (2026-12-08: 4 of 23 refused Clay strokes laid this way, 0 of 23 by splitting at creases).
+        // Nothing is written to q until a lay is kept, so the retry starts from the same mesh.
+        if (r.why && p.local_chop && r.note.find("came out") != std::string::npos) {
+            Params p2 = p; p2.local_chop = false;
+            RegridStats r2 = local_relay(q, region, *prep, p2);
+            std::printf("[quad-dyntopo]   chopped lay refused (%s); unchopped: %s\n", r.note.c_str(), r2.why ? r2.note.c_str() : "kept");
+            if (!r2.why) r = r2;
+        }
         st.regrid = r;
         if (!r.why && !r.reused.empty()) {   // ids used again have no "before" (as with the tube regrid)
             pre_rg = pre0; before_rg = before0; prep = &pre_rg; befp = &before_rg;

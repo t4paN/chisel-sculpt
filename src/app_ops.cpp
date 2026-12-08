@@ -1861,6 +1861,7 @@ void app_quad_dyntopo_after_stroke(App& a) {
     // Dev: force the re-lay on or off (CHISEL_REPLAY_SET=CHISEL_QDT_RELAY=1 replays a session with it on).
     if (const char* e = std::getenv("CHISEL_QDT_RELAY")) p.local_lay = std::atoi(e) != 0;
     if (const char* e = std::getenv("CHISEL_QDT_CUTS")) p.cuts = std::atoi(e) != 0;   // dev: the parked row cuts
+    if (const char* e = std::getenv("CHISEL_QDT_SIZE")) p.local_size = float(std::atof(e));   // dev: laid quads' size vs the quads round them
     if (const char* e = std::getenv("CHISEL_QDT_REGRID_LEN")) p.regrid_length = float(std::atof(e));   // dev: tube cutoff
     if (const char* e = std::getenv("CHISEL_QDT_REGRID_GROW")) p.regrid_growth = float(std::atof(e));
     if (std::getenv("CHISEL_QDT_BOTH")) p.mode = quad_dyntopo::Split::Both;

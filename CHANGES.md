@@ -2,6 +2,12 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-08 — Quad dyntopo: graded re-lay edges, second try for refused lays
+- A re-laid area's quads grade from the size of the quads around it to their own over a few rows, instead of the rows along its edge coming out squeezed.
+- A re-lay laid in blocks that the bad-lay check throws away is tried once more as one piece, and kept if that passes: small blocks on Clay walls came out sheared where the whole piece is clean.
+- Corner turns (border rows turning at each corner, a smaller grid in the middle) are built but off: `CHISEL_LOCAL_TURNS=1` (dev).
+- Dev: `CHISEL_QDT_SIZE` sets the laid quads' size against the quads around them; `CHISEL_LOCAL_SIZED=N` sets how many rows the grading takes (0 = off).
+
 ## 2026-12-08 — Quad dyntopo: no L-shaped re-lays
 - Two stretched pieces whose rectangles overlap into an L or a T are no longer laid as one block (one grid in an L came out twice as dense and folded under itself): the bigger piece is laid, the other waits for a later stroke.
 - Dev: `CHISEL_QDT_DUMP_BAD=1` keeps only the dumps of strokes whose re-lay was refused, numbered without the 16-stroke wrap; `CHISEL_QDT_DUMP_RANGE=A-B` keeps strokes A..B as well. With `CHISEL_REPLAY_SET` a recorded session gives back its bad strokes.
