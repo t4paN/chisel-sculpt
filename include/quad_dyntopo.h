@@ -117,6 +117,11 @@ struct Params {
     // stroke stays as sculpted. Squaring alone slid the stretched quads about and read as "it only smoothed"
     // (user, 2026-12-08). true = square up anyway (the old way; CHISEL_QDT_SQUARE_UNLAID=1).
     bool  square_unlaid = false;
+    // Skip the lay outright when the stroke left more than this share of the quads to re-lay bad: the lay's rim
+    // inherits them. 2026-12-09, 85 dumps + the suite: kept lays went up to 32% (a deep ridge), 30-39% is a coin toss,
+    // nothing past 39% was ever kept (26 strokes), and a big Move pull spent up to 0.7 s laying 8k quads only to
+    // throw them away. 0 = always try (CHISEL_QDT_SKIP_BAD).
+    float local_skip_bad = 0.4f;
 };
 
 // What a stroke has refined so far: the faces it made, and the ones still waiting on an odd side count.

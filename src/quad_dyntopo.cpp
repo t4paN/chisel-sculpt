@@ -2218,6 +2218,9 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
         tbad[size_t(t)] = quad_bad(q) ? 1 : 0;
         if (in_r[size_t(t)]) { ++raw; raw_bad += tbad[size_t(t)]; }
     }
+    std::printf("[quad-dyntopo]   local lay: the stroke left %d%% of its %d quads to re-lay bad\n", 100 * raw_bad / std::max(1, raw), raw / 2);
+    if (p.local_skip_bad > 0 && raw >= 16 && raw_bad > p.local_skip_bad * raw)
+        return done("the stroke left " + std::to_string(100 * raw_bad / raw) + "% of its quads bad: no lay passes there, none tried");
     patch_layout::LocalMesh out; patch_layout::LocalStats lst;
     if (chopped) {   // the blocks laid wave by wave (lay_blocks); the rest below reads only sub, in_r and out
         std::string why;
@@ -2417,7 +2420,8 @@ PenUp pen_up(Mesh& q, std::vector<int>& region, const std::vector<float>& pre0, 
         // A chopped lay the net refused, once more unchopped: small blocks come out sheared where the piece laid
         // whole is clean (2026-12-08: 4 of 23 refused Clay strokes laid this way, 0 of 23 by splitting at creases).
         // Nothing is written to q until a lay is kept, so the retry starts from the same mesh.
-        if (r.why && p.local_chop && r.note.find("came out") != std::string::npos) {
+        // Only after a chopped lay: an unchopped one was already tried as such, and again was the same lay twice.
+        if (r.why && p.local_chop && r.note.rfind("chop: ", 0) == 0 && r.note.find("came out") != std::string::npos) {
             Params p2 = p; p2.local_chop = false;
             RegridStats r2 = local_relay(q, region, *prep, p2);
             std::printf("[quad-dyntopo]   chopped lay refused (%s); unchopped: %s\n", r.note.c_str(), r2.why ? r2.note.c_str() : "kept");

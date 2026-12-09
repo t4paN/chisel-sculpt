@@ -1864,6 +1864,7 @@ void app_quad_dyntopo_after_stroke(App& a) {
     if (const char* e = std::getenv("CHISEL_QDT_CUTS")) p.cuts = std::atoi(e) != 0;   // dev: the parked row cuts
     if (const char* e = std::getenv("CHISEL_QDT_SIZE")) p.local_size = float(std::atof(e));   // dev: laid quads' size vs the quads round them
     if (const char* e = std::getenv("CHISEL_QDT_BETTER")) p.local_better = float(std::atof(e));   // dev: keep lays that beat the stroke
+    if (const char* e = std::getenv("CHISEL_QDT_SKIP_BAD")) p.local_skip_bad = float(std::atof(e));   // dev: 0 = always try the lay
     if (const char* e = std::getenv("CHISEL_QDT_SQUARE_UNLAID")) p.square_unlaid = std::atoi(e) != 0;   // dev: square up without a lay
     if (const char* e = std::getenv("CHISEL_QDT_REGRID_LEN")) p.regrid_length = float(std::atof(e));   // dev: tube cutoff
     if (const char* e = std::getenv("CHISEL_QDT_REGRID_GROW")) p.regrid_growth = float(std::atof(e));

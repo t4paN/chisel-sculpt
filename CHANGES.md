@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-09 — Quad dyntopo: no pen-up stall on hopeless re-lays
+- A stroke that left more than 40% of the quads it would re-lay already bad skips the lay outright: lays that bad were always refused, and a big Move pull spent most of a second laying thousands of quads only to throw them away. Dev: `CHISEL_QDT_SKIP_BAD=x` sets the share (0 = always try).
+- The second try for a refused lay runs only after a lay that was chopped into blocks: an unchopped one was being laid twice, the same way.
+- The re-lay log says what share of the quads to re-lay the stroke left bad.
+
 ## 2026-12-08 — Quad dyntopo: Π joins for finer lays, refused lays leave the stroke alone
 - A lay finer than the quads around it steps up in density at its rim: a second ring just inside the border where one quad meets two through a fan quad (a Π join), spread evenly along each side and kept off the corners, with facing sides given the same number so the middle is one plain finer grid. Before, the extra quads came from rings inside the patch whose poles all stacked at its corners. Dev: `CHISEL_LOCAL_NOJOINS=1` brings the rings back.
 - The Dynamic topology meter goes finer again: 100% = half the size of the quads around the stroke.
