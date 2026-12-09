@@ -1955,6 +1955,113 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
         tips = r0 > 0 && maxd >= p.local_tip_pull * r0;
         std::printf("[quad-dyntopo]   local lay: horn tips %s (moved %.3f, %.2f x the stretched area's radius)\n", tips ? "on" : "off", maxd, maxd / std::max(1e-9, r0));
     }
+    // 1b. Band lay (Params::local_band): the spine = where the stroke moved the surface most, binned along its main
+    //     axis and smoothed; the crease's half-width = how far out it still moved things by a fifth of its most.
+    //     Only for a stroke that is a line: at least twice as long as the crease is wide (a short fat dab gets the
+    //     rectangle lay).
+    bool band_line = false;
+    std::vector<V3> spine;
+    float bwp = 0, bwn = 0, bh = 0;                // the band's half-width each side; the quads' mean edge round the stroke
+    V3 bs0{}, bt0{}, bs1{}, bt1{}, bsv0{}, bsv1{}, bnrm{};   // its ends: point, outward tangent, sideways (+ side)
+    // distance to the spine, and which side of it (+: cross(the spine's direction, its normal))
+    auto sdist2 = [&](V3 x, bool& plus) {
+        float best = 1e30f; plus = true;
+        for (size_t i = 0; i + 1 < spine.size(); ++i) {
+            const V3 a0 = spine[i], d = spine[i + 1] - a0;
+            const float t = std::max(0.f, std::min(1.f, dot(x - a0, d) / std::max(1e-30f, dot(d, d))));
+            const V3 cp = a0 + d * t;
+            const float dl = len(x - cp);
+            if (dl < best) { best = dl; plus = dot(x - cp, cross(d, bnrm)) >= 0; }
+        }
+        return best;
+    };
+    auto sdist = [&](V3 x) { bool pl; return sdist2(x, pl); };
+    auto fcent = [&](int f) { V3 c{ 0, 0, 0 }; for (int k = 0; k < m.F[f].n; ++k) c = c + P(m, m.F[f].v[k]); return c * (1.f / float(m.F[f].n)); };
+    // a face in the band widened by `pad` each way (sideways and past the ends)
+    auto in_band = [&](int f, float pad) {
+        const V3 c = fcent(f);
+        bool pl; const float d = sdist2(c, pl);
+        return dot(c - bs0, bt0) <= pad && dot(c - bs1, bt1) <= pad && d <= (pl ? bwp : bwn) + pad;
+    };
+    if (p.local_band) {
+        double dmax = 0;
+        for (int v : region) if (v < nold) dmax = std::max(dmax, double(len(P(m, v) - PP(v))));
+        std::vector<int> S;
+        for (int v : region) if (v < nold && len(P(m, v) - PP(v)) >= 0.5 * dmax) S.push_back(v);
+        double hs = 0; int hn = 0;
+        for (int f : regf) if (m.F[f].n == 4) { hs += len(P(m, m.F[f].v[1]) - P(m, m.F[f].v[0])) + len(P(m, m.F[f].v[2]) - P(m, m.F[f].v[1])); hn += 2; }
+        bh = float(hs / std::max(1, hn));
+        if (S.size() >= 8 && bh > 0) {
+            double wsum = 0; V3 c{ 0, 0, 0 };
+            for (int v : S) { const float w = len(P(m, v) - PP(v)); c = c + P(m, v) * w; wsum += w; }
+            c = c * float(1.0 / wsum);
+            double C[3][3] = {};
+            for (int v : S) {
+                const float w = len(P(m, v) - PP(v)); const V3 d = P(m, v) - c; const float x[3] = { d.x, d.y, d.z };
+                for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) C[i][j] += w * x[i] * x[j];
+            }
+            double a[3] = { 1, 0.7, 0.3 };
+            for (int it = 0; it < 60; ++it) {
+                double b2[3] = { 0, 0, 0 };
+                for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) b2[i] += C[i][j] * a[j];
+                const double l = std::sqrt(b2[0] * b2[0] + b2[1] * b2[1] + b2[2] * b2[2]);
+                if (l <= 0) break;
+                for (int i = 0; i < 3; ++i) a[i] = b2[i] / l;
+            }
+            const V3 ax{ float(a[0]), float(a[1]), float(a[2]) };
+            float tmin = 1e30f, tmax = -1e30f;
+            for (int v : S) { const float t = dot(P(m, v) - c, ax); tmin = std::min(tmin, t); tmax = std::max(tmax, t); }
+            const int nb = std::max(2, int((tmax - tmin) / (2 * bh)));
+            std::vector<V3> acc(size_t(nb), V3{ 0, 0, 0 }); std::vector<float> wb(size_t(nb), 0);
+            for (int v : S) {
+                const float w = len(P(m, v) - PP(v));
+                const int bi = std::min(nb - 1, int((dot(P(m, v) - c, ax) - tmin) / (tmax - tmin + 1e-30f) * nb));
+                acc[size_t(bi)] = acc[size_t(bi)] + P(m, v) * w; wb[size_t(bi)] += w;
+            }
+            for (int bi = 0; bi < nb; ++bi) if (wb[size_t(bi)] > 0) spine.push_back(acc[size_t(bi)] * (1.f / wb[size_t(bi)]));
+            for (int it = 0; it < 3 && spine.size() >= 3; ++it) {
+                std::vector<V3> sm = spine;
+                for (size_t i = 1; i + 1 < spine.size(); ++i) sm[i] = (spine[i - 1] + spine[i] * 2.f + spine[i + 1]) * 0.25f;
+                spine = sm;
+            }
+        }
+        if (spine.size() >= 3) {
+            for (int v : S) bnrm = bnrm + vnormal(m, v);
+            bnrm = unit(bnrm);
+            // The crease's core width (moved by 40% of the most) decides whether the stroke is a line. Each side of
+            // the band then reaches as far as that side was moved by a fifth of the most, or stretched: a smile's
+            // inner wall stretches further out than its outer one and was left as big flat quads (2026-12-09).
+            std::vector<float> core, dp, dn;
+            for (int v : region) {
+                if (v >= nold) continue;
+                const float mv = len(P(m, v) - PP(v));
+                if (mv < 0.2 * dmax) continue;
+                bool pl; const float d = sdist2(P(m, v), pl);
+                (pl ? dp : dn).push_back(d);
+                if (mv >= 0.4 * dmax) core.push_back(d);
+            }
+            for (int f : regf) if (inT[f]) { bool pl; const float d = sdist2(fcent(f), pl); (pl ? dp : dn).push_back(d); }
+            auto p90 = [](std::vector<float>& x) { if (x.empty()) return 0.f; std::sort(x.begin(), x.end()); return x[x.size() * 9 / 10]; };
+            const float wc = p90(core);
+            bwp = std::min(p90(dp), 3 * std::max(wc, bh)) + p.local_band_w * bh;
+            bwn = std::min(p90(dn), 3 * std::max(wc, bh)) + p.local_band_w * bh;
+            float slen = 0; for (size_t i = 0; i + 1 < spine.size(); ++i) slen += len(spine[i + 1] - spine[i]);
+            const size_t ns = spine.size(), kk = std::min<size_t>(3, ns - 1);
+            bs0 = spine[0]; bt0 = unit(spine[0] - spine[kk]);
+            bs1 = spine[ns - 1]; bt1 = unit(spine[ns - 1] - spine[ns - 1 - kk]);
+            bsv0 = unit(cross(spine[kk] - spine[0], bnrm)); bsv1 = unit(cross(spine[ns - 1] - spine[ns - 1 - kk], bnrm));
+            band_line = slen >= 4 * std::max(wc, bh);
+            std::printf("[quad-dyntopo]   local lay: band along the stroke: spine %zu points, %.1f quads long, crease core %.1f quads (band each side %.1f + %.1f)%s\n",
+                        spine.size(), slen / bh, wc / bh, bwp / bh, bwn / bh, band_line ? "" : ": not a line (shorter than twice its width), rectangle lay");
+            if (const char* path = std::getenv("QDT_BAND_SPINE")) {   // dev: the spine as an OBJ polyline
+                if (FILE* sf = std::fopen(path, "w")) {
+                    for (const V3& x : spine) std::fprintf(sf, "v %g %g %g\n", x.x, x.y, x.z);
+                    std::fprintf(sf, "l"); for (size_t i = 0; i < spine.size(); ++i) std::fprintf(sf, " %zu", i + 1);
+                    std::fprintf(sf, "\n"); std::fclose(sf);
+                }
+            }
+        }
+    }
     // 2. the cut-out: faces within D rings of the stretched ones (D: their own depth, the margin, room to square)
     std::vector<int> ring(m.nf(), -1), fr;
     {
@@ -1971,7 +2078,14 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
             for (int k = 0; k < 4; ++k) { const int g = nbr(f, k); if (g >= 0 && inT[g] && depth[g] < 0) { depth[g] = depth[f] + 1; in.push_back(g); } }
         }
         // (x3: a diagonal stroke's strips have boxes whose corners stand off the stroke by about its width)
-        const int D = 3 * dmax + 2 + p.local_margin + 8;
+        const int D = band_line ? 6 : 3 * dmax + 2 + p.local_margin + 8;
+        if (band_line) {   // the band (2 quads wider each way), flooded from the stroke's own faces, then D rings
+            for (int f : regf) if (m.F[f].n == 4 && in_band(f, 2 * bh)) { ring[f] = 0; fr.push_back(f); }
+            for (size_t i = 0; i < fr.size(); ++i) for (int k = 0; k < m.F[fr[i]].n; ++k) {
+                const int g = nbr(fr[i], k);
+                if (g >= 0 && ring[g] < 0 && in_band(g, 2 * bh)) { ring[g] = 0; fr.push_back(g); }
+            }
+        } else
         for (int f = 0; f < m.nf(); ++f) if (inT[f]) { ring[f] = 0; fr.push_back(f); }
         for (size_t i = 0; i < fr.size(); ++i) {
             const int f = fr[i];
@@ -2044,7 +2158,39 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
     std::vector<char> in_r(size_t(ntsub), 0);
     std::vector<std::vector<char>> rects;
     bool chopped = false;
-    {
+    // 3b. Band lay (Params::local_band): the band = whole quads of the cut-out within the crease's half-width of the
+    //     spine (found before the cut-out, which was grown to hold it), square across at its ends.
+    bool banded = false;
+    std::vector<double> band_corners;   // the band's 4 corners, in order round it, for the lay (LocalOptions::corners)
+    if (band_line) {
+        for (const V3& x : { bs0 + bsv0 * bwp, bs0 - bsv0 * bwn, bs1 - bsv1 * bwn, bs1 + bsv1 * bwp })   // in order round it
+            band_corners.insert(band_corners.end(), { double(x.x), double(x.y), double(x.z) });
+        std::vector<int> tri_of_face0(m.nf(), -1);
+        for (int t = 0; t < ntsub; ++t) if (tface[t] >= 0 && tri_of_face0[tface[t]] < 0) tri_of_face0[tface[t]] = t;
+        int nq = 0;
+        for (int f : fr) {
+            if (m.F[f].n != 4 || tri_of_face0[f] < 0 || !in_band(f, 0)) continue;
+            const int t = tri_of_face0[f]; in_r[size_t(t)] = in_r[size_t(t) + 1] = 1; ++nq;
+        }
+        // a clean edge: picked one by one by distance, the band's rim is ragged with single-quad teeth, two
+        // stair steps each. Fill quads with 3+ band neighbours, drop those with 1 or less, a few rounds.
+        auto inb = [&](int f) { const int t = tri_of_face0[f]; return t >= 0 && in_r[size_t(t)]; };
+        for (int round = 0; round < 4; ++round) {
+            std::vector<int> flip;
+            for (int f : fr) {
+                if (m.F[f].n != 4 || tri_of_face0[f] < 0) continue;
+                int nb = 0;
+                for (int k = 0; k < 4; ++k) { const int g = nbr(f, k); nb += g >= 0 && inb(g); }
+                if (inb(f) ? nb <= 1 : nb >= 3) flip.push_back(f);
+            }
+            if (flip.empty()) break;
+            for (int f : flip) { const int t = tri_of_face0[f]; const char x = in_r[size_t(t)] ? 0 : 1; in_r[size_t(t)] = in_r[size_t(t) + 1] = x; nq += x ? 1 : -1; }
+        }
+        std::printf("[quad-dyntopo]   local lay: band of %d quads\n", nq);
+        banded = nq >= 8;
+        rs.pieces = 1; rs.tubes = 1; rs.band = true;
+    }
+    if (!banded) {
         std::vector<int> comp(m.nf(), -1);
         std::vector<int> tri_of_face0(m.nf(), -1);
         for (int t = 0; t < ntsub; ++t) if (tface[t] >= 0 && tri_of_face0[tface[t]] < 0) tri_of_face0[tface[t]] = t;
@@ -2233,6 +2379,7 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
         o.sized = 6;   // grade from B's cells to the lay's over 6 rings, not squeezed into the rows by B
         if (!tips) { o.tip_deficit = 0; o.iron = 0; }   // ironing is for a pull's jagged sides: on a ridge or a Clay wall the creases ARE the shape
         o.trace = false;   // one patch: the trace wants the GPU solvers, and a pen-up wants it quick
+        if (banded) o.corners = band_corners;   // the band's ends, not a square-ish split of its staircase border
         bool ok;
         if (p.local_mirror) { patch_layout::MirrorStats msx; ok = patch_layout::local_lay_mirrored(sub, in_r, b, o, out, lst, msx); }
         else ok = patch_layout::local_lay(sub, in_r, b, o, out, lst);
@@ -2425,6 +2572,13 @@ PenUp pen_up(Mesh& q, std::vector<int>& region, const std::vector<float>& pre0, 
             Params p2 = p; p2.local_chop = false;
             RegridStats r2 = local_relay(q, region, *prep, p2);
             std::printf("[quad-dyntopo]   chopped lay refused (%s); unchopped: %s\n", r.note.c_str(), r2.why ? r2.note.c_str() : "kept");
+            if (!r2.why) r = r2;
+        }
+        // A band lay that didn't come off: the rectangle lay instead (the mesh is untouched until a lay is kept)
+        if (r.why && r.band) {
+            Params p2 = p; p2.local_band = false;
+            RegridStats r2 = local_relay(q, region, *prep, p2);
+            std::printf("[quad-dyntopo]   band lay failed (%s); rectangle lay: %s\n", r.note.c_str(), r2.why ? r2.note.c_str() : "kept");
             if (!r2.why) r = r2;
         }
         st.regrid = r;

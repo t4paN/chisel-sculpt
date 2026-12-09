@@ -4796,6 +4796,84 @@ static bool local_lay_once(const LocalMesh& m, const std::vector<char>& in_r, co
         if (o.support) {
             // a corner of the loop: B's shape bends that sharply there AND the vertex itself turns that way (on a
             // grid: the step where the turn actually happens; its neighbours share the shape, not the turn)
+            if (o.corners.size() == 12) {
+                // Corners wanted (a band along a stroke): B's sides between them are staircases wherever the band
+                // runs across the grid, one step per quad each way, so a side has up to 1.4x the points its length
+                // wants. Each side gets its count back to its smoothed length / B's mean edge, facing sides the same:
+                // a spoke-0 (two B edges into one inner edge: the corner quad, a 3 on B's side) where it has too many,
+                // a spoke-2 (one into two) where too few, spread evenly along it, on the steps that turn that way.
+                int cb[4];
+                for (int k = 0; k < 4; ++k) {
+                    double bd = kInf;
+                    for (int i = 0; i < n; ++i) {
+                        const double* x = &m.V[3 * size_t(Lp.v[size_t(i)])]; const double* y = &o.corners[3 * size_t(k)];
+                        const double d = (x[0] - y[0]) * (x[0] - y[0]) + (x[1] - y[1]) * (x[1] - y[1]) + (x[2] - y[2]) * (x[2] - y[2]);
+                        if (d < bd) { bd = d; cb[k] = i; }
+                    }
+                }
+                std::sort(cb, cb + 4);
+                // a side's length without its stairs: every 4th point (a 45 degree staircase's 4 steps are one
+                // straight diagonal); smoothing the loop instead shrinks its short sides to nothing
+                auto BP = [&](int i) { return S.V[size_t(Lp.v[size_t(W(i))])]; };
+                const double hb = tot / n;
+                int cnt[4]; double len4[4];
+                for (int k = 0; k < 4; ++k) {
+                    const int a0 = cb[k], a1 = k < 3 ? cb[k + 1] : cb[0] + n;
+                    cnt[k] = a1 - a0; len4[k] = 0;
+                    int prev = a0;
+                    for (int i = a0 + 4; ; i += 4) {
+                        const int j = std::min(i, a1);
+                        len4[k] += norm(BP(j) - BP(prev)); prev = j;
+                        if (j == a1) break;
+                    }
+                }
+                // the corners must sit round the band as asked: every side a few points, facing sides alike
+                // (2026-12-09: a side of 0 points, or 7 facing 57, laid a knot at the rim)
+                bool fit = true;
+                for (int k = 0; k < 4; ++k) fit &= cnt[k] >= 3;
+                for (int k = 0; k < 2; ++k) fit &= std::min(len4[k], len4[k + 2]) >= 0.6 * std::max(len4[k], len4[k + 2]);
+                if (!fit) {
+                    ++st.skipped;
+                    std::snprintf(why, sizeof why, "piece %d: the band's corners don't fit its border (sides %d %d %d %d points)", c, cnt[0], cnt[1], cnt[2], cnt[3]);
+                    st.why += (st.why.empty() ? "" : "; ") + std::string(why);
+                    continue;
+                }
+                // The long sides (along the band) get their stairs merged out to their length; the ends are left as
+                // they are (merges stacked on a short end knot the support quads, 2026-12-09), the shorter one split
+                // up to the longer.
+                const int lng = len4[0] + len4[2] >= len4[1] + len4[3] ? 0 : 1;
+                int want4[4];
+                want4[lng] = want4[lng + 2] = std::max(1, int(std::lround(0.5 * (len4[lng] + len4[lng + 2]) / hb)));
+                want4[1 - lng] = want4[3 - lng] = std::max(cnt[1 - lng], cnt[3 - lng]);
+                int nred = 0, nadd = 0;
+                for (int k = 0; k < 4; ++k) {
+                    const int a0 = cb[k], a1 = k < 3 ? cb[k + 1] : cb[0] + n;
+                    // > 0: too many points on this side. A spoke-0's corner quad takes 2 B edges' worth out of the
+                    // inner loop (3 B points share one inner point), so half as many of them.
+                    int diff = cnt[k] - want4[k];
+                    diff = diff > 0 ? diff / 2 : diff;
+                    const int room = std::max(0, (a1 - a0 - 4) / 4);
+                    diff = std::max(-room, std::min(room, diff));
+                    for (int j = 0; j < std::abs(diff); ++j) {
+                        // the j-th even slot along the side (off its ends), then the nearest step turning the right way
+                        const int slot = a0 + 2 + int((j + 0.5) * (a1 - a0 - 4) / std::abs(diff));
+                        int pick = -1;
+                        for (int d = 0; d <= 2 && pick < 0; ++d) for (int sgn = -1; sgn <= 1 && pick < 0; sgn += 2) {
+                            const int i = slot + sgn * d;
+                            if (i <= a0 + 1 || i >= a1 - 1) continue;
+                            const int wi = W(i);
+                            if (sp[size_t(wi)] != 1 || sp[size_t(W(i - 1))] != 1 || sp[size_t(W(i + 1))] != 1) continue;
+                            if (diff > 0 ? turn[size_t(wi)] > 0.25 : turn[size_t(wi)] < -0.25) pick = wi;
+                        }
+                        if (pick < 0) { const int wi = W(slot); if (sp[size_t(wi)] == 1 && sp[size_t(W(slot - 1))] == 1 && sp[size_t(W(slot + 1))] == 1) pick = wi; }
+                        if (pick < 0) continue;
+                        sp[size_t(pick)] = diff > 0 ? 0 : 2;
+                        (diff > 0 ? nred : nadd)++;
+                    }
+                }
+                std::printf("[local-lay] piece %d: band sides %d %d %d %d points, want %d %d %d %d: %d merged, %d split at the support loop\n",
+                            c, cnt[0], cnt[1], cnt[2], cnt[3], want4[0], want4[1], want4[2], want4[3], nred, nadd);
+            } else {
             for (int i = 0; i < n; ++i)
                 if (shape[size_t(i)] <= -sharp && turn[size_t(i)] <= -sharp) sp[size_t(i)] = 2;
             std::vector<int> ord(static_cast<size_t>(n)); std::iota(ord.begin(), ord.end(), 0);
@@ -4806,6 +4884,7 @@ static bool local_lay_once(const LocalMesh& m, const std::vector<char>& in_r, co
                 bool near = false;
                 for (int d = -2; d <= 2; ++d) if (d && sp[size_t(W(i + d))] == 0) near = true;
                 if (!near && sp[size_t(W(i - 1))] && sp[size_t(W(i + 1))]) sp[size_t(i)] = 0;
+            }
             }
             if (std::getenv("CHISEL_LOCAL_DEBUG"))
                 for (int i = 0; i < n; ++i)
@@ -4868,10 +4947,26 @@ static bool local_lay_once(const LocalMesh& m, const std::vector<char>& in_r, co
         };
         int half = ni / 2;
         double bestc = kInf; int Q[4] = {-1, -1, -1, -1};
+        // corners wanted (LocalOptions::corners): how far the 4 points sit from them, best of the 8 ways round
+        auto want_cost = [&](const int q[4]) {
+            double best = kInf;
+            for (int rot = 0; rot < 4; ++rot) for (int dir = -1; dir <= 1; dir += 2) {
+                double sum = 0;
+                for (int k = 0; k < 4; ++k) {
+                    const int w = ((rot + dir * k) % 4 + 4) % 4;
+                    const double* x = &m.V[3 * size_t(Lp.v[size_t(ipar[size_t(q[k])])])];
+                    const double* y = &o.corners[3 * size_t(w)];
+                    sum += std::sqrt((x[0] - y[0]) * (x[0] - y[0]) + (x[1] - y[1]) * (x[1] - y[1]) + (x[2] - y[2]) * (x[2] - y[2]));
+                }
+                best = std::min(best, sum);
+            }
+            return best;
+        };
+        const bool wanted = o.corners.size() == 12;
         for (int q0 = 0; q0 < ni; ++q0)          // facing sides equal: a plain grid
             for (int a = 1; a < half; ++a) {
                 const int q[4] = {q0, (q0 + a) % ni, (q0 + half) % ni, (q0 + half + a) % ni};
-                const double cst = corner_cost(q);
+                const double cst = wanted ? want_cost(q) : corner_cost(q);
                 if (cst < bestc) { bestc = cst; std::copy(q, q + 4, Q); }
             }
         int Qg[4]; std::copy(Q, Q + 4, Qg);      // the best plain grid: the one extra rows go into
@@ -4884,7 +4979,7 @@ static bool local_lay_once(const LocalMesh& m, const std::vector<char>& in_r, co
                 cand.push_back(e2);
             }
             const int nc2 = int(cand.size());
-            if (nc2 >= 4 && nc2 <= 16)
+            if (!wanted && nc2 >= 4 && nc2 <= 16)
                 for (int i0 = 0; i0 < nc2; ++i0) for (int i1 = i0 + 1; i1 < nc2; ++i1)
                 for (int i2 = i1 + 1; i2 < nc2; ++i2) for (int i3 = i2 + 1; i3 < nc2; ++i3) {
                     const int q[4] = {cand[size_t(i0)], cand[size_t(i1)], cand[size_t(i2)], cand[size_t(i3)]};

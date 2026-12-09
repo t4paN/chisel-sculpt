@@ -2,6 +2,9 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-09 — Quad dyntopo: band lay along a stroke (experiment, off)
+- Dev only, off by default (`CHISEL_QDT_BAND=1`): a crease that is a line gets a band laid along it, its rows following the curve, instead of a rectangle of the grid; the band's stair-stepped long sides are evened out at the rim, short or awkward strokes fall back to the rectangle lay. Parked: rim teeth and curled ends still rough.
+
 ## 2026-12-09 — Quad dyntopo: re-lays are kept, however they come out
 - The pen-up re-lay is no longer thrown away when many of its quads come out stretched or leaning, and no longer skipped when the stroke left the area badly stretched: laid anyway, it still beats the stroke's own quads, and creases get rows that run along the trench. Lays still stop on structural failures (pinched rims, poles in the way). Dev: `CHISEL_QDT_BAD=0.2` and `CHISEL_QDT_SKIP_BAD=0.4` bring the old checks back.
 

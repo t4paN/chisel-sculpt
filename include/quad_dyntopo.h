@@ -124,6 +124,11 @@ struct Params {
     // throw them away. 0 = always try (CHISEL_QDT_SKIP_BAD). OFF since 2026-12-09 with local_bad: once every lay is
     // kept, nothing is thrown away (CHISEL_QDT_SKIP_BAD=0.4 brings it back).
     float local_skip_bad = 0.0f;
+    // Band lay (experiment 2026-12-09, the smile crease): instead of growing the stretched quads to a rectangle of the
+    // grid, cut a band along the line the stroke moved most (its spine, from the displacement) and lay that as one
+    // patch, so the rows bend with the crease. Off by default; CHISEL_QDT_BAND=1, harness QDT_BAND=1.
+    bool  local_band    = false;
+    float local_band_w  = 2.0f;   // the band's half-width past the crease's own walls, in quads
 };
 
 // What a stroke has refined so far: the faces it made, and the ones still waiting on an odd side count.
@@ -176,6 +181,7 @@ struct RegridStats {
     std::vector<int> orphans, reused, made;
     std::string      note;            // local lay: what it did or why not, one line
     int              pieces = 0;      // local lay: pieces laid
+    bool             band = false;    // local lay: laid (or tried) as a band along the stroke (Params::local_band)
 };
 // `laid` (one flag per vertex, may be shorter than the mesh): vertices an earlier regrid laid, left alone.
 RegridStats regrid_tube(Mesh& m, std::vector<int>& region, const std::vector<float>& pre, const Params& p,

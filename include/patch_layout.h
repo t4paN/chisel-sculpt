@@ -316,6 +316,10 @@ struct LocalOptions {
     // edges round it is a tip: the laid points within 8 border edges of it are pulled toward the middle of the old
     // surface nearest them (Options::hold_verts in a traced fill). 0 = off. Dev: CHISEL_LOCAL_TIP=X overrides (0 = off).
     double      tip_deficit = 1.0;
+    // Corners wanted (4 x xyz, in order round the region; empty = pick them by shape): the plain grid whose corners
+    // sit nearest these. A band laid along a curved stroke (quad dyntopo's band lay) knows where its ends are; the
+    // shape score alone picks a square-ish split of a long staircase border and runs the grid diagonally across it.
+    std::vector<double> corners;
     CountSolver count_solver = nullptr;
     RelaxSolver relax_solver = nullptr;
     FieldSolver field_solver = nullptr;
