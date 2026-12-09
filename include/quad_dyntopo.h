@@ -105,8 +105,9 @@ struct Params {
     float local_abs     = 1.5f;
     // A lay (or one chop wave) with more than this share of its quads bad (past 2:1 or leaning past 35 degrees), 8 or
     // more, is thrown away and the stroke left as it is: a swirled block folds under itself where the raw stroke was
-    // fine. 0 = keep whatever comes out.
-    float local_bad     = 0.2f;
+    // fine. 0 = keep whatever comes out. OFF since 2026-12-09: forced lays beat the stroke as left on every dump
+    // (fewer past-2:1 quads, less lean) and the user's forced session laid creases cleanly (CHISEL_QDT_BAD=0.2 brings it back).
+    float local_bad     = 0.0f;
     // ...unless it beats what the stroke left: its bad share at most this x the share of the stroke's own quads there.
     // Round a pulled neck the kept quads are 2:1 already, the lay's rim rows can't do better than them, and the quads
     // it replaced were nearly all past 2:1 (2026-12-08: 23% bad laid where the stroke left 94%). 0 = judge on local_bad
@@ -120,8 +121,9 @@ struct Params {
     // Skip the lay outright when the stroke left more than this share of the quads to re-lay bad: the lay's rim
     // inherits them. 2026-12-09, 85 dumps + the suite: kept lays went up to 32% (a deep ridge), 30-39% is a coin toss,
     // nothing past 39% was ever kept (26 strokes), and a big Move pull spent up to 0.7 s laying 8k quads only to
-    // throw them away. 0 = always try (CHISEL_QDT_SKIP_BAD).
-    float local_skip_bad = 0.4f;
+    // throw them away. 0 = always try (CHISEL_QDT_SKIP_BAD). OFF since 2026-12-09 with local_bad: once every lay is
+    // kept, nothing is thrown away (CHISEL_QDT_SKIP_BAD=0.4 brings it back).
+    float local_skip_bad = 0.0f;
 };
 
 // What a stroke has refined so far: the faces it made, and the ones still waiting on an odd side count.

@@ -2,6 +2,9 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-09 — Quad dyntopo: re-lays are kept, however they come out
+- The pen-up re-lay is no longer thrown away when many of its quads come out stretched or leaning, and no longer skipped when the stroke left the area badly stretched: laid anyway, it still beats the stroke's own quads, and creases get rows that run along the trench. Lays still stop on structural failures (pinched rims, poles in the way). Dev: `CHISEL_QDT_BAD=0.2` and `CHISEL_QDT_SKIP_BAD=0.4` bring the old checks back.
+
 ## 2026-12-09 — Quad dyntopo: no pen-up stall on hopeless re-lays
 - A stroke that left more than 40% of the quads it would re-lay already bad skips the lay outright: lays that bad were always refused, and a big Move pull spent most of a second laying thousands of quads only to throw them away. Dev: `CHISEL_QDT_SKIP_BAD=x` sets the share (0 = always try).
 - The second try for a refused lay runs only after a lay that was chopped into blocks: an unchopped one was being laid twice, the same way.
