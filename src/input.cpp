@@ -1369,6 +1369,18 @@ static void window_focus_callback(GLFWwindow* w, int focused) {
 }
 #endif
 
+#ifndef __EMSCRIPTEN__
+// The ~ console draws in framebuffer pixels; GLFW reports the cursor in window
+// coordinates. They differ on a scaled display, so convert before asking it.
+static void console_cursor(GLFWwindow* w, double x, double y, float& fx, float& fy) {
+    int ww = 0, wh = 0, fw = 0, fh = 0;
+    glfwGetWindowSize(w, &ww, &wh);
+    glfwGetFramebufferSize(w, &fw, &fh);
+    fx = (float)(ww > 0 ? x * fw / ww : x);
+    fy = (float)(wh > 0 ? y * fh / wh : y);
+}
+#endif
+
 static void cursor_pos_callback(GLFWwindow* w, double x, double y) {
     if (!g_input) return;
     (void)w;
@@ -1383,6 +1395,11 @@ static void cursor_pos_callback(GLFWwindow* w, double x, double y) {
     // getBoundingClientRect (and movementX) every event.
     (void)x; (void)y;
 #else
+    if (debug_console::selecting()) {
+        float fx, fy;
+        console_cursor(w, x, y, fx, fy);
+        debug_console::mouse_move(fx, fy);
+    }
     // Slider drag: accumulate delta, don't update mouse position.
     if (g_input->slider_mode != InputState::SliderMode::NONE) {
 #if defined(_WIN32)
@@ -1664,6 +1681,26 @@ static void mouse_button_callback(GLFWwindow* w, int button, int action, int mod
     }
 #endif
 
+#ifndef __EMSCRIPTEN__
+    // A click on the ~ console selects text there and goes no further: no stroke
+    // under the panel. Letting go copies the selection.
+    if (button == GLFW_MOUSE_BUTTON_LEFT) {
+        if (action == GLFW_PRESS) {
+            double cx = 0, cy = 0;
+            glfwGetCursorPos(w, &cx, &cy);
+            float fx, fy;
+            console_cursor(w, cx, cy, fx, fy);
+            if (debug_console::mouse_down(fx, fy)) return;
+        } else if (action == GLFW_RELEASE) {
+            std::string sel;
+            if (debug_console::mouse_up(sel)) {
+                if (!sel.empty()) glfwSetClipboardString(w, sel.c_str());
+                return;
+            }
+        }
+    }
+#endif
+
     // Update modifiers from mouse event too
     // The on-screen buttons hold their modifier regardless: the emulated touch click
     // always arrives with mods = 0.
@@ -1851,6 +1888,16 @@ float input_consume_scroll() {
 }
 
 static void scroll_cb_internal(GLFWwindow* w, double xoff, double yoff) {
+#ifndef __EMSCRIPTEN__
+    // The wheel over the ~ console scrolls its text, not the camera.
+    if (debug_console::visible()) {
+        double cx = 0, cy = 0;
+        glfwGetCursorPos(w, &cx, &cy);
+        float fx, fy;
+        console_cursor(w, cx, cy, fx, fy);
+        if (debug_console::over(fx, fy)) { debug_console::wheel(yoff); return; }
+    }
+#endif
     g_scroll_accum += (float)yoff;
 }
 

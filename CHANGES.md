@@ -2,6 +2,10 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-15 — `~` console: mouse wheel and text selection (native)
+- The wheel over the console scrolls its text instead of zooming the camera; touchpad scrolling works too. PgUp/PgDn still work.
+- Click and drag selects text, and letting go copies it to the clipboard ("copied to clipboard" shows at the bottom). Dragging past the panel's top or bottom edge scrolls along. A click on the console never starts a stroke underneath.
+
 ## 2026-12-14 — Quad dyntopo: pinched cut-out rims filled
 - A stroke whose re-lay cut-out touched itself at one corner (a figure 8) was refused outright, leaving a crease's crushed quads raw; the faces round each touch point now join the cut-out's outer ring and the lay goes ahead.
 

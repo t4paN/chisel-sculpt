@@ -5,6 +5,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cmath>
+#include <utility>
 #include <exception>
 #include <string>
 #include <vector>
@@ -52,6 +54,21 @@ bool   g_visible   = false;
 int    g_scroll    = 0;         // lines back from the newest; 0 = pinned to the tail
 bool   g_capturing = false;
 
+// Lines the ring has dropped off its front. Selection ends are kept as absolute line
+// numbers (index + g_dropped), so a selection stays on the same text while output
+// keeps arriving and old lines fall away.
+long long g_dropped = 0;
+
+struct SelPos { long long line; int col; };
+SelPos g_sel_a{0, 0}, g_sel_b{0, 0};
+bool   g_sel_drag = false;   // left button held since a click on the panel
+bool   g_sel_shown = false;  // a non-empty selection is on screen (copied on release)
+double g_wheel_acc = 0.0;    // touchpads send fractions of a notch
+
+// The last draw()'s layout, which the mouse reads to know what is under it.
+float g_panel_h = 0.0f, g_pad = 8.0f, g_glyph_w = 16.0f, g_line_h = 18.0f;
+int   g_first = 0, g_rows = 1, g_max_chars = 1;
+
 int g_orig_out = -1;
 int g_orig_err = -1;
 int g_pipe_r   = -1;
@@ -61,8 +78,11 @@ void push_line(std::string s) {
     // CR would render as a glyph in a bitmap font that has no notion of one.
     if (!s.empty() && s.back() == '\r') s.pop_back();
     g_lines.push_back(std::move(s));
-    if (g_lines.size() > kMaxLines)
-        g_lines.erase(g_lines.begin(), g_lines.begin() + (g_lines.size() - kMaxLines));
+    if (g_lines.size() > kMaxLines) {
+        const size_t drop = g_lines.size() - kMaxLines;
+        g_lines.erase(g_lines.begin(), g_lines.begin() + drop);
+        g_dropped += (long long)drop;
+    }
     // Keep a scrolled-back reader anchored to the same text as new lines arrive.
     if (g_scroll > 0 && g_scroll < (int)g_lines.size()) g_scroll++;
 }
@@ -245,7 +265,8 @@ void pump() {
 
 void toggle() {
     g_visible = !g_visible;
-    if (g_visible) g_scroll = 0;   // opening always shows the newest text
+    if (g_visible) g_scroll = 0;
+    g_sel_drag = false;   // a drag cannot outlive the panel it started on   // opening always shows the newest text
 }
 
 bool visible() { return g_visible; }
@@ -257,6 +278,103 @@ void scroll_lines(int delta) {
     int max_back = (int)g_lines.size() - 1;
     if (max_back < 0) max_back = 0;
     if (g_scroll > max_back) g_scroll = max_back;
+}
+
+namespace {
+
+bool sel_before(const SelPos& a, const SelPos& b) {
+    return a.line < b.line || (a.line == b.line && a.col < b.col);
+}
+
+// The text position under a point, from the last draw's layout. Past the right edge
+// of the text area means the end of the line, so a drag off the side takes it whole.
+SelPos hit(float x, float y) {
+    int row = (int)std::floor((y - g_pad) / g_line_h);
+    if (row < 0) row = 0;
+    if (row > g_rows - 1) row = g_rows - 1;
+    int idx = g_first + row;
+    const int last = (int)g_lines.size() - 1;
+    if (idx > last) idx = last;
+    if (idx < 0) idx = 0;
+    const int len = g_lines.empty() ? 0 : (int)g_lines[(size_t)idx].size();
+    int col = (int)std::lround((x - g_pad) / g_glyph_w);
+    if (col < 0) col = 0;
+    if (col >= g_max_chars || col > len) col = len;
+    return {idx + g_dropped, col};
+}
+
+// The [c0, c1) columns of line `abs` that the selection covers; false if none.
+bool sel_cols(long long abs, int len, int& c0, int& c1) {
+    if (!g_sel_shown && !g_sel_drag) return false;
+    SelPos lo = g_sel_a, hi = g_sel_b;
+    if (sel_before(hi, lo)) std::swap(lo, hi);
+    if (abs < lo.line || abs > hi.line) return false;
+    c0 = (abs == lo.line) ? lo.col : 0;
+    c1 = (abs == hi.line) ? hi.col : len;
+    if (c0 > len) c0 = len;
+    if (c1 > len) c1 = len;
+    return c1 > c0 || (abs != hi.line);   // a middle line still shows its line break
+}
+
+std::string sel_text() {
+    SelPos lo = g_sel_a, hi = g_sel_b;
+    if (sel_before(hi, lo)) std::swap(lo, hi);
+    std::string out;
+    for (long long l = lo.line; l <= hi.line; l++) {
+        const long long idx = l - g_dropped;
+        if (idx < 0 || idx >= (long long)g_lines.size()) continue;
+        const std::string& s = g_lines[(size_t)idx];
+        int c0 = (l == lo.line) ? lo.col : 0;
+        int c1 = (l == hi.line) ? hi.col : (int)s.size();
+        if (c0 > (int)s.size()) c0 = (int)s.size();
+        if (c1 > (int)s.size()) c1 = (int)s.size();
+        if (c1 > c0) out.append(s, (size_t)c0, (size_t)(c1 - c0));
+        if (l != hi.line) out += '\n';
+    }
+    return out;
+}
+
+}  // namespace
+
+bool over(float x, float y) {
+    (void)x;
+    return g_visible && y >= 0.0f && y < g_panel_h;
+}
+
+void wheel(double yoff) {
+    g_wheel_acc += yoff * 3.0;
+    const int n = (int)g_wheel_acc;   // whole lines; the rest waits for the next event
+    g_wheel_acc -= n;
+    if (n) scroll_lines(n);
+}
+
+bool mouse_down(float x, float y) {
+    if (!over(x, y)) { g_sel_shown = false; return false; }
+    g_sel_shown = false;
+    if (g_lines.empty()) return true;   // still ours: the click is on the panel
+    g_sel_a = g_sel_b = hit(x, y);
+    g_sel_drag = true;
+    return true;
+}
+
+bool selecting() { return g_sel_drag; }
+
+void mouse_move(float x, float y) {
+    if (!g_sel_drag) return;
+    // Dragging past the top or bottom edge walks the view, so a selection can be
+    // longer than the panel.
+    if (y < g_pad) scroll_lines(1);
+    else if (y > g_panel_h - g_pad) scroll_lines(-1);
+    g_sel_b = hit(x, y);
+}
+
+bool mouse_up(std::string& copied) {
+    copied.clear();
+    if (!g_sel_drag) return false;
+    g_sel_drag = false;
+    copied = sel_text();
+    g_sel_shown = !copied.empty();
+    return true;
 }
 
 void draw(TextOverlay& text, int win_w, int win_h) {
@@ -283,9 +401,21 @@ void draw(TextOverlay& text, int win_w, int win_h) {
     int first = last - rows + 1;
     if (first < 0) first = 0;
 
+    g_panel_h = panel_h; g_pad = pad; g_glyph_w = glyph_w; g_line_h = line_h;
+    g_first = first; g_rows = rows; g_max_chars = max_chars;
+
     float y = pad;
     for (int i = first; i <= last; i++) {
         const std::string& src = g_lines[(size_t)i];
+        int c0, c1;
+        if (sel_cols(i + g_dropped, (int)src.size(), c0, c1)) {
+            if (c0 > max_chars) c0 = max_chars;
+            if (c1 > max_chars) c1 = max_chars;
+            float w = (float)(c1 - c0) * glyph_w;
+            if (w < glyph_w * 0.5f) w = glyph_w * 0.5f;
+            text.draw_panel(pad + (float)c0 * glyph_w, y - 1.0f, w, line_h, win_w, win_h,
+                            0.22f, 0.42f, 0.78f, 0.75f);
+        }
         float r, g, b;
         line_color(src, r, g, b);
         if ((int)src.size() <= max_chars) {
@@ -298,7 +428,10 @@ void draw(TextOverlay& text, int win_w, int win_h) {
     }
 
     // Only worth a status line when the view is not where the reader expects it.
-    if (g_scroll > 0) {
+    if (g_sel_shown && !g_sel_drag) {
+        text.draw_text("-- copied to clipboard --", pad, panel_h - line_h, scale, win_w, win_h,
+                       0.55f, 0.8f, 1.0f, 1.0f);
+    } else if (g_scroll > 0) {
         char tag[64];
         std::snprintf(tag, sizeof(tag), "-- %d line(s) back --", g_scroll);
         text.draw_text(tag, pad, panel_h - line_h, scale, win_w, win_h,

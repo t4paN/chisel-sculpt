@@ -20,6 +20,8 @@
 // a hard fault (access violation, __fastfail) still bypasses it. stdout is forced
 // line-buffered here to keep the window small either way.
 
+#include <string>
+
 struct TextOverlay;
 
 namespace debug_console {
@@ -40,6 +42,17 @@ bool visible();
 void scroll_lines(int delta);
 
 void draw(TextOverlay& text, int win_w, int win_h);
+
+// Mouse, in the same pixels draw() gets (framebuffer pixels). The wheel over the
+// panel scrolls it; a left drag selects text, and letting go hands the selection
+// back to copy. These come before the app's own handlers: whatever lands on the
+// panel must not also zoom the camera or start a stroke.
+bool over(float x, float y);                 // visible, and the point is on the panel
+void wheel(double yoff);                     // one notch up = 3 lines back
+bool mouse_down(float x, float y);           // true: the console took the click
+bool selecting();                            // a drag started by mouse_down is live
+void mouse_move(float x, float y);
+bool mouse_up(std::string& copied);          // true: the release was ours; copied may be empty
 
 // Final drain, then put stdout and stderr back. Without the restore, anything
 // printed during teardown would vanish into a pipe nobody is reading.
