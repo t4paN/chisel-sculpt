@@ -22,6 +22,7 @@
 #include <array>
 #include <complex>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -264,13 +265,19 @@ bool local_border(const LocalMesh& m, std::vector<char>& in_r, LocalBorder& b);
 // margin quads each way, a side kept shorter where it would take a pole in. A rectangle's border has four corners,
 // which the one-patch fill wants. False (in_r untouched, note says why) when the region's own box holds a pole or
 // the grid can't be walked; true with a note of the box's size.
-bool local_rect_region(const LocalMesh& m, std::vector<char>& in_r, int margin, std::string& note);
+// The quad grid of m (quads, their corners, who's across each edge), built once and handed to the calls below on
+// the same m: each call built its own, ~100 ms on a stroke's cut-out however small the piece (2026-12-10: 7 pieces
+// = 0.7 s at pen-up). Optional: null = build it here.
+struct LocalQuadIndex;
+std::shared_ptr<const LocalQuadIndex> local_quad_index(const LocalMesh& m);
+bool local_rect_region(const LocalMesh& m, std::vector<char>& in_r, int margin, std::string& note,
+                       const LocalQuadIndex* idx = nullptr);
 // C5 chop: a piece no one rectangle fits (a pole in its box: a long Draw stroke across a pole) cut along grid lines
 // traced out of the poles near it into pole-free blocks, each block's share grown to its own rectangle (walls: the
 // lines; margin as above; a pole may sit on a rectangle's corner). rects: per block, a triangle mask (1 = R). False
 // (note says why) when a block's share isn't a rectangle of its block.
 bool local_chop_region(const LocalMesh& m, const std::vector<char>& in_r, int margin,
-                       std::vector<std::vector<char>>& rects, std::string& note);
+                       std::vector<std::vector<char>>& rects, std::string& note, const LocalQuadIndex* idx = nullptr);
 // One "[local-layout-audit]" line: K's faces (vertex triples + quad pairing) all still there, K's and B's vertices
 // at their exact positions, the result closed and manifold (every edge two faces, opposite ways), no vertex unused,
 // no new vertex at the origin or not finite. True = clean.

@@ -128,6 +128,12 @@ struct Params {
     // grid, cut a band along the line the stroke moved most (its spine, from the displacement) and lay that as one
     // patch, so the rows bend with the crease. Off by default; CHISEL_QDT_BAND=1, harness QDT_BAND=1.
     bool  local_band    = false;
+    // Pen-up time limit for the re-lay, retries included: past it no more pieces are sized up and no further
+    // chop wave starts (one whose last wave says it would end past it neither), and the stroke is left as it is.
+    // A lay is all or nothing, so stopping early throws the work away rather than leaving half a lay. 2026-12-10:
+    // a stroke on a 1.7k-pole model froze 1.5 s for a lay worse than what it replaced; kept lays took up to 0.22 s.
+    // 0 = no limit (CHISEL_QDT_BUDGET=ms).
+    float local_budget_ms = 300.f;
     float local_band_w  = 2.0f;   // the band's half-width past the crease's own walls, in quads
 };
 

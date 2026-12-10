@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -323,8 +324,18 @@ bool grid_split(const QuadView& G, const GridWalk& W, const std::vector<std::arr
 }
 }  // namespace
 
-bool local_rect_region(const LocalMesh& m, std::vector<char>& in_r, int margin, std::string& note) {
-    const QuadView G(m);
+struct LocalQuadIndex {
+    QuadView G;
+    std::vector<std::vector<int>> vqs;   // per vertex: its quads (the chop's)
+    explicit LocalQuadIndex(const LocalMesh& m) : G(m), vqs(m.V.size() / 3) {
+        for (int q = 0; q < G.nq(); ++q) for (int v : G.qc[size_t(q)]) vqs[size_t(v)].push_back(q);
+    }
+};
+std::shared_ptr<const LocalQuadIndex> local_quad_index(const LocalMesh& m) { return std::make_shared<const LocalQuadIndex>(m); }
+
+bool local_rect_region(const LocalMesh& m, std::vector<char>& in_r, int margin, std::string& note, const LocalQuadIndex* idx) {
+    std::optional<QuadView> own;
+    const QuadView& G = idx && &idx->G.m == &m ? idx->G : own.emplace(m);
     std::vector<char> rq(size_t(G.nq()), 0);
     for (int q = 0; q < G.nq(); ++q) rq[size_t(q)] = in_r[size_t(G.qt[size_t(q)][0])] && in_r[size_t(G.qt[size_t(q)][1])];
     GridWalk W;
@@ -346,16 +357,21 @@ bool local_rect_region(const LocalMesh& m, std::vector<char>& in_r, int margin, 
 // no pole inside, each pole at blocks' corners; each block's share of the piece is grown to its own rectangle,
 // with the lines as walls it can't cross.
 bool local_chop_region(const LocalMesh& m, const std::vector<char>& in_r, int margin,
-                       std::vector<std::vector<char>>& rects, std::string& note) {
-    const QuadView G(m);
+                       std::vector<std::vector<char>>& rects, std::string& note, const LocalQuadIndex* idx) {
+    std::optional<QuadView> own;
+    const QuadView& G = idx && &idx->G.m == &m ? idx->G : own.emplace(m);
     const int nq = G.nq(), nv = int(m.V.size() / 3);
     std::vector<char> rq(size_t(nq), 0);
     int nr = 0;
     for (int q = 0; q < nq; ++q) { rq[size_t(q)] = in_r[size_t(G.qt[size_t(q)][0])] && in_r[size_t(G.qt[size_t(q)][1])]; nr += rq[size_t(q)]; }
     if (!nr) { note = "no whole quads in the region"; return false; }
     // per vertex: its quads, and its neighbours along quad edges
-    std::vector<std::vector<int>> vqs(static_cast<size_t>(nv));
-    for (int q = 0; q < nq; ++q) for (int v : G.qc[size_t(q)]) vqs[size_t(v)].push_back(q);
+    std::vector<std::vector<int>> own_vqs;
+    if (own) {   // no index handed in: build them here
+        own_vqs.resize(size_t(nv));
+        for (int q = 0; q < nq; ++q) for (int v : G.qc[size_t(q)]) own_vqs[size_t(v)].push_back(q);
+    }
+    const std::vector<std::vector<int>>& vqs = own ? own_vqs : idx->vqs;
     // the poles that count: on the piece or within margin + 1 rings of it
     std::vector<char> near(size_t(nq), 0), src(size_t(nv), 0);
     {

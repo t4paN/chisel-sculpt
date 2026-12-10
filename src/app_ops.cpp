@@ -1865,6 +1865,7 @@ void app_quad_dyntopo_after_stroke(App& a) {
     if (const char* e = std::getenv("CHISEL_QDT_SIZE")) p.local_size = float(std::atof(e));   // dev: laid quads' size vs the quads round them
     if (const char* e = std::getenv("CHISEL_QDT_BETTER")) p.local_better = float(std::atof(e));   // dev: keep lays that beat the stroke
     if (const char* e = std::getenv("CHISEL_QDT_SKIP_BAD")) p.local_skip_bad = float(std::atof(e));   // dev: 0 = always try the lay
+    if (const char* e = std::getenv("CHISEL_QDT_BUDGET")) p.local_budget_ms = float(std::atof(e));   // dev: 0 = no pen-up time limit
     if (const char* e = std::getenv("CHISEL_QDT_BAD")) p.local_bad = float(std::atof(e));   // dev: 0 = keep every lay, however it came out
     if (const char* e = std::getenv("CHISEL_QDT_BAND")) p.local_band = std::atoi(e) != 0;   // dev: lay a band along the stroke
     if (const char* e = std::getenv("CHISEL_QDT_BAND_W")) p.local_band_w = float(std::atof(e));

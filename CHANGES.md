@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-10 — Quad dyntopo: pen-up time limit; Windows build fixed
+- The pen-up re-lay stops at 300 ms and leaves the stroke as sculpted, instead of freezing the app for over a second on a model full of poles; retries share the same limit, and no chop wave starts that would end past it. Dev: `CHISEL_QDT_BUDGET=ms` (0 = no limit).
+- The rectangle checks build the cut-out's quad grid once per stroke instead of once per piece, which was most of the pen-up time.
+- Windows build: portable bit count in quad dyntopo (MSVC has no `__builtin_popcount`).
+
 ## 2026-12-09 — Quad dyntopo: band lay along a stroke (experiment, off)
 - Dev only, off by default (`CHISEL_QDT_BAND=1`): a crease that is a line gets a band laid along it, its rows following the curve, instead of a rectangle of the grid; the band's stair-stepped long sides are evened out at the rim, short or awkward strokes fall back to the rectangle lay. Parked: rim teeth and curled ends still rough.
 

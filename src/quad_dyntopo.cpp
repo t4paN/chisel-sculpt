@@ -1647,7 +1647,7 @@ static bool quad_bad(const V3 q[4]) {
 
 static bool lay_blocks(const patch_layout::LocalMesh& sub, const std::vector<std::vector<char>>& rects,
                        const std::vector<int>& gv, const std::vector<float>& pre, int nold, const Params& p, bool tips,
-                       const std::vector<signed char>& tbad,
+                       const std::vector<signed char>& tbad, std::chrono::steady_clock::time_point t_start,
                        patch_layout::LocalMesh& out, patch_layout::LocalStats& lst, std::string& why) {
     const int nt = int(sub.F.size() / 3), nv = int(sub.V.size() / 3), nr = int(rects.size());
     // per triangle its block; overlapping rectangles (two pieces' margins) merge and lay as one
@@ -1825,8 +1825,17 @@ static bool lay_blocks(const patch_layout::LocalMesh& sub, const std::vector<std
     // the waves
     patch_layout::LocalMesh cur = std::move(s);
     lst = patch_layout::LocalStats();
-    double stretch_w = 0, size_w = 0;
+    double stretch_w = 0, size_w = 0, last_wave_ms = 0;
     for (int c = 0; c < nwaves; ++c) {
+        // the time limit: a wave costs about what the last one did (they all lay on the whole cut-out)
+        const auto tw = std::chrono::steady_clock::now();
+        const double used = std::chrono::duration<double, std::milli>(tw - t_start).count();
+        if (p.local_budget_ms > 0 && used + last_wave_ms > p.local_budget_ms) {
+            char b[160];
+            std::snprintf(b, sizeof b, "out of time before wave %d of %d (%.0f ms used, the last wave took %.0f, limit %.0f)",
+                          c, nwaves, used, last_wave_ms, double(p.local_budget_ms));
+            why = b; return false;
+        }
         const int ntc = int(cur.F.size() / 3);
         std::vector<char> in_w(size_t(ntc), 0);
         int nin = 0;
@@ -1860,15 +1869,22 @@ static bool lay_blocks(const patch_layout::LocalMesh& sub, const std::vector<std
         lst.quads += s_w.quads; lst.tips += s_w.tips; lst.rings += s_w.rings; lst.poles_in += s_w.poles_in; lst.bad += s_w.bad;
         stretch_w += s_w.stretch_med * s_w.quads; size_w += s_w.size_med * s_w.quads;
         cur = std::move(o_w);
+        last_wave_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw).count();
     }
     lst.stretch_med = stretch_w / std::max(1, lst.quads); lst.size_med = size_w / std::max(1, lst.quads);
     out = std::move(cur);
     return true;
 }
 
-static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vector<float>& pre, const Params& p) {
+// t_start: when the pen-up's first try began (the time limit covers the retries too)
+static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vector<float>& pre, const Params& p,
+                               std::chrono::steady_clock::time_point t_start) {
     RegridStats rs;
     const auto t0 = std::chrono::steady_clock::now();
+    auto over_budget = [&] {
+        return p.local_budget_ms > 0
+            && std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count() > p.local_budget_ms;
+    };
     auto done = [&](const std::string& why) {
         rs.note = why; rs.why = "local lay";
         rs.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -2198,6 +2214,8 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
         int ncomp = 0, nrect = 0;
         struct Piece { std::vector<std::vector<char>> rects; V3 mid; int nq; bool chopped; };
         std::vector<Piece> pieces;
+        const auto qidx = patch_layout::local_quad_index(sub);   // sub doesn't change while the pieces are sized up
+        int late = 0;   // pieces past the time limit: left to later strokes, unsized
         for (int s0 : fr) {
             if (!inT[s0] || comp[s0] >= 0) continue;
             std::vector<int> pc{ s0 }; comp[s0] = ncomp;
@@ -2205,6 +2223,7 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
                 for (int k = 0; k < 4; ++k) { const int g = nbr(pc[i], k); if (g >= 0 && inT[g] && comp[g] < 0) { comp[g] = ncomp; pc.push_back(g); } }
             ++ncomp;
             if (pc.size() < 8) continue;
+            if (over_budget()) { ++late; continue; }
             // two rings more first: the sheared quads round the foot of a pull grew less than 1.5x but still lean
             {
                 std::vector<char> inpc(m.nf(), 0);
@@ -2250,10 +2269,10 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
             // poles into blocks, a rectangle each; one that can't be is left to the cuts.
             std::vector<std::vector<char>> blocks;
             bool chopped_now = false;
-            if (patch_layout::local_rect_region(sub, one, p.local_margin, note)) blocks.push_back(std::move(one));
+            if (patch_layout::local_rect_region(sub, one, p.local_margin, note, qidx.get())) blocks.push_back(std::move(one));
             else {
                 std::string chop_note = "off";
-                if (!p.local_chop || !patch_layout::local_chop_region(sub, one, p.local_margin, blocks, chop_note)) {
+                if (!p.local_chop || !patch_layout::local_chop_region(sub, one, p.local_margin, blocks, chop_note, qidx.get())) {
                     std::printf("[quad-dyntopo]   local lay: piece of %zu quads left to the cuts (%s; chop: %s)\n", pc.size(), note.c_str(), chop_note.c_str());
                     continue;
                 }
@@ -2335,7 +2354,7 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
                 }
                 if (!over) continue;
                 std::vector<char> box = u; std::string bn;
-                if (!patch_layout::local_rect_region(sub, box, 0, bn) || box != u) { fits = false; break; }
+                if (!patch_layout::local_rect_region(sub, box, 0, bn, qidx.get()) || box != u) { fits = false; break; }
             }
             if (!fits) { ++dropped; dropped_q += pr.nq; --nrect; continue; }
             chopped |= pr.chopped;
@@ -2347,8 +2366,9 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
         if (dropped)
             std::printf("[quad-dyntopo]   local lay: %d piece(s) (%d quads) left for later: their rectangle overlaps a bigger one's into an L\n",
                         dropped, dropped_q);
+        if (late) std::printf("[quad-dyntopo]   local lay: out of time, %d piece(s) not sized up (limit %.0f ms)\n", late, double(p.local_budget_ms));
         rs.pieces = ncomp; rs.tubes = nrect;
-        if (nrect == 0) return done("no piece makes a rectangle of the grid (poles in the way)");
+        if (nrect == 0) return done(late ? "out of time before any piece made a rectangle" : "no piece makes a rectangle of the grid (poles in the way)");
     }
     // the region must stay inside the cut-out: none of its faces on the cut-out's edge ring
     {
@@ -2368,10 +2388,11 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
     std::printf("[quad-dyntopo]   local lay: the stroke left %d%% of its %d quads to re-lay bad\n", 100 * raw_bad / std::max(1, raw), raw / 2);
     if (p.local_skip_bad > 0 && raw >= 16 && raw_bad > p.local_skip_bad * raw)
         return done("the stroke left " + std::to_string(100 * raw_bad / raw) + "% of its quads bad: no lay passes there, none tried");
+    if (over_budget()) return done("out of time before the lay (limit " + std::to_string(int(p.local_budget_ms)) + " ms)");
     patch_layout::LocalMesh out; patch_layout::LocalStats lst;
     if (chopped) {   // the blocks laid wave by wave (lay_blocks); the rest below reads only sub, in_r and out
         std::string why;
-        if (!lay_blocks(sub, rects, gv, pre, nold, p, tips, tbad, out, lst, why)) return done("chop: " + why);
+        if (!lay_blocks(sub, rects, gv, pre, nold, p, tips, tbad, t_start, out, lst, why)) return done("chop: " + why);
     } else {
         patch_layout::LocalBorder b;
         if (!patch_layout::local_border(sub, in_r, b) || !b.ok) return done("border: " + b.why);
@@ -2564,21 +2585,26 @@ PenUp pen_up(Mesh& q, std::vector<int>& region, const std::vector<float>& pre0, 
     const std::vector<float>* befp = &before0;
 #if !defined(QDT_STANDALONE) || defined(QDT_LOCAL_LAY)
     if (p.local_lay) {
-        RegridStats r = local_relay(q, region, *prep, p);
+        const auto t_lay = std::chrono::steady_clock::now();
+        auto in_time = [&] {
+            return p.local_budget_ms <= 0
+                || std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_lay).count() < p.local_budget_ms;
+        };
+        RegridStats r = local_relay(q, region, *prep, p, t_lay);
         // A chopped lay the net refused, once more unchopped: small blocks come out sheared where the piece laid
         // whole is clean (2026-12-08: 4 of 23 refused Clay strokes laid this way, 0 of 23 by splitting at creases).
         // Nothing is written to q until a lay is kept, so the retry starts from the same mesh.
         // Only after a chopped lay: an unchopped one was already tried as such, and again was the same lay twice.
-        if (r.why && p.local_chop && r.note.rfind("chop: ", 0) == 0 && r.note.find("came out") != std::string::npos) {
+        if (r.why && p.local_chop && r.note.rfind("chop: ", 0) == 0 && r.note.find("came out") != std::string::npos && in_time()) {
             Params p2 = p; p2.local_chop = false;
-            RegridStats r2 = local_relay(q, region, *prep, p2);
+            RegridStats r2 = local_relay(q, region, *prep, p2, t_lay);
             std::printf("[quad-dyntopo]   chopped lay refused (%s); unchopped: %s\n", r.note.c_str(), r2.why ? r2.note.c_str() : "kept");
             if (!r2.why) r = r2;
         }
         // A band lay that didn't come off: the rectangle lay instead (the mesh is untouched until a lay is kept)
-        if (r.why && r.band) {
+        if (r.why && r.band && in_time()) {
             Params p2 = p; p2.local_band = false;
-            RegridStats r2 = local_relay(q, region, *prep, p2);
+            RegridStats r2 = local_relay(q, region, *prep, p2, t_lay);
             std::printf("[quad-dyntopo]   band lay failed (%s); rectangle lay: %s\n", r.note.c_str(), r2.why ? r2.note.c_str() : "kept");
             if (!r2.why) r = r2;
         }
