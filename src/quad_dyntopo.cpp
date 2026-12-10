@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <chrono>
 #include <atomic>
 #include <thread>
@@ -2838,7 +2839,7 @@ bool cache_ensure(Cache& c, const ::Mesh& m, uint32_t entity, const char*& why) 
             int need = n - 4, best_mask = -1;
             float best_sum = 1e30f;
             for (int mask = 0; mask < (1 << n); ++mask) {
-                if (__builtin_popcount(unsigned(mask)) != need) continue;
+                if (int(std::bitset<32>(unsigned(mask)).count()) != need) continue;  // not __builtin_popcount: MSVC lacks it
                 bool adj = false;
                 for (int k = 0; k < n; ++k) if ((mask >> k & 1) && (mask >> ((k + 1) % n) & 1)) adj = true;
                 if (adj) continue;
