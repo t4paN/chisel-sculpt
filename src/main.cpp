@@ -2173,16 +2173,14 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // The web's dyntopo pen-up still laying on the fiber: no stroke until it's written back.
-        if (app_state == AppState::IDLE && input.drag_mode == InputState::DragMode::SCULPT && input.qdt_busy)
-            input.drag_mode = InputState::DragMode::NONE;
         // Quad dyntopo's first stroke on a mesh with levels asks to collapse them; that stroke is dropped.
         if (app_state == AppState::IDLE && input.drag_mode == InputState::DragMode::SCULPT
             && app_quad_dyntopo_ask_collapse(app))
             input.drag_mode = InputState::DragMode::NONE;
 
-        // IDLE → SCULPTING
-        if (app_state == AppState::IDLE && input.drag_mode == InputState::DragMode::SCULPT) {
+        // IDLE → SCULPTING. The web's dyntopo pen-up still laying on the fiber holds a new press: the stroke starts
+        // where the pen is once the lay is written back (released before that: no stroke).
+        if (app_state == AppState::IDLE && input.drag_mode == InputState::DragMode::SCULPT && !input.qdt_busy) {
             input.sculpting = true;
             // A pose grab binds on the CPU at its first dab (pose_bind reads mesh.pos).
             if (input.current_brush == BrushType::POSE && !input.is_smooth_active())

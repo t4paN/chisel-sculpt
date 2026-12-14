@@ -12,6 +12,7 @@ Short, chronological log of notable changes. Newest on top.
 - Subdividing a model up again after collapsing its levels asks about collapsing again instead of refusing quad dyntopo.
 - The debug log is read by its own thread: a pen-up that printed more than the log pipe holds froze the app for good.
 - Quad dyntopo's traced re-lay no longer retries a piece whose patches break a rule; the retries rarely helped and could stretch a pen-up to seconds.
+- The browser gets the traced re-lay too: it runs a slice between frames, so the page keeps drawing and orbiting; only its row counts use the GPU, the rest runs on the CPU to save round trips. A stroke started meanwhile begins once the re-lay lands.
 
 ## 2026-12-14 — Dialog keyboard pick, Ctrl+Save = Save As, tooltip delay
 - Dialogs (Quit, Reset, Remesh, Merge and the rest, every skin but Classic) outline one answer button: Left / Right move the outline, Enter presses it; it starts on the default and follows the mouse.

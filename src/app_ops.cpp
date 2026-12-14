@@ -2007,8 +2007,14 @@ void app_quad_dyntopo_after_stroke(App& a) {
     // Strokes, undo, level switches and remeshes wait for it (input.qdt_busy). A Patch Layout already on the
     // fiber: this pen-up runs here, one patch as before.
     if (p.local_trace && p.local_lay) {
-        run->p.trace_counts = layout_gpu::solve_counts; run->p.trace_field = layout_gpu::solve_field;
-        run->p.trace_loops = layout_gpu::trace_loops;   run->p.trace_relax = layout_gpu::relax;
+        // Only the row counts on the GPU: every GPU stage waits a round trip through the browser per readback
+        // (600-1500 waits a pen-up, 0.3-2.8 s), and on a stroke-sized piece the field, loops and relax are quick
+        // on the CPU (their fallbacks). Dev: CHISEL_QDT_WEB_GPU_ALL=1 puts them back on the GPU.
+        run->p.trace_counts = layout_gpu::solve_counts;
+        if (std::getenv("CHISEL_QDT_WEB_GPU_ALL")) {
+            run->p.trace_field = layout_gpu::solve_field;
+            run->p.trace_loops = layout_gpu::trace_loops; run->p.trace_relax = layout_gpu::relax;
+        }
         run->p.local_budget_ms = 0;   // wall time runs on between slices; the pen-up no longer freezes the page
         Mesh* mp = &m;
         if (web_layout_run_job([run, mp]() { qdt_core(*run, *mp); run->done.store(true); })) {
