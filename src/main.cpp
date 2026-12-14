@@ -975,7 +975,7 @@ int main(int argc, char* argv[]) {
         if (input.close_requested) {
             input.close_requested = false;
             const bool busy = app_state != AppState::IDLE || vmerge_job
-                || input.remesh_requested || input.remesh_in_progress;
+                || input.remesh_requested || input.remesh_in_progress || input.qdt_busy;
             if (input.debug_instance
                 || (scene.edit_mark() == clean_edit_mark && scene.retopo_rev() == clean_retopo_rev && !busy)) {
                 glfwSetWindowShouldClose(window, GLFW_TRUE);
@@ -2173,6 +2173,9 @@ int main(int argc, char* argv[]) {
             }
         }
 
+        // The web's dyntopo pen-up still laying on the fiber: no stroke until it's written back.
+        if (app_state == AppState::IDLE && input.drag_mode == InputState::DragMode::SCULPT && input.qdt_busy)
+            input.drag_mode = InputState::DragMode::NONE;
         // Quad dyntopo's first stroke on a mesh with levels asks to collapse them; that stroke is dropped.
         if (app_state == AppState::IDLE && input.drag_mode == InputState::DragMode::SCULPT
             && app_quad_dyntopo_ask_collapse(app))

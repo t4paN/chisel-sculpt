@@ -10,6 +10,8 @@ Short, chronological log of notable changes. Newest on top.
 - A re-lay that comes out with a hole, or a traced patch that would fold a quad onto a kept one at a notch of the border, is thrown away; the stroke stays as sculpted.
 - The ragged edge of a stretched area is evened out before it is re-laid, and small layout solves skip their polish passes, shortening the pen-up pause.
 - Subdividing a model up again after collapsing its levels asks about collapsing again instead of refusing quad dyntopo.
+- The debug log is read by its own thread: a pen-up that printed more than the log pipe holds froze the app for good.
+- Quad dyntopo's traced re-lay no longer retries a piece whose patches break a rule; the retries rarely helped and could stretch a pen-up to seconds.
 
 ## 2026-12-14 — Dialog keyboard pick, Ctrl+Save = Save As, tooltip delay
 - Dialogs (Quit, Reset, Remesh, Merge and the rest, every skin but Classic) outline one answer button: Left / Right move the outline, Enter presses it; it starts on the default and follows the mouse.

@@ -205,6 +205,7 @@ struct TraceOptions {
     // wants there in place of the curvature's (0 0 0 = none, the curvature as usual), pulled with weight guide_w.
     std::vector<double> guide;
     double guide_w = 4.0;
+    int    retries = 5;   // traces again with other seeds while patches break a rule (up to 5); 0 = keep the first
 };
 bool trace_layout(const std::vector<double>& V, const std::vector<int32_t>& F, const TraceOptions& o,
                   Graph& out, std::vector<std::pair<int, int>>& corners);
@@ -338,6 +339,9 @@ struct LocalOptions {
     // corners within ~30 degrees of square, sides within 3x), so a re-lay carries the flow that was there
     // (rings round a socket stay rings). Where there are no fair quads, the curvature as before.
     bool        guide_old = false;
+    // Re-traces of a piece whose patches still break a rule (TraceOptions::retries). Quad dyntopo's pen-up: 0 (each
+    // is a whole trace, ~1 s on a big grab, and they rarely came out clean).
+    int         trace_retries = 5;
     double      guide_w   = 4.0;
     // Corners wanted (4 x xyz, in order round the region; empty = pick them by shape): the plain grid whose corners
     // sit nearest these. A band laid along a curved stroke (quad dyntopo's band lay) knows where its ends are; the

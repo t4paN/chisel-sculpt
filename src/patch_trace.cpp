@@ -2413,7 +2413,9 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
     if (!broken) return true;
     struct Alt { int seeds; double lam_k; };
     static const Alt alts[] = {{20, 1.0}, {0, 0.8}, {34, 1.0}, {24, 1.0}, {0, 1.2}};     // 0 seeds: as given
+    int tries = 0;
     for (const Alt& a : alts) {
+        if (tries++ >= o.retries) break;
         TraceOptions o2 = o;
         if (a.seeds) o2.seeds = a.seeds;
         o2.lam = o.lam * a.lam_k;
@@ -2426,7 +2428,8 @@ bool trace_layout(const std::vector<double>& Vd, const std::vector<int32_t>& Fd_
             return true;
         }
     }
-    std::printf("[trace] no retry came out clean: keeping the first trace\n");
+    if (o.retries > 0) std::printf("[trace] no retry came out clean: keeping the first trace\n");
+    else std::printf("[trace] %d patch(es) still break a rule: kept as traced (no retries)\n", broken);
     return true;
 }
 

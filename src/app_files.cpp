@@ -1845,7 +1845,7 @@ void app_autosave_tick(App& a, double idle_secs) {
     if (!idle_rule && !timer_rule) return;
     const InputState& in = a.input;
     if (autosave_busy() || a.app_state != AppState::IDLE || a.vmerge_job
-        || a.brush_stroke.is_active() || in.remesh_requested || in.remesh_in_progress
+        || a.brush_stroke.is_active() || in.remesh_requested || in.remesh_in_progress || in.qdt_busy
         || in.voxel_merge_requested || in.voxel_merge_in_progress) return;
 
     const double t0 = glfwGetTime();

@@ -448,6 +448,7 @@ struct InputState {
     float quad_dyntopo_grow = 1.5f;
     bool  quad_dyntopo_horns = false;  // lay a pulled-out tube again as rings instead of cutting it (off by default)
     bool  quad_dyntopo_relay = true;   // lay the stretched area again as patches of the grid (local Patch Layout); the row cuts are parked
+    bool  qdt_busy = false;            // web: a dyntopo pen-up still laying on the layout's fiber (strokes, undo wait)
     bool  quad_dyntopo_guide = true;   // the re-lay follows the old quads' directions (LocalOptions::guide_old)
     bool  masked_remesh_blend = true;  // masked remesh: the seam relaxed a few rings into the masked side (positions only)
     bool  masked_remesh_guide = false; // masked remesh likewise: off, the masked area is often what's being cleaned up

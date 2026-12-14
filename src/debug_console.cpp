@@ -8,6 +8,10 @@
 #include <exception>
 #include <string>
 #include <vector>
+#if !defined(__EMSCRIPTEN__)
+#include <mutex>
+#include <thread>
+#endif
 
 #if defined(__EMSCRIPTEN__)
     // Web keeps the shell.html overlay; capture here would fight it for the same text.
@@ -35,6 +39,14 @@ constexpr size_t kMaxLines = 400;
 constexpr int kPipeBytes = 1 << 20;
 
 std::vector<std::string> g_lines;
+#if !defined(__EMSCRIPTEN__)
+// The pipe is read by its own thread, never by the frame: a pen-up that printed more than the pipe holds without
+// a frame in between (a traced quad-dyntopo lay on a big grab, 2026-12-14) blocked in printf on a pipe only that
+// same thread would ever empty, and the app hung for good. The thread writes straight on to chisel-debug.log and
+// leaves the bytes here for the overlay's next pump.
+std::mutex  g_pend_mu;
+std::string g_pending;
+#endif
 std::string g_partial;          // bytes arrived since the last newline
 bool   g_visible   = false;
 int    g_scroll    = 0;         // lines back from the newest; 0 = pinned to the tail
@@ -160,8 +172,7 @@ void init() {
   #if defined(_WIN32)
     if (_pipe(fds, kPipeBytes, _O_BINARY) != 0) return;
   #else
-    if (pipe(fds) != 0) return;
-    fcntl(fds[0], F_SETFL, O_NONBLOCK);
+    if (pipe(fds) != 0) return;   // the read end blocks: its own thread waits on it
     #if defined(F_SETPIPE_SZ)
     fcntl(fds[1], F_SETPIPE_SZ, kPipeBytes);   // Linux only; the default 64K is thin
     #endif
@@ -196,6 +207,23 @@ void init() {
 
     g_capturing = true;
     install_crash_drain();
+    std::thread([] {
+        static char rbuf[16384];
+        for (;;) {
+  #if defined(_WIN32)
+            const int n = _read(g_pipe_r, rbuf, (unsigned)sizeof(rbuf));
+            if (n <= 0) return;
+            if (g_orig_out >= 0) { int w = _write(g_orig_out, rbuf, n); (void)w; }
+  #else
+            const ssize_t n = read(g_pipe_r, rbuf, sizeof(rbuf));
+            if (n <= 0) return;   // every write end closed (shutdown)
+            if (g_orig_out >= 0) { ssize_t w = write(g_orig_out, rbuf, (size_t)n); (void)w; }
+  #endif
+            std::lock_guard<std::mutex> lk(g_pend_mu);
+            g_pending.append(rbuf, (size_t)n);
+            if (g_pending.size() > (4u << 20)) g_pending.erase(0, g_pending.size() - (1u << 20));   // the overlay keeps 400 lines
+        }
+    }).detach();
     g_lines.reserve(kMaxLines);
     std::printf("[console] ~ toggles this overlay; PgUp/PgDn scroll\n");
 #endif
@@ -206,32 +234,12 @@ void pump() {
     return;
 #else
     if (!g_capturing) return;
-    char buf[8192];
-    for (;;) {
-  #if defined(_WIN32)
-        // Windows anonymous pipes have no non-blocking mode, so ask what is there
-        // before reading — a blocking _read on an empty pipe would freeze the frame.
-        DWORD avail = 0;
-        HANDLE h = (HANDLE)_get_osfhandle(g_pipe_r);
-        if (h == INVALID_HANDLE_VALUE) return;
-        if (!PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr) || avail == 0) return;
-        int want = (int)(avail < sizeof(buf) ? avail : sizeof(buf));
-        int n = _read(g_pipe_r, buf, want);
-  #else
-        ssize_t n = read(g_pipe_r, buf, sizeof(buf));
-  #endif
-        if (n <= 0) return;
-        // Straight back out to the real stdout, so chisel-debug.log is unaffected by
-        // the console existing. Errors here are ignored on purpose: a closed or full
-        // log must not take the console down with it.
-  #if defined(_WIN32)
-        if (g_orig_out >= 0) { int w = _write(g_orig_out, buf, n); (void)w; }
-  #else
-        if (g_orig_out >= 0) { ssize_t w = write(g_orig_out, buf, (size_t)n); (void)w; }
-  #endif
-        absorb(buf, (size_t)n);
-        if ((size_t)n < sizeof(buf)) return;   // drained it; anything more waits a frame
+    std::string got;
+    {
+        std::lock_guard<std::mutex> lk(g_pend_mu);
+        got.swap(g_pending);
     }
+    if (!got.empty()) absorb(got.data(), got.size());
 #endif
 }
 
@@ -308,13 +316,11 @@ void shutdown() {
   #if defined(_WIN32)
     if (g_orig_out >= 0) _dup2(g_orig_out, _fileno(stdout));
     if (g_orig_err >= 0) _dup2(g_orig_err, _fileno(stderr));
-    if (g_pipe_r >= 0) _close(g_pipe_r);
     if (g_pipe_w >= 0) _close(g_pipe_w);
   #else
     if (g_orig_out >= 0) dup2(g_orig_out, STDOUT_FILENO);
     if (g_orig_err >= 0) dup2(g_orig_err, STDERR_FILENO);
-    if (g_pipe_r >= 0) close(g_pipe_r);
-    if (g_pipe_w >= 0) close(g_pipe_w);
+    if (g_pipe_w >= 0) close(g_pipe_w);   // the reader thread sees end-of-file; the read end stays its
   #endif
     g_capturing = false;
     g_pipe_r = g_pipe_w = -1;

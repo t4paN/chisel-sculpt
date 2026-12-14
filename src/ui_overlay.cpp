@@ -1766,7 +1766,7 @@ void draw_settings_menu_items(InputState& input, MultiresInfo mres, bool sync_ta
                                  "evenly, fading out three rows in. Their quads stay the\n"
                                  "same quads and the shape stays put.\n"
                                  "Off: the masked side doesn't move at all.");
-#ifdef CHISEL_LAYOUT_GPU_APP
+#if defined(CHISEL_LAYOUT_GPU_APP) || defined(CHISEL_LAYOUT_GPU_WEB)
             ImGui::Checkbox("Masked remesh keeps the flow (test)", &input.masked_remesh_guide);
             if (ImGui::IsItemHovered())
                 ui_skin_menu_tip("On: a masked remesh lays its new quads along the\n"
@@ -1802,7 +1802,7 @@ void draw_settings_menu_items(InputState& input, MultiresInfo mres, bool sync_ta
                                  "slanted stroke, or one across a pole, is split into\n"
                                  "several patches. A spot it can't lay stays stretched.\n"
                                  "Off: only Rebuild pulled horns below changes the quads.");
-#ifdef CHISEL_LAYOUT_GPU_APP
+#if defined(CHISEL_LAYOUT_GPU_APP) || defined(CHISEL_LAYOUT_GPU_WEB)
             if (input.quad_dyntopo_relay) {
                 ImGui::Checkbox("Lay with the remesher (test)", &input.quad_dyntopo_trace);
                 if (ImGui::IsItemHovered())

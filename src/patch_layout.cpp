@@ -4445,6 +4445,8 @@ static bool local_trace_piece(const LocalMesh& m, const Surf& S, const std::vect
     to.quads = 2 * std::max(want, 16);
     to.max_area = std::min(0.25, std::max(0.03, 600.0 / double(to.quads)));
     to.field_solver = o.field_solver; to.loop_solver = o.loop_solver;
+    to.retries = o.trace_retries;
+    if (const char* e = std::getenv("CHISEL_LOCAL_RETRIES")) to.retries = std::atoi(e);
     if (!tpar.empty()) {   // R's faces and the copy's (the same direction, the sheet under it), none on the wall
         to.guide.assign(Fd.size(), 0.0); to.guide_w = guide_w;
         for (int i = 0; i < nt1; ++i) {

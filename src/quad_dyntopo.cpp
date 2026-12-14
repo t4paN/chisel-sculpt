@@ -2441,6 +2441,7 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
             std::printf("[quad-dyntopo]   local lay: %d quads to re-lay, over the trace's %d: one patch per piece\n", raw / 2, trace_max);
         if (p.local_trace && p.trace_counts && trace_fits) {   // ...unless the app handed them over (Params::local_trace)
             o.trace = true; o.guide_old = p.local_guide;
+            o.trace_retries = 0;   // a pen-up: the first trace, broken patches and all (the fill copes or one patch wins)
             o.fit_sizes = 0;   // the first fill: each further size-fit round is ~0.2 s at pen-up
             o.count_solver = p.trace_counts; o.field_solver = p.trace_field;
             o.loop_solver = p.trace_loops;   o.relax_solver = p.trace_relax;
