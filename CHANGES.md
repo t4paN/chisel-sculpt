@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-14 — Dialog keyboard pick, Ctrl+Save = Save As, tooltip delay
+- Dialogs (Quit, Reset, Remesh, Merge and the rest, every skin but Classic) outline one answer button: Left / Right move the outline, Enter presses it; it starts on the default and follows the mouse.
+- Ctrl held on any Save button or File > Save opens Save As; their hover notes say so.
+- Tooltips wait 0.45 s before popping, and show at once while sweeping from one to the next.
+
 ## 2026-12-10 — Quad dyntopo: pen-up time limit; Windows build fixed
 - The pen-up re-lay stops at 300 ms and leaves the stroke as sculpted, instead of freezing the app for over a second on a model full of poles; retries share the same limit, and no chop wave starts that would end past it. Dev: `CHISEL_QDT_BUDGET=ms` (0 = no limit).
 - The rectangle checks build the cut-out's quad grid once per stroke instead of once per piece, which was most of the pen-up time.

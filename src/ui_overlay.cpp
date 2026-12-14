@@ -556,7 +556,9 @@ static bool squircle_button(const char* label, const char* display, const char* 
     bool hovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled);
     bool active  = ImGui::IsItemActive();
 
-    if (hovered && tooltip) {
+    // The delay is asked first: a skipped tooltip would leave SetNextWindowPos armed
+    // for whatever window opens next.
+    if (hovered && tooltip && ui_tip_due(ImGui::GetItemRectMin())) {
         ImVec2 mouse = ImGui::GetMousePos();
         ImVec2 tt_size = ImGui::CalcTextSize(tooltip);
         float tt_pad = 8.0f;
@@ -611,7 +613,7 @@ static bool shape_swatch(const char* label, int kind, const char* tooltip,
     bool clicked = ImGui::InvisibleButton(label, sz);
     bool hovered = ImGui::IsItemHovered();
     bool active  = ImGui::IsItemActive();
-    if (hovered && tooltip) ImGui::SetTooltip("%s", tooltip);
+    if (hovered && tooltip) ui_set_tip("%s", tooltip);
 
     ImU32 bg;
     if (selected)     bg = ImGui::GetColorU32(col_btn_act);
@@ -671,7 +673,7 @@ static bool alpha_swatch(const char* label, const float* preview, const char* to
     bool clicked = ImGui::InvisibleButton(label, sz);
     bool hovered = ImGui::IsItemHovered();
     bool active  = ImGui::IsItemActive();
-    if (hovered && tooltip) ImGui::SetTooltip("%s", tooltip);
+    if (hovered && tooltip) ui_set_tip("%s", tooltip);
 
     ImU32 bg;
     if (selected)     bg = ImGui::GetColorU32(col_btn_act);
@@ -745,7 +747,7 @@ static bool hamburger_button(float size, bool open) {
     bool clicked = ImGui::InvisibleButton("burger", ImVec2(size, size));
     bool hovered = ImGui::IsItemHovered();
     bool active  = ImGui::IsItemActive();
-    if (hovered) ImGui::SetTooltip("Menu");
+    if (hovered) ui_set_tip("Menu");
 
     ImU32 bg;
     if (open)         bg = ImGui::GetColorU32(col_btn_act);
@@ -778,7 +780,7 @@ static bool info_button(float size, bool open) {
     bool clicked = ImGui::InvisibleButton("info", ImVec2(size, size));
     bool hovered = ImGui::IsItemHovered();
     bool active  = ImGui::IsItemActive();
-    if (hovered) ImGui::SetTooltip("Shortcuts");
+    if (hovered) ui_set_tip("Shortcuts");
 
     ImU32 bg;
     if (open)         bg = ImGui::GetColorU32(col_btn_act);
@@ -815,7 +817,7 @@ static bool fullscreen_button(float size, bool is_fs) {
     bool clicked = ImGui::InvisibleButton("fs", ImVec2(size, size));
     bool hovered = ImGui::IsItemHovered();
     bool active  = ImGui::IsItemActive();
-    if (hovered) ImGui::SetTooltip(is_fs ? "Exit fullscreen" : "Fullscreen");
+    if (hovered) ui_set_tip(is_fs ? "Exit fullscreen" : "Fullscreen");
 
     ImU32 bg;
     if (active)       bg = ImGui::GetColorU32(ImVec4(0.45f, 0.30f, 0.60f, 1.0f));
@@ -1032,7 +1034,7 @@ void draw_button_islands(InputState& input, int win_w, int win_h,
         {"Undo",     "Undo",      tip(2, "Shortcut: %s", KeyAction::UNDO)},
         {"Redo",     "Redo",      tip(3, "Shortcut: %s", KeyAction::REDO)},
         {"Export",   "Export",    tip(4, "Shortcut: %s", KeyAction::EXPORT)},
-        {"Save",     "Save",      tip(5, "Shortcut: %s", KeyAction::SAVE)},
+        {"Save",     "Save",      tip(5, "Shortcut: %s. Press Ctrl for \"Save As\"", KeyAction::SAVE)},
         {"SaveInc",  "+",         "Save incremental: next numbered copy (name_001, name_002, ...)"},
         {"Load",     "Load",      tip(7, "Shortcut: %s", KeyAction::OPEN)},
         {"Merge",    "SDF Merge", tip(8, "SDF remesh selection (Shortcut: %s)", KeyAction::MERGE)},
@@ -1052,7 +1054,10 @@ void draw_button_islands(InputState& input, int win_w, int win_h,
                 case 2: input.undo_requested = true; break;
                 case 3: input.redo_requested = true; break;
                 case 4: input.export_dialog_active = true; break;
-                case 5: input.save_requested = true; break;
+                case 5:   // Ctrl held = Save As (the touch Ctrl counts)
+                    if (ImGui::GetIO().KeyCtrl || input.touch_ctrl) input.save_as_requested = true;
+                    else                                             input.save_requested = true;
+                    break;
                 case 6: input.save_incremental_requested = true; break;
                 case 7: input.import_dialog_active = true; break;
                 case 8: input.voxel_merge_confirm_pending = true; break;
@@ -1194,7 +1199,7 @@ void draw_button_islands(InputState& input, int win_w, int win_h,
                 ImGui::SameLine();
                 ImGui::Checkbox("Stop at paint", &input.bucket_paint_walls);
                 if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("Paint unlike the colour you click walls the fill in, like the mask");
+                    ui_set_tip("Paint unlike the colour you click walls the fill in, like the mask");
             }
         } else {
             // What the painted extremes mean to the adaptive remesher, as
@@ -1205,12 +1210,12 @@ void draw_button_islands(InputState& input, int win_w, int win_h,
             ImGui::SliderFloat("##densCoarse", &input.density_coarse_mult,
                                1.0f, 4.0f, "green: edge x%.2f");
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Remesh edge length where painted green (coarse)");
+                ui_set_tip("Remesh edge length where painted green (coarse)");
             ImGui::SetNextItemWidth(w);
             ImGui::SliderFloat("##densFine", &input.density_fine_mult,
                                0.2f, 1.0f, "red: edge x%.2f");
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Remesh edge length where painted red (dense)");
+                ui_set_tip("Remesh edge length where painted red (dense)");
         }
     }
 
@@ -2284,7 +2289,7 @@ void draw_keybind_window(InputState& input, int win_w, int win_h) {
                     ImGui::PushID(i);
                     ImGui::AlignTextToFramePadding();
                     ImGui::TextUnformatted(info.label);
-                    if (info.note && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", info.note);
+                    if (info.note && ImGui::IsItemHovered()) ui_set_tip("%s", info.note);
 
                     ImGui::SameLine(label_w);
                     const bool listening = input.keybind_capture == i;
@@ -2316,7 +2321,7 @@ void draw_keybind_window(InputState& input, int win_w, int win_h) {
                     }
                     ImGui::EndDisabled();
                     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                        ImGui::SetTooltip("Remove this binding (leaves it as \?\?\?)");
+                        ui_set_tip("Remove this binding (leaves it as \?\?\?)");
                     ImGui::PopID();
                 }
             }
@@ -2384,7 +2389,7 @@ bool draw_stipple_options(StippleSettings& st, bool row, bool paint) {
         std::snprintf(fmt, sizeof(fmt), row ? "%s %%.0f%%%%" : "%%.0f%%%%", label);
         float p = *v * 100.0f;
         if (ImGui::SliderFloat(id, &p, 0.0f, 100.0f, fmt)) { *v = p * 0.01f; changed = true; }
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tip);
+        if (ImGui::IsItemHovered()) ui_set_tip("%s", tip);
     };
     if (!row) ImGui::TextDisabled(paint ? "Stipple (paint)" : "Stipple");
     else { ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Jitter"); }
@@ -2398,13 +2403,13 @@ bool draw_stipple_options(StippleSettings& st, bool row, bool paint) {
     else { ImGui::Spacing(); ImGui::Separator(); }
     if (ImGui::Checkbox("Scatter", &st.scatter)) changed = true;
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("One dab becomes many smaller stamps spread over the brush ring: a single dot alpha makes a pore field");
+        ui_set_tip("One dab becomes many smaller stamps spread over the brush ring: a single dot alpha makes a pore field");
     if (st.scatter) {
         if (row) ImGui::SameLine(0.0f, 10.0f);
         else { ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Copies"); ImGui::SameLine(86.0f); }
         ImGui::SetNextItemWidth(w);
         if (ImGui::SliderInt("##stCopies", &st.copies, 1, 64, row ? "Copies %d" : "%d")) changed = true;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Stamps per dab");
+        if (ImGui::IsItemHovered()) ui_set_tip("Stamps per dab");
         st.copies = st.copies < 1 ? 1 : (st.copies > 64 ? 64 : st.copies);
         if (row) ImGui::SameLine(0.0f, 10.0f);
         else { ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("Dot size"); ImGui::SameLine(86.0f); }
@@ -2414,13 +2419,13 @@ bool draw_stipple_options(StippleSettings& st, bool row, bool paint) {
             st.copy_size = p * 0.01f;
             changed = true;
         }
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("A copy's size, as a share of the brush");
+        if (ImGui::IsItemHovered()) ui_set_tip("A copy's size, as a share of the brush");
         if (paint) {
             // Paint + Scatter only: every other copy takes the second colour (Q/E swatch).
             if (row) ImGui::SameLine(0.0f, 16.0f);
             if (ImGui::Checkbox("Two colours", &st.two_colours)) changed = true;
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Copies alternate main and second colour, half each");
+                ui_set_tip("Copies alternate main and second colour, half each");
         }
     }
     return changed;
@@ -2583,7 +2588,7 @@ void draw_paint_layers_panel(InputState& input, Scene& scene, int win_w, int /*w
         ImGui::PushID((int)L.id);
         bool vis = L.visible;
         if (ImGui::Checkbox("##vis", &vis)) { L.visible = vis; props(); }
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show / hide");
+        if (ImGui::IsItemHovered()) ui_set_tip("Show / hide");
         ImGui::SameLine();
         if (rename_on && rename_id == L.id && rename_eid == eid) {
             // Inline rename: Enter or clicking away keeps the edit, Esc drops it, and
@@ -2646,7 +2651,7 @@ void draw_paint_layers_panel(InputState& input, Scene& scene, int win_w, int /*w
                 paint_layer_remove(s, act, i, vc);
             });
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip(st.layers.size() == 1 ? "Clear this layer (it's the only one)"
+            ui_set_tip(st.layers.size() == 1 ? "Clear this layer (it's the only one)"
                                                     : "Delete this layer");
         ImGui::PopID();
     }
@@ -2658,7 +2663,7 @@ void draw_paint_layers_panel(InputState& input, Scene& scene, int win_w, int /*w
         ImGui::PushID("texture_row");
         bool tv = st.tex_visible;
         if (ImGui::Checkbox("##tvis", &tv)) { st.tex_visible = tv; scene.mark_edited(); }
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show / hide the texture");
+        if (ImGui::IsItemHovered()) ui_set_tip("Show / hide the texture");
         ImGui::SameLine();
         char label[48];
         std::snprintf(label, sizeof(label), "Texture %dx%d%s", ent->mesh.texture->w, ent->mesh.texture->h,
@@ -2668,7 +2673,7 @@ void draw_paint_layers_panel(InputState& input, Scene& scene, int win_w, int /*w
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted(label);
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-            ImGui::SetTooltip("The imported texture, under every paint layer.\n"
+            ui_set_tip("The imported texture, under every paint layer.\n"
                               "Paint goes on the layers above it.");
         // The slider sits where the layer rows put their trash can, past the 150 px name.
         ImGui::SameLine(label_x + 150.0f + ImGui::GetStyle().ItemSpacing.x);
@@ -2679,7 +2684,7 @@ void draw_paint_layers_panel(InputState& input, Scene& scene, int win_w, int /*w
             scene.mark_edited();
         }
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-            ImGui::SetTooltip("Texture opacity: fades it toward the bare clay");
+            ui_set_tip("Texture opacity: fades it toward the bare clay");
         ImGui::EndDisabled();
         ImGui::PopID();
     }
@@ -2707,7 +2712,7 @@ void draw_paint_layers_panel(InputState& input, Scene& scene, int win_w, int /*w
         bool clip = A.clip;
         if (ImGui::Checkbox("Clip to layer below", &clip)) { A.clip = clip; props(); }
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Only show this layer where the layer under it is painted\n"
+            ui_set_tip("Only show this layer where the layer under it is painted\n"
                               "(a clipping mask)");
         ImGui::Separator();
     }
@@ -2724,7 +2729,7 @@ void draw_paint_layers_panel(InputState& input, Scene& scene, int win_w, int /*w
     }
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-        ImGui::SetTooltip(full ? "16 layers is the limit" : "New layer above the active one");
+        ui_set_tip(full ? "16 layers is the limit" : "New layer above the active one");
     ImGui::SameLine();
     ImGui::BeginDisabled(st.empty());
     ImGui::BeginDisabled(st.active >= (int)st.layers.size() - 1);
@@ -2740,7 +2745,7 @@ void draw_paint_layers_panel(InputState& input, Scene& scene, int win_w, int /*w
             paint_layers_merge_visible(s, act, vc);
         });
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-        ImGui::SetTooltip("Merge every visible layer into one (hidden layers are kept)");
+        ui_set_tip("Merge every visible layer into one (hidden layers are kept)");
     ImGui::EndDisabled();
 
     ImGui::End();

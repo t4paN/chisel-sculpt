@@ -439,16 +439,21 @@ void dock_post(DockGrow& d) {
     g_dock_solid = false;
 }
 
+// Ctrl on a Save button (or the File menu's Save) makes it Save As. The on-screen
+// Ctrl of touch mode counts too.
+static bool save_as_held(const InputState& in) { return ImGui::GetIO().KeyCtrl || in.touch_ctrl; }
+static const char* const kSaveTip = "Save (press Ctrl for \"Save As\")";
+
 // ---- Tooltip -----------------------------------------------------------------
 enum class TipSide { Right, Below, Left };
 
 // Name + key badge on the near-black chip from board A. Foreground draw list so it
-// never fights the panels for z-order, and immediate (the app runs a 0 hover delay).
+// never fights the panels for z-order. Waits out ui_tip_due's delay like every note.
 // `body`: the text is a note, not a name — DOS then skips its yellow upper-case title
 // look (title_case also caps at 63 chars) and sizes the box to every line.
 void tooltip(ImVec2 anchor_min, ImVec2 anchor_max, TipSide side, const char* name, const char* key,
              bool body = false) {
-    if (!name) return;
+    if (!name || !ui_tip_due(anchor_min)) return;
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     const float fs = 13.0f, ks = 11.0f, padx = 10.0f, pady = 7.0f;
     ImVec2 ns = text_size(UiFont::Sans, fs, name);
@@ -1804,7 +1809,7 @@ void file_menu(InputState& input, const SkinStats& st, ImVec2 at) {
         for (size_t i = 0; i < recents.size(); i++) {
             ImGui::PushID((int)i);
             if (ImGui::MenuItem(base_name(recents[i]).c_str())) open_path(recents[i], false);
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", recents[i].c_str());
+            if (ImGui::IsItemHovered()) ui_set_tip("%s", recents[i].c_str());
             ImGui::PopID();
         }
         ImGui::EndMenu();
@@ -1818,7 +1823,7 @@ void file_menu(InputState& input, const SkinStats& st, ImVec2 at) {
         for (size_t i = 0; i < leftovers.size(); i++) {
             ImGui::PushID((int)(100 + i));
             if (ImGui::MenuItem(leftovers[i].label)) open_path(leftovers[i].path, true);
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", leftovers[i].path.c_str());
+            if (ImGui::IsItemHovered()) ui_set_tip("%s", leftovers[i].path.c_str());
             ImGui::PopID();
         }
         ImGui::EndMenu();
@@ -1833,7 +1838,7 @@ void file_menu(InputState& input, const SkinStats& st, ImVec2 at) {
                 input.notification_timer = 3.0f;
             }
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Records everything from here until Stop (and from launch, so a replay\n"
+                ui_set_tip("Records everything from here until Stop (and from launch, so a replay\n"
                                   "starts from the same state). Saved under ~/.local/share/chisel/recordings");
         } else if (ImGui::MenuItem("Stop recording")) input.rec_stop_requested = true;
         if (have_recs && ImGui::MenuItem("Play back last recording")) {
@@ -1845,7 +1850,11 @@ void file_menu(InputState& input, const SkinStats& st, ImVec2 at) {
     }
 #endif
     ImGui::Separator();
-    if (ImGui::MenuItem("Save", input.key_label(KeyAction::SAVE))) input.save_requested = true;
+    if (ImGui::MenuItem("Save", input.key_label(KeyAction::SAVE))) {
+        if (save_as_held(input)) input.save_as_requested = true;
+        else                     input.save_requested = true;
+    }
+    if (ImGui::IsItemHovered()) ui_skin_menu_tip("Press Ctrl for \"Save As\"");
     if (ImGui::MenuItem("About")) input.about_open = true;
 #ifndef __EMSCRIPTEN__
     ImGui::Separator();
@@ -1910,8 +1919,11 @@ void file_panel(InputState& input, const SkinStats& st) {
     vdivider();
 
     BtnOpts o;
-    o.tip = "Save"; o.key = input.key_label(KeyAction::SAVE);
-    if (icon_button("fSave", Icon::CmdSave, kBarBtn, o)) input.save_requested = true;
+    o.tip = kSaveTip; o.key = input.key_label(KeyAction::SAVE);
+    if (icon_button("fSave", Icon::CmdSave, kBarBtn, o)) {
+        if (save_as_held(input)) input.save_as_requested = true;
+        else                     input.save_requested = true;
+    }
     ImGui::SameLine();
     o.tip = "Save numbered copy"; o.key = nullptr;
     if (icon_button("fSaveInc", Icon::CmdSaveCopy, kBarBtn, o)) input.save_incremental_requested = true;
@@ -2337,7 +2349,7 @@ void options_panel(InputState& input, int win_h) {
         const bool to_colour = chip("Colour", !input.paint_target_density);
         grow_end(g, "Colour");
         if (to_colour) input.paint_target_density = false;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Paint albedo");
+        if (ImGui::IsItemHovered()) ui_set_tip("Paint albedo");
         ImGui::SameLine(0.0f, 4.0f);
         g = grow_begin();
         const bool to_density = chip("Density", input.paint_target_density);
@@ -2348,7 +2360,7 @@ void options_panel(InputState& input, int win_h) {
             input.color_pick_active = false;
         }
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Paint remesh density (green = coarse, red = dense; Ctrl lowers)");
+            ui_set_tip("Paint remesh density (green = coarse, red = dense; Ctrl lowers)");
         ImGui::SameLine(0.0f, 12.0f);
         if (!input.paint_target_density) {
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10, 10));
@@ -2381,7 +2393,7 @@ void options_panel(InputState& input, int win_h) {
                 g = grow_begin();
                 ImGui::SliderFloat("##fillAngle", &input.fill_angle, 0.0f, 180.0f, "%.0f\xC2\xB0");
                 grow_end(g, "##fillAngle");
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Pattern rotation");
+                if (ImGui::IsItemHovered()) ui_set_tip("Pattern rotation");
             }
             if (input.bucket_active) {
                 ImGui::SameLine(0.0f, 14.0f);
@@ -2389,20 +2401,20 @@ void options_panel(InputState& input, int win_h) {
                 ImGui::Checkbox("Stop at paint", &input.bucket_paint_walls);
                 grow_end(g, "Stop at paint");
                 if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("Paint unlike the colour you click walls the fill in, like the mask");
+                    ui_set_tip("Paint unlike the colour you click walls the fill in, like the mask");
             }
         } else {
             ImGui::SetNextItemWidth(170.0f);
             g = grow_begin();
             ImGui::SliderFloat("##densCoarse", &input.density_coarse_mult, 1.0f, 4.0f, "green: edge x%.2f");
             grow_end(g, "##densCoarse");
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Remesh edge length where painted green (coarse)");
+            if (ImGui::IsItemHovered()) ui_set_tip("Remesh edge length where painted green (coarse)");
             ImGui::SameLine();
             ImGui::SetNextItemWidth(170.0f);
             g = grow_begin();
             ImGui::SliderFloat("##densFine", &input.density_fine_mult, 0.2f, 1.0f, "red: edge x%.2f");
             grow_end(g, "##densFine");
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Remesh edge length where painted red (dense)");
+            if (ImGui::IsItemHovered()) ui_set_tip("Remesh edge length where painted red (dense)");
         }
     }
     ImGui::PopStyleVar();
@@ -3103,10 +3115,10 @@ void y2k_left(InputState& in, int H, const AlphaLibrary* lib) {
             ImGui::PushFont(nullptr, 10.0f);
             ImGui::SetNextItemWidth(w);
             ImGui::SliderFloat("##ydC", &in.density_coarse_mult, 1.0f, 4.0f, "green x%.2f");
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Remesh edge length where painted green (coarse)");
+            if (ImGui::IsItemHovered()) ui_set_tip("Remesh edge length where painted green (coarse)");
             ImGui::SetNextItemWidth(w);
             ImGui::SliderFloat("##ydF", &in.density_fine_mult, 0.2f, 1.0f, "red x%.2f");
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Remesh edge length where painted red (dense)");
+            if (ImGui::IsItemHovered()) ui_set_tip("Remesh edge length where painted red (dense)");
             ImGui::PopFont();
         }
         ImGui::PopStyleVar(2);
@@ -3149,7 +3161,7 @@ void y2k_right(InputState& in, int W, int H, MultiresInfo mres) {
         {"##yMir",  "Mirror X", "Mirror X", in.key_label(KeyAction::MIRROR), Icon::ViewMirrorX, true},
         {"##yVis",  "Paint", in.paint_visible ? "Paint shown while sculpting" : "Paint hidden while sculpting",
                     nullptr, in.paint_visible ? Icon::ViewPaintShow : Icon::ViewPaintHide, false},
-        {"##ySave", "Save", "Save", in.key_label(KeyAction::SAVE), Icon::CmdSave, true},
+        {"##ySave", "Save", kSaveTip, in.key_label(KeyAction::SAVE), Icon::CmdSave, true},
         {"##ySavI", "Save +", "Save numbered copy", nullptr, Icon::CmdSaveCopy, false},
         {"##yOpen", "Open", "Open", in.key_label(KeyAction::OPEN), Icon::CmdOpen, false},
         {"##yExp",  "Export", "Export", in.key_label(KeyAction::EXPORT), Icon::CmdExport, false},
@@ -3199,7 +3211,7 @@ void y2k_right(InputState& in, int W, int H, MultiresInfo mres) {
                 case 4: in.voxel_merge_confirm_pending = true; break;
                 case 5: in.mirror_x = !in.mirror_x; break;
                 case 6: in.paint_visible = !in.paint_visible; break;
-                case 7: in.save_requested = true; break;
+                case 7: (save_as_held(in) ? in.save_as_requested : in.save_requested) = true; break;
                 case 8: in.save_incremental_requested = true; break;
                 case 9: in.import_dialog_active = true; break;
                 case 10: in.export_dialog_active = true; break;
@@ -3489,11 +3501,44 @@ void ui_skin_popup_background() {
     window_panel(16.0f);
 }
 
+// A few slots, not one: a frame can ask about two spots (a menu tip and the item
+// under it), and a single slot would keep resetting itself and never show either.
+bool ui_tip_due(ImVec2 key) {
+    constexpr double kDelay = 0.45;   // rest this long before a note pops
+    constexpr double kWarm  = 0.30;   // ...unless one was up this recently
+    struct Slot { ImVec2 key; double t0; int frame; };
+    static Slot slots[4] = {};
+    static double last_shown = -1.0;
+    const int frame = ImGui::GetFrameCount();
+    const double now = ImGui::GetTime();
+    Slot* s = nullptr;
+    for (Slot& c : slots)
+        if (c.frame >= frame - 1 && c.key.x == key.x && c.key.y == key.y) { s = &c; break; }
+    if (!s) {   // a new spot: reuse the stalest slot
+        s = &slots[0];
+        for (Slot& c : slots) if (c.frame < s->frame) s = &c;
+        const bool warm = last_shown >= 0.0 && now - last_shown < kWarm;
+        *s = { key, warm ? now - kDelay : now, frame };
+    }
+    s->frame = frame;
+    if (now - s->t0 < kDelay) return false;
+    last_shown = now;
+    return true;
+}
+
+void ui_set_tip(const char* fmt, ...) {
+    if (!ui_tip_due(ImGui::GetItemRectMin())) return;
+    va_list args;
+    va_start(args, fmt);
+    ImGui::SetTooltipV(fmt, args);
+    va_end(args);
+}
+
 void ui_skin_menu_tip(const char* fmt, ...) {
     va_list args;
     va_start(args, fmt);
     if (g_active_skin == InputState::UiSkin::CLASSIC) {
-        ImGui::SetTooltipV(fmt, args);
+        if (ui_tip_due(ImGui::GetItemRectMin())) ImGui::SetTooltipV(fmt, args);
         va_end(args);
         return;
     }
@@ -3746,6 +3791,19 @@ void dlg_label(const char* s, float w, float h) {
 float dlg_min_w() { return g_dos ? 560.0f : (g_y2k ? 380.0f : 420.0f); }
 float dlg_row_h() { return g_dos ? 32.0f : (g_y2k ? 26.0f : 32.0f); }
 
+// Keyboard pick across a dialog's answer buttons: a bracket sits on one of them,
+// Left / Right move it, Enter presses it. It opens on the default (primary) button
+// and follows the mouse when the mouse moves onto another. Only buttons with a key
+// letter take part (the answers), so steppers and dropdowns are skipped. Enter goes
+// through press_dialog_key with that letter, the same path as a click or the key.
+struct DlgNav {
+    bool active = false;   // a dialog is being drawn this frame
+    int count = 0, focus = -1;
+    int keys[8];           // GLFW key per answer button (GLFW keys are ASCII for A-Z, '-')
+    ImVec2 a[8], b[8];     // where each was drawn
+};
+DlgNav g_nav;
+
 // A dialog button with its key printed inside it. primary = the default action
 // (accent tile), danger = the destructive one (alert-coloured text).
 float dlg_button_w(const char* label, const char* key) {
@@ -3815,6 +3873,14 @@ bool dlg_button(const char* id, const char* label, const char* key, bool primary
         ImVec2 k1(k0.x + badge, k0.y + ks.y + 2.0f);
         if (!g_dos) dl->AddRect(k0, k1, with_alpha(kcol, 0.45f), g_y2k ? 2.0f : 4.0f);
         text_at(dl, UiFont::Mono, 12.0f, ImVec2(k0.x + 5.0f, k0.y + 1.0f), kcol, key);
+    }
+    if (g_nav.active && key && key[0] && !key[1] && g_nav.count < 8) {
+        const int i = g_nav.count++;
+        g_nav.keys[i] = std::toupper((unsigned char)key[0]);
+        g_nav.a[i] = a; g_nav.b[i] = b;
+        if (g_nav.focus < 0 && primary) g_nav.focus = i;
+        const ImVec2 md = ImGui::GetIO().MouseDelta;
+        if (hovered && (md.x != 0.0f || md.y != 0.0f)) g_nav.focus = i;
     }
     return clicked;
 }
@@ -3927,7 +3993,7 @@ void dlg_title(const char* s) {
 // clicks off the canvas while it is up.
 bool begin_dialog(const char* id, bool want, int win_w, int win_h) {
     const bool open = ImGui::IsPopupOpen(id);
-    if (want && !open) ImGui::OpenPopup(id);
+    if (want && !open) { ImGui::OpenPopup(id); g_nav.focus = -1; }   // fresh: bracket on the default
     else if (!want && !open) return false;
     ImGui::SetNextWindowPos(ImVec2(win_w * 0.5f, win_h * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(0, 0, 0, 0));
@@ -3951,12 +4017,38 @@ bool begin_dialog(const char* id, bool want, int win_w, int win_h) {
     window_panel(16.0f);
     // Minimum width, so a short prompt doesn't make a cramped box.
     ImGui::Dummy(ImVec2(dlg_min_w(), 0.0f));
+    g_nav.active = true;
+    g_nav.count = 0;
     return true;
 }
 void end_dialog() {
+    int press = 0;
+    if (g_nav.count > 0) {
+        DlgNav& n = g_nav;
+        if (n.focus < 0 || n.focus >= n.count) n.focus = 0;
+        // Focused = no dropdown of this dialog is open over it; not on the frame it
+        // appears, so the keypress that opened it can't also answer it.
+        if (ImGui::IsWindowFocused() && !ImGui::IsWindowAppearing()) {
+            if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow))  n.focus = (n.focus + n.count - 1) % n.count;
+            if (ImGui::IsKeyPressed(ImGuiKey_RightArrow)) n.focus = (n.focus + 1) % n.count;
+            if (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false))
+                press = n.keys[n.focus];
+        }
+        // The bracket: an outline hugging the button's own edge, same corner radius,
+        // drawn just outside it so the button's face and border stay as they are.
+        const float o = g_dos ? 1.5f : 1.0f, t = 2.0f;
+        const ImVec2 a(n.a[n.focus].x - o, n.a[n.focus].y - o);
+        const ImVec2 b(n.b[n.focus].x + o, n.b[n.focus].y + o);
+        const float r = g_dos ? 0.0f : (g_y2k ? 4.0f : 8.0f) + o;
+        const ImU32 col = g_dos ? cga::yellow : (g_y2k ? y2k::text : kText);
+        ImGui::GetWindowDrawList()->AddRect(a, b, col, r, 0, t);
+    }
+    g_nav.active = false;
+    g_nav.count = 0;
     ImGui::EndPopup();
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor(2);
+    if (press) press_dialog_key(press);   // Enter = the bracketed button's own key
 }
 
 }  // namespace

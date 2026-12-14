@@ -59,6 +59,7 @@ void file_browser_note(const std::string&, bool) {}
 #include "ui_icons.h"
 #include "imgui.h"
 #include "imgui_internal.h"
+#include "ui_skin.h"
 #include "ImGuiFileDialog.h"
 
 #include <algorithm>
@@ -374,7 +375,7 @@ bool ChiselFileDialog::icon_button(const char* id, Icon icon, const char* tip, b
     draw_icon(ImGui::GetWindowDrawList(), icon, ImVec2((a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f),
               h * 0.7f, ImGui::GetColorU32(enabled ? ImGuiCol_Text : ImGuiCol_TextDisabled));
     if (!enabled) ImGui::EndDisabled();
-    if (tip && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", tip);
+    if (tip && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ui_set_tip("%s", tip);
     return hit && enabled;
 }
 
@@ -534,7 +535,7 @@ void ChiselFileDialog::draw_address_bar(float width) {
     };
     if (first > 0) {
         if (ImGui::Button("...##crumbmore", ImVec2(0, h))) start_edit();
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Type a path (Ctrl+L)");
+        if (ImGui::IsItemHovered()) ui_set_tip("Type a path (Ctrl+L)");
         ImGui::SameLine();
         chevron();
     }
@@ -622,7 +623,7 @@ void ChiselFileDialog::draw_places(ImVec2 size) {
         ImGui::SameLine(ImGui::GetWindowWidth() - bw - ImGui::GetStyle().WindowPadding.x);
         if (ImGui::SmallButton("Reset##plreset")) { g.hidden.clear(); store_save(); }
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Show the %d removed place%s again", (int)g.hidden.size(), g.hidden.size() == 1 ? "" : "s");
+            ui_set_tip("Show the %d removed place%s again", (int)g.hidden.size(), g.hidden.size() == 1 ? "" : "s");
     }
     ImGui::PushID("homes");
     for (const auto& p : homes_) removable_row(p.icon, p.label, p.path);
@@ -644,7 +645,7 @@ void ChiselFileDialog::draw_places(ImVec2 size) {
         if (ImGui::SmallButton("+##addbm")) { g.bookmarks.push_back(here); store_save(); }
         if (have) ImGui::EndDisabled();
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-            ImGui::SetTooltip(have ? "This folder is bookmarked" : "Bookmark this folder");
+            ui_set_tip(have ? "This folder is bookmarked" : "Bookmark this folder");
     }
     ImGui::PushID("bookmarks");
     int drop = -1;
@@ -825,7 +826,7 @@ bool ChiselFileDialog::m_DrawOkButton() {
         ImGui::SameLine();
         return true;
     }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Save a numbered copy: %s", numbered_name().c_str());
+    if (ImGui::IsItemHovered()) ui_set_tip("Save a numbered copy: %s", numbered_name().c_str());
     ImGui::SameLine();
     return false;
 }

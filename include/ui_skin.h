@@ -93,6 +93,16 @@ void ui_skin_popup_background();
 // is what its islands use. printf-style, like ImGui::SetTooltip.
 void ui_skin_menu_tip(const char* fmt, ...) IM_FMTARGS(1);
 
+// Tooltip delay. Every hover note in the app (ImGui's and the skins' own chips) asks
+// this first: true once the pointer has rested on the same spot for the delay, or at
+// once if another note was showing a moment ago (sweeping along a toolbar stays live).
+// `key` = the anchor's top-left, which stays put while one thing is hovered.
+bool ui_tip_due(ImVec2 key);
+
+// ImGui::SetTooltip behind that delay, keyed on the last item drawn. Use it in place
+// of ImGui::SetTooltip everywhere.
+void ui_set_tip(const char* fmt, ...) IM_FMTARGS(1);
+
 // A dropdown opened inside such a popup inherits that transparent PopupBg and its
 // list floats see-through over the menu. Push this around the Combo to give it the
 // skin's popup colour back, fully opaque. Pop with ImGui::PopStyleColor().

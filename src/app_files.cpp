@@ -133,13 +133,13 @@ static void draw_uvmap_options(InputState& in) {
     ImGui::SetNextItemWidth(200.0f);
     ImGui::SliderFloat("##uvmWire", &in.uvmap_wire, 0.5f, 8.0f, "wire %.1f px");
     ImGui::Checkbox("Fill the islands", &in.uvmap_fill);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("On: each island in its colour under the wire. Off: just the wire");
+    if (ImGui::IsItemHovered()) ui_set_tip("On: each island in its colour under the wire. Off: just the wire");
     ImGui::BeginDisabled(!g_uvx.id);
     bool cid = in.uvmap_color_id && g_uvx.id;
     if (ImGui::Checkbox("Color ID map too", &cid)) in.uvmap_color_id = cid;
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-        ImGui::SetTooltip("%s", g_uvx.id ? "<mesh>-ColorID_<size>.png beside it: the baked ColorID paint layer"
+        ui_set_tip("%s", g_uvx.id ? "<mesh>-ColorID_<size>.png beside it: the baked ColorID paint layer"
                                          : "Bake with Color ID on first (needs a paint layer named ColorID)");
     if (g_uvx.parts > 1) ImGui::TextDisabled("%d meshes in one square", g_uvx.with_uv);
 }
@@ -149,13 +149,13 @@ static void draw_uvx_options(InputState& in) {
     ImGui::BeginDisabled(!in.uvx_model);
     ImGui::Indent();
     ImGui::RadioButton("GLB", &in.uvx_format, 2);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("One file: the meshes with their colour and normal maps inside");
+    if (ImGui::IsItemHovered()) ui_set_tip("One file: the meshes with their colour and normal maps inside");
     ImGui::SameLine();
     ImGui::RadioButton("OBJ", &in.uvx_format, 0);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("With an .mtl that points at the maps");
+    if (ImGui::IsItemHovered()) ui_set_tip("With an .mtl that points at the maps");
     ImGui::SameLine();
     ImGui::RadioButton("STL", &in.uvx_format, 1);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Shape only: no UVs, no textures");
+    if (ImGui::IsItemHovered()) ui_set_tip("Shape only: no UVs, no textures");
     ImGui::Unindent();
     ImGui::EndDisabled();
     if (g_uvx.parts > 1) ImGui::TextDisabled("%d meshes", g_uvx.parts);
@@ -169,7 +169,7 @@ static void draw_uvx_options(InputState& in) {
         bool on = v && have;
         if (ImGui::Checkbox(label, &on)) v = on;
         ImGui::EndDisabled();
-        if (!have && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", why);
+        if (!have && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ui_set_tip("%s", why);
     };
     tex("Colour", in.uvx_tex_color, g_uvx.color, "Bake with Colour on first");
     tex("Normal", in.uvx_tex_normal, g_uvx.normal, "Bake with Normal on first");
@@ -1307,7 +1307,7 @@ void app_files_frame(App& a) {
                 ImGui::Checkbox("Append to scene", &on);
                 ImGui::EndDisabled();
                 if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                    ImGui::SetTooltip("Opened from Object mode: the mesh is added to the scene.");
+                    ui_set_tip("Opened from Object mode: the mesh is added to the scene.");
                 ImGui::Spacing();
                 ImGui::TextWrapped("The mesh joins the scene as a new object, at its own scale.");
                 return;
@@ -1323,7 +1323,7 @@ void app_files_frame(App& a) {
                 ImGui::Checkbox("Append to scene", &off);
                 ImGui::EndDisabled();
                 if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                    ImGui::SetTooltip("Only imports (OBJ / PLY / STL / GLB) can be appended.\n"
+                    ui_set_tip("Only imports (OBJ / PLY / STL / GLB) can be appended.\n"
                                       "A .chisel project always replaces the scene.");
             } else {
                 ImGui::Checkbox("Append to scene", &input.import_append);
