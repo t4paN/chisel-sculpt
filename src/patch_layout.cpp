@@ -5680,6 +5680,41 @@ static bool local_lay_once(const LocalMesh& m, const std::vector<char>& in_r, co
                 for (int v = n; v < np; ++v) { X[size_t(v)] = Xn[size_t(v)]; spt[size_t(v)] = spn[size_t(v)]; }
             }
         }
+        // 4b. the traced lay's notch check, here too: its trace rejected for that fold, a piece came here and
+        //     folded the same way (2026-12-14). A piece that does is left as the stroke left it. (Folds inside the
+        //     fill aren't judged here: most straighten in the seam relax after; quad dyntopo checks after it.)
+        {
+            std::string fw;
+            // a quad over a kept triangle at a notch of B: two B points a kept triangle joins, not B neighbours,
+            // on one edge (or the split diagonal) of a new quad
+            std::unordered_map<int, int> bid;
+            for (int j = 0; j < n; ++j) bid[Lp.v[size_t(j)]] = j;
+            std::vector<char> inp(m.F.size() / 3, 0);
+            for (int t : pfaces[size_t(c)]) inp[size_t(t)] = 1;
+            std::set<std::pair<int, int>> kept;
+            for (size_t t = 0; t < inp.size(); ++t) {
+                if (inp[t]) continue;
+                int p3[3];
+                for (int k = 0; k < 3; ++k) { auto it = bid.find(m.F[3 * t + size_t(k)]); p3[k] = it == bid.end() ? -1 : it->second; }
+                for (int k = 0; k < 3; ++k)
+                    if (p3[k] >= 0 && p3[(k + 1) % 3] >= 0) kept.insert({std::min(p3[k], p3[(k + 1) % 3]), std::max(p3[k], p3[(k + 1) % 3])});
+            }
+            static const int kPairs[5][2] = {{0, 1}, {1, 2}, {2, 3}, {3, 0}, {0, 2}};
+            for (size_t qi = 0; qi < quads.size() && fw.empty(); ++qi)
+                for (const auto& pr : kPairs) {
+                    const int x = std::min(quads[qi][size_t(pr[0])], quads[qi][size_t(pr[1])]), y = std::max(quads[qi][size_t(pr[0])], quads[qi][size_t(pr[1])]);
+                    if (y >= n || y - x == 1 || y - x == n - 1 || !kept.count({x, y})) continue;
+                    fw = "a quad folded onto a kept one at a notch of the border";
+                    break;
+                }
+            if (!fw.empty()) {
+                ++st.skipped;
+                std::snprintf(why, sizeof why, "piece %d: one patch folds (%s), left as it is", c, fw.c_str());
+                std::printf("[local-lay] %s\n", why);
+                st.why += (st.why.empty() ? "" : "; ") + std::string(why);
+                continue;
+            }
+        }
         // 5. stitch (B keeps its ids, new points take R's old inside ids first, then append)
         stitch(c, Lp.v, X, spt, quads, hb);
         st.corners_out += c_out; st.corners_in += c_in;

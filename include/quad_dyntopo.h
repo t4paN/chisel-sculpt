@@ -105,6 +105,11 @@ struct Params {
     // so no single stroke stretches it past regrid_growth while the wall's quads end up 3x tall. Only a quad this
     // stroke grew by 10%: one an earlier lay left coarse beside finer ones isn't stretched. 0 = off.
     float local_abs     = 1.5f;
+    // Squeezed too (the inside of a Crease curve goes to slivers, 2026-12-14): a quad this stroke shrank below
+    // 1/local_squeeze of its area, ending under half the median quad round the stroke, joins the re-lay, which lays
+    // it back at the size round it: fewer, bigger quads. Also one under a quarter of that median that this stroke
+    // shrank by 10% (squeezed a little per stroke, as Clay builds a wall). 0 = off. Dev: CHISEL_QDT_SQUEEZE=x.
+    float local_squeeze = 2.25f;
     // A lay (or one chop wave) with more than this share of its quads bad (past 2:1 or leaning past 35 degrees), 8 or
     // more, is thrown away and the stroke left as it is: a swirled block folds under itself where the raw stroke was
     // fine. 0 = keep whatever comes out. OFF since 2026-12-09: forced lays beat the stroke as left on every dump

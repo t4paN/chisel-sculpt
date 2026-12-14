@@ -1903,8 +1903,10 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
     int nT = 0;
     // the size the lay aims at: the quads round the stroke (untouched, sharing a corner with a touched one), as the
     // lay sizes against its border, x local_size^2. Not the whole mesh's: quad size varies across a model by 2x.
-    float big = 0, big_el = 0;
-    int n_grew = 0, n_drawn = 0, n_big = 0, n_long = 0;
+    float big = 0, big_el = 0, med_area = 0;
+    int n_grew = 0, n_drawn = 0, n_big = 0, n_long = 0, n_squeezed = 0;
+    float squeeze = p.local_squeeze;
+    if (const char* e = std::getenv("CHISEL_QDT_SQUEEZE")) squeeze = float(std::atof(e));
     if (p.local_abs > 0) {
         std::vector<float> ar;
         std::unordered_set<int> seen;
@@ -1921,6 +1923,7 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
         }
         if (ar.size() >= 8) {
             std::nth_element(ar.begin(), ar.begin() + ar.size() / 2, ar.end());
+            med_area = ar[ar.size() / 2];
             big = p.local_abs * p.local_size * p.local_size * ar[ar.size() / 2];
             big_el = p.local_abs + 0.7f;
         }
@@ -1943,6 +1946,12 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
         const float a0 = qarea(PP(F.v[0]), PP(F.v[1]), PP(F.v[2]), PP(F.v[3]));
         const float a1 = qarea(P(m, F.v[0]), P(m, F.v[1]), P(m, F.v[2]), P(m, F.v[3]));
         if (a0 > 0 && a1 > p.regrid_growth * a0) { inT[f] = 1; ++nT; ++n_grew; continue; }
+        // ...or squeezed small outright, a little more each stroke (two Draw lobes pushed into the valley between
+        // them: no single stroke halved a quad, the valley ended up a crumpled knot, 2026-12-14): under a quarter
+        // of the median quad round the stroke, and this stroke shrank it by 10%.
+        if (squeeze > 0 && med_area > 0 && a1 < 0.5f * med_area && (a1 * squeeze < a0 || (a1 < 0.25f * med_area && a1 < 0.9f * a0))) {
+            inT[f] = 1; ++nT; ++n_squeezed; continue;
+        }
         // or drawn out one way and squeezed the other (the rim of a dome where a ridge crosses earlier ones: the
         // area hardly grows, the quads go 2:1)
         if (p.local_elong > 0) {
@@ -1959,8 +1968,8 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
         }
     }
     if (nT > 0)
-        std::printf("[quad-dyntopo]   local lay: %d stretched (%d grew this stroke, %d drawn out, %d too big, %d too long)\n",
-                    nT, n_grew, n_drawn, n_big, n_long);
+        std::printf("[quad-dyntopo]   local lay: %d stretched (%d grew this stroke, %d drawn out, %d too big, %d too long, %d squeezed)\n",
+                    nT, n_grew, n_drawn, n_big, n_long, n_squeezed);
     if (nT < 8) return done("nothing stretched that far");
     // a pull or not (Params::local_tip_pull): the furthest move vs the stretched area's radius, as a disc, before
     bool tips = true;
@@ -2480,6 +2489,118 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
             if (!patch_layout::local_audit(sub, in_r, out, aline)) {
                 std::printf("%s\n", aline.c_str());
                 return done("the lay failed the audit (" + aline + ")");
+            }
+        }
+        // Folds that outlive the relax (2026-12-14: a thin bent strip got a 30 x 24 grid where its area held 217
+        // quads, a crumpled tube of slivers the relax left 7 folded edges in, kept since the lay as a whole beat the
+        // stroke). The relax run ahead on a copy (as 5b will: the same rounds and kept rings); a piece with a fold
+        // left is dropped from R and the rest laid again, that piece left as the stroke left it. Most lays fold
+        // nowhere and pay only the copy's relax; folds a lay keeps are judged mid-fill no better (the seam relax
+        // straightens most, 2026-12-14: a mid-fill flip count would have dropped 1 piece in 5).
+        if (std::getenv("CHISEL_QDT_FOLD_RELAY") == nullptr || std::atoi(std::getenv("CHISEL_QDT_FOLD_RELAY")) != 0) {
+            const auto tf0 = std::chrono::steady_clock::now();
+            int rings = p.local_relax_rings;
+            if (const char* e = std::getenv("CHISEL_QDT_RELAX_RINGS")) rings = std::max(0, std::atoi(e));
+            patch_layout::LocalMesh test = out;
+            patch_layout::local_seam_relax(sub, in_r, test, p.local_trace_relax, rings);
+            // new triangles (not kept), their quads' normals, and folds: two quads across an edge, either one new,
+            // facing nearly opposite ways (5b's count; by triangles a quad bent along its diagonal read as a fold
+            // that 5b doesn't see, and a good lay was dropped)
+            std::unordered_set<uint64_t> keptk;
+            auto tk = [](int a, int b2, int c) {
+                int v[3] = { a, b2, c }; const int r = int(std::min_element(v, v + 3) - v);
+                return (uint64_t(uint32_t(v[r])) << 42) ^ (uint64_t(uint32_t(v[(r + 1) % 3])) << 21) ^ uint64_t(uint32_t(v[(r + 2) % 3]));
+            };
+            for (int t = 0; t < ntsub; ++t) if (!in_r[size_t(t)]) keptk.insert(tk(sub.F[3 * t], sub.F[3 * t + 1], sub.F[3 * t + 2]));
+            const int nto = int(test.F.size() / 3);
+            std::vector<char> isnew(size_t(nto), 0);
+            for (int t = 0; t < nto; ++t) isnew[size_t(t)] = !keptk.count(tk(test.F[3 * t], test.F[3 * t + 1], test.F[3 * t + 2]));
+            auto tn = [&](int t) {
+                const double* A = &test.V[3 * size_t(test.F[3 * t])]; const double* B2 = &test.V[3 * size_t(test.F[3 * t + 1])];
+                const double* C = &test.V[3 * size_t(test.F[3 * t + 2])];
+                const double e0[3] = { B2[0] - A[0], B2[1] - A[1], B2[2] - A[2] }, e1[3] = { C[0] - A[0], C[1] - A[1], C[2] - A[2] };
+                return std::array<double, 3>{ e0[1] * e1[2] - e0[2] * e1[1], e0[2] * e1[0] - e0[0] * e1[2], e0[0] * e1[1] - e0[1] * e1[0] };
+            };
+            std::vector<int> tmate; patch_layout::local_mates(test, tmate);
+            auto qn = [&](int t) {
+                auto n = tn(t);
+                if (tmate[size_t(t)] >= 0) { const auto n2 = tn(tmate[size_t(t)]); for (int e = 0; e < 3; ++e) n[e] += n2[e]; }
+                return n;
+            };
+            std::unordered_map<uint64_t, int> half;   // directed edge -> triangle
+            for (int t = 0; t < nto; ++t) for (int k = 0; k < 3; ++k)
+                half[(uint64_t(uint32_t(test.F[3 * t + k])) << 32) | uint32_t(test.F[3 * t + (k + 1) % 3])] = t;
+            std::vector<char> folded(size_t(nto), 0);
+            int nfold = 0;
+            for (int t = 0; t < nto; ++t) {
+                if (!isnew[size_t(t)]) continue;
+                const auto n0 = qn(t);
+                for (int k = 0; k < 3; ++k) {
+                    auto it = half.find((uint64_t(uint32_t(test.F[3 * t + (k + 1) % 3])) << 32) | uint32_t(test.F[3 * t + k]));
+                    if (it == half.end() || it->second == tmate[size_t(t)]) continue;
+                    const auto n1 = qn(it->second);
+                    const double d = n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2];
+                    const double l = std::sqrt((n0[0] * n0[0] + n0[1] * n0[1] + n0[2] * n0[2]) * (n1[0] * n1[0] + n1[1] * n1[1] + n1[2] * n1[2]));
+                    if (l > 0 && d < -0.7 * l) { folded[size_t(t)] = 1; ++nfold; }
+                }
+            }
+            if (nfold > 0) {
+                // the folding pieces: flood the new triangles from each fold to the border points they reach, and
+                // drop the R piece (R triangles joined by edges) those points sit on
+                std::vector<char> seen(size_t(nto), 0), bpt(test.V.size() / 3, 0);
+                std::vector<int> st2;
+                for (int t = 0; t < nto; ++t) if (folded[size_t(t)]) { seen[size_t(t)] = 1; st2.push_back(t); }
+                while (!st2.empty()) {
+                    const int t = st2.back(); st2.pop_back();
+                    for (int k = 0; k < 3; ++k) {
+                        bpt[size_t(test.F[3 * t + k])] = 1;
+                        auto it = half.find((uint64_t(uint32_t(test.F[3 * t + (k + 1) % 3])) << 32) | uint32_t(test.F[3 * t + k]));
+                        if (it != half.end() && isnew[size_t(it->second)] && !seen[size_t(it->second)]) { seen[size_t(it->second)] = 1; st2.push_back(it->second); }
+                    }
+                }
+                // R's pieces in sub
+                std::vector<int> comp(size_t(ntsub), -1);
+                std::unordered_map<uint64_t, int> sh;
+                for (int t = 0; t < ntsub; ++t) if (in_r[size_t(t)]) for (int k = 0; k < 3; ++k)
+                    sh[(uint64_t(uint32_t(sub.F[3 * t + k])) << 32) | uint32_t(sub.F[3 * t + (k + 1) % 3])] = t;
+                int nc = 0;
+                for (int s0 = 0; s0 < ntsub; ++s0) {
+                    if (!in_r[size_t(s0)] || comp[size_t(s0)] >= 0) continue;
+                    comp[size_t(s0)] = nc; st2.assign(1, s0);
+                    while (!st2.empty()) {
+                        const int t = st2.back(); st2.pop_back();
+                        for (int k = 0; k < 3; ++k) {
+                            auto it = sh.find((uint64_t(uint32_t(sub.F[3 * t + (k + 1) % 3])) << 32) | uint32_t(sub.F[3 * t + k]));
+                            if (it != sh.end() && comp[size_t(it->second)] < 0) { comp[size_t(it->second)] = nc; st2.push_back(it->second); }
+                        }
+                    }
+                    ++nc;
+                }
+                std::vector<char> drop(size_t(nc), 0);
+                for (int t = 0; t < ntsub; ++t)
+                    if (comp[size_t(t)] >= 0) for (int k = 0; k < 3; ++k) if (bpt[size_t(sub.F[3 * t + k])]) drop[size_t(comp[size_t(t)])] = 1;
+                std::vector<char> in_r2 = in_r;
+                int ndrop = 0, left = 0;
+                for (int c = 0; c < nc; ++c) ndrop += drop[size_t(c)];
+                for (int t = 0; t < ntsub; ++t) if (comp[size_t(t)] >= 0) { if (drop[size_t(comp[size_t(t)])]) in_r2[size_t(t)] = 0; else ++left; }
+                std::printf("[quad-dyntopo]   lay: %d folded edges would outlive the relax: %d of %d piece(s) left as the stroke left them%s (%.0f ms)\n",
+                            nfold, ndrop, nc, left ? ", the rest laid again" : "",
+                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf0).count());
+                if (!left) return done("every piece folds");
+                patch_layout::LocalBorder b2;
+                patch_layout::LocalMesh out2; patch_layout::LocalStats lst2;
+                if (!patch_layout::local_border(sub, in_r2, b2) || !b2.ok) return done("border (folds dropped): " + b2.why);
+                bool ok2;
+                if (p.local_mirror) { patch_layout::MirrorStats msx; ok2 = patch_layout::local_lay_mirrored(sub, in_r2, b2, o, out2, lst2, msx); }
+                else ok2 = patch_layout::local_lay(sub, in_r2, b2, o, out2, lst2);
+                if (!ok2 || lst2.quads <= 0) return done("lay (folds dropped): " + (lst2.why.empty() ? std::string("nothing laid") : lst2.why));
+                std::string aline;
+                if (!patch_layout::local_audit(sub, in_r2, out2, aline)) {
+                    std::printf("%s\n", aline.c_str());
+                    return done("the lay (folds dropped) failed the audit (" + aline + ")");
+                }
+                in_r.swap(in_r2); out = std::move(out2); lst = lst2;
+                traced_lay = o.trace && lst.traced > 0;
             }
         }
         std::printf("[quad-dyntopo]   lay: %d of %d quads bad (%.0f%%); the stroke left %.0f%% of its %d bad | %s: %d of %d piece(s) traced, "

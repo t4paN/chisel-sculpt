@@ -13,6 +13,8 @@ Short, chronological log of notable changes. Newest on top.
 - The debug log is read by its own thread: a pen-up that printed more than the log pipe holds froze the app for good.
 - Quad dyntopo's traced re-lay no longer retries a piece whose patches break a rule; the retries rarely helped and could stretch a pen-up to seconds.
 - The browser gets the traced re-lay too: it runs a slice between frames, so the page keeps drawing and orbiting; only its row counts use the GPU, the rest runs on the CPU to save round trips. A stroke started meanwhile begins once the re-lay lands.
+- Quad dyntopo also re-lays quads a stroke squeezed into slivers (the inside of a curved crease, a valley between two lobes), at the size of the quads around them.
+- A re-lay piece whose quads would stay folded after the seam relax is left as the stroke left it and the rest is laid again; the one-patch fallback checks for a quad folded onto a kept one at a notch, as the traced lay does.
 
 ## 2026-12-14 — Dialog keyboard pick, Ctrl+Save = Save As, tooltip delay
 - Dialogs (Quit, Reset, Remesh, Merge and the rest, every skin but Classic) outline one answer button: Left / Right move the outline, Enter presses it; it starts on the default and follows the mouse.
