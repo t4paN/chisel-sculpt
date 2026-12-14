@@ -1878,6 +1878,7 @@ static bool lay_blocks(const patch_layout::LocalMesh& sub, const std::vector<std
 }
 
 // t_start: when the pen-up's first try began (the time limit covers the retries too)
+static int g_dump_lay = -1;   // the lay dump this pen-up wrote (CHISEL_QDT_DUMP), for its -final.obj
 static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vector<float>& pre, const Params& p,
                                std::chrono::steady_clock::time_point t_start) {
     RegridStats rs;
@@ -2457,13 +2458,20 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
         }
         if (banded) o.corners = band_corners;   // the band's ends, not a square-ish split of its staircase border
         bool ok;
-        if (p.local_mirror) { patch_layout::MirrorStats msx; ok = patch_layout::local_lay_mirrored(sub, in_r, b, o, out, lst, msx); }
+        if (p.local_mirror) {
+            patch_layout::MirrorStats msx; ok = patch_layout::local_lay_mirrored(sub, in_r, b, o, out, lst, msx);
+            // how far the halves keep matching: twins are laid once and copied across; a piece laid alone (its twin
+            // didn't line up, or is kept) lets the halves' topology drift apart, stroke on stroke
+            std::printf("[quad-dyntopo]   mirror: %d twin pair(s) copied across, %d on the seam, %d laid alone\n",
+                        msx.pairs, msx.self, msx.alone);
+        }
         else ok = patch_layout::local_lay(sub, in_r, b, o, out, lst);
         // dev: with CHISEL_QDT_DUMP set, a traced lay also saves what it laid, for chisel-layout MESH local --mask
         // headless on the GPU: PREFIX-lay-NNNN-in.obj (the closed cut-out), -mask.txt (per vertex, 1 = kept: no R
         // triangle on it, the masked remesh's format), -r.txt (per triangle, 1 = R, exact) and -out.obj.
         if (o.trace) if (const char* dp = std::getenv("CHISEL_QDT_DUMP")) {
             static int nl = 0;
+            g_dump_lay = nl;
             char pre[1024]; std::snprintf(pre, sizeof pre, "%s-lay-%04d", dp, nl++);
             const bool a1 = patch_layout::save_obj_local(std::string(pre) + "-in.obj", sub);
             const bool a2 = ok && patch_layout::save_obj_local(std::string(pre) + "-out.obj", out);
@@ -2867,6 +2875,41 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
         }
         std::printf("[quad-dyntopo]   relax (%s): %d rounds, %zu laid + %zu border/kept points, bad quads %d -> %d of %zu, folded edges left %d\n",
                     traced_lay ? "traced" : "one patch", p.local_trace_relax, nnew, mv.size() - nnew, bad0, count_bad(), laidq.size(), folds);
+        // dev: the finished lay as it goes into the mesh (after the relax), PREFIX-lay-NNNN-final.obj next to the
+        // lay's -in/-out: groups "laid", "ring" (kept faces the relax moved a point of) and "kept" (one face further).
+        // A tear the user undid over is still on disk (2026-12-14: a Crease tear lost to undo, the dumps held only
+        // the lay's input).
+        if (g_dump_lay >= 0) if (const char* dp = std::getenv("CHISEL_QDT_DUMP")) {
+            char fn2[1024]; std::snprintf(fn2, sizeof fn2, "%s-lay-%04d-final.obj", dp, g_dump_lay);
+            g_dump_lay = -1;
+            std::vector<char> is_laid(size_t(m.nf()), 0);
+            for (int f : laid_ids) if (f < m.nf()) is_laid[size_t(f)] = 1;
+            std::unordered_set<int> moved(mv.begin(), mv.end());
+            std::vector<int> grp(size_t(m.nf()), -1);   // 0 laid, 1 ring, 2 kept
+            for (int f : laid_ids) if (f < m.nf()) grp[size_t(f)] = 0;
+            for (int v : mv) for (int f : m.vf[v]) if (grp[size_t(f)] < 0) grp[size_t(f)] = 1;
+            for (int f = 0; f < m.nf(); ++f) if (grp[size_t(f)] == 1)
+                for (int k = 0; k < m.F[f].n; ++k) for (int g : m.vf[m.F[f].v[k]]) if (grp[size_t(g)] < 0) grp[size_t(g)] = 2;
+            if (FILE* fo = std::fopen(fn2, "w")) {
+                std::unordered_map<int, int> idx;
+                for (int f = 0; f < m.nf(); ++f) if (grp[size_t(f)] >= 0)
+                    for (int k = 0; k < m.F[f].n; ++k) {
+                        const int v = m.F[f].v[k];
+                        if (idx.emplace(v, int(idx.size()) + 1).second) { const V3 x = P(m, v); std::fprintf(fo, "v %.7g %.7g %.7g\n", x.x, x.y, x.z); }
+                    }
+                static const char* gn[3] = { "laid", "ring", "kept" };
+                for (int gi = 0; gi < 3; ++gi) {
+                    std::fprintf(fo, "g %s\n", gn[gi]);
+                    for (int f = 0; f < m.nf(); ++f) if (grp[size_t(f)] == gi) {
+                        std::fprintf(fo, "f");
+                        for (int k = 0; k < m.F[f].n; ++k) std::fprintf(fo, " %d", idx[m.F[f].v[k]]);
+                        std::fprintf(fo, "\n");
+                    }
+                }
+                std::fclose(fo);
+                std::printf("[quad-dyntopo]   lay after the relax saved to %s\n", fn2);
+            }
+        }
     }
     rs.orphans = pool; rs.made = newv;
     {   // the region: the laid points and the orphans leave it (the cuts and square-up keep off what was laid)

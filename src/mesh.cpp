@@ -153,17 +153,22 @@ void Mesh::compute_bounding_sphere(Vec3& center, float& radius) const {
     uint32_t vc = vertex_count();
     if (vc == 0) { center = {0,0,0}; radius = 1.0f; return; }
 
-    // Compute centroid
-    float cx = 0, cy = 0, cz = 0;
+    // Compute centroid. Non-finite points skipped: one NaN (a spare vertex slot after a level-up) made the centre
+    // NaN, every distance NaN, the radius 0, and the wireframe swelled to its far-away width (2026-12-14).
+    auto ok = [&](uint32_t i) { return std::isfinite(pos_x[i]) && std::isfinite(pos_y[i]) && std::isfinite(pos_z[i]); };
+    float cx = 0, cy = 0, cz = 0; uint32_t n = 0;
     for (uint32_t i = 0; i < vc; i++) {
-        cx += pos_x[i]; cy += pos_y[i]; cz += pos_z[i];
+        if (!ok(i)) continue;
+        cx += pos_x[i]; cy += pos_y[i]; cz += pos_z[i]; ++n;
     }
-    float inv = 1.0f / vc;
+    if (n == 0) { center = {0,0,0}; radius = 1.0f; return; }
+    float inv = 1.0f / n;
     center = {cx*inv, cy*inv, cz*inv};
 
     // Find max distance from center
     radius = 0;
     for (uint32_t i = 0; i < vc; i++) {
+        if (!ok(i)) continue;
         Vec3 d = get_pos(i) - center;
         float dist = d.length();
         if (dist > radius) radius = dist;

@@ -15,6 +15,8 @@ Short, chronological log of notable changes. Newest on top.
 - The browser gets the traced re-lay too: it runs a slice between frames, so the page keeps drawing and orbiting; only its row counts use the GPU, the rest runs on the CPU to save round trips. A stroke started meanwhile begins once the re-lay lands.
 - Quad dyntopo also re-lays quads a stroke squeezed into slivers (the inside of a curved crease, a valley between two lobes), at the size of the quads around them.
 - A re-lay piece whose quads would stay folded after the seam relax is left as the stroke left it and the rest is laid again; the one-patch fallback checks for a quad folded onto a kept one at a notch, as the traced lay does.
+- The wireframe no longer turns thick after subdividing a dyntopo mesh: dyntopo's spare vertex slots came out of a level-up with no position, which zeroed the model size the line width is read from. Collapsing the levels now gives those slots a position.
+- The manual's Symmetry section explains how the two halves' quads drift apart under mirrored dyntopo, and that a mirror-remesh sets them even again.
 
 ## 2026-12-14 — Dialog keyboard pick, Ctrl+Save = Save As, tooltip delay
 - Dialogs (Quit, Reset, Remesh, Merge and the rest, every skin but Classic) outline one answer button: Left / Right move the outline, Enter presses it; it starts on the default and follows the mouse.

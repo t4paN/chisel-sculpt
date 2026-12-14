@@ -242,6 +242,15 @@ so and falls back to the World Space mirror for that stroke. The HUD reads
 `Mirror: Topological` when it is on. The button takes effect immediately — the next dab
 already uses the new mode — so you can flip between the two mid-sculpt to compare.
 
+**Mirror and quad dyntopo.** Dyntopo re-lays the quads a stroke stretched, and under mirror
+it lays a stretched patch once and copies it across, so both halves get the same quads. It
+can only do that where the two halves still line up; where they don't (a patch on the
+centre line, or one whose other half came out a little different), each side is laid on
+its own. Over many strokes the two halves' quads drift apart. The shape stays mirrored,
+but on a lighter model (around 50k polygons) the different quads can show as a slightly
+different surface finish on each side. Start symmetric: remesh with **M** (mirror-remesh)
+before turning dyntopo on, and again whenever the two sides start to differ.
+
 ## Subdivision levels (multires)
 
 Chisel Weasel keeps a displacement stack: a base cage plus per-level detail layers.

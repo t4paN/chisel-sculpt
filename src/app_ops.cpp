@@ -1818,6 +1818,19 @@ static void app_quad_dyntopo_collapse(App& a) {
     MeshEntity& ent = scene.active_entity();
     Mesh& m = ent.mesh;
     const int level = ent.multires.current_level, top = ent.multires.base_level + int(ent.multires.disp.size());
+    // Dyntopo's spare vertex slots (no face on them) come out of a level-up as NaN: the subdivision averages
+    // their zero neighbours. Collapsed, they'd stay NaN in the base mesh for good; put them on the mesh's centre.
+    {
+        double c[3] = { 0, 0, 0 }; uint32_t nf = 0, nbad = 0;
+        const uint32_t vc = m.vertex_count();
+        for (uint32_t i = 0; i < vc; ++i)
+            if (std::isfinite(m.pos_x[i]) && std::isfinite(m.pos_y[i]) && std::isfinite(m.pos_z[i])) { c[0] += m.pos_x[i]; c[1] += m.pos_y[i]; c[2] += m.pos_z[i]; ++nf; }
+        if (nf) for (uint32_t i = 0; i < vc; ++i)
+            if (!(std::isfinite(m.pos_x[i]) && std::isfinite(m.pos_y[i]) && std::isfinite(m.pos_z[i]))) {
+                m.pos_x[i] = float(c[0] / nf); m.pos_y[i] = float(c[1] / nf); m.pos_z[i] = float(c[2] / nf); ++nbad;
+            }
+        if (nbad) std::printf("[quad-dyntopo] collapse: %u spare vertex slot(s) had no position (NaN), set to the centre\n", nbad);
+    }
     ent.multires = MultiresStack{};
     multires_stack_init_from_lock(ent.multires, m, 0, false);
     ent.subdiv_level = 0;
