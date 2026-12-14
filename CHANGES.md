@@ -2,6 +2,9 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-14 — Quad dyntopo: pinched cut-out rims filled
+- A stroke whose re-lay cut-out touched itself at one corner (a figure 8) was refused outright, leaving a crease's crushed quads raw; the faces round each touch point now join the cut-out's outer ring and the lay goes ahead.
+
 ## 2026-12-14 — Quad dyntopo lays with the remesher; masked remesh blends its seam
 - Quad dyntopo can re-lay a stretched area with the quad remesher's traced layout, any shape, poles included ("Lay with the remesher", native GL app). Areas too big for it at pen-up, or that it can't lay, get one patch as before.
 - The re-lay follows the directions of the quads the stroke stretched ("Keep the old flow"), so loops and rings carry through; masked remesh can do the same (off by default).

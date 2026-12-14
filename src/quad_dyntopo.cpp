@@ -2123,6 +2123,27 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
                 if (g >= 0 && ring[g] < 0) { ring[g] = ring[f] + 1; fr.push_back(g); }
             }
         }
+        // The flood crosses edges, so its rim can come back and touch itself at one corner (a figure 8): the cap
+        // below needs one loop through each rim vertex and used to refuse the whole lay ("the cut-out's rim
+        // pinches"), leaving a crease's crushed quads raw. Fill each touch point with the faces round it instead.
+        // Faces join at ring D, the outermost, so nothing the rectangle may reach changes.
+        for (int round = 0; round < 4; ++round) {
+            std::unordered_map<int, int> rim_out;   // vertex -> rim edges leaving it
+            for (int f : fr) {
+                const Face& F = m.F[f];
+                for (int k = 0; k < F.n; ++k) {
+                    const int g = nbr(f, k);
+                    if (g < 0 || ring[g] < 0) ++rim_out[F.v[k]];
+                }
+            }
+            int filled = 0;
+            for (const auto& kv : rim_out) {
+                if (kv.second < 2) continue;
+                for (int g : m.vf[size_t(kv.first)]) if (ring[g] < 0) { ring[g] = D; fr.push_back(g); ++filled; }
+            }
+            if (!filled) break;
+            std::printf("[quad-dyntopo]   local lay: cut-out rim touched itself, %d face(s) filled in\n", filled);
+        }
     }
     patch_layout::LocalMesh sub;
     std::vector<int> gv;                                 // cut-out vertex -> m vertex
