@@ -902,6 +902,8 @@ struct LocalRun {
     bool gpu = false;         // C2 (each piece traced) needs the layout's GPU stages: native GL and the web
     bool mirror = false;      // twin pieces laid once, copied across x = 0
     double detail = 1.0;      // the remesh Detail slider
+    bool guide = false;       // the new quads follow the old ones' directions (LocalOptions::guide_old)
+    int blend_rings = 0;      // the seam relaxed this many rings into the masked side (local_seam_relax), 0 = off
     patch_layout::MirrorStats ms;
 };
 std::shared_ptr<LocalRun> g_local;
@@ -916,6 +918,7 @@ void local_run(LocalRun& r) {
         patch_layout::LocalOptions lo;
         lo.trace = false;
         lo.detail = r.detail;
+        lo.guide_old = r.guide;
 #ifdef CHISEL_LAYOUT_GPU_WEB
         if (r.gpu) {   // the fiber's job: the app's own device
             lo.trace = true;
@@ -937,6 +940,12 @@ void local_run(LocalRun& r) {
         r.ok = r.mirror ? patch_layout::local_lay_mirrored(r.in, r.in_r, r.b, lo, r.out, r.st, r.ms)
                         : patch_layout::local_lay(r.in, r.in_r, r.b, lo, r.out, r.st);
         if (r.ok) r.clean = patch_layout::local_audit(r.in, r.in_r, r.out, r.audit);
+        if (r.ok && r.clean && r.blend_rings > 0) {   // after the audit: it checks the kept points never moved
+            const auto tb = std::chrono::steady_clock::now();
+            const int n = patch_layout::local_seam_relax(r.in, r.in_r, r.out, 10, r.blend_rings);
+            std::printf("[masked-remesh] seam blend: %d points, %d kept rings past the mask edge, 10 rounds, %.0f ms\n", n,
+                        r.blend_rings, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb).count());
+        }
         std::printf("[masked-remesh] %d piece(s) laid, %d skipped%s%s | %d quads, %d new points (%d spare ids) | poles inside %d"
                     " | stretch p90 %.2f, lean p90 %.0f | %.0f ms\n",
                     r.st.pieces, r.st.skipped, r.st.why.empty() ? "" : ": ", r.st.why.c_str(), r.st.quads, r.st.new_verts,
@@ -998,6 +1007,9 @@ static bool app_masked_remesh_start_on(App& a, bool levels) {
     run->levels = levels;
     run->mirror = input.mirror_x;
     run->detail = input.remesh_detail;
+    run->guide = input.masked_remesh_guide;
+    run->blend_rings = input.masked_remesh_blend ? 3 : 0;
+    if (const char* e = std::getenv("CHISEL_MASKED_BLEND_RINGS")) run->blend_rings = std::max(0, std::atoi(e));
     run->entity = ent.id; run->vc = vc; run->tc = tc;
     run->t0 = glfwGetTime();
     run->in.V.resize(3 * size_t(vc));
@@ -1150,6 +1162,21 @@ static void app_masked_remesh_poll(App& a) {
             if (has_m) { p.remask0.push_back(m.mask[v]); p.remask1.push_back(mk); }
             if (has_d) { p.reden0.push_back(m.density[v]); p.reden1.push_back(dn); }
         }
+    }
+    {   // old points the seam blend slid (local_seam_relax): positions only, the rest of them stays
+        std::vector<char> laid(vc0, 0);
+        for (int v : st.new_ids) if (uint32_t(v) < vc0) laid[size_t(v)] = 1;
+        int nslid = 0;
+        for (uint32_t v = 0; v < vc0 && v < vc1; ++v) {
+            if (laid[v]) continue;
+            const float x = float(o.V[3 * size_t(v)]), y = float(o.V[3 * size_t(v) + 1]), z = float(o.V[3 * size_t(v) + 2]);
+            if (x == m.pos_x[v] && y == m.pos_y[v] && z == m.pos_z[v]) continue;
+            p.moved.push_back(v);
+            p.moved0.insert(p.moved0.end(), {m.pos_x[v], m.pos_y[v], m.pos_z[v]});
+            p.moved1.insert(p.moved1.end(), {x, y, z});
+            ++nslid;
+        }
+        if (nslid) std::printf("[masked-remesh] seam blend wrote %d old points\n", nslid);
     }
     quad_dyntopo::topo_patch_apply(m, p, true);
     const int level = run->levels ? 0 : ent.multires.base_level;
@@ -1759,7 +1786,12 @@ bool app_quad_dyntopo_ask_collapse(App& a) {
     if (input.interaction_mode != InputState::InteractionMode::EDIT || input.paint_mode) return false;
     MeshEntity& ent = a.scene.active_entity();
     const MultiresStack& mr = ent.multires;
-    if (!(mr.locked && (!mr.disp.empty() || mr.current_level != mr.base_level))) return false;
+    // no levels (collapsed, or never had any): forget the answer, so levels added later are asked about again
+    // (it stuck on the mesh id: after one collapse, subdividing up again got the refusal with no question)
+    if (!(mr.locked && (!mr.disp.empty() || mr.current_level != mr.base_level))) {
+        if (asked == ent.id) asked = 0xFFFFFFFFu;
+        return false;
+    }
     if (asked == ent.id) return false;
     // Only where collapsing is all it takes: a quad mesh (its levels are quads too), no UVs, no paint layers.
     const Mesh& m = ent.mesh;
@@ -1873,10 +1905,30 @@ void app_quad_dyntopo_after_stroke(App& a) {
     if (const char* e = std::getenv("CHISEL_QDT_REGRID_LEN")) p.regrid_length = float(std::atof(e));   // dev: tube cutoff
     if (const char* e = std::getenv("CHISEL_QDT_REGRID_GROW")) p.regrid_growth = float(std::atof(e));
     if (std::getenv("CHISEL_QDT_BOTH")) p.mode = quad_dyntopo::Split::Both;
+    // Trace lay (dyntopo-v050-sketch.md): the remesher's own lay at pen-up. Its GPU stages run in the hidden
+    // window's context Patch Layout uses (layout_gpu.h), borrowed here on the main thread for the pen-up and the
+    // app's context made current again after. Native GL only for now; elsewhere the one-patch lay as before.
+#ifdef CHISEL_LAYOUT_GPU_APP
+    p.local_trace = input.quad_dyntopo_trace;
+    p.local_guide = input.quad_dyntopo_guide;
+    if (const char* e = std::getenv("CHISEL_QDT_TRACE")) p.local_trace = std::atoi(e) != 0;
+    if (const char* e = std::getenv("CHISEL_QDT_TRACE_RELAX")) p.local_trace_relax = std::atoi(e);
+    GLFWwindow* const app_ctx = glfwGetCurrentContext();
+    struct Hold { GLFWwindow* back = nullptr; bool on = false;
+                  ~Hold() { if (on) { layout_gpu::app_end(); glfwMakeContextCurrent(back); } } } hold;
+    if (p.local_trace && p.local_lay && layout_gpu::app_context() && layout_gpu::app_begin()) {
+        hold.back = app_ctx; hold.on = true;
+        p.trace_counts = layout_gpu::solve_counts; p.trace_field = layout_gpu::solve_field;
+        p.trace_loops = layout_gpu::trace_loops;   p.trace_relax = layout_gpu::relax;
+    }
+#endif
     auto patch = std::make_shared<quad_dyntopo::TopoPatch>();
     quad_dyntopo::AppStats st;
     const uint32_t v0 = m.vertex_count(), t0n = m.tri_count();
-    const bool changed = quad_dyntopo::after_stroke(g_qdt, m, ent.id, touched, p, *patch, st);
+    bool changed = quad_dyntopo::after_stroke(g_qdt, m, ent.id, touched, p, *patch, st);
+#ifdef CHISEL_LAYOUT_GPU_APP
+    if (hold.on) { layout_gpu::app_end(); glfwMakeContextCurrent(hold.back); hold.on = false; }   // before any of the app's GL below
+#endif
     std::printf("[quad-dyntopo] stroke touched %zu verts: %d splits (%d refused), %d paths, %d turns, %d rotations, "
                 "%d stuck, %d squared, %d gated | poles %d -> %d | %u v / %u t -> %u v / %u t\n",
                 touched.size(), st.refine.splits + st.close.splits, st.refine.refused + st.close.refused,

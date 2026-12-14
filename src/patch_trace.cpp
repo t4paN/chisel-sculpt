@@ -687,6 +687,18 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
             const cplx c = z[size_t(f)] / (an[size_t(f)] + 1e-30);
             rhs[size_t(f)] = o.lam * wgt[size_t(f)] * c * c;
         }
+        if (o.guide.size() == 3 * size_t(nf)) {   // old flow: the given direction instead of the curvature's
+            int ng = 0;
+            for (int f = 0; f < nf; ++f) {
+                const P3 d{o.guide[3 * size_t(f)], o.guide[3 * size_t(f) + 1], o.guide[3 * size_t(f) + 2]};
+                const double u = dot(d, E1[size_t(f)]), w = dot(d, E2[size_t(f)]);
+                if (u * u + w * w < 1e-24) continue;
+                wgt[size_t(f)] = o.guide_w;
+                rhs[size_t(f)] = o.lam * o.guide_w * std::polar(1.0, 4.0 * std::atan2(w, u));
+                ++ng;
+            }
+            std::printf("[field] old flow guides %d of %d faces (weight %g)\n", ng, nf, o.guide_w);
+        }
     }
     // (L + lam W - shift) U = lam W c, L the connection Laplacian: Hermitian positive definite -> CG, Jacobi.
     // shift = field_shift x L's smallest eigenvalue (the smoothest field's energy), after "Globally Optimal

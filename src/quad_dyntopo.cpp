@@ -19,6 +19,7 @@
 #include <map>
 #include <queue>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace quad_dyntopo {
 
@@ -2261,6 +2262,32 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
                     if (!open) for (int g : hole) if (m.F[g].n == 4) { inpc[g] = 1; pc.push_back(g); }
                 }
             }
+            // Trace lays: a straighter outline. The piece is picked quad by quad, so its rim is a staircase of grid
+            // steps, and the lay's first row has to meet every step: 59-72% of that row came out bad (lay dumps
+            // 2026-12-14; rings further in 0-16%), the jagged seam. Notches (3+ sides in the piece) filled, teeth
+            // (1 side or none) dropped, a few rounds, as the band lay evened its rim.
+            if (p.local_trace && p.trace_counts) {
+                std::vector<char> inpc(m.nf(), 0);
+                for (int f : pc) inpc[f] = 1;
+                int far_ring = 0; for (int f : fr) far_ring = std::max(far_ring, ring[f]);
+                int added = 0, dropped = 0;
+                for (int round = 0; round < 4; ++round) {
+                    std::vector<int> flip;
+                    for (int f : fr) {
+                        if (m.F[f].n != 4 || ring[f] < 0 || ring[f] >= far_ring - 1) continue;
+                        int nb = 0;
+                        for (int k = 0; k < 4; ++k) { const int g = nbr(f, k); nb += g >= 0 && inpc[g]; }
+                        if (inpc[f] ? nb <= 1 : nb >= 3) flip.push_back(f);
+                    }
+                    if (flip.empty()) break;
+                    for (int f : flip) { inpc[f] = !inpc[f]; (inpc[f] ? added : dropped)++; }
+                }
+                if (added || dropped) {
+                    pc.clear();
+                    for (int f : fr) if (inpc[f]) pc.push_back(f);
+                    std::printf("[quad-dyntopo]   local lay: outline evened (%d notch quads filled, %d teeth dropped)\n", added, dropped);
+                }
+            }
             std::vector<char> one(size_t(ntsub), 0);
             for (int f : pc) { const int t = tri_of_face0[f]; one[size_t(t)] = one[size_t(t) + 1] = 1; }
             std::string note;
@@ -2269,7 +2296,9 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
             // poles into blocks, a rectangle each; one that can't be is left to the cuts.
             std::vector<std::vector<char>> blocks;
             bool chopped_now = false;
-            if (patch_layout::local_rect_region(sub, one, p.local_margin, note, qidx.get())) blocks.push_back(std::move(one));
+            const bool traced = p.local_trace && p.trace_counts;
+            if (traced) blocks.push_back(std::move(one));   // the trace lays any shape: the piece as it is
+            else if (patch_layout::local_rect_region(sub, one, p.local_margin, note, qidx.get())) blocks.push_back(std::move(one));
             else {
                 std::string chop_note = "off";
                 if (!p.local_chop || !patch_layout::local_chop_region(sub, one, p.local_margin, blocks, chop_note, qidx.get())) {
@@ -2342,7 +2371,8 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
         for (size_t oi : order) {
             auto& pr = pieces[oi];
             bool fits = true;
-            for (const auto& r : pr.rects) {
+            // (the trace lays an L or a T as it should: only the one-patch fill needs the union to stay a rectangle)
+            if (!(p.local_trace && p.trace_counts)) for (const auto& r : pr.rects) {
                 std::vector<char> u = r;
                 bool over = false;
                 for (const auto& q : rects) {
@@ -2390,6 +2420,7 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
         return done("the stroke left " + std::to_string(100 * raw_bad / raw) + "% of its quads bad: no lay passes there, none tried");
     if (over_budget()) return done("out of time before the lay (limit " + std::to_string(int(p.local_budget_ms)) + " ms)");
     patch_layout::LocalMesh out; patch_layout::LocalStats lst;
+    bool traced_lay = false;   // the trace laid it (5b relaxes what it laid)
     if (chopped) {   // the blocks laid wave by wave (lay_blocks); the rest below reads only sub, in_r and out
         std::string why;
         if (!lay_blocks(sub, rects, gv, pre, nold, p, tips, tbad, t_start, out, lst, why)) return done("chop: " + why);
@@ -2401,13 +2432,59 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
         o.sized = 6;   // grade from B's cells to the lay's over 6 rings, not squeezed into the rows by B
         if (!tips) { o.tip_deficit = 0; o.iron = 0; }   // ironing is for a pull's jagged sides: on a ridge or a Clay wall the creases ARE the shape
         o.trace = false;   // one patch: the trace wants the GPU solvers, and a pen-up wants it quick
+        // ...nor on a big region: the trace is built for stroke-sized spots, and a grab that stretched 7k quads
+        // (two ~14k-quad pieces) was still tracing 80 s into its pen-up (2026-12-14). One patch laid 8.5k in 0.35 s.
+        int trace_max = p.local_trace_max;
+        if (const char* e = std::getenv("CHISEL_QDT_TRACE_MAX")) trace_max = std::atoi(e);
+        const bool trace_fits = raw / 2 <= trace_max;
+        if (p.local_trace && p.trace_counts && !trace_fits)
+            std::printf("[quad-dyntopo]   local lay: %d quads to re-lay, over the trace's %d: one patch per piece\n", raw / 2, trace_max);
+        if (p.local_trace && p.trace_counts && trace_fits) {   // ...unless the app handed them over (Params::local_trace)
+            o.trace = true; o.guide_old = p.local_guide;
+            o.fit_sizes = 0;   // the first fill: each further size-fit round is ~0.2 s at pen-up
+            o.count_solver = p.trace_counts; o.field_solver = p.trace_field;
+            o.loop_solver = p.trace_loops;   o.relax_solver = p.trace_relax;
+        }
         if (banded) o.corners = band_corners;   // the band's ends, not a square-ish split of its staircase border
         bool ok;
         if (p.local_mirror) { patch_layout::MirrorStats msx; ok = patch_layout::local_lay_mirrored(sub, in_r, b, o, out, lst, msx); }
         else ok = patch_layout::local_lay(sub, in_r, b, o, out, lst);
+        // dev: with CHISEL_QDT_DUMP set, a traced lay also saves what it laid, for chisel-layout MESH local --mask
+        // headless on the GPU: PREFIX-lay-NNNN-in.obj (the closed cut-out), -mask.txt (per vertex, 1 = kept: no R
+        // triangle on it, the masked remesh's format), -r.txt (per triangle, 1 = R, exact) and -out.obj.
+        if (o.trace) if (const char* dp = std::getenv("CHISEL_QDT_DUMP")) {
+            static int nl = 0;
+            char pre[1024]; std::snprintf(pre, sizeof pre, "%s-lay-%04d", dp, nl++);
+            const bool a1 = patch_layout::save_obj_local(std::string(pre) + "-in.obj", sub);
+            const bool a2 = ok && patch_layout::save_obj_local(std::string(pre) + "-out.obj", out);
+            std::vector<char> onr(size_t(nsub), 0);
+            for (int t = 0; t < ntsub; ++t) if (in_r[size_t(t)]) for (int k = 0; k < 3; ++k) onr[size_t(sub.F[3 * t + k])] = 1;
+            if (FILE* f = std::fopen((std::string(pre) + "-mask.txt").c_str(), "w")) {
+                for (int v = 0; v < nsub; ++v) std::fprintf(f, "%d\n", onr[size_t(v)] ? 0 : 1);
+                std::fclose(f);
+            }
+            if (FILE* f = std::fopen((std::string(pre) + "-r.txt").c_str(), "w")) {
+                for (int t = 0; t < ntsub; ++t) std::fprintf(f, "%d\n", int(in_r[size_t(t)]));
+                std::fclose(f);
+            }
+            std::printf("[quad-dyntopo]   lay saved to %s-{in,out}.obj / -mask.txt / -r.txt%s\n", pre, a1 && a2 ? "" : " (obj FAILED)");
+        }
         if (!ok || lst.quads <= 0) return done("lay: " + (lst.why.empty() ? std::string("nothing laid") : lst.why));
-        std::printf("[quad-dyntopo]   lay: %d of %d quads bad (%.0f%%); the stroke left %.0f%% of its %d bad\n", lst.bad, lst.quads,
-                    100.0 * lst.bad / std::max(1, lst.quads), 100.0 * raw_bad / std::max(1, raw), raw / 2);
+        traced_lay = o.trace && lst.traced > 0;
+        // The masked remesh's audit (kept faces untouched, closed, manifold, no stray points): a traced piece came
+        // out with an 8-edge hole once (2026-12-14, lay dump 0012) and the stitch carried it into the mesh. A lay
+        // that fails it is thrown away whole; the stroke stays as sculpted.
+        {
+            std::string aline;
+            if (!patch_layout::local_audit(sub, in_r, out, aline)) {
+                std::printf("%s\n", aline.c_str());
+                return done("the lay failed the audit (" + aline + ")");
+            }
+        }
+        std::printf("[quad-dyntopo]   lay: %d of %d quads bad (%.0f%%); the stroke left %.0f%% of its %d bad | %s: %d of %d piece(s) traced, "
+                    "%d patches, poles inside %d | %.0f ms\n", lst.bad, lst.quads,
+                    100.0 * lst.bad / std::max(1, lst.quads), 100.0 * raw_bad / std::max(1, raw), raw / 2,
+                    o.trace ? "trace" : "one patch", lst.traced, lst.pieces, lst.patches, lst.poles_in, lst.ms);
         if (p.local_bad > 0 && lst.bad >= 8 && lst.bad > p.local_bad * lst.quads
             && !(raw > 0 && double(lst.bad) / lst.quads <= p.local_better * double(raw_bad) / raw))
             return done("the lay came out " + std::to_string(lst.bad) + " of " + std::to_string(lst.quads) + " quads bad");
@@ -2446,12 +2523,14 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
     cs = std::max(1e-6, 2 * cs / std::max<size_t>(1, rtri.size()));
     std::unordered_map<uint64_t, std::vector<int>> grid;
     auto gk = [&](long i, long j, long k) { return (uint64_t(i & 0x1FFFFF) << 42) | (uint64_t(j & 0x1FFFFF) << 21) | uint64_t(k & 0x1FFFFF); };
-    for (int t : rtri) {
+    // (every old triangle of the cut-out, caps aside: 5b's relax puts kept points by the border back on it too)
+    for (int t = 0; t < ntsub; ++t) {
+        if (tface[t] < 0) continue;
         double c[3] = { 0, 0, 0 };
         for (int k = 0; k < 3; ++k) for (int e = 0; e < 3; ++e) c[e] += sub.V[3 * size_t(sub.F[3 * t + k]) + e] / 3;
         grid[gk(long(std::floor(c[0] / cs)), long(std::floor(c[1] / cs)), long(std::floor(c[2] / cs)))].push_back(t);
     }
-    auto locate = [&](const double* x, int par[3], float w[3]) {
+    auto locate = [&](const double* x, int par[3], float w[3], double* cp = nullptr) {   // cp: the closest point itself
         const long gi = long(std::floor(x[0] / cs)), gj = long(std::floor(x[1] / cs)), gk2 = long(std::floor(x[2] / cs));
         double bd = 1e300;
         for (int r = 1; r <= 4 && bd == 1e300; ++r)
@@ -2478,6 +2557,7 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
                         bd = dd;
                         for (int k2 = 0; k2 < 3; ++k2) par[k2] = gv[size_t(sub.F[3 * t + k2])];
                         w[0] = float(bu); w[1] = float(bv); w[2] = float(bw);
+                        if (cp) for (int a = 0; a < 3; ++a) cp[a] = A[a] * bu + B2[a] * bv + C[a] * bw;
                     }
                 }
             }
@@ -2532,6 +2612,7 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
         l.erase(std::remove(l.begin(), l.end(), f), l.end());
     }
     std::vector<int> slots_free(T.rbegin(), T.rend());
+    std::vector<int> laid_ids;   // the laid quads' face ids (5b)
     for (const auto& q4o : laidq) {
         Face F;
         int q4[4];
@@ -2543,6 +2624,7 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
         if (!slots_free.empty()) { id = slots_free.back(); slots_free.pop_back(); m.F[id] = F; }
         else { id = m.nf(); m.F.push_back(F); }
         for (int k = 0; k < 4; ++k) m.vf[q4[k]].push_back(id);
+        laid_ids.push_back(id);
     }
     std::sort(slots_free.begin(), slots_free.end());
     while (!slots_free.empty()) {
@@ -2554,6 +2636,115 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
         m.F[hole] = m.F[lastf];
         for (int k = 0; k < m.F[hole].n; ++k) for (int& g : m.vf[m.F[hole].v[k]]) if (g == lastf) g = hole;
         m.F.pop_back();
+    }
+    // 5b. Trace lays: relax the laid points, each round halfway to the middle of the quads round it (what the
+    // Smooth brush does to them), then back onto the stroke's surface (locate, on the old triangles), so the shape
+    // stays as sculpted. The trace on a stroke-sized region leaves leaning and even folded quads where its small
+    // patches meet (2026-12-14: 46% bad, a fifth leaning past 50 degrees, crossing edges); a Smooth straightened
+    // them out by hand. Border points stay put (the kept faces never change).
+    // Every lay, not only traced ones: a one-patch lay over a Clay wall's crease folded a row of quads flat across
+    // the mirror line and nothing smoothed it (lay dump 0009, 2026-12-14). The kept points go out local_relax_rings
+    // rings from the border, each ring moving less (a Smooth that fades out), so the re-laid spot blends into the
+    // quads round it; all of them back onto the stroke's surface every round, so the shape holds.
+    (void)traced_lay;
+    if (p.local_trace_relax > 0 && !newv.empty()) {
+        auto count_bad = [&]() {
+            int nb = 0;
+            for (const auto& q4o : laidq) {
+                V3 q[4]; for (int k = 0; k < 4; ++k) q[k] = P(m, o2m[size_t(q4o[k])]);
+                nb += quad_bad(q) ? 1 : 0;
+            }
+            return nb;
+        };
+        const int bad0 = count_bad();
+        // The movers: the laid points, the border's (its staircase is where the first row comes out bad) and the
+        // kept points one ring out, so the seam evens out from both sides, as a Smooth stroke over it does. Kept
+        // faces change shape there, not topology. All go back onto the old surface each round.
+        std::vector<int> mv = newv;
+        std::vector<float> mvw;   // per mover: how far it goes towards the middle each round
+        {
+            std::vector<char> is_laid(size_t(m.nf()), 0);
+            for (int f : laid_ids) if (f < m.nf()) is_laid[size_t(f)] = 1;
+            std::unordered_set<int> laidv, inmv(newv.begin(), newv.end());
+            for (int f : laid_ids) if (f < m.nf()) for (int k = 0; k < m.F[f].n; ++k) laidv.insert(m.F[f].v[k]);
+            std::vector<int> border;
+            for (int v : laidv) {
+                if (inmv.count(v)) continue;
+                bool on_kept = false;
+                for (int f : m.vf[v]) on_kept |= !is_laid[size_t(f)];
+                if (on_kept) { border.push_back(v); inmv.insert(v); mv.push_back(v); }
+            }
+            mvw.assign(mv.size(), 0.5f);   // laid and border points: halfway each round
+            int rings = p.local_relax_rings;
+            if (const char* e = std::getenv("CHISEL_QDT_RELAX_RINGS")) rings = std::max(0, std::atoi(e));
+            std::vector<int> front = border;
+            for (int r = 1; r <= rings; ++r) {   // kept ring r: 0.5 x (1 - r / (rings + 1))
+                std::vector<int> next;
+                for (int v : front) for (int f : m.vf[v]) {
+                    if (is_laid[size_t(f)]) continue;
+                    for (int k = 0; k < m.F[f].n; ++k) {
+                        const int w2 = m.F[f].v[k];
+                        if (inmv.count(w2)) continue;
+                        inmv.insert(w2); mv.push_back(w2); next.push_back(w2);
+                        mvw.push_back(0.5f * (1.f - float(r) / float(rings + 1)));
+                    }
+                }
+                front.swap(next);
+            }
+        }
+        const size_t nnew = newv.size();   // mv[0, nnew) are the laid points: only theirs carry a fresh par
+        std::vector<V3> nx(mv.size());
+        for (int round = 0; round < p.local_trace_relax; ++round) {
+            for (size_t i = 0; i < mv.size(); ++i) {
+                const int v = mv[i];
+                V3 c{ 0, 0, 0 }; int nc = 0;
+                for (int f : m.vf[v]) {
+                    V3 fc{ 0, 0, 0 };
+                    for (int k = 0; k < m.F[f].n; ++k) fc = fc + P(m, m.F[f].v[k]);
+                    c = c + fc * (1.f / float(m.F[f].n)); ++nc;
+                }
+                const V3 x = P(m, v);
+                nx[i] = nc ? x + (c * (1.f / float(nc)) - x) * mvw[i] : x;
+            }
+            for (size_t i = 0; i < mv.size(); ++i) {
+                const int v = mv[i];
+                const double y[3] = { nx[i].x, nx[i].y, nx[i].z };
+                int par[3]; float w[3]; double cp[3];
+                if (!locate(y, par, w, cp)) continue;   // nothing under it: stays where it is
+                m.V[3 * size_t(v)] = float(cp[0]); m.V[3 * size_t(v) + 1] = float(cp[1]); m.V[3 * size_t(v) + 2] = float(cp[2]);
+                if (i >= nnew) continue;   // an old point keeps its own parents
+                int* pp = &m.par[4 * size_t(v)];
+                pp[0] = par[0]; pp[1] = par[1]; pp[2] = par[2]; pp[3] = -1;
+                for (int k = 0; k < 3; ++k) m.parw[4 * size_t(v) + k] = w[k];
+                m.parw[4 * size_t(v) + 3] = 0;
+            }
+        }
+        int folds = 0;   // laid quads whose two halves, or a neighbour across an edge, face the other way
+        {
+            std::vector<char> is_laid(size_t(m.nf()), 0);
+            for (int f : laid_ids) if (f < m.nf()) is_laid[size_t(f)] = 1;
+            auto fn = [&](int f) {
+                V3 n{ 0, 0, 0 }, c0 = P(m, m.F[f].v[0]);
+                for (int k = 1; k + 1 < m.F[f].n; ++k) n = n + cross(P(m, m.F[f].v[k]) - c0, P(m, m.F[f].v[k + 1]) - c0);
+                return n;
+            };
+            for (int f : laid_ids) {
+                if (f >= m.nf()) continue;
+                const V3 n0 = fn(f);
+                for (int k = 0; k < m.F[f].n; ++k) {
+                    const int a2 = m.F[f].v[k], b2 = m.F[f].v[(k + 1) % m.F[f].n];
+                    for (int g : m.vf[a2]) {
+                        if (g == f || (is_laid[size_t(g)] && g < f)) continue;
+                        bool has_b = false; for (int j = 0; j < m.F[g].n; ++j) has_b |= m.F[g].v[j] == b2;
+                        if (!has_b) continue;
+                        const V3 n1 = fn(g); const float l = len(n0) * len(n1);
+                        if (l > 0 && dot(n0, n1) < -0.7f * l) ++folds;
+                    }
+                }
+            }
+        }
+        std::printf("[quad-dyntopo]   relax (%s): %d rounds, %zu laid + %zu border/kept points, bad quads %d -> %d of %zu, folded edges left %d\n",
+                    traced_lay ? "traced" : "one patch", p.local_trace_relax, nnew, mv.size() - nnew, bad0, count_bad(), laidq.size(), folds);
     }
     rs.orphans = pool; rs.made = newv;
     {   // the region: the laid points and the orphans leave it (the cuts and square-up keep off what was laid)

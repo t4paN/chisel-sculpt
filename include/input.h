@@ -448,6 +448,10 @@ struct InputState {
     float quad_dyntopo_grow = 1.5f;
     bool  quad_dyntopo_horns = false;  // lay a pulled-out tube again as rings instead of cutting it (off by default)
     bool  quad_dyntopo_relay = true;   // lay the stretched area again as patches of the grid (local Patch Layout); the row cuts are parked
+    bool  quad_dyntopo_guide = true;   // the re-lay follows the old quads' directions (LocalOptions::guide_old)
+    bool  masked_remesh_blend = true;  // masked remesh: the seam relaxed a few rings into the masked side (positions only)
+    bool  masked_remesh_guide = false; // masked remesh likewise: off, the masked area is often what's being cleaned up
+    bool  quad_dyntopo_trace = true;   // re-lay with the remesher's traced lay, any shape (native GL only; v0.5.0 test)
     float quad_dyntopo_size = 1.2f;    // re-laid quads' size against the quads round them (Params::local_size): lower = more detail
     // The brush panel's "Dynamic topology" meter, 0..1: 0 = off; on, it sets the re-laid quads' size on a log scale:
     // 50% = x1.2 (the default), 100% = x0.5 (finest: the lay's rim steps the density up with Pi joins),

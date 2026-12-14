@@ -23,6 +23,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "patch_layout.h"   // the trace solvers (Params::trace_*)
+
 namespace quad_dyntopo {
 
 struct Face {
@@ -128,6 +130,23 @@ struct Params {
     // grid, cut a band along the line the stroke moved most (its spine, from the displacement) and lay that as one
     // patch, so the rows bend with the crease. Off by default; CHISEL_QDT_BAND=1, harness QDT_BAND=1.
     bool  local_band    = false;
+    // Trace lay (v0.5.0 test, dyntopo-v050-sketch.md): each stretched piece is laid as it is, any shape, by the
+    // traced Patch Layout (the remesher; masked remesh's engine) instead of grown to a rectangle of the grid and
+    // filled as one patch. No rectangle, no chop, no refusal for a pole in the way: the trace places its own poles.
+    // Needs the GPU solvers below (the app's native GL build hands them over); without them, or where the trace
+    // fails on a piece, that piece falls back to one patch. Dev: CHISEL_QDT_TRACE=0|1.
+    bool  local_trace   = false;
+    // Rounds of relax on what a trace laid (each: halfway to the middle of the quads round it, then back onto the
+    // stroke's surface; border points held). Untangles the leaning / folded quads where small patches meet, which a
+    // Smooth stroke straightened by hand. 0 = off. Dev: CHISEL_QDT_TRACE_RELAX=N.
+    int   local_trace_relax = 10;
+    int   local_trace_max = 2500;  // regions with more quads than this to re-lay skip the trace (one patch, fast)
+    int   local_relax_rings = 3;   // the pen-up relax reaches this many rings of kept points past the border, fading
+    bool  local_guide = true;   // the traced lay follows the stretched quads' directions (LocalOptions::guide_old)
+    patch_layout::CountSolver trace_counts = nullptr;
+    patch_layout::FieldSolver trace_field  = nullptr;
+    patch_layout::LoopSolver  trace_loops  = nullptr;
+    patch_layout::RelaxSolver trace_relax  = nullptr;
     // Pen-up time limit for the re-lay, retries included: past it no more pieces are sized up and no further
     // chop wave starts (one whose last wave says it would end past it neither), and the stroke is left as it is.
     // A lay is all or nothing, so stopping early throws the work away rather than leaving half a lay. 2026-12-10:

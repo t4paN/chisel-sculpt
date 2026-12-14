@@ -201,6 +201,10 @@ struct TraceOptions {
                                    // region is a torus when the region is a ring, and its vertex ids must stay put)
     FieldSolver field_solver = nullptr;   // set: the field's linear solve there first (the CPU when it gives up)
     LoopSolver loop_solver = nullptr;     // set: the loops round's searches there first (likewise)
+    // Old flow (the local layout's LocalOptions::guide_old): xyz per face of the input, a direction the field
+    // wants there in place of the curvature's (0 0 0 = none, the curvature as usual), pulled with weight guide_w.
+    std::vector<double> guide;
+    double guide_w = 4.0;
 };
 bool trace_layout(const std::vector<double>& V, const std::vector<int32_t>& F, const TraceOptions& o,
                   Graph& out, std::vector<std::pair<int, int>>& corners);
@@ -282,6 +286,10 @@ bool local_chop_region(const LocalMesh& m, const std::vector<char>& in_r, int ma
 // at their exact positions, the result closed and manifold (every edge two faces, opposite ways), no vertex unused,
 // no new vertex at the origin or not finite. True = clean.
 bool local_audit(const LocalMesh& before, const std::vector<char>& in_r, const LocalMesh& after, std::string& line);
+// After a lay: the laid points, B's and `rings` rings of kept points past B relaxed `rounds` times, each kept ring
+// moving less, every round back onto before's surface. Topology untouched; kept points DO move (call it after
+// local_audit). Returns how many points it moved.
+int local_seam_relax(const LocalMesh& before, const std::vector<char>& in_r, LocalMesh& after, int rounds, int rings);
 
 // C1 (patch_layout.cpp): each piece of R that is a disc laid as ONE patch: a support loop (a ring of quads along
 // B, one per B edge; a corner quad where B turns sharply out, an extra one where it turns sharply in), then one
@@ -323,6 +331,14 @@ struct LocalOptions {
     // edges round it is a tip: the laid points within 8 border edges of it are pulled toward the middle of the old
     // surface nearest them (Options::hold_verts in a traced fill). 0 = off. Dev: CHISEL_LOCAL_TIP=X overrides (0 = off).
     double      tip_deficit = 1.0;
+    // Size-fit rounds of a traced piece (Options::fit_sizes): each is a whole count solve + fill, ~0.2 s. Masked
+    // remesh keeps 3; a dyntopo pen-up takes the first fill (0). Dev: CHISEL_LOCAL_FIT=N.
+    int         fit_sizes = 3;
+    // C2: the field follows the old quads' own directions inside each piece (where they are still fair quads:
+    // corners within ~30 degrees of square, sides within 3x), so a re-lay carries the flow that was there
+    // (rings round a socket stay rings). Where there are no fair quads, the curvature as before.
+    bool        guide_old = false;
+    double      guide_w   = 4.0;
     // Corners wanted (4 x xyz, in order round the region; empty = pick them by shape): the plain grid whose corners
     // sit nearest these. A band laid along a curved stroke (quad dyntopo's band lay) knows where its ends are; the
     // shape score alone picks a square-ish split of a long staircase border and runs the grid diagonally across it.

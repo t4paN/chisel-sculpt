@@ -241,6 +241,10 @@ static int run_local(int argc, char** argv) {
     std::string line;
     const bool clean = patch_layout::local_audit(m, in_r, res, line);
     std::printf("%s\n", line.c_str());
+    if (const char* e = std::getenv("CHISEL_MASKED_BLEND_RINGS"); e && clean) {   // the masked remesh's seam blend
+        const int n = patch_layout::local_seam_relax(m, in_r, res, 10, std::atoi(e));
+        std::printf("[seam-blend] %d points relaxed, %s kept rings\n", n, e);
+    }
     if (audit_test && b.ok && !b.loops.empty()) {
         int kt = -1;   // a K quad half
         for (int t = 0; t < nt && kt < 0; ++t) if (!in_r[t] && m.quad_diag[t] != 0xFF) kt = t;

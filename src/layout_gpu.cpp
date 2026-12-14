@@ -1436,7 +1436,11 @@ bool solve_counts(const CountProblem& P, std::vector<int>& cnt_out) {
     // ---- 4 polish: parallel tempering from there, then descent once more ---------------------------
     // from the decimals a third of the polish and half the cycles lose < 0.5% (chameleon 3580 -> 3592, 12.2 ->
     // 6.0 s a round); grow's rougher start needs the full length
-    const int PD = int(env_d("CHISEL_CG_POLISH_D", use_dec ? 10 : 30) * scale);
+    // A tiny problem (a dyntopo stroke's piece: ~10 wires) is settled by the decimals and descent; the polish and
+    // cycles below are ~25 GPU round trips that moved its cost by nothing (2026-12-14 lays: 26.4 -> 26.4) and were
+    // most of its 0.17 s, paid again for every size-fit round of every piece. Whole-mesh layouts have hundreds.
+    const bool tiny = nw < 64;
+    const int PD = int(env_d("CHISEL_CG_POLISH_D", tiny ? 0 : use_dec ? 10 : 30) * scale);
     if (PD > 0) {
         bool alt_ok = false;
         if (!alt.empty()) { const Stat q = energy(T, alt, Pen{}); alt_ok = q.odd == 0 && q.bad == 0 && q.low == 0; }
@@ -1446,7 +1450,7 @@ bool solve_counts(const CountProblem& P, std::vector<int>& cnt_out) {
     mend_all("6 mend");
     // ---- 7 cycles: short cold polish from the best so far, descent, keep it if it's lower ----------
     {
-        const int K = int(env_d("CHISEL_CG_CYCLES", use_dec ? 2 : 4));
+        const int K = int(env_d("CHISEL_CG_CYCLES", tiny ? 0 : use_dec ? 2 : 4));
         const int CD = int(env_d("CHISEL_CG_CYCLE_D", 8) * scale);
         for (int k = 0; k < K && valid(); ++k) {
             const std::vector<int> keep = x;

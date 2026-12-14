@@ -2,6 +2,15 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-14 — Quad dyntopo lays with the remesher; masked remesh blends its seam
+- Quad dyntopo can re-lay a stretched area with the quad remesher's traced layout, any shape, poles included ("Lay with the remesher", native GL app). Areas too big for it at pen-up, or that it can't lay, get one patch as before.
+- The re-lay follows the directions of the quads the stroke stretched ("Keep the old flow"), so loops and rings carry through; masked remesh can do the same (off by default).
+- After every re-lay the new quads, the seam and three fading rings of untouched quads are relaxed back onto the sculpted surface, so the seam doesn't bunch.
+- Masked remesh relaxes its seam three fading rings into the masked side (positions only, on by default), so the new grid meets the kept rows evenly.
+- A re-lay that comes out with a hole, or a traced patch that would fold a quad onto a kept one at a notch of the border, is thrown away; the stroke stays as sculpted.
+- The ragged edge of a stretched area is evened out before it is re-laid, and small layout solves skip their polish passes, shortening the pen-up pause.
+- Subdividing a model up again after collapsing its levels asks about collapsing again instead of refusing quad dyntopo.
+
 ## 2026-12-14 — Dialog keyboard pick, Ctrl+Save = Save As, tooltip delay
 - Dialogs (Quit, Reset, Remesh, Merge and the rest, every skin but Classic) outline one answer button: Left / Right move the outline, Enter presses it; it starts on the default and follows the mouse.
 - Ctrl held on any Save button or File > Save opens Save As; their hover notes say so.

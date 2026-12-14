@@ -1759,6 +1759,22 @@ void draw_settings_menu_items(InputState& input, MultiresInfo mres, bool sync_ta
                                  "x0.5 halves it.\n\n"
                                  "Anything other than x1 reworks the WHOLE mesh, so it\n"
                                  "takes longer. Ctrl+click to type an exact value.");
+            ImGui::Checkbox("Masked remesh blends the seam", &input.masked_remesh_blend);
+            if (ImGui::IsItemHovered())
+                ui_skin_menu_tip("On: after a masked remesh, the first few rows of masked\n"
+                                 "quads slide along the surface to meet the new ones\n"
+                                 "evenly, fading out three rows in. Their quads stay the\n"
+                                 "same quads and the shape stays put.\n"
+                                 "Off: the masked side doesn't move at all.");
+#ifdef CHISEL_LAYOUT_GPU_APP
+            ImGui::Checkbox("Masked remesh keeps the flow (test)", &input.masked_remesh_guide);
+            if (ImGui::IsItemHovered())
+                ui_skin_menu_tip("On: a masked remesh lays its new quads along the\n"
+                                 "directions of the quads already there (where they are\n"
+                                 "fair quads), so loops and rings carry on through.\n"
+                                 "Off: the new quads follow the surface's curvature.\n"
+                                 "Leave it off when the area is the mess being cleaned up.");
+#endif
 
             ImGui::Checkbox("Quad dyntopo (test)", &input.quad_dyntopo);
             if (ImGui::IsItemHovered())
@@ -1786,6 +1802,23 @@ void draw_settings_menu_items(InputState& input, MultiresInfo mres, bool sync_ta
                                  "slanted stroke, or one across a pole, is split into\n"
                                  "several patches. A spot it can't lay stays stretched.\n"
                                  "Off: only Rebuild pulled horns below changes the quads.");
+#ifdef CHISEL_LAYOUT_GPU_APP
+            if (input.quad_dyntopo_relay) {
+                ImGui::Checkbox("Lay with the remesher (test)", &input.quad_dyntopo_trace);
+                if (ImGui::IsItemHovered())
+                    ui_skin_menu_tip("On: the stretched area is laid again by the quad\n"
+                                     "remesher itself, whatever its shape, poles and all.\n"
+                                     "Off: the old way, rectangles of the grid only.");
+                if (input.quad_dyntopo_trace) {
+                    ImGui::Checkbox("Keep the old flow (test)", &input.quad_dyntopo_guide);
+                    if (ImGui::IsItemHovered())
+                        ui_skin_menu_tip("On: the new quads follow the directions of the\n"
+                                         "quads the stroke stretched, so loops and rings\n"
+                                         "carry on through the re-laid spot.\n"
+                                         "Off: they follow the surface's curvature.");
+                }
+            }
+#endif
             if (input.quad_dyntopo_relay) {
                 ImGui::SetNextItemWidth(mw);
                 ImGui::SliderFloat("##qdtSize", &input.quad_dyntopo_size, 0.5f, 2.9f, "re-laid quads x%.2f");
