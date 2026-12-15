@@ -212,6 +212,7 @@ struct RegridStats {
     std::string      note;            // local lay: what it did or why not, one line
     int              pieces = 0;      // local lay: pieces laid
     bool             band = false;    // local lay: laid (or tried) as a band along the stroke (Params::local_band)
+    int              mirror_points = 0, mirror_twinned = 0;   // local lay with mirror: points to lay, those with a twin
 };
 // `laid` (one flag per vertex, may be shorter than the mesh): vertices an earlier regrid laid, left alone.
 RegridStats regrid_tube(Mesh& m, std::vector<int>& region, const std::vector<float>& pre, const Params& p,

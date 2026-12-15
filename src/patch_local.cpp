@@ -874,6 +874,7 @@ bool local_lay_mirrored(const LocalMesh& m, const std::vector<char>& in_r, const
     {
         int rvn = 0, rvt = 0, rt = 0, rtt = 0;
         for (int v = 0; v < nv; ++v) if (rv[v]) { ++rvn; rvt += tw[v] >= 0; }
+        ms.points = rvn; ms.twinned = rvt;
         for (int t = 0; t < nt; ++t) if (in_r[t]) { ++rt; rtt += ttw[t] >= 0; }
         std::printf("[local-mirror] twins: %d of %d points, %d of %d triangles | pieces: %d pair(s), %d crossing, %d alone\n",
                     rvt, rvn, rtt, rt, ms.pairs, ms.self, ms.alone);

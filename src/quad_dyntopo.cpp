@@ -2485,6 +2485,7 @@ static RegridStats local_relay(Mesh& m, std::vector<int>& region, const std::vec
             // didn't line up, or is kept) lets the halves' topology drift apart, stroke on stroke
             std::printf("[quad-dyntopo]   mirror: %d twin pair(s) copied across, %d on the seam, %d laid alone\n",
                         msx.pairs, msx.self, msx.alone);
+            rs.mirror_points = msx.points; rs.mirror_twinned = msx.twinned;
         }
         else ok = patch_layout::local_lay(sub, in_r, b, o, out, lst);
         // dev: with CHISEL_QDT_DUMP set, a traced lay also saves what it laid, for chisel-layout MESH local --mask

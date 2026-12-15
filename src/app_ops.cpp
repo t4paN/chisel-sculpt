@@ -1927,6 +1927,22 @@ static void qdt_core(QdtRun& r, Mesh& m) {
 
 // The app's side of a re-lay that changed the mesh: levels, the undo entry (with the stroke under it), the GPU.
 static void qdt_finish(App& a, QdtRun& r) {
+    // Mirrored dyntopo lays each twin piece once and copies it across, which needs the halves' quads to line up.
+    // A mesh remeshed without M (or drifted far) has few twins: each half is laid alone and the two drift apart
+    // in topology and then in shape. Say so once per mesh per session; a mirror-remeshed mesh twins ~100%.
+    {
+        static std::vector<uint32_t> warned;
+        const quad_dyntopo::RegridStats& rg = r.st.regrid;
+        if (r.p.local_mirror && rg.mirror_points >= 100 && rg.mirror_twinned * 10 < rg.mirror_points * 7
+            && std::find(warned.begin(), warned.end(), r.entity) == warned.end()) {
+            warned.push_back(r.entity);
+            std::snprintf(a.input.notification, sizeof(a.input.notification),
+                          "Mirror: this mesh's halves don't line up, so dyntopo lays them differently. Remesh with M to even them.");
+            a.input.notification_timer = 8.0f;
+            std::printf("[quad-dyntopo]   mirror: only %d of %d points have a twin: asked for a mirror-remesh (once per mesh)\n",
+                        rg.mirror_twinned, rg.mirror_points);
+        }
+    }
     if (!r.changed) return;
     auto& scene = a.scene;
     MeshEntity& ent = scene.active_entity();

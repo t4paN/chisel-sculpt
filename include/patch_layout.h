@@ -383,7 +383,8 @@ bool local_lay(const LocalMesh& m, const std::vector<char>& in_r, const LocalBor
 // whole faces must line up. Without twin pieces this is local_lay.
 // How bad a lay came out (lower = better): bad quads %, poles per sqrt(quads), distance from the wanted count.
 double local_score(const LocalStats& s);
-struct MirrorStats { int pairs = 0, self = 0, alone = 0, side = 0; };   // side: 0 = the lower twins laid, 1 = the higher
+struct MirrorStats { int pairs = 0, self = 0, alone = 0, side = 0;     // side: 0 = the lower twins laid, 1 = the higher
+                     int points = 0, twinned = 0; };                    // R's points, and those with a mirror twin
 bool local_lay_mirrored(const LocalMesh& m, const std::vector<char>& in_r, const LocalBorder& b, const LocalOptions& o,
                         LocalMesh& out, LocalStats& st, MirrorStats& ms);
 
