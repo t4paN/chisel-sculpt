@@ -3418,24 +3418,29 @@ static void finish_topology(::Mesh& m) {
     m.invalidate_mirror_symmetry();
 }
 
-bool after_stroke(Cache& c, ::Mesh& m, uint32_t entity, const std::vector<uint32_t>& touched, const Params& p,
-                  TopoPatch& patch, AppStats& st) {
+bool after_stroke_begin(Cache& c, const ::Mesh& m, uint32_t entity, const std::vector<uint32_t>& touched,
+                        StrokeLay& L, AppStats& st) {
+    L = StrokeLay{};
     if (!matches(c, m, entity)) return false;
     auto t0 = std::chrono::steady_clock::now();
-    auto ms = [](std::chrono::steady_clock::time_point t) {
-        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
-    };
     Mesh& q = c.q;
-    const uint32_t vc0 = m.vertex_count();
-    const std::vector<float> pre(q.V.begin(), q.V.begin() + size_t(vc0) * 3);   // the cache still holds the last pen-up
+    const uint32_t vc0 = L.vc0 = m.vertex_count();
+    L.pre.assign(q.V.begin(), q.V.begin() + size_t(vc0) * 3);   // the cache still holds the last pen-up
     for (uint32_t v = 0; v < vc0; ++v) { q.V[3 * v] = m.pos_x[v]; q.V[3 * v + 1] = m.pos_y[v]; q.V[3 * v + 2] = m.pos_z[v]; }
-    std::vector<int> region;
-    region.reserve(touched.size());
-    for (uint32_t v : touched) if (v < vc0) region.push_back(int(v));
-    st.ms_sync = ms(t0);
-    if (region.empty()) return false;
+    L.region.reserve(touched.size());
+    for (uint32_t v : touched) if (v < vc0) L.region.push_back(int(v));
+    st.ms_sync = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (L.region.empty()) return false;
     st.poles0 = count_poles(q);
-    const std::vector<float> before(q.V.begin(), q.V.begin() + size_t(vc0) * 3);
+    L.before.assign(q.V.begin(), q.V.begin() + size_t(vc0) * 3);
+    L.go = true;
+    return true;
+}
+
+void after_stroke_lay(Cache& c, const Params& p, StrokeLay& L, AppStats& st) {
+    if (!L.go) return;
+    Mesh& q = c.q;
+    const uint32_t vc0 = L.vc0;
     // dev: CHISEL_QDT_DUMP=prefix saves this pen-up's input as prefix-NN.bin (the last 16 strokes, numbered from
     // launch), for quad-dyntopo-harness/qdt_draw --replay.
     // CHISEL_QDT_DUMP_BAD=1: every stroke numbered (no wrap), kept only when its re-lay was refused as bad (a
@@ -3446,11 +3451,12 @@ bool after_stroke(Cache& c, ::Mesh& m, uint32_t entity, const std::vector<uint32
         static int n = 0;
         if (dump_bad) std::snprintf(dump_path, sizeof dump_path, "%s-%04d.bin", dp, n);
         else std::snprintf(dump_path, sizeof dump_path, "%s-%02d.bin", dp, n % 16);
-        const bool saved = dump_pen_up(dump_path, q, region, pre, before, p);
+        const bool saved = dump_pen_up(dump_path, q, L.region, L.pre, L.before, p);
         if (!dump_bad) std::printf("[quad-dyntopo] stroke %d: input %s %s\n", n, saved ? "saved to" : "NOT saved to", dump_path);
         ++n;
     }
-    const PenUp pu = pen_up(q, region, pre, before, p);
+    L.pu = pen_up(q, L.region, L.pre, L.before, p);
+    const PenUp& pu = L.pu;
     if (dump_bad && dump_path[0]) {
         // CHISEL_QDT_DUMP_RANGE=A-B: strokes A..B kept as well, refused or not
         static int dn = -1; ++dn;
@@ -3464,8 +3470,36 @@ bool after_stroke(Cache& c, ::Mesh& m, uint32_t entity, const std::vector<uint32
     st.refine = pu.refine; st.close = pu.close; st.squared = pu.squared; st.nv_refined = pu.nv_refined;
     st.ms_square = pu.ms_square;
     st.regrid = pu.regrid;
-    if (q.nv() == int(vc0) && st.squared == 0 && pu.regrid.made.empty()) return false;   // nothing cut, squared or laid
+    if (q.nv() == int(vc0) && st.squared == 0 && pu.regrid.made.empty()) return;   // nothing cut, squared or laid
     st.poles1 = count_poles(q);
+    L.laid = true;
+}
+
+bool after_stroke(Cache& c, ::Mesh& m, uint32_t entity, const std::vector<uint32_t>& touched, const Params& p,
+                  TopoPatch& patch, AppStats& st) {
+    StrokeLay L;
+    if (!after_stroke_begin(c, m, entity, touched, L, st)) return false;
+    after_stroke_lay(c, p, L, st);
+    return after_stroke_write(c, m, entity, touched, L, patch, st);
+}
+
+bool after_stroke_write(Cache& c, ::Mesh& m, uint32_t entity, const std::vector<uint32_t>& touched, StrokeLay& L,
+                        TopoPatch& patch, AppStats& st) {
+    if (!L.laid) return false;
+    // Run off the main thread, the lay was made from the mesh as begin read it: anything that changed the mesh
+    // since (it shouldn't: strokes, undo, levels and remeshes wait) makes it stale, and the cache with it.
+    if (!matches(c, m, entity) || m.vertex_count() != L.vc0) {
+        c.valid = false;
+        std::printf("[quad-dyntopo]   the mesh changed while the lay ran: nothing kept\n");
+        return false;
+    }
+    auto ms = [](std::chrono::steady_clock::time_point t) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+    };
+    Mesh& q = c.q;
+    const uint32_t vc0 = L.vc0;
+    const std::vector<float>& before = L.before;
+    const PenUp& pu = L.pu;
     auto t1 = std::chrono::steady_clock::now();
 
     patch = TopoPatch{};

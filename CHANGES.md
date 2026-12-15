@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-15 — Quad dyntopo lays in the background (native)
+- The pen-up re-lay runs on its own thread, so the window keeps drawing and orbiting while it works; Windows no longer greys the window out as "Not Responding" during a long traced lay.
+- Strokes, undo, level switches and remeshes wait for the lay, as in the browser; a stroke started meanwhile begins once the lay is written back.
+- The 300 ms pen-up limit no longer applies on native: it only bounded the freeze, and a lay that outruns it is now kept instead of dropped.
+
 ## 2026-12-15 — `~` console: mouse wheel and text selection (native)
 - The wheel over the console scrolls its text instead of zooming the camera; touchpad scrolling works too. PgUp/PgDn still work.
 - Click and drag selects text, and letting go copies it to the clipboard ("copied to clipboard" shows at the bottom). Dragging past the panel's top or bottom edge scrolls along. A click on the console never starts a stroke underneath.

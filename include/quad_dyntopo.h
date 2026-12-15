@@ -314,5 +314,23 @@ struct AppStats {
 bool after_stroke(Cache& c, ::Mesh& m, uint32_t entity, const std::vector<uint32_t>& touched, const Params& p,
                   TopoPatch& patch, AppStats& st);
 
+// after_stroke in three steps, so the slow middle one can run off the main thread (native: a traced lay can take
+// seconds, and a window that stops answering for ~5 s gets greyed out by Windows). begin and write touch the
+// mesh: main thread. lay touches only the cache (and the layout's GPU solvers it is handed): any thread, while
+// nothing else uses the cache. write re-checks the mesh is still the one begin read; false = nothing changed.
+struct StrokeLay {
+    uint32_t vc0 = 0;
+    std::vector<int> region;
+    std::vector<float> pre, before;
+    PenUp pu;
+    bool go = false;        // begin found something to do
+    bool laid = false;      // lay changed the cache's mesh: write has something to write
+};
+bool after_stroke_begin(Cache& c, const ::Mesh& m, uint32_t entity, const std::vector<uint32_t>& touched,
+                        StrokeLay& L, AppStats& st);
+void after_stroke_lay(Cache& c, const Params& p, StrokeLay& L, AppStats& st);
+bool after_stroke_write(Cache& c, ::Mesh& m, uint32_t entity, const std::vector<uint32_t>& touched, StrokeLay& L,
+                        TopoPatch& patch, AppStats& st);
+
 }  // namespace quad_dyntopo
 #endif

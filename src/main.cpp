@@ -2178,7 +2178,7 @@ int main(int argc, char* argv[]) {
             && app_quad_dyntopo_ask_collapse(app))
             input.drag_mode = InputState::DragMode::NONE;
 
-        // IDLE → SCULPTING. The web's dyntopo pen-up still laying on the fiber holds a new press: the stroke starts
+        // IDLE → SCULPTING. A dyntopo pen-up still laying (its thread, or the web's fiber) holds a new press: the stroke starts
         // where the pen is once the lay is written back (released before that: no stroke).
         if (app_state == AppState::IDLE && input.drag_mode == InputState::DragMode::SCULPT && !input.qdt_busy) {
             input.sculpting = true;

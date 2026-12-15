@@ -1236,7 +1236,7 @@ void app_ops_remesh_and_merge(App& a) {
     static bool remesh_shown = false;
     static RemeshJob* remesh_job = nullptr;
     if (input.qdt_busy) {
-        // a dyntopo pen-up is still laying on the web's fiber: a remesh waits for it
+        // a dyntopo pen-up is still laying (its thread, or the web's fiber): a remesh waits for it
     } else if (input.remesh_requested && !remesh_shown) {
         remesh_shown = true;
         input.remesh_in_progress = true;
@@ -1880,27 +1880,37 @@ void app_quad_dyntopo_after_smooth(App& a) {
     quad_dyntopo::cache_sync_positions(g_qdt, ent.mesh, ent.id);
 }
 
-// One pen-up's re-lay: run here (native) or on the web's layout fiber (app_quad_dyntopo_poll writes it back).
+// One pen-up's re-lay. The web: all of it on the layout's fiber. Native: the lay (the slow part, seconds for a
+// big traced one) on a thread of its own; reading the stroke in and writing the lay back on the main thread.
+// app_quad_dyntopo_poll writes it back either way.
 struct QdtRun {
     quad_dyntopo::Params p;
     std::vector<uint32_t> touched;
     std::shared_ptr<quad_dyntopo::TopoPatch> patch = std::make_shared<quad_dyntopo::TopoPatch>();
     quad_dyntopo::AppStats st;
+    quad_dyntopo::StrokeLay lay;
     uint32_t v0 = 0, t0n = 0, entity = 0;
     double ms_pull = 0;
+    double t_start = 0;       // glfwGetTime() at pen-up: how long the window kept going while it laid
     bool changed = false;
+    bool trace_gpu = false;   // native: the lay thread borrows the layout's hidden GL context
+    bool threaded = false;
     std::atomic<bool> done{false};
 };
-#ifdef CHISEL_LAYOUT_GPU_WEB
-static std::shared_ptr<QdtRun> g_qdt_web;
-#endif
+static std::shared_ptr<QdtRun> g_qdt_job;
 
-// The re-lay itself: the mesh and the dyntopo cache change, nothing else of the app's.
+static void qdt_report(QdtRun& r, Mesh& m);
+// The re-lay in one go (the web's fiber, and native when the thread can't be had): the mesh and the dyntopo cache
+// change, nothing else of the app's.
 static void qdt_core(QdtRun& r, Mesh& m) {
+    r.v0 = m.vertex_count(); r.t0n = m.tri_count();
+    r.changed = quad_dyntopo::after_stroke(g_qdt, m, r.entity, r.touched, r.p, *r.patch, r.st);
+    qdt_report(r, m);
+}
+
+static void qdt_report(QdtRun& r, Mesh& m) {
     const quad_dyntopo::Params& p = r.p;
     quad_dyntopo::AppStats& st = r.st;
-    r.v0 = m.vertex_count(); r.t0n = m.tri_count();
-    r.changed = quad_dyntopo::after_stroke(g_qdt, m, r.entity, r.touched, p, *r.patch, st);
     const bool changed = r.changed;
     std::printf("[quad-dyntopo] stroke touched %zu verts: %d splits (%d refused), %d paths, %d turns, %d rotations, "
                 "%d stuck, %d squared, %d gated | poles %d -> %d | %u v / %u t -> %u v / %u t\n",
@@ -2018,18 +2028,45 @@ void app_quad_dyntopo_after_stroke(App& a) {
     if (const char* e = std::getenv("CHISEL_QDT_TRACE")) p.local_trace = std::atoi(e) != 0;
     if (const char* e = std::getenv("CHISEL_QDT_TRACE_RELAX")) p.local_trace_relax = std::atoi(e);
 #endif
-#ifdef CHISEL_LAYOUT_GPU_APP
-    GLFWwindow* const app_ctx = glfwGetCurrentContext();
-    struct Hold { GLFWwindow* back = nullptr; bool on = false;
-                  ~Hold() { if (on) { layout_gpu::app_end(); glfwMakeContextCurrent(back); } } } hold;
-    if (p.local_trace && p.local_lay && layout_gpu::app_context() && layout_gpu::app_begin()) {
-        hold.back = app_ctx; hold.on = true;
-        p.trace_counts = layout_gpu::solve_counts; p.trace_field = layout_gpu::solve_field;
-        p.trace_loops = layout_gpu::trace_loops;   p.trace_relax = layout_gpu::relax;
-    }
-#endif
     auto run = std::make_shared<QdtRun>();
     run->p = p; run->touched = std::move(touched); run->ms_pull = ms_pull; run->entity = ent.id;
+    run->t_start = glfwGetTime();
+#if !defined(__EMSCRIPTEN__)
+    // Native: the lay runs on its own thread, so the window keeps drawing and answering the system while it works
+    // (Windows greys out a window that hasn't read its messages for ~5 s; a big traced lay took 7 s there).
+    // Strokes, undo, level switches and remeshes wait for it (input.qdt_busy), as on the web; a press meanwhile
+    // starts its stroke once the lay is written back. The traced lay's GPU stages borrow the hidden context
+    // Patch Layout uses (layout_gpu.h), on that thread: app_context() here, the main thread makes windows.
+    // The 300 ms limit was there to bound the freeze; with none, the lay runs to the end, as on the web.
+    run->v0 = m.vertex_count(); run->t0n = m.tri_count();
+    if (!quad_dyntopo::after_stroke_begin(g_qdt, m, run->entity, run->touched, run->lay, run->st)) {
+        qdt_report(*run, m);   // "nothing stretched" (or a stale cache): nothing to lay
+        return;
+    }
+#ifdef CHISEL_LAYOUT_GPU_APP
+    run->trace_gpu = p.local_trace && p.local_lay && layout_gpu::app_context();
+#endif
+    run->p.local_budget_ms = 0;
+    run->threaded = true;
+    g_qdt_job = run;
+    input.qdt_busy = true;
+    std::thread([run]() {
+#ifdef CHISEL_LAYOUT_GPU_APP
+        struct Hold { bool on = false; ~Hold() { if (on) layout_gpu::app_end(); } } hold;
+        if (run->trace_gpu && layout_gpu::app_begin()) {
+            hold.on = true;
+            run->p.trace_counts = layout_gpu::solve_counts; run->p.trace_field = layout_gpu::solve_field;
+            run->p.trace_loops = layout_gpu::trace_loops;   run->p.trace_relax = layout_gpu::relax;
+        }
+#endif
+        quad_dyntopo::after_stroke_lay(g_qdt, run->p, run->lay, run->st);
+#ifdef CHISEL_LAYOUT_GPU_APP
+        if (hold.on) { layout_gpu::app_end(); hold.on = false; }   // before done: the context is free again
+#endif
+        run->done.store(true);
+    }).detach();
+    return;
+#endif
 #ifdef CHISEL_LAYOUT_GPU_WEB
     // The web: the traced lay's GPU readbacks land only once the browser gets its turn, so the pen-up runs on the
     // layout's fiber, a slice between frames (as the masked remesh), and is written back by app_quad_dyntopo_poll.
@@ -2047,7 +2084,7 @@ void app_quad_dyntopo_after_stroke(App& a) {
         run->p.local_budget_ms = 0;   // wall time runs on between slices; the pen-up no longer freezes the page
         Mesh* mp = &m;
         if (web_layout_run_job([run, mp]() { qdt_core(*run, *mp); run->done.store(true); })) {
-            g_qdt_web = run;
+            g_qdt_job = run;
             input.qdt_busy = true;
             return;
         }
@@ -2056,21 +2093,27 @@ void app_quad_dyntopo_after_stroke(App& a) {
     }
 #endif
     qdt_core(*run, m);
-#ifdef CHISEL_LAYOUT_GPU_APP
-    if (hold.on) { layout_gpu::app_end(); glfwMakeContextCurrent(hold.back); hold.on = false; }   // before any of the app's GL below
-#endif
     qdt_finish(a, *run);
 }
 
-#ifdef CHISEL_LAYOUT_GPU_WEB
-// Each frame: a pen-up the fiber finished is written back (if it's still the mesh it ran on).
+// Each frame: a pen-up the lay thread (native) or the fiber (web) finished is written back, if it's still the
+// mesh it ran on.
 void app_quad_dyntopo_poll(App& a) {
-    if (!g_qdt_web || !g_qdt_web->done.load()) return;
-    std::shared_ptr<QdtRun> run = std::move(g_qdt_web);
+    if (!g_qdt_job || !recorder::job_done("quad_dyntopo", g_qdt_job->done)) return;
+    std::shared_ptr<QdtRun> run = std::move(g_qdt_job);
     a.input.qdt_busy = false;
-    if (a.scene.active_entity().id != run->entity) { std::printf("[quad-dyntopo]   web: the mesh changed, nothing kept\n"); return; }
+    MeshEntity& ent = a.scene.active_entity();
+    if (ent.id != run->entity) {
+        if (run->threaded) g_qdt.valid = false;   // the cache holds the lay, the mesh doesn't
+        std::printf("[quad-dyntopo]   the active mesh changed while the lay ran, nothing kept\n");
+        return;
+    }
+    if (run->threaded) {
+        Mesh& m = ent.mesh;
+        run->changed = quad_dyntopo::after_stroke_write(g_qdt, m, run->entity, run->touched, run->lay, *run->patch, run->st);
+        qdt_report(*run, m);
+        const double secs = glfwGetTime() - run->t_start;
+        if (secs > 0.25) std::printf("[quad-dyntopo]   laid in the background: %.2f s from pen-up to written back\n", secs);
+    }
     qdt_finish(a, *run);
 }
-#else
-void app_quad_dyntopo_poll(App&) {}
-#endif
