@@ -1664,6 +1664,69 @@ void input_web_feed_imgui_wheel() {
 }
 #endif
 
+// The press latch: what a left press starts, from what's under the cursor (on_model) and
+// the tool in hand. Pulled out of the mouse callback so main.cpp can latch again after a
+// press on another mesh of the selection made that mesh the active one.
+void input_latch_press(InputState& in) {
+    if (in.slider_mode != InputState::SliderMode::NONE) {
+        // Slider active, no drag mode
+    } else if (in.alt_held) {
+        in.drag_mode = InputState::DragMode::ORBIT;
+    } else if (in.interaction_mode == InputState::InteractionMode::SELECT) {
+        // on_model only reflects the active entity's screen buffer (see
+        // read_depth_at), so it can't tell us whether the cursor is over some
+        // OTHER mesh. SELECT mode does its own scene-wide pick (main.cpp,
+        // scene.render_pick over every entity) once drag_mode is SCULPT, so
+        // latch unconditionally here and let that pick sort out hit vs. miss.
+        in.drag_mode = InputState::DragMode::SCULPT;
+    } else if (in.interaction_mode == InputState::InteractionMode::RETOPO) {
+        // Retopo: a press on the model starts a stroke (main.cpp captures it),
+        // anywhere else orbits, as in Edit. In UV mode the stroke marks seam edges.
+        in.drag_mode = in.on_model ? InputState::DragMode::RETOPO
+                                               : InputState::DragMode::ORBIT;
+    } else if (in.on_model && in.color_pick_active
+               && in.current_brush == BrushType::PAINT
+               && in.interaction_mode == InputState::InteractionMode::EDIT) {
+        // Colour picker consumes this press: sample instead of sculpt
+        // (main loop previews the albedo under the cursor until release).
+        in.color_pick_dragging = true;
+        in.color_pick_have = false;
+    } else if (in.on_model && in.bucket_active
+               && in.current_brush == BrushType::PAINT
+               && !in.is_smooth_active()
+               && in.interaction_mode == InputState::InteractionMode::EDIT) {
+        // Fill bucket consumes this click too: the main loop floods the
+        // island under the cursor. Shift (smooth) still strokes. A gradient
+        // waits for the release, which sets its far end.
+        in.bucket_ax = (float)in.mouse_x;
+        in.bucket_ay = (float)in.mouse_y;
+        in.bucket_erase = in.is_subtract_active();
+        if (in.fill_pattern == kFillGradient) in.bucket_dragging = true;
+        else                                         in.bucket_click = true;
+    } else if (in.pose_brush_on() && !in.is_smooth_active()) {
+        // Pose: the lever under the cursor swings (the stroke bends the mesh),
+        // the anchor moves alone; on the model anywhere else the press draws a
+        // new hinge line. Handles show through the mesh, so one hanging past
+        // the silhouette still grabs.
+        if (in.pose_hover == kPoseLever)
+            in.drag_mode = InputState::DragMode::SCULPT;
+        else if (in.pose_hover == kPoseAnchor)
+            in.drag_mode = InputState::DragMode::POSE_MOVE;
+        else if (in.on_model)
+            in.drag_mode = InputState::DragMode::POSE_EDIT;
+        else
+            in.drag_mode = InputState::DragMode::ORBIT;
+    } else if (in.clip_brush_on() && !in.is_smooth_active()) {
+        // Clip: the line usually starts off the model, so a press anywhere
+        // draws it (Alt+drag, middle and right buttons still move the view).
+        in.drag_mode = InputState::DragMode::CLIP_EDIT;
+    } else if (in.on_model) {
+        in.drag_mode = InputState::DragMode::SCULPT;
+    } else {
+        in.drag_mode = InputState::DragMode::ORBIT;
+    }
+}
+
 static void mouse_button_callback(GLFWwindow* w, int button, int action, int mods) {
     if (!g_input) return;
 #if defined(_WIN32)
@@ -1733,64 +1796,9 @@ static void mouse_button_callback(GLFWwindow* w, int button, int action, int mod
             // Zero delta so the first sculpt/drag frame doesn't inherit pre-click cursor motion.
             g_input->prev_mouse_x = g_input->mouse_x;
             g_input->prev_mouse_y = g_input->mouse_y;
-            // Latch drag mode on press
-            if (g_input->slider_mode != InputState::SliderMode::NONE) {
-                // Slider active, no drag mode
-            } else if (g_input->alt_held) {
-                g_input->drag_mode = InputState::DragMode::ORBIT;
-            } else if (g_input->interaction_mode == InputState::InteractionMode::SELECT) {
-                // on_model only reflects the active entity's screen buffer (see
-                // read_depth_at), so it can't tell us whether the cursor is over some
-                // OTHER mesh. SELECT mode does its own scene-wide pick (main.cpp,
-                // scene.render_pick over every entity) once drag_mode is SCULPT, so
-                // latch unconditionally here and let that pick sort out hit vs. miss.
-                g_input->drag_mode = InputState::DragMode::SCULPT;
-            } else if (g_input->interaction_mode == InputState::InteractionMode::RETOPO) {
-                // Retopo: a press on the model starts a stroke (main.cpp captures it),
-                // anywhere else orbits, as in Edit. In UV mode the stroke marks seam edges.
-                g_input->drag_mode = g_input->on_model ? InputState::DragMode::RETOPO
-                                                       : InputState::DragMode::ORBIT;
-            } else if (g_input->on_model && g_input->color_pick_active
-                       && g_input->current_brush == BrushType::PAINT
-                       && g_input->interaction_mode == InputState::InteractionMode::EDIT) {
-                // Colour picker consumes this press: sample instead of sculpt
-                // (main loop previews the albedo under the cursor until release).
-                g_input->color_pick_dragging = true;
-                g_input->color_pick_have = false;
-            } else if (g_input->on_model && g_input->bucket_active
-                       && g_input->current_brush == BrushType::PAINT
-                       && !g_input->is_smooth_active()
-                       && g_input->interaction_mode == InputState::InteractionMode::EDIT) {
-                // Fill bucket consumes this click too: the main loop floods the
-                // island under the cursor. Shift (smooth) still strokes. A gradient
-                // waits for the release, which sets its far end.
-                g_input->bucket_ax = (float)g_input->mouse_x;
-                g_input->bucket_ay = (float)g_input->mouse_y;
-                g_input->bucket_erase = g_input->is_subtract_active();
-                if (g_input->fill_pattern == kFillGradient) g_input->bucket_dragging = true;
-                else                                         g_input->bucket_click = true;
-            } else if (g_input->pose_brush_on() && !g_input->is_smooth_active()) {
-                // Pose: the lever under the cursor swings (the stroke bends the mesh),
-                // the anchor moves alone; on the model anywhere else the press draws a
-                // new hinge line. Handles show through the mesh, so one hanging past
-                // the silhouette still grabs.
-                if (g_input->pose_hover == kPoseLever)
-                    g_input->drag_mode = InputState::DragMode::SCULPT;
-                else if (g_input->pose_hover == kPoseAnchor)
-                    g_input->drag_mode = InputState::DragMode::POSE_MOVE;
-                else if (g_input->on_model)
-                    g_input->drag_mode = InputState::DragMode::POSE_EDIT;
-                else
-                    g_input->drag_mode = InputState::DragMode::ORBIT;
-            } else if (g_input->clip_brush_on() && !g_input->is_smooth_active()) {
-                // Clip: the line usually starts off the model, so a press anywhere
-                // draws it (Alt+drag, middle and right buttons still move the view).
-                g_input->drag_mode = InputState::DragMode::CLIP_EDIT;
-            } else if (g_input->on_model) {
-                g_input->drag_mode = InputState::DragMode::SCULPT;
-            } else {
-                g_input->drag_mode = InputState::DragMode::ORBIT;
-            }
+            // Latch drag mode on press (input_latch_press: main.cpp re-runs it when a
+            // press lands on another mesh of the selection and that mesh becomes active).
+            input_latch_press(*g_input);
         }
         if (action == GLFW_RELEASE && was_down) {
             g_input->mouse1_just_released = true;

@@ -1121,7 +1121,7 @@ void draw_button_islands(InputState& input, int win_w, int win_h,
         using OT = InputState::ObjectTool;
         struct Tl { const char* id; const char* label; const char* tip; OT tool; };
         static const Tl tools[4] = {
-            {"SelectTool", "Select", "Pick, move, right-drag scales, Q / E turn", OT::SELECT},
+            {"SelectTool", "Select", "Ctrl + click for multiple selection, drag moves, right-drag scales, Q / E turn", OT::SELECT},
             {"MoveTool",   "Move",   "Gizmo: an arm, a corner, or the centre ring", OT::MOVE},
             {"ScaleTool",  "Scale",  "Gizmo: an arm, a corner, or the centre ring", OT::SCALE},
             {"RotateTool", "Rotate", "Gizmo: drag a ring", OT::ROTATE},

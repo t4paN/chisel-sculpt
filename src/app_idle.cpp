@@ -785,6 +785,38 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
         (input.undo_requested || input.redo_requested)
         && brush_stroke.dab_readbacks_pending();
 
+    // Group undo (the selection is a group, see Scene::group_hop_target): in Sculpt/Paint a
+    // Ctrl+Z goes to the member whose newest stroke is the newest of all, a redo to the
+    // one whose undone stroke was undone last (the lowest seq among the redo tops: undo
+    // took them newest-first). That member becomes active first, so the per-mesh undo
+    // below runs unchanged. Every history stays its mesh's own.
+    if ((input.undo_requested || input.redo_requested) && !undo_reads_pending
+        && input.interaction_mode == InputState::InteractionMode::EDIT
+        && scene.selected_ids().size() >= 2) {
+        const bool undo = input.undo_requested;
+        uint32_t pick = 0;
+        uint64_t best = 0;
+        for (uint32_t id : scene.selected_ids()) {
+            MeshEntity* e = scene.find_entity(id);
+            if (!e || !e->alive || e->preview) continue;
+            const UndoEntry* top = undo ? e->undo.peek_undo() : e->undo.peek_redo();
+            if (!top) continue;
+            if (!pick || (undo ? top->seq > best : top->seq < best)) { pick = id; best = top->seq; }
+        }
+        if (pick && pick != scene.active_mesh_id() && scene.focus(pick)) {
+            mesh = &scene.active_mesh();
+            multires = &scene.active_multires();
+            scene.refresh_mirror_map();
+            mesh->compute_bounding_sphere(mesh_center, mesh_radius);
+            brush_stroke.vertex_count = 0;
+            brush_stroke.phase = StrokePhase::NONE;
+            screen_buffers_dirty = true;
+            std::printf("[group] %s goes to mesh %u (its top seq %llu)\n", undo ? "undo" : "redo",
+                        pick, (unsigned long long)best);
+            std::fflush(stdout);
+        }
+    }
+
     if (input.undo_requested && !undo_reads_pending
         && rescue.valid() && rescue.edits_left() > 0
         && !scene.active_undo().can_undo() && !xforms.can_undo()

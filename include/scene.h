@@ -135,6 +135,15 @@ public:
     // renderer.read_id_region. Used by select and insert raycast.
     void render_pick(const Camera& cam, int w, int h);
 
+    // ---- Group hop ----
+    // The selection is the group: in Sculpt, Paint, Retopo and UV a press on another
+    // selected mesh makes it the active one, and the press goes on there. This answers
+    // "which one?": the id of a selected, shown, non-active mesh that is the nearest thing
+    // under the cursor, else 0. Runs a pick pass only when the cursor is inside another
+    // member's screen circle; `picked` says it did (the pick overwrote the screen FBO,
+    // so the caller marks the screen buffers dirty).
+    uint32_t group_hop_target(const Camera& cam, float mx, float my, int w, int h, bool& picked);
+
     // ---- Project load (multimesh) ----
     // Replace the entire scene with the given saved entities. Tears down every
     // current entity (and its GPU display VAO), recreates each record with its

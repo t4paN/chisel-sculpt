@@ -968,6 +968,9 @@ struct InputState {
 };
 
 void setup_input_callbacks(GLFWwindow* window, InputState* state);
+// What a left press starts (drag mode, bucket / picker flags), from on_model and the tool.
+// The mouse callback runs it; main.cpp runs it again after a group hop (Scene::group_hop_target).
+void input_latch_press(InputState& in);
 // Edge wrap for held drags (input.cpp). Returns true on the frame the cursor jumped to
 // the far edge — the caller skips that frame's motion.
 bool wrap_cursor(GLFWwindow* window, InputState& input, int win_w, int win_h);

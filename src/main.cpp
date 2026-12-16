@@ -1551,6 +1551,44 @@ int main(int argc, char* argv[]) {
             }
         }
 
+        // Group hop: the selection is a group. In Sculpt/Paint and Retopo/UV a press on
+        // another selected mesh makes it the active one, then the press is latched again
+        // as a press on the model, so the stroke, fill or pick happens on it. Each mesh
+        // keeps its own levels, paint layers, retopo and undo; only which one is bound
+        // changes. Before camera_moving and every press consumer (fill, retopo, the
+        // IDLE→SCULPTING transition), so a wrong latch never reaches anything.
+        // Pose handles and the clip line belong to the active mesh: they don't hop.
+        if (input.mouse1_just_pressed && app_state == AppState::IDLE && !input.alt_held
+            && !input.touch_gesture
+            && input.slider_mode == InputState::SliderMode::NONE
+            && (input.interaction_mode == InputState::InteractionMode::EDIT
+                || input.interaction_mode == InputState::InteractionMode::RETOPO)
+            && input.drag_mode != InputState::DragMode::POSE_MOVE
+            && input.drag_mode != InputState::DragMode::CLIP_EDIT
+            && !(input.drag_mode == InputState::DragMode::SCULPT && input.pose_brush_on())
+            && !input.qdt_busy && !brush_stroke.dab_readbacks_pending()
+            && scene.selected_ids().size() >= 2) {
+            bool picked = false;
+            const uint32_t hop = scene.group_hop_target(camera, (float)input.mouse_x, (float)input.mouse_y,
+                                                        win_w, win_h, picked);
+            if (picked) screen_buffers_dirty = true;   // the pick overwrote the shared screen FBO
+            if (hop && scene.focus(hop)) {
+                mesh = &scene.active_mesh();
+                multires = &scene.active_multires();
+                scene.refresh_mirror_map();
+                mesh->compute_bounding_sphere(mesh_center, mesh_radius);
+                brush_stroke.vertex_count = 0;
+                brush_stroke.phase = StrokePhase::NONE;
+                input.on_model = true;          // the pick found it under the cursor
+                input_latch_press(input);
+                char nb[24];
+                std::printf("[group] hop to mesh %u (%s), %u verts, L%d\n", hop,
+                            Scene::display_name(scene.active_entity(), nb, sizeof nb),
+                            mesh->vertex_count(), multires->current_level);
+                std::fflush(stdout);
+            }
+        }
+
         bool camera_moving = input.drag_mode == InputState::DragMode::ORBIT
                           || input.drag_mode == InputState::DragMode::PAN
                           || input.drag_mode == InputState::DragMode::ZOOM

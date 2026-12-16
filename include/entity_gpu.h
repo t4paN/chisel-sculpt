@@ -34,4 +34,11 @@ struct EntityGpu {
     TexturedGpu textured;
     uint32_t index_count = 0;
     bool dirty = true;       // needs re-upload from entity->mesh
+    // Bounding sphere of what these buffers show, for the group hop's cheap "could the
+    // cursor be on it?" test (Scene::group_hop_target). Every change to an inactive
+    // mesh's surface reaches the screen through upload_display, which clears bound_ok,
+    // so the sphere is measured again (O(verts), at a press) only after a real change.
+    bool  bound_ok = false;
+    float bound_c[3] = {0, 0, 0};
+    float bound_r = 0.0f;
 };

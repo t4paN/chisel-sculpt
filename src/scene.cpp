@@ -1,6 +1,7 @@
 #include "scene.h"
 #include "renderer.h"
 #include "compute.h"
+#include "camera.h"
 #include "multires_stack.h"
 #include <cstdio>
 #include <cstdlib>
@@ -492,7 +493,20 @@ void Scene::refresh_for_edit_mode() {
         for (auto& up : entities_)
             if (up && up->alive) { e = up.get(); break; }
     }
-    if (e) set_active(e->id);
+    if (!e) return;
+    // The selection survives the switch: it is the group the hop moves between
+    // (group_hop_target). It used to collapse to the active mesh here, which is why a
+    // multi-selection never reached Sculpt or Paint. The active one always belongs to it.
+    std::vector<uint32_t> keep;
+    for (uint32_t id : selected_ids_) {
+        const MeshEntity* s = find_entity(id);
+        if (s && s->alive && std::find(keep.begin(), keep.end(), id) == keep.end()) keep.push_back(id);
+    }
+    set_active(e->id);
+    if (std::find(keep.begin(), keep.end(), e->id) == keep.end()) keep.push_back(e->id);
+    if (preview_id_ != 0 && std::find(keep.begin(), keep.end(), preview_id_) == keep.end())
+        keep.push_back(preview_id_);
+    selected_ids_ = std::move(keep);
 }
 
 void Scene::render_pick(const Camera& cam, int w, int h) {
@@ -510,6 +524,61 @@ void Scene::render_pick(const Camera& cam, int w, int h) {
             renderer_.pick_draw(up->id, up->gpu.vbo_pos, up->gpu.ebo, up->gpu.index_count);
     }
     renderer_.pick_end();
+}
+
+uint32_t Scene::group_hop_target(const Camera& cam, float mx, float my, int w, int h, bool& picked) {
+    picked = false;
+    int cx = (int)mx, cy = (int)my;
+    if (cx < 0 || cx >= w || cy < 0 || cy >= h) return 0;
+    // Cheap first: a pick pass draws the WHOLE scene (a 62.9M-tri scene is ~650 ms on the
+    // B570), so it only runs when the cursor is inside some other member's screen circle.
+    // The usual press, on the active mesh with the rest of the group elsewhere, costs a
+    // few sphere tests and nothing on the GPU.
+    bool maybe = false;
+    for (uint32_t id : selected_ids_) {
+        MeshEntity* e = find_entity(id);
+        if (!e || !e->alive || e->preview || !e->visible || id == active_id_) continue;
+        EntityGpu& g = e->gpu;
+        if (!g.bound_ok) {
+            Vec3 c; float r;
+            e->mesh.compute_bounding_sphere(c, r);
+            g.bound_c[0] = c.x; g.bound_c[1] = c.y; g.bound_c[2] = c.z;
+            g.bound_r = r;
+            g.bound_ok = true;
+        }
+        const Vec3 c{g.bound_c[0], g.bound_c[1], g.bound_c[2]};
+        const float d = cam.view_depth(c);
+        if (cam.perspective && d <= g.bound_r) { maybe = true; break; }   // camera inside or past it
+        float sx, sy;
+        if (!cam.world_to_screen(c, w, h, sx, sy)) { maybe = true; break; }
+        // World radius to pixels at the centre's depth, padded: under perspective a
+        // sphere's outline is a little wider than that, and a miss here is a missed hop.
+        const float rpx = g.bound_r / cam.half_height_at(d) * (0.5f * (float)h) * 1.25f + 8.0f;
+        const float ddx = mx - sx, ddy = my - sy;
+        if (ddx * ddx + ddy * ddy <= rpx * rpx) { maybe = true; break; }
+    }
+    if (!maybe) return 0;
+
+    // The same pick Object mode clicks with: every visible mesh writes its id, so a mesh
+    // outside the group in front of a member blocks it, as it should.
+    render_pick(cam, w, h);
+    picked = true;
+    constexpr int R = 3, D = R * 2 + 1;
+    const int rx = std::max(cx - R, 0), ry = std::max(cy - R, 0);
+    const int rw = std::min(D, w - rx), rh = std::min(D, h - ry);
+    uint32_t buf[D * D];
+    renderer_.read_id_region(rx, ry, rw, rh, buf);
+    uint32_t hit = 0;
+    int best = INT32_MAX;
+    for (int py = 0; py < rh; py++)
+        for (int px = 0; px < rw; px++) {
+            const uint32_t id = buf[py * rw + px];
+            const int ddx = rx + px - cx, ddy = ry + py - cy, d2 = ddx * ddx + ddy * ddy;
+            if (id != 0 && d2 < best) { best = d2; hit = id; }
+        }
+    if (hit == 0 || hit == active_id_) return 0;
+    if (std::find(selected_ids_.begin(), selected_ids_.end(), hit) == selected_ids_.end()) return 0;
+    return hit;
 }
 
 // ---- Project load (multimesh) ----

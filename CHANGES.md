@@ -2,6 +2,13 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-16 — Multi-selection works in Sculpt, Paint, Retopo and UV
+- The Object-mode selection now survives the switch to Sculpt/Paint (it used to shrink to the active mesh), so a Ctrl+clicked set stays lit as a group.
+- A press on another selected mesh makes it the active one and the stroke, fill or colour pick goes on there; every mesh keeps its own subdivision levels, paint layers, retopo and undo.
+- Ctrl+Z in Sculpt/Paint takes back the newest stroke across the group, switching to its mesh first; redo follows the same order back.
+- The press only draws the scene's pick pass when the cursor is inside another member's screen outline, so presses on the active mesh cost nothing extra.
+- Select tool tooltip: "Ctrl + click for multiple selection, drag moves, right-drag scales, Q / E turn".
+
 ## 2026-12-15 — Quad dyntopo lays in the background (native)
 - The pen-up re-lay runs on its own thread, so the window keeps drawing and orbiting while it works; Windows no longer greys the window out as "Not Responding" during a long traced lay.
 - Strokes, undo, level switches and remeshes wait for the lay, as in the browser; a stroke started meanwhile begins once the lay is written back.
