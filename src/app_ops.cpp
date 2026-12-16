@@ -335,6 +335,7 @@ void app_ops_paint_clicks(App& app, int win_w, int win_h) {
     // pen-up. One PAINT undo entry, so Ctrl+Z takes the fill back.
     if (input.bucket_click) {
         input.bucket_click = false;
+        if (!input.bucket_erase) input.note_recent_colour();   // a fill uses the colour too
         Mesh& pm = scene.active_mesh();
         const int pattern = input.fill_pattern;
         const bool gradient = pattern == kFillGradient;

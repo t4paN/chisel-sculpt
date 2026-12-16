@@ -538,6 +538,53 @@ void draw_mode_indicator(TextOverlay& text, const char* mode_text, int win_w, in
 
 // ---- ImGui Button Islands ----
 
+// The RMB paint colour square's width, in font heights: 16 is what ImGui gave an
+// auto-sized popup before it was pinned, so the square looks as it did.
+static constexpr float kPaintPickW = 16.0f;
+
+// Both skins' RMB colour popup goes through these two, so they can't drift apart.
+// The square's CENTRE lands under the cursor, so any colour is a short move away. Its
+// width is pinned (kPaintPickW) so the square is known before it's drawn: ImGui gives it
+// the width minus the hue bar (one frame height) and the gap between them. Near a window
+// edge ImGui still pushes the popup back inside, so there the centre sits off the cursor.
+// `pad` = the popup's window padding (the modern skin pushes its own).
+static float paint_square_side() {
+    return ImGui::GetFontSize() * kPaintPickW - ImGui::GetFrameHeight() - ImGui::GetStyle().ItemInnerSpacing.x;
+}
+void paint_square_next_pos(const InputState& input, float pad_x, float pad_y) {
+    const float sv = paint_square_side();
+    ImGui::SetNextWindowPos(ImVec2((float)input.mouse_x - pad_x - sv * 0.5f,
+                                   (float)input.mouse_y - pad_y - sv * 0.5f));
+}
+void draw_paint_square(InputState& input) {
+    ImGui::PushItemWidth(ImGui::GetFontSize() * kPaintPickW);
+    // NoOptions: ImGui's picker has a right-click menu that swaps square <-> wheel, and
+    // with the square centred under the cursor the next right-click lands on it, flipping
+    // the mode mid-pick. The mode is pinned instead (the centring math assumes the bar).
+    ImGui::ColorPicker3("##paintpick", input.paint_color,
+                        ImGuiColorEditFlags_NoSidePreview |
+                        ImGuiColorEditFlags_NoInputs |
+                        ImGuiColorEditFlags_NoLabel |
+                        ImGuiColorEditFlags_NoOptions |
+                        ImGuiColorEditFlags_PickerHueBar);
+    ImGui::PopItemWidth();
+    // Recents: the colours last painted or filled with, newest first, one row under the
+    // square. A click makes that the paint colour; the popup stays open.
+    if (input.recent_n <= 0) return;
+    const int n = InputState::kRecentColours;
+    const float gap = 3.0f;   // swatches nearly touching: the colour is the point, not the frame
+    const float sw = std::floor((paint_square_side() - gap * (n - 1)) / n);
+    for (int i = 0; i < input.recent_n; i++) {
+        if (i) ImGui::SameLine(0.0f, gap);
+        ImGui::PushID(i);
+        const float* c = input.recent_colours[i];
+        if (ImGui::ColorButton("##recent", ImVec4(c[0], c[1], c[2], 1.0f),
+                               ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop | ImGuiColorEditFlags_NoBorder,
+                               ImVec2(sw, sw)))
+            for (int k = 0; k < 3; k++) input.paint_color[k] = c[k];
+        ImGui::PopID();
+    }
+}
 static const ImVec4 col_btn       = ImVec4(0.22f, 0.22f, 0.26f, 1.0f);
 static const ImVec4 col_btn_hover = ImVec4(0.32f, 0.32f, 0.38f, 1.0f);
 static const ImVec4 col_btn_act   = ImVec4(0.55f, 0.35f, 0.70f, 1.0f);
@@ -1313,14 +1360,11 @@ void draw_button_islands(InputState& input, int win_w, int win_h,
     prev_rmb = input.mouse2_down;
     if (current == BrushType::PAINT && !smooth_on && rmb_edge && !input.zoom_modifier_held() &&
         input.interaction_mode == InputState::InteractionMode::EDIT) {
-        ImGui::SetNextWindowPos(ImVec2((float)input.mouse_x, (float)input.mouse_y));
+        paint_square_next_pos(input, ImGui::GetStyle().WindowPadding.x, ImGui::GetStyle().WindowPadding.y);
         ImGui::OpenPopup("##paintswatch");
     }
     if (ImGui::BeginPopup("##paintswatch")) {
-        ImGui::ColorPicker3("##paintpick", input.paint_color,
-                            ImGuiColorEditFlags_NoSidePreview |
-                            ImGuiColorEditFlags_NoInputs |
-                            ImGuiColorEditFlags_NoLabel);
+        draw_paint_square(input);
         if (input.paint_stipple_active) {
             ImGui::Separator();
             draw_stipple_options(input.paint_stipple, false, true);

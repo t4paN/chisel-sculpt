@@ -75,6 +75,10 @@ void draw_brush_props_window(InputState& input, int win_w, int win_h);
 // Returns true if anything changed.
 // `paint` is paint mode's Stipple: its depth jitter is opacity, so the label says so.
 bool draw_stipple_options(StippleSettings& st, bool row, bool paint = false);
+// The RMB paint colour popup, shared by both skins: place it (square centred on the
+// cursor; pad = the popup's window padding), then draw the square + the recents row.
+void paint_square_next_pos(const InputState& input, float pad_x, float pad_y);
+void draw_paint_square(InputState& input);
 // Paint layers docker (paint mode, colour target). Shared by every skin.
 void draw_paint_layers_panel(InputState& input, Scene& scene, int win_w, int win_h);
 

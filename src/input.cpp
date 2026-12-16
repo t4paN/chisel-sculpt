@@ -1664,6 +1664,20 @@ void input_web_feed_imgui_wheel() {
 }
 #endif
 
+void InputState::note_recent_colour() {
+    // Same colour within a 255th per channel = the same swatch: it just moves up front.
+    int at = recent_n < kRecentColours ? recent_n : kRecentColours - 1;
+    for (int i = 0; i < recent_n; i++) {
+        float d = 0.0f;
+        for (int c = 0; c < 3; c++) d = std::max(d, std::fabs(recent_colours[i][c] - paint_color[c]));
+        if (d < 0.5f / 255.0f) { at = i; break; }
+    }
+    if (at == recent_n) recent_n++;
+    for (int i = at; i > 0; i--)
+        for (int c = 0; c < 3; c++) recent_colours[i][c] = recent_colours[i - 1][c];
+    for (int c = 0; c < 3; c++) recent_colours[0][c] = paint_color[c];
+}
+
 // The press latch: what a left press starts, from what's under the cursor (on_model) and
 // the tool in hand. Pulled out of the mouse callback so main.cpp can latch again after a
 // press on another mesh of the selection made that mesh the active one.

@@ -537,6 +537,14 @@ struct InputState {
     // the paint brush is active. RMB swatch / toolbar boxes edit both.
     float paint_color[3];
     float paint_color_alt[3];
+    // Recently USED paint colours, newest first, shown as swatches under the RMB colour
+    // square (click one = make it the paint colour). A colour joins when a paint stroke
+    // or a fill starts with it, not while the square is being dragged through, so the
+    // row holds what went on the model. Fixed slots: no allocation. Saved in settings.
+    static constexpr int kRecentColours = 7;
+    float recent_colours[kRecentColours][3] = {};
+    int   recent_n = 0;
+    void  note_recent_colour();   // paint_color moves to the front (input.cpp)
     // Colour picker (C while the paint brush is active). While armed, pressing LMB
     // on the model starts a pick drag: every frame samples the stored albedo under
     // the cursor (pure colour mix, no shading) into color_pick_preview, shown in a

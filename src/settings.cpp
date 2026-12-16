@@ -287,6 +287,16 @@ std::string serialize(const InputState& in) {
                   (double)in.paint_color_alt[0], (double)in.paint_color_alt[1],
                   (double)in.paint_color_alt[2]);
     s += buf;
+    if (in.recent_n > 0) {
+        s += "paint_recents=";
+        for (int i = 0; i < in.recent_n; i++) {
+            std::snprintf(buf, sizeof(buf), "%s%.6g %.6g %.6g", i ? " " : "",
+                          (double)in.recent_colours[i][0], (double)in.recent_colours[i][1],
+                          (double)in.recent_colours[i][2]);
+            s += buf;
+        }
+        s += "\n";
+    }
     std::snprintf(buf, sizeof(buf), "unselected_tint=%.6g %.6g %.6g\n",
                   (double)in.unselected_tint[0], (double)in.unselected_tint[1],
                   (double)in.unselected_tint[2]);
@@ -413,6 +423,23 @@ void apply_global_key(InputState& in, const std::string& key, const std::string&
     else if (key == "paint_visible")       in.paint_visible       = parse_bool(val);
     else if (key == "paint_color")         parse_rgb(val, in.paint_color);
     else if (key == "paint_color_alt")     parse_rgb(val, in.paint_color_alt);
+    else if (key == "paint_recents") {   // newest first, three numbers per swatch
+        const char* p = val.c_str();
+        char* end = nullptr;
+        in.recent_n = 0;
+        while (in.recent_n < InputState::kRecentColours) {
+            float c[3];
+            int got = 0;
+            for (; got < 3; got++) {
+                c[got] = std::strtof(p, &end);
+                if (end == p) break;
+                p = end;
+            }
+            if (got < 3) break;
+            for (int k = 0; k < 3; k++) in.recent_colours[in.recent_n][k] = std::min(1.0f, std::max(0.0f, c[k]));
+            in.recent_n++;
+        }
+    }
     else if (key == "unselected_tint")     parse_rgb(val, in.unselected_tint);
     else if (key == "gpu_memory_gb") {
         // Only a size the table has a row for; anything else keeps the default.

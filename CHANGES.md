@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-16 — Paint colour square: centred on the cursor, recent colours
+- Right-click in Paint opens the colour square with its centre under the cursor, so any colour is a short move away (both skins).
+- A row of the last 7 colours painted or filled with sits under the square, newest first; click one to paint with it again. Saved with the settings.
+- The square no longer flips to the wheel when right-clicked a second time: ImGui's mode menu on the picker is off and the square is pinned.
+
 ## 2026-12-16 — Multi-selection works in Sculpt, Paint, Retopo and UV
 - The Object-mode selection now survives the switch to Sculpt/Paint (it used to shrink to the active mesh), so a Ctrl+clicked set stays lit as a group.
 - A press on another selected mesh makes it the active one and the stroke, fill or colour pick goes on there; every mesh keeps its own subdivision levels, paint layers, retopo and undo.

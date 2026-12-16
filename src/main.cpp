@@ -2220,6 +2220,10 @@ int main(int argc, char* argv[]) {
         // where the pen is once the lay is written back (released before that: no stroke).
         if (app_state == AppState::IDLE && input.drag_mode == InputState::DragMode::SCULPT && !input.qdt_busy) {
             input.sculpting = true;
+            // A colour stroke puts its colour in the recents row (the RMB square's swatches).
+            if (input.current_brush == BrushType::PAINT && !input.is_smooth_active()
+                && !input.is_subtract_active() && !input.paint_target_density)
+                input.note_recent_colour();
             // A pose grab binds on the CPU at its first dab (pose_bind reads mesh.pos).
             if (input.current_brush == BrushType::POSE && !input.is_smooth_active())
                 scene.materialize_active_cpu();

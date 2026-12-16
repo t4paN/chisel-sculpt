@@ -3727,13 +3727,11 @@ void draw_modern_ui(InputState& input, int win_w, int win_h, const AlphaLibrary*
         if (input.current_brush == BrushType::PAINT && !smooth_on && rmb_edge &&
             input.interaction_mode == InputState::InteractionMode::EDIT &&
             !input.zoom_modifier_held()) {
-            ImGui::SetNextWindowPos(ImVec2((float)input.mouse_x, (float)input.mouse_y));
+            paint_square_next_pos(input, 12.0f, 12.0f);   // begin_skin_popup's padding
             ImGui::OpenPopup("##paintswatch");
         }
         if (begin_skin_popup("##paintswatch", ImVec2(12, 12), false)) {
-            ImGui::ColorPicker3("##paintpick", input.paint_color,
-                                ImGuiColorEditFlags_NoSidePreview | ImGuiColorEditFlags_NoInputs |
-                                ImGuiColorEditFlags_NoLabel);
+            draw_paint_square(input);
             if (input.paint_stipple_active) {
                 ImGui::Separator();
                 draw_stipple_options(input.paint_stipple, false, true);
