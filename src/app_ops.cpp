@@ -427,7 +427,7 @@ void app_ops_paint_clicks(App& app, int win_w, int win_h) {
             // new walls, or new floor, on the next click and shift them.
             struct BucketRepeat {
                 uint32_t entity, chain, main_c, second_c;
-                int pattern; bool erase;
+                int pattern; bool erase, mirror;
                 size_t depth; size_t top_n; uint32_t top_v, top_c;
                 int n;
             };
@@ -435,8 +435,13 @@ void app_ops_paint_clicks(App& app, int win_w, int win_h) {
             static std::vector<float> chain_block;        // the chain's walls, per vertex
             static std::vector<uint32_t> chain_island;    // its flood, sorted
             static uint32_t chain_id = 0;
+            // Mirror X: the other half's fill, its own walls and island (the mirrored
+            // click's colour can differ, and a centre island is its own twin).
+            static std::vector<float> chain_block_b;
+            static std::vector<uint32_t> chain_island_b;   // empty = no mirrored fill
+            static uint32_t chain_seed_b = 0xFFFFFFFFu;
             BucketRepeat rep{scene.active_entity().id, 0, main_c, second_c, pattern,
-                             input.bucket_erase, 0, 0, 0, 0, 0};
+                             input.bucket_erase, input.mirror_x, 0, 0, 0, 0, 0};
             bool repeat = false;
             {
                 UndoStack& us = scene.active_undo();
@@ -449,6 +454,7 @@ void app_ops_paint_clicks(App& app, int win_w, int win_h) {
                           && r.entity == rep.entity && r.chain == chain_id
                           && r.main_c == rep.main_c && r.second_c == rep.second_c
                           && r.pattern == rep.pattern && r.erase == rep.erase
+                          && r.mirror == rep.mirror
                           && chain_block.size() == pm.vertex_count()
                           && std::binary_search(chain_island.begin(), chain_island.end(), seed);
                     if (repeat) rep.n = r.n + 1;
@@ -467,6 +473,63 @@ void app_ops_paint_clicks(App& app, int win_w, int win_h) {
                                    kPaintTolerance, chain_block);
                 paint_bucket_island(pm, chain_block.data(), seed, chain_island);
                 std::sort(chain_island.begin(), chain_island.end());
+                chain_island_b.clear();
+                chain_seed_b = 0xFFFFFFFFu;
+                if (input.mirror_x && !chain_island.empty()) {
+                    // The twin seed: the vertex nearest the click mirrored across x = 0
+                    // (where a mirrored stroke's second dab lands, anchor_b), on a surface
+                    // facing the mirrored way so a thin shell's far side can't take it.
+                    // One pass over the mesh, user-paced; the walls above already did one.
+                    const uint32_t vc = pm.vertex_count();
+                    const bool has_n = pm.norm_x.size() >= vc;
+                    const float mx = -a[0], my = a[1], mz = a[2];
+                    // The seed's own normal: on a gradient click_n is the release point's.
+                    const float nx = has_n ? -pm.norm_x[seed] : 0.0f, ny = has_n ? pm.norm_y[seed] : 0.0f,
+                                nz = has_n ? pm.norm_z[seed] : 0.0f;
+                    float best = 1e30f;
+                    for (uint32_t v = 0; v < vc; v++) {
+                        const float dx = pm.pos_x[v] - mx, dy = pm.pos_y[v] - my, dz = pm.pos_z[v] - mz;
+                        const float d2 = dx * dx + dy * dy + dz * dz;
+                        if (d2 >= best) continue;
+                        if (has_n && pm.norm_x[v] * nx + pm.norm_y[v] * ny + pm.norm_z[v] * nz < 0.0f) continue;
+                        best = d2;
+                        chain_seed_b = v;
+                    }
+                    // Too far from the mirrored point = nothing there (a lopsided model).
+                    // Allowed: a few edges (off the seed's own triangle fan) or the brush
+                    // ring's radius, whichever is wider, so a remeshed model that's only
+                    // roughly symmetric still finds its other half: a fill only needs to
+                    // land in the matching island, not on the exact twin vertex.
+                    float edge = 0.0f;
+                    if (pm.vert_tri_offset.size() == (size_t)vc + 1)
+                        for (uint32_t k = pm.vert_tri_offset[seed]; k < pm.vert_tri_offset[seed + 1]; k++) {
+                            const uint32_t t = pm.vert_tri_list[k];
+                            for (int c = 0; c < 3; c++) {
+                                const uint32_t u = pm.indices[t * 3 + c];
+                                const float dx = pm.pos_x[u] - pm.pos_x[seed], dy = pm.pos_y[u] - pm.pos_y[seed],
+                                            dz = pm.pos_z[u] - pm.pos_z[seed];
+                                edge = std::max(edge, std::sqrt(dx * dx + dy * dy + dz * dz));
+                            }
+                        }
+                    const float reach = std::max(3.0f * edge, std::max(4.0f, input.brush_size) * wpp);
+                    if (chain_seed_b < vc && best > reach * reach) {
+                        std::printf("[bucket] mirror: nothing at the mirrored spot (nearest %.4f away, allowed %.4f)\n",
+                                    std::sqrt(best), reach);
+                        chain_seed_b = 0xFFFFFFFFu;
+                    }
+                    if (chain_seed_b < vc
+                        && !std::binary_search(chain_island.begin(), chain_island.end(), chain_seed_b)) {
+                        paint_bucket_walls(pm, input.bucket_paint_walls ? shown.data() : nullptr, chain_seed_b,
+                                           kPaintTolerance, chain_block_b);
+                        paint_bucket_island(pm, chain_block_b.data(), chain_seed_b, chain_island_b);
+                        // A vertex both floods reach is filled once, by the clicked half.
+                        size_t w = 0;
+                        for (uint32_t v : chain_island_b)
+                            if (!std::binary_search(chain_island.begin(), chain_island.end(), v))
+                                chain_island_b[w++] = v;
+                        chain_island_b.resize(w);
+                    }
+                }
                 chain_id++;
             }
             rep.chain = chain_id;
@@ -503,6 +566,61 @@ void app_ops_paint_clicks(App& app, int win_w, int win_h) {
             e.paint_layer_id = paint_layers_active_id(pm.paint_layers);
             paint_bucket_apply(pm, island, main_c, second_c, cv, edge.data(), input.bucket_erase,
                                input.brush_strength, e.verts, e.old_color, e.new_color);
+            // Mirror X: the other half, the same fill seen in a mirror: gradient ends and
+            // the pattern's frame reflected across x = 0 (so a pattern comes out mirrored,
+            // as a mirrored stroke does). Same undo entry: one Ctrl+Z takes both halves.
+            size_t mirrored = 0;
+            if (input.mirror_x && !chain_island_b.empty()) {
+                static std::vector<uint32_t> island_b, first;
+                static std::vector<float> value_b, edge_b;
+                island_b = chain_island_b;
+                paint_bucket_edge(pm, chain_block_b.data(), island_b, input.brush_hardness, feather,
+                                  0.5f * feather * (float)rep.n, edge_b);
+                // The feather band appends walled verts; any the clicked half already
+                // painted stay as they are.
+                first = island;
+                std::sort(first.begin(), first.end());
+                size_t w = 0;
+                for (size_t k = 0; k < island_b.size(); k++)
+                    if (!std::binary_search(first.begin(), first.end(), island_b[k])) {
+                        island_b[w] = island_b[k]; edge_b[w] = edge_b[k]; w++;
+                    }
+                island_b.resize(w); edge_b.resize(w);
+                const float* cvb = nullptr;
+                const float am[3] = {-a[0], a[1], a[2]};
+                if (gradient) {
+                    const float bm[3] = {-b[0], b[1], b[2]};
+                    paint_cover_gradient(pm, island_b, am, bm, value_b);
+                    cvb = value_b.data();
+                } else if (!solid) {
+                    Vec3 n{-click_n[0], click_n[1], click_n[2]};
+                    Vec3 cam_fwd = (camera.target - camera.get_position()).normalized();
+                    Vec3 cam_right = cam_fwd.cross(Vec3{0, 1, 0}).normalized();
+                    Vec3 cam_up = cam_right.cross(cam_fwd).normalized();
+                    // The clicked half's frame, reflected: x of every axis flips.
+                    Vec3 n0{click_n[0], click_n[1], click_n[2]};
+                    Vec3 up = cam_up - n0 * n0.dot(cam_up);
+                    if (up.length() < 1e-3f) up = cam_right - n0 * n0.dot(cam_right);
+                    up = up.normalized();
+                    Vec3 right = up.cross(n0).normalized();
+                    const float frame_b[9] = {-right.x, right.y, right.z, -up.x, up.y, up.z, n.x, n.y, n.z};
+                    const AlphaEntry& pe = fill_patterns().get(pattern);
+                    paint_cover_triplanar(pm, island_b, pe.data.data(), pe.w, pe.h,
+                                          2.0f * input.brush_size * wpp,
+                                          input.fill_angle * 3.14159265f / 180.0f, am, frame_b, value_b);
+                    cvb = value_b.data();
+                }
+                const size_t before = e.verts.size();
+                paint_bucket_apply(pm, island_b, main_c, second_c, cvb, edge_b.data(), input.bucket_erase,
+                                   input.brush_strength, e.verts, e.old_color, e.new_color);
+                mirrored = e.verts.size() - before;
+                std::printf("[bucket] mirror: seed %u, reached %zu verts, changed %zu\n",
+                            chain_seed_b, island_b.size(), mirrored);
+            } else if (input.mirror_x) {
+                std::printf("[bucket] mirror: no second fill (%s)\n",
+                            chain_seed_b < pm.vertex_count() ? "the twin is inside the clicked island"
+                                                             : "no surface at the mirrored spot");
+            }
             const double ms = (glfwGetTime() - t0) * 1000.0;
             std::printf("[bucket] seed %u, %s, hardness %.2f, repeat %d%s: reached %zu / %u verts, changed %zu, %.1f ms%s\n",
                         seed, fill_patterns().get(solid ? kFillSolid : pattern).name.c_str(),

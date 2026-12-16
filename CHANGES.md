@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-16 — Fill bucket mirrors
+- With Mirror X on, a bucket fill also floods the matching spot across the mirror, so separate parts like the two hands fill together; gradients and patterns come out mirrored.
+- The other side is found by position, not by vertex pairs, so remeshed or slightly lopsided parts still match: anywhere inside the brush ring's reach counts.
+- Both halves go into one undo step, and repeat clicks keep growing both.
+
 ## 2026-12-16 — Paint colour square: centred on the cursor, recent colours
 - Right-click in Paint opens the colour square with its centre under the cursor, so any colour is a short move away (both skins).
 - A row of the last 7 colours painted or filled with sits under the square, newest first; click one to paint with it again. Saved with the settings.
