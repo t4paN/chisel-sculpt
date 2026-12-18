@@ -22,6 +22,7 @@
 #include "brush.h"
 #include "undo.h"
 #include "multires_stack.h"
+#include "fold_repair.h"
 #include "compute.h"
 #include "sdf.h"
 #include "insert_controller.h"
@@ -928,6 +929,28 @@ void app_files_frame(App& a) {
                                 m.vertex_count(), m.tri_count(), ep);
                 }
                 std::fflush(stdout);
+                std::_Exit(0);
+            }
+        }
+    }
+
+    // Dev hook: CHISEL_AUTO_UNFOLD=<path> — one-off repair of a saved model's folds
+    // (FoldRepair, fold_repair.cpp). A few frames after the auto-import it repairs every
+    // mesh, saves to <path> and quits. Never overwrites the input: the caller picks a new path.
+    {
+        static int unfold_wait = 10;
+        if (const char* up = std::getenv("CHISEL_AUTO_UNFOLD")) {
+            input.wake_requested = true;
+            if (--unfold_wait == 0) {
+                if (FoldRepair::repair_scene(a.scene)) {
+                    ProjectData proj;
+                    app_build_project(a, proj);
+                    std::printf("[unfold] saved %s -> %d\n", up, (int)save_project(up, proj));
+                } else {
+                    std::printf("[unfold] NOT saved: a level could not be written back\n");
+                }
+                std::fflush(stdout);
+                debug_console::pump();
                 std::_Exit(0);
             }
         }

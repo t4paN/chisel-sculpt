@@ -262,6 +262,7 @@ add_executable(chisel
     src/brush.cpp
     src/undo.cpp
     src/multires_stack.cpp
+    src/fold_repair.cpp
     src/multires_gpu.cpp
     src/remesh.cpp
     ${CHISEL_BACKEND_SRC}

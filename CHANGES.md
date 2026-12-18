@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-19 — Fold repair for saved models (dev switch)
+- Models saved before the fold guard still carry folded fans. New `FoldRepair` (fold_repair.cpp) applies the fold guard's rule offline to a whole file: folded verts and their ring relax toward their neighbours, nothing else moves.
+- Models with levels are repaired level by level from the base up; each fix goes into that level's base positions or detail layer, so the levels above rebuild from the repaired surface.
+- Dev hook only: `CHISEL_AUTO_UNFOLD=<new file>` loads, repairs, saves to the new file and quits; the input is never overwritten.
+
 ## 2026-12-18 — Inflate swells the form, keeps the detail
 - Inflate pushed every vertex along its own normal, so small detail was blown apart and a groove's walls were pushed into each other.
 - Each dab now fits a sphere to the surface under the whole brush (pen-down screen snapshot, no GPU readback) and pushes out from its centre; neighbouring verts move nearly in parallel, so detail rides along while the area grows. Flat ground pushes nearly straight; a thin limb fattens all round; where the push would turn against a vertex's own surface it keeps its own normal.
