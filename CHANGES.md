@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-18 — Fold guard at pen-up
+- A stroke that pushes the walls of a groove through each other (crease, then inflate on top) left vertices whose fans folded over themselves; their normals are noise, so the detail stored against them came back as spikes on the next level rebuild.
+- At pen-up, before the stroke is stored in the levels, the vertices it touched are checked with the same fold test as the load check; folded ones and their neighbours relax toward their surroundings over 16 short GPU passes. Healthy creases don't trip it, and the fix is part of the stroke's undo.
+- Console: `[fold-guard] N folded vert(s) relaxed; still folded per pass: …`. `CHISEL_FOLD_GUARD=0` turns it off.
+
 ## 2026-12-18 — SDF subtract carves with touching meshes only; Patch Layout's mirror test no longer stalls
 - Subtract used every unselected mesh as a cutter, so a far-away sculpt was still splatted, indexed and searched for paint; now only the unselected meshes whose box reaches the selection's carve, and the prompt reads "Subtract N touching".
 - Patch Layout's mirror test searched for each vertex's twin with no distance limit and scanned whole cubes per step; on a model that isn't mirror-symmetric (a belt off one side) every search crossed the grid. It now stops at the symmetry threshold and scans only each step's shell; layouts come out identical.

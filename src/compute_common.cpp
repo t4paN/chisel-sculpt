@@ -224,6 +224,9 @@ void ComputeState::cleanup() {
     gpu::release_buffer(smooth_mirror_ubo);
     gpu::release_compute_pipeline(stroke_smooth_apply_pipeline);
     gpu::release_buffer(stroke_smooth_ubo);
+    gpu::release_compute_pipeline(fold_guard_pipeline);
+    gpu::release_buffer(fold_guard_ubo);
+    gpu::release_buffer(fold_count_ssbo);
     gpu::release_compute_pipeline(mirror_project_pipeline);
     gpu::release_compute_pipeline(dirty_args_pipeline);
     gpu::release_buffer(dispatch_args_ssbo);

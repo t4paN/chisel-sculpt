@@ -471,7 +471,8 @@ struct BrushStroke {
     BrushType fin_brush_type = BrushType::DRAW;   // captured at the first tick —
     bool      fin_autosmooth = false;             // input can change mid-reconcile
     gpu::ReadTicket fin_pos_tk = 0, fin_mask_tk = 0, fin_color_tk = 0, fin_norm_tk = 0,
-                    fin_density_tk = 0;
+                    fin_density_tk = 0,
+                    fin_fold_tk = 0;      // fold guard's per-pass counters (ComputeState::fold_count_ssbo)
     // GPU touched list at pen-up: the header read (flag + count) and the count it gave.
     gpu::ReadTicket fin_touched_tk = 0;
     uint32_t        fin_touched_n = 0;

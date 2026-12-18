@@ -942,6 +942,76 @@ bool ComputeState::init_stroke_smooth() {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Pen-up fold guard (fold_guard.wgsl / .comp)
+// ---------------------------------------------------------------------------
+
+namespace {
+// 16-byte std140 block, byte-identical to fold_guard.{comp,wgsl}'s Params.
+struct FoldGuardParamsGPU {
+    uint32_t dirty_count; float strength; float threshold; uint32_t pass_index;
+};
+static_assert(sizeof(FoldGuardParamsGPU) == 16, "fold_guard Params UBO must be 16 bytes");
+}
+
+bool ComputeState::init_fold_guard() {
+    if (!supported) return false;
+    const gpu::BindEntry layout[] = {
+        { BIND_POSITIONS,        gpu::Bind::StorageReadWrite, 0 },
+        { BIND_INDICES,          gpu::Bind::StorageRead,      0 },
+        { BIND_ADJACENCY_OFFSET, gpu::Bind::StorageRead,      0 },
+        { BIND_ADJACENCY_LIST,   gpu::Bind::StorageRead,      0 },
+        { BIND_DIRTY_VERTS,      gpu::Bind::StorageRead,      0 },
+        { BIND_MASK,             gpu::Bind::StorageRead,      0 },
+        { BIND_FOLD_COUNT,       gpu::Bind::StorageReadWrite, 0 },
+        { BIND_PARAMS,           gpu::Bind::Uniform,          sizeof(FoldGuardParamsGPU) },
+    };
+    fold_guard_pipeline = gpu::create_compute_pipeline(gpu_dev, gpu::embedded_shader("fold_guard"),
+                                                       layout, 8);
+    if (!fold_guard_pipeline.handle) {
+        std::printf("[compute] fold_guard pipeline failed to compile\n");
+        return false;
+    }
+    fold_guard_ubo = gpu::create_buffer(gpu_dev, nullptr, sizeof(FoldGuardParamsGPU), gpu::Usage::Uniform);
+    fold_count_ssbo = gpu::create_buffer(gpu_dev, nullptr, kFoldGuardPasses * sizeof(uint32_t),
+                                         gpu::Usage::Storage | gpu::Usage::CopySrc);
+    std::printf("[compute] fold_guard pipeline compiled (gpu:: seam)\n");
+    return true;
+}
+
+void ComputeState::reset_fold_count() {
+    if (!fold_count_ssbo.handle) return;
+    const uint32_t zero[kFoldGuardPasses] = {};
+    gpu::write_buffer(gpu_dev, fold_count_ssbo, 0, zero, sizeof(zero));
+}
+
+void ComputeState::dispatch_fold_guard(uint32_t count, int pass, float strength,
+                                       const gpu::Buffer& pos_vbo, const gpu::Buffer& index_ebo) {
+    if (!fold_guard_pipeline.handle || count == 0 || count > dirty_verts_capacity
+        || !mask_ssbo.handle || pass < 0 || pass >= kFoldGuardPasses) return;
+    FoldGuardParamsGPU u = {};
+    u.dirty_count = count;
+    u.strength    = strength;
+    u.threshold   = 0.5f;        // the [frames] CHECK line's "folded"
+    u.pass_index  = (uint32_t)pass;
+    gpu::write_buffer(gpu_dev, fold_guard_ubo, 0, &u, sizeof(u));
+    const gpu::BindBufferEntry bg[] = {
+        { BIND_POSITIONS,        &pos_vbo,   pos_vbo.size },
+        { BIND_INDICES,          &index_ebo, index_ebo.size },
+        { BIND_ADJACENCY_OFFSET, &adjacency_offset_ssbo, adjacency_offset_ssbo.size },
+        { BIND_ADJACENCY_LIST,   &adjacency_list_ssbo,   adjacency_list_ssbo.size },
+        { BIND_DIRTY_VERTS,      &dirty_verts_ssbo,      dirty_verts_ssbo.size },
+        { BIND_MASK,             &mask_ssbo, mask_ssbo.size },
+        { BIND_FOLD_COUNT,       &fold_count_ssbo, fold_count_ssbo.size },
+        { BIND_PARAMS,           &fold_guard_ubo, sizeof(FoldGuardParamsGPU) },
+    };
+    gpu::BindGroup grp = gpu::create_bind_group(gpu_dev, fold_guard_pipeline, bg, 8);
+    gpu::ComputeBatch b = gpu::begin_compute(gpu_dev);
+    gpu::dispatch_1d(b, fold_guard_pipeline, grp, (count + 255u) / 256u);
+    gpu::submit(b);
+    gpu::release_bind_group(grp);
+}
+
 void ComputeState::dispatch_stroke_smooth_apply(const uint32_t* vert_ids, uint32_t count,
                                                  float strength,
                                                  const gpu::Buffer& pos_vbo, const gpu::Buffer& index_ebo) {

@@ -67,6 +67,7 @@ enum ComputeBinding : GLuint {
     BIND_COLOR_DISPLAY     = 51, // uint   composited RGBA8 the renderer shows (paint layers; BIND_COLOR = active layer)
     BIND_PAINT_LAYER_POOL  = 52, // uint   inactive visible layers: packed ids+values / dense values, offsets in the table
     BIND_SMOOTH_OWNED      = 53, // uint2  per-vertex {bits(owned surface), dab tag}: smooth_owned -> smooth_apply
+    BIND_FOLD_COUNT        = 54, // uint   fold guard: folded verts met, one counter per pass (atomic)
     // Per-dab dirty-list region (base word + id capacity) for the arena below. Shared
     // by every kernel that appends to the dirty list, so their own Params blocks stay
     // untouched. Written once per dab by set_dirty_region().
@@ -332,6 +333,9 @@ struct ComputeState {
     // Runs at pen-up over snap_list verts on draw strokes when autosmooth is enabled.
     gpu::ComputePipeline stroke_smooth_apply_pipeline;
     gpu::Buffer          stroke_smooth_ubo;   // 16-byte {dirty_count, strength} block
+    gpu::ComputePipeline fold_guard_pipeline;
+    gpu::Buffer          fold_guard_ubo;      // 16-byte {dirty_count, strength, threshold, pass} block
+    gpu::Buffer          fold_count_ssbo;     // kFoldGuardPasses counters, zeroed per stroke
 
     // Mirror constraint projection: after each geometry dab (and the pen-up
     // autosmooth) re-imposes exact X-mirror symmetry over the touched verts —
@@ -919,6 +923,17 @@ struct ComputeState {
     void dispatch_stroke_smooth_apply(const uint32_t* vert_ids, uint32_t count,
                                       float strength,
                                       const gpu::Buffer& pos_vbo, const gpu::Buffer& index_ebo);
+
+    // Pen-up fold guard (fold_guard.wgsl): over the stroke's touched verts, unfold the
+    // fans that folded over themselves before the diff stores them in the levels.
+    // init once; reset zeroes the counters; each pass relaxes the folded verts it finds
+    // and counts them into its slot. The ids are already in dirty_verts_ssbo.
+    static constexpr int kFoldGuardPasses = 16;   // passes per pen-up, one counter each
+    bool init_fold_guard();
+    bool has_fold_guard() const { return fold_guard_pipeline.handle != 0; }
+    void reset_fold_count();
+    void dispatch_fold_guard(uint32_t count, int pass, float strength,
+                             const gpu::Buffer& pos_vbo, const gpu::Buffer& index_ebo);
 
     // Compile the mirror constraint-projection shader. Called once at init.
     bool init_mirror_project();

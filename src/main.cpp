@@ -570,6 +570,7 @@ int main(int argc, char* argv[]) {
         compute.init_draw_accum_symmetrize();
         compute.init_smooth();
         compute.init_stroke_smooth();
+        compute.init_fold_guard();
         compute.init_mirror_project();
         compute.init_dirty_args();
         compute.init_normals_expand();   // after dirty_args: it dispatches indirect

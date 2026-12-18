@@ -2970,6 +2970,48 @@ bool BrushStroke::finalize(DabContext& ctx, Mesh& mesh, UndoStack& stack,
             gpu_positions_deferred = true;
         }
 
+        // Fold guard: a fan the stroke folded over itself (crease walls pushed through each
+        // other, mostly inflate in a groove) has a noise normal, and the detail the diff
+        // below stores against it comes back as a spike on the next level rebuild. Relax
+        // just those verts toward their one-ring, a few passes, before anything is stored:
+        // the fix is part of this stroke and its undo. Healthy creases don't trip it (the
+        // [frames] CHECK test, coherence < 0.5). CHISEL_FOLD_GUARD=0 turns it off (A/B).
+        static const bool fold_guard_on = [] {
+            const char* e = std::getenv("CHISEL_FOLD_GUARD");
+            return !(e && e[0] == '0');
+        }();
+        const uint32_t fg_n = tn ? tn : (uint32_t)snap_list.size();
+        if (fold_guard_on && gpu_positions_deferred && fg_n && compute && compute->supported
+            && compute->has_fold_guard() && compute->adjacency_vertex_count > 0) {
+            const uint32_t vc_now = mesh.vertex_count();
+            if (!tn) {   // snap_list path: the ids aren't resident unless autosmooth put them there
+                compute->ensure_dirty_verts(fg_n);
+                gpu::write_buffer(compute->gpu_dev, compute->dirty_verts_ssbo, 0, snap_list.data(),
+                                  (uint64_t)fg_n * sizeof(uint32_t));
+            }
+            compute->reset_fold_count();
+            // Full-strength passes; measured on a crease + inflate replay, folds left
+            // after save went 660 -> 265 at 4 passes, ~100 at 8, ~65 at 16 (where it
+            // plateaus: what's left is the rim of a patch inverted as a whole, which a
+            // local relax only shrinks). ~1 ms of GPU time at pen-up.
+            for (int pass = 0; pass < ComputeState::kFoldGuardPasses; pass++)
+                compute->dispatch_fold_guard(fg_n, pass, 1.0f, renderer.vbo_pos, renderer.ebo);
+            if (ctx.mirror_pairs)
+                compute->dispatch_mirror_project_ids(renderer.vbo_pos, vc_now, fg_n);
+            if (tn) {
+                compute->expand_normals_from(compute->touched_list_ssbo, 1, vc_now, vc_now,
+                                             ctx.mirror_pairs, renderer.ebo);
+                compute->flush_gpu_normals(vc_now, renderer.vbo_pos, renderer.vbo_norm, renderer.ebo);
+            } else if (compute->has_normals()) {
+                compute->dispatch_compute_normals(snap_list.data(), fg_n, renderer.vbo_pos,
+                                                  renderer.vbo_norm, renderer.ebo);
+            }
+            gpu_normals_deferred = true;
+            fin_fold_tk = gpu::read_buffer_async(compute->gpu_dev, compute->fold_count_ssbo, 0,
+                                                 ComputeState::kFoldGuardPasses * sizeof(uint32_t));
+            g_penup.read(ComputeState::kFoldGuardPasses * sizeof(uint32_t));
+        }
+
         if (gpu_positions_deferred && tn) {
             // GPU touched list: the same diff, fed from the list. The ring span is 7
             // floats per vert — (old,new) as before, then the ids themselves — so the
@@ -3121,12 +3163,24 @@ bool BrushStroke::finalize(DabContext& ctx, Mesh& mesh, UndoStack& stack,
     }
 
     // ---- Stage 2: land the reads, sync CPU state, commit the undo entry ----
-    if (fin_pos_tk || fin_mask_tk || fin_color_tk || fin_norm_tk || fin_density_tk) {
+    if (fin_pos_tk || fin_mask_tk || fin_color_tk || fin_norm_tk || fin_density_tk || fin_fold_tk) {
         gpu::Device& dev = compute->gpu_dev;
         if (!gpu::ticket_ready(dev, fin_pos_tk) || !gpu::ticket_ready(dev, fin_mask_tk)
             || !gpu::ticket_ready(dev, fin_color_tk) || !gpu::ticket_ready(dev, fin_norm_tk)
-            || !gpu::ticket_ready(dev, fin_density_tk))
+            || !gpu::ticket_ready(dev, fin_density_tk) || !gpu::ticket_ready(dev, fin_fold_tk))
             return false;   // tick again next frame
+    }
+    if (fin_fold_tk) {
+        uint32_t c[ComputeState::kFoldGuardPasses] = {};
+        const bool ok = gpu::ticket_take(compute->gpu_dev, fin_fold_tk, c, sizeof(c));
+        fin_fold_tk = 0;
+        // Each pass counts the folded verts it met, so the row reads as "found, then what
+        // was still folded at each later pass" (the last pass's leftovers aren't measured).
+        if (ok && c[0]) {
+            std::printf("[fold-guard] %u folded vert(s) relaxed; still folded per pass:", c[0]);
+            for (int i = 1; i < ComputeState::kFoldGuardPasses; i++) std::printf(" %u", c[i]);
+            std::printf("\n");
+        }
     }
 
     const uint32_t vc = vertex_count;
