@@ -91,23 +91,36 @@ struct NearGrid {
     }
     int cl(double v, double l, int n) const { int c = int(std::floor((v - l) / h)); return std::max(0, std::min(n - 1, c)); }
     int cell_of(P3 q) const { return (cl(q.z, lo.z, nz) * ny + cl(q.y, lo.y, ny)) * nx + cl(q.x, lo.x, nx); }
-    int nearest(P3 q, double* dist = nullptr) const {
+    // max_d: give up past this distance (-1, *dist = kInf). Without it a query far from every
+    // point (a mirrored vertex of an asymmetric mesh lands in empty space) grows the shell
+    // across the whole grid: 92 s for the mirror test on a 33k-vert belt, 2026-12-18.
+    int nearest(P3 q, double* dist = nullptr, double max_d = kInf) const {
         const int cx = cl(q.x, lo.x, nx), cy = cl(q.y, lo.y, ny), cz = cl(q.z, lo.z, nz);
         int best = -1; double bd = kInf;
+        auto visit = [&](int x, int y, int z) {
+            if (x < 0 || y < 0 || z < 0 || x >= nx || y >= ny || z >= nz) return;
+            const int c = (z * ny + y) * nx + x;
+            for (int k = start[size_t(c)]; k < start[size_t(c) + 1]; ++k) {
+                const double d = len(pts[size_t(ids[size_t(k)])] - q);
+                if (d < bd) { bd = d; best = ids[size_t(k)]; }
+            }
+        };
         const int rmax = std::max(nx, std::max(ny, nz));
         for (int r = 0; r <= rmax; ++r) {
-            for (int dz = -r; dz <= r; ++dz) for (int dy = -r; dy <= r; ++dy) for (int dx = -r; dx <= r; ++dx) {
-                if (std::max(std::abs(dx), std::max(std::abs(dy), std::abs(dz))) != r) continue;
-                const int x = cx + dx, y = cy + dy, z = cz + dz;
-                if (x < 0 || y < 0 || z < 0 || x >= nx || y >= ny || z >= nz) continue;
-                const int c = (z * ny + y) * nx + x;
-                for (int k = start[size_t(c)]; k < start[size_t(c) + 1]; ++k) {
-                    const double d = len(pts[size_t(ids[size_t(k)])] - q);
-                    if (d < bd) { bd = d; best = ids[size_t(k)]; }
+            // Only the shell at Chebyshev distance r, in the order the full-cube scan met it
+            // (dz, dy, dx ascending), so ties land on the same point as before.
+            for (int dz = -r; dz <= r; ++dz) for (int dy = -r; dy <= r; ++dy) {
+                if (std::abs(dz) == r || std::abs(dy) == r) {
+                    for (int dx = -r; dx <= r; ++dx) visit(cx + dx, cy + dy, cz + dz);
+                } else {
+                    visit(cx - r, cy + dy, cz + dz);
+                    if (r > 0) visit(cx + r, cy + dy, cz + dz);
                 }
             }
             if (best >= 0 && bd <= double(r) * h) break;
+            if (double(r) * h > max_d) break;   // the next shell is at least r*h away
         }
+        if (bd > max_d) { best = -1; bd = kInf; }
         if (dist) *dist = bd;
         return best;
     }
@@ -822,12 +835,14 @@ static bool trace_once(const std::vector<double>& Vin, const std::vector<int32_t
     std::vector<int> TWV(static_cast<size_t>(nv)); double symd = 0;
     {
         std::vector<double> dv(static_cast<size_t>(nv), 0.0);
-        pfor(nv, [&](int v) { TWV[size_t(v)] = vgrid.nearest(mirx(V[size_t(v)]), &dv[size_t(v)]); });
+        // Symmetric = every vertex has a twin within 0.05 EL, so a search may stop there: a
+        // vertex without one (-1, kInf) already decides "no", as the far twin it used to find did.
+        pfor(nv, [&](int v) { TWV[size_t(v)] = vgrid.nearest(mirx(V[size_t(v)]), &dv[size_t(v)], 0.05 * EL); });
         for (double d : dv) symd = std::max(symd, d);
     }
     const bool SYM = symd < 0.05 * EL;
     {
-        int tw = 0; for (int v : sv) tw += sing[size_t(TWV[size_t(v)])];
+        int tw = 0; for (int v : sv) tw += TWV[size_t(v)] >= 0 && sing[size_t(TWV[size_t(v)])];
         std::printf("[field] lam %g: %zu singularities (valence 3: %d, 5: %d, other: %d), index sum %.2f, quarter-fit %.3f, "
                     "solve %d steps (residual %.1e), shift %.2f x %.2e (%d steps); mirror %s", o.lam, sv.size(), q3, q5, qo, qsum / 4.0, qfit, cg_it, rel,
                     o.field_shift, lam1, ev_it, SYM ? "yes" : "no");

@@ -379,20 +379,17 @@ void app_render_frame(App& a, int win_w, int win_h, bool imgui_wants_mouse) {
     static double   s_merge_area = 0.0;
     static float    s_merge_extent = 0.0f;
     static uint64_t s_merge_tris = 0;
-    if (input.voxel_merge_confirm_pending && !s_merge_was_open)
+    // The meshes a subtract would carve with: the unselected ones that reach the selection.
+    static std::vector<uint32_t> s_merge_cutters;
+    if (input.voxel_merge_confirm_pending && !s_merge_was_open) {
         voxel_merge_measure_selection(scene, s_merge_area, s_merge_extent, s_merge_tris);
+        voxel_merge_cutters(scene, s_merge_cutters);
+    }
     s_merge_was_open = input.voxel_merge_confirm_pending;
     if (input.voxel_merge_confirm_pending) {
         dlg.merge_area = s_merge_area; dlg.merge_extent = s_merge_extent; dlg.merge_tris = s_merge_tris;
         dlg.n_selected = (int)scene.selected_ids().size();
-        // Count unselected (red) committed entities — candidate cutters for subtract.
-        for (const auto& up : scene.entities()) {
-            if (!up || !up->alive || up->preview) continue;
-            bool sel = false;
-            for (uint32_t sid : scene.selected_ids())
-                if (sid == up->id) { sel = true; break; }
-            if (!sel) dlg.n_unselected++;
-        }
+        dlg.n_unselected = (int)s_merge_cutters.size();
         // Density field on any selected mesh → the merge output will carry
         // the heatmap; offer the chained adaptive remesh line.
         for (uint32_t sid : scene.selected_ids()) {

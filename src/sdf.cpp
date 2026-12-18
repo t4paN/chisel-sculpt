@@ -83,6 +83,7 @@ uint32_t gather_soup(const Scene& scene,
                      std::vector<float>&    vdens, // per-source-vertex remesh density (0.5 if unpainted)
                      bool&                  any_density,
                      bool                   subtract,
+                     const std::vector<uint32_t>& cutters,   // voxel_merge_cutters
                      uint32_t&              n_additive,
                      uint32_t&              n_cutter,
                      size_t&                additive_floats,
@@ -158,17 +159,10 @@ uint32_t gather_soup(const Scene& scene,
         if (add_entity(scene.find_entity(id), /*cutter=*/false)) n_additive++;
     additive_floats = pos.size();
 
-    // Cutters: every unselected (red) committed entity — subtract merge only.
-    if (subtract) {
-        for (const auto& up : scene.entities()) {
-            if (!up || !up->alive || up->preview) continue;
-            bool selected = false;
-            for (uint32_t sid : scene.selected_ids())
-                if (sid == up->id) { selected = true; break; }
-            if (selected) continue;
-            if (add_entity(up.get(), /*cutter=*/true)) n_cutter++;
-        }
-    }
+    // Cutters: the unselected meshes that reach the selection — subtract merge only.
+    if (subtract)
+        for (uint32_t id : cutters)
+            if (add_entity(scene.find_entity(id), /*cutter=*/true)) n_cutter++;
     if (!soup_nrm.empty()) soup_nrm.resize(pos.size(), 0.0f);
     return n_additive + n_cutter;
 }
@@ -186,7 +180,8 @@ uint32_t gather_soup(const Scene& scene,
 // Same entity order and cutter flip as gather_soup. Returns false when nothing was
 // coarsened (the caller then uses the gathered soup for everything, as before).
 #if !defined(__EMSCRIPTEN__)
-static bool gather_coarse_soup(const Scene& scene, bool subtract, int R,
+static bool gather_coarse_soup(const Scene& scene, bool subtract,
+                               const std::vector<uint32_t>& cutters, int R,
                                std::vector<float>& pos, std::vector<uint32_t>& idx,
                                size_t& additive_floats) {
     const uint64_t target = 4ull * (uint64_t)R * (uint64_t)R;
@@ -235,15 +230,8 @@ static bool gather_coarse_soup(const Scene& scene, bool subtract, int R,
     };
     for (uint32_t id : scene.selected_ids()) add(scene.find_entity(id), false);
     additive_floats = pos.size();
-    if (subtract) {
-        for (const auto& up : scene.entities()) {
-            if (!up || !up->alive || up->preview) continue;
-            bool selected = false;
-            for (uint32_t sid : scene.selected_ids())
-                if (sid == up->id) { selected = true; break; }
-            if (!selected) add(up.get(), true);
-        }
-    }
+    if (subtract)
+        for (uint32_t id : cutters) add(scene.find_entity(id), true);
     if (!any) { pos.clear(); idx.clear(); additive_floats = 0; }
     return any;
 }
@@ -5999,12 +5987,21 @@ VoxelMergeJob* voxel_merge_begin(Scene& scene, ComputeState& cs,
     if (!cs.supported) return fail("GPU compute unavailable");
 
     // ---- 1. Gather soup ----
+    std::vector<uint32_t> cutters;
+    if (subtract) {
+        voxel_merge_cutters(scene, cutters);
+        int unsel = 0;
+        for (const auto& up : scene.entities()) if (up && up->alive && !up->preview) unsel++;
+        unsel -= (int)scene.selected_ids().size();
+        std::printf("[sdf] subtract: carving with %zu of %d unselected mesh(es), the ones touching the selection\n",
+                    cutters.size(), unsel);
+    }
     std::vector<uint32_t> idx;
     uint32_t n_additive = 0, n_cutter = 0;
     size_t   additive_floats = 0;
     job->res.in_entities = gather_soup(scene, job->pos, idx, job->vcol, job->any_paint,
                                        job->vdens, job->any_density,
-                                       subtract, n_additive, n_cutter, additive_floats,
+                                       subtract, cutters, n_additive, n_cutter, additive_floats,
                                        job->soup_uv, job->soup_tex, job->texs, job->ntexs, job->soup_nrm);
     job->res.in_tris     = (uint32_t)(idx.size() / 3);
     if (idx.empty()) return fail("selection has no triangles");
@@ -6066,7 +6063,7 @@ VoxelMergeJob* voxel_merge_begin(Scene& scene, ComputeState& cs,
     std::vector<uint32_t> coarse_idx;
     size_t coarse_additive = 0;
 #if !defined(__EMSCRIPTEN__)
-    gather_coarse_soup(scene, subtract,
+    gather_coarse_soup(scene, subtract, cutters,
                        std::max(16, std::min(resolution, voxel_merge_max_resolution())),
                        coarse_pos, coarse_idx, coarse_additive);
 #endif
@@ -7119,6 +7116,40 @@ void voxel_merge_measure_selection(const Scene& scene, double& area, float& exte
         }
     }
     if (tris) extent = std::max(hi.x - lo.x, std::max(hi.y - lo.y, hi.z - lo.z));
+}
+
+void voxel_merge_cutters(const Scene& scene, std::vector<uint32_t>& out) {
+    out.clear();
+    auto box = [](const Mesh& m, Vec3& lo, Vec3& hi) {
+        for (uint32_t v = 0; v < m.vertex_count(); v++) {
+            lo.x = std::min(lo.x, m.pos_x[v]); hi.x = std::max(hi.x, m.pos_x[v]);
+            lo.y = std::min(lo.y, m.pos_y[v]); hi.y = std::max(hi.y, m.pos_y[v]);
+            lo.z = std::min(lo.z, m.pos_z[v]); hi.z = std::max(hi.z, m.pos_z[v]);
+        }
+    };
+    auto selected = [&](uint32_t id) {
+        for (uint32_t sid : scene.selected_ids()) if (sid == id) return true;
+        return false;
+    };
+    Vec3 slo(1e30f, 1e30f, 1e30f), shi(-1e30f, -1e30f, -1e30f);
+    for (uint32_t id : scene.selected_ids())
+        if (const MeshEntity* e = scene.find_entity(id); e && e->alive) box(e->mesh, slo, shi);
+    if (!(slo.x <= shi.x)) return;
+    // A mesh wholly outside the selection's box takes nothing out of it (A - B = A). The pad
+    // keeps one that stops just short, within the distance band, in, so the result can't
+    // change for a mesh that nearly touches: 2% of the selection's size, ~ the grid's margin.
+    const float pad = 0.02f * std::max(shi.x - slo.x, std::max(shi.y - slo.y, shi.z - slo.z));
+    slo = slo - Vec3(pad, pad, pad);
+    shi = shi + Vec3(pad, pad, pad);
+    for (const auto& up : scene.entities()) {
+        if (!up || !up->alive || up->preview || selected(up->id)) continue;
+        if (up->mesh.vertex_count() == 0) continue;
+        Vec3 lo(1e30f, 1e30f, 1e30f), hi(-1e30f, -1e30f, -1e30f);
+        box(up->mesh, lo, hi);
+        if (lo.x > shi.x || hi.x < slo.x || lo.y > shi.y || hi.y < slo.y || lo.z > shi.z || hi.z < slo.z)
+            continue;
+        out.push_back(up->id);
+    }
 }
 
 uint64_t voxel_merge_estimate_tris(double area, float extent, int resolution) {

@@ -4515,9 +4515,9 @@ void draw_skin_dialogs(InputState& input, int win_w, int win_h, const DialogInfo
         dlg_tip("Same, but symmetric: stays editable with X-mirror");
         if (info.n_unselected > 0) {
             ImGui::SameLine();
-            std::snprintf(line, sizeof line, "Subtract %d unselected", info.n_unselected);
+            std::snprintf(line, sizeof line, "Subtract %d touching", info.n_unselected);
             if (dlg_button("##mgSub", line, "-", false, true)) press_dialog_key(GLFW_KEY_MINUS);
-            dlg_tip("Merge, then carve the unselected meshes out of it");
+            dlg_tip("Merge, then carve out the unselected meshes that touch it");
         }
         ImGui::SameLine();
         if (dlg_button("##mgN", "Cancel", "N", false)) press_dialog_key(GLFW_KEY_N);

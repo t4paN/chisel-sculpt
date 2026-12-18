@@ -66,7 +66,7 @@ void draw_modern_ui(InputState& input, int win_w, int win_h, const AlphaLibrary*
 struct DialogInfo {
     int   levels_to_bake = 0;    // see snapshot_levels_to_bake: -1 = too big to stash
     int   n_selected     = 0;    // meshes the merge welds
-    int   n_unselected   = 0;    // red meshes a subtract merge would carve away
+    int   n_unselected   = 0;    // unselected meshes touching the selection: what a subtract carves with
     bool  has_density    = false;
     bool  remesh_masked  = false; // the active mesh has a mask: Remesh re-lays only the unmasked part as quads
     float merge_progress = 0.0f; // 0..1 while a merge runs

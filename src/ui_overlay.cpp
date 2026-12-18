@@ -181,7 +181,7 @@ void draw_voxel_merge_confirm(TextOverlay& text, int resolution, int close_holes
     // Subtract option: carve the unselected meshes out of the selected union.
     float oy = 130.0f;
     if (n_unselected > 0) {
-        std::snprintf(line, sizeof(line), "- subtract %d unselected mesh%s (carve)",
+        std::snprintf(line, sizeof(line), "- subtract %d touching mesh%s (carve)",
                       n_unselected, n_unselected == 1 ? "" : "es");
         text.draw_text(line, cx - 360.0f, cy + oy, scale, win_w, win_h,
                       CGA(light_red), 1.0f);

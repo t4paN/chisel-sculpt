@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-18 — SDF subtract carves with touching meshes only; Patch Layout's mirror test no longer stalls
+- Subtract used every unselected mesh as a cutter, so a far-away sculpt was still splatted, indexed and searched for paint; now only the unselected meshes whose box reaches the selection's carve, and the prompt reads "Subtract N touching".
+- Patch Layout's mirror test searched for each vertex's twin with no distance limit and scanned whole cubes per step; on a model that isn't mirror-symmetric (a belt off one side) every search crossed the grid. It now stops at the symmetry threshold and scans only each step's shell; layouts come out identical.
+- A belt carved from a body: 100 s -> 1.9 s.
+
 ## 2026-12-18 — Scaling a mesh with levels scales its detail too
 - Scaling in Object mode used to resize the surface and the base but not the detail stored on the subdivision levels, so the next rebuild (a level change, or reopening the file) put the detail back at the old size; deep creases folded through themselves into spikes.
 - Every level's detail now takes the scale when the drag ends, and undo/redo take it back; older strokes and level snapshots in the undo history follow too.
