@@ -2,6 +2,10 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-18 — Replays follow the recorded group hops
+- A recording now keeps which mesh each press on a group member hopped to (or that it didn't); a replay takes that instead of picking again, so a press near the edge between two meshes can't send the rest of the replay into the wrong mesh.
+- Recordings made before this pick again, as they always did.
+
 ## 2026-12-16 — Fill bucket mirrors
 - With Mirror X on, a bucket fill also floods the matching spot across the mirror, so separate parts like the two hands fill together; gradients and patterns come out mirrored.
 - The other side is found by position, not by vertex pairs, so remeshed or slightly lopsided parts still match: anywhere inside the brush ring's reach counts.

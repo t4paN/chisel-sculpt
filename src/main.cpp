@@ -1569,8 +1569,12 @@ int main(int argc, char* argv[]) {
             && !input.qdt_busy && !brush_stroke.dab_readbacks_pending()
             && scene.selected_ids().size() >= 2) {
             bool picked = false;
-            const uint32_t hop = scene.group_hop_target(camera, (float)input.mouse_x, (float)input.mouse_y,
-                                                        win_w, win_h, picked);
+            uint32_t hop = scene.group_hop_target(camera, (float)input.mouse_x, (float)input.mouse_y,
+                                                  win_w, win_h, picked);
+            // The pick reads pixels back, and a press near the edge between two members can land
+            // on either one from run to run: a replay takes the mesh the session hopped to (0 = it
+            // didn't), so it never paints into the wrong mesh. Recordings without it pick again.
+            hop = (uint32_t)recorder::value("hop", (double)hop);
             if (picked) screen_buffers_dirty = true;   // the pick overwrote the shared screen FBO
             if (hop && scene.focus(hop)) {
                 mesh = &scene.active_mesh();
