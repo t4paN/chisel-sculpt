@@ -191,6 +191,11 @@ struct BrushStroke {
     // set_anchor ran with want_area_depth.
     Vec3 area_plane_point;
     bool area_plane_valid;
+    // Inflate's form (set_anchor with want_form): centre of a sphere fitted to the
+    // pen-down surface under the whole dab. form_sign +1 = convex (centre inside),
+    // -1 = concave, 0 = no fit (inflate falls back to each vert's own normal).
+    Vec3  form_center;
+    float form_sign = 0.0f;
     float screen_slack;  // screen bbox expansion for grazing angles (1.0 facing, up to 3.0 at silhouette)
 
     // Accumulated displacement per vertex (sparse: only affected verts)
@@ -587,7 +592,8 @@ struct BrushStroke {
     // origin. Off by default: it costs an extra depth region read per dab on GL.
     void set_anchor(const Mesh& mesh, const Camera& cam,
                     float cursor_x, float cursor_y, float brush_radius,
-                    int screen_h, Renderer& renderer, bool want_area_depth = false);
+                    int screen_h, Renderer& renderer, bool want_area_depth = false,
+                    bool want_form = false);
 
     // Build this dab's brush-alpha stamp frame (screen-aligned tangent/bitangent in
     // the surface tangent plane) and push it to the compute state's shared alpha UBO.

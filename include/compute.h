@@ -116,6 +116,10 @@ struct DrawAccumParams {
     float anchor_normal_b_x, anchor_normal_b_y, anchor_normal_b_z;
     uint32_t vertex_count;
     int inflate;  // 0 = draw (push along cursor normal), 1 = inflate (per-vertex normal)
+    // Inflate's form: centre of the sphere fitted under the dab (lobe b mirrors it in x)
+    // and its sign (+1 convex, -1 concave, 0 = no fit: push along each vert's normal).
+    float form_center_x = 0.0f, form_center_y = 0.0f, form_center_z = 0.0f;
+    float form_sign = 0.0f;
     // Clay: displace TO the plane sitting disp_amount above the anchor, rather than
     // BY disp_amount. Clamped to one direction so it fills hollows and levels up to
     // the plane without carving away detail that already sits proud of it.
@@ -290,7 +294,7 @@ struct ComputeState {
     // 112-byte std140 Params block; apply/symmetrize/mirror only need vertex_count,
     // so they share a 16-byte UBO. has_draw()/has_draw_symmetrize() report readiness.
     gpu::ComputePipeline draw_accum_pipeline;
-    gpu::Buffer          draw_accum_ubo;       // 112-byte DrawAccumParams block
+    gpu::Buffer          draw_accum_ubo;       // 144-byte DrawAccumParams block
     gpu::Buffer          draw_vcount_ubo;      // 16-byte {vertex_count} — shared by apply/sym/mirror
 
     // Draw symmetrize-accum compute shader: folds mirror twin's accum into v's

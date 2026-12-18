@@ -13,7 +13,7 @@
 // atomicCompareExchangeWeak CAS loop (the GL !has_native_float_atomics path).
 
 // std140/uniform layout — every vec3 occupies a 16-byte slot, scalars pack into
-// the trailing space. The C++ upload struct MUST match this byte-for-byte (112 B).
+// the trailing space. The C++ upload struct MUST match this byte-for-byte (144 B).
 struct Params {
     anchor_a         : vec3<f32>,   //   0..11
     world_radius     : f32,         //  12      (packs into anchor_a's slot)
@@ -31,6 +31,10 @@ struct Params {
     clay             : u32,         // 100
     clay_sign        : i32,         // 104     (+1 build / -1 carve; clay's fill-clamp direction)
     clay_melt        : f32,         // 108     (0 = phase-1 preserve; >0 melts proud verts)
+    form_center_a    : vec3<f32>,   // 112..123 inflate: centre of the sphere fitted under the dab
+    form_sign        : f32,         // 124     +1 convex, -1 concave, 0 = no fit (own normal)
+    form_center_b    : vec3<f32>,   // 128..139 the mirrored lobe's centre
+    _pad0            : f32,         // 140
 };
 
 struct DirtyRegion {
@@ -144,8 +148,33 @@ fn brush_falloff(dist : f32, radius : f32) -> f32 {
     return 1.0 - blend;
 }
 
+// Inflate's push direction. Along each vert's own normal, small detail gets blown
+// apart (a wrinkle's walls point every which way). Instead push radially from the
+// centre of the sphere fitted to the surface under the whole dab (brush.cpp
+// set_anchor): neighbours move nearly in parallel, so detail rides along while the
+// area swells. Where the radial direction turns away from the vert's own surface (an
+// overhang, the far side of a limb past the centre) it hands back to the own normal.
+fn inflate_dir(vp : vec3<f32>, vn : vec3<f32>, form_c : vec3<f32>) -> vec3<f32> {
+    if (P.form_sign == 0.0) {
+        return vn;
+    }
+    let d = (vp - form_c) * P.form_sign;
+    let L = length(d);
+    if (L < 1e-12) {
+        return vn;
+    }
+    let rdir = d / L;
+    let k = smoothstep(-0.1, 0.3, dot(rdir, vn));
+    let m = mix(vn, rdir, k);
+    let ml = length(m);
+    if (ml < 1e-6) {
+        return vn;
+    }
+    return m / ml;
+}
+
 fn deposit(v : u32, anchor : vec3<f32>, view : vec3<f32>, anchor_n : vec3<f32>,
-           vp : vec3<f32>, vn : vec3<f32>, mirrored : u32) {
+           vp : vec3<f32>, vn : vec3<f32>, mirrored : u32, form_c : vec3<f32>) {
     let dist = length(vp - anchor);
     if (dist >= P.world_radius) {
         return;
@@ -197,7 +226,7 @@ fn deposit(v : u32, anchor : vec3<f32>, view : vec3<f32>, anchor_n : vec3<f32>,
     // each vert along its own normal so the surface swells outward locally.
     var dir = anchor_n;
     if (P.inflate != 0u) {
-        dir = vn;
+        dir = inflate_dir(vp, vn, form_c);
     }
 
     // Clay displaces TOWARD a plane instead of BY a fixed amount. The plane sits
@@ -281,8 +310,8 @@ fn main(@builtin(workgroup_id) wg : vec3<u32>,
     }
     let vp = vec3<f32>(positions[v * 3u], positions[v * 3u + 1u], positions[v * 3u + 2u]);
     let vn = vec3<f32>(normals[v * 3u], normals[v * 3u + 1u], normals[v * 3u + 2u]);
-    deposit(v, P.anchor_a, P.view_a, P.anchor_normal_a, vp, vn, 0u);
+    deposit(v, P.anchor_a, P.view_a, P.anchor_normal_a, vp, vn, 0u, P.form_center_a);
     if (P.use_b != 0u) {
-        deposit(v, P.anchor_b, P.view_b, P.anchor_normal_b, vp, vn, 1u);
+        deposit(v, P.anchor_b, P.view_b, P.anchor_normal_b, vp, vn, 1u, P.form_center_b);
     }
 }

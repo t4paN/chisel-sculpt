@@ -12,7 +12,7 @@
 // ---------------------------------------------------------------------------
 
 namespace {
-// 112-byte std140 block, byte-identical to draw_accum.{comp,wgsl}'s Params.
+// 144-byte std140 block, byte-identical to draw_accum.{comp,wgsl}'s Params.
 struct DrawAccumParamsGPU {
     float    anchor_a[3];        float world_radius;
     float    anchor_b[3];        float disp_amount;
@@ -21,8 +21,10 @@ struct DrawAccumParamsGPU {
     float    anchor_normal_a[3]; uint32_t use_b;
     float    anchor_normal_b[3]; uint32_t inflate;
     uint32_t vertex_count;       uint32_t clay; int32_t clay_sign; float clay_melt;
+    float    form_center_a[3];   float form_sign;
+    float    form_center_b[3];   float _pad0;
 };
-static_assert(sizeof(DrawAccumParamsGPU) == 112, "draw_accum Params UBO must be 112 bytes");
+static_assert(sizeof(DrawAccumParamsGPU) == 144, "draw_accum Params UBO must be 144 bytes");
 
 // 16-byte std140 block shared by draw_apply / symmetrize / mirror_apply.
 struct VCountParamsGPU {
@@ -269,6 +271,9 @@ void ComputeState::dispatch_draw_accum(const DrawAccumParams& p, const gpu::Buff
     u.clay = (uint32_t)p.clay;
     u.clay_sign = p.clay_sign;
     u.clay_melt = p.clay_melt;
+    u.form_center_a[0] = p.form_center_x; u.form_center_a[1] = p.form_center_y; u.form_center_a[2] = p.form_center_z;
+    u.form_center_b[0] = -p.form_center_x; u.form_center_b[1] = p.form_center_y; u.form_center_b[2] = p.form_center_z;
+    u.form_sign = p.inflate ? p.form_sign : 0.0f;
     u.vertex_count = vc;
     gpu::write_buffer(gpu_dev, draw_accum_ubo, 0, &u, sizeof(u));
 

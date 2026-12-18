@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-18 — Inflate swells the form, keeps the detail
+- Inflate pushed every vertex along its own normal, so small detail was blown apart and a groove's walls were pushed into each other.
+- Each dab now fits a sphere to the surface under the whole brush (pen-down screen snapshot, no GPU readback) and pushes out from its centre; neighbouring verts move nearly in parallel, so detail rides along while the area grows. Flat ground pushes nearly straight; a thin limb fattens all round; where the push would turn against a vertex's own surface it keeps its own normal.
+- `CHISEL_INFLATE_FORM=0` brings back the old inflate.
+
 ## 2026-12-18 — Fold guard at pen-up
 - A stroke that pushes the walls of a groove through each other (crease, then inflate on top) left vertices whose fans folded over themselves; their normals are noise, so the detail stored against them came back as spikes on the next level rebuild.
 - At pen-up, before the stroke is stored in the levels, the vertices it touched are checked with the same fold test as the load check; folded ones and their neighbours relax toward their surroundings over 16 short GPU passes. Healthy creases don't trip it, and the fix is part of the stroke's undo.

@@ -1009,7 +1009,8 @@ BrushStroke::BrushStroke()
 
 void BrushStroke::set_anchor(const Mesh& mesh, const Camera& cam,
                               float cursor_x, float cursor_y, float brush_radius,
-                              int screen_h, Renderer& renderer, bool want_area_depth) {
+                              int screen_h, Renderer& renderer, bool want_area_depth,
+                              bool want_form) {
     anchor_valid = false;
     area_plane_valid = false;
     int cx = (int)cursor_x;
@@ -1135,6 +1136,87 @@ void BrushStroke::set_anchor(const Mesh& mesh, const Camera& cam,
         }
     } else {
         area_normal_x = cyl_axis_x; area_normal_y = cyl_axis_y; area_normal_z = cyl_axis_z;
+    }
+
+    // Inflate's form. Pushing each vert along its own normal blows small detail apart:
+    // a wrinkle's walls point every which way, so they get pushed every which way. The
+    // swell we want is the FORM's: fit a sphere to the pen-down surface under the whole
+    // dab (plane cache taps, unprojected) and push radially from its centre. Nearby
+    // verts then move nearly in parallel, so detail rides along unchanged while the
+    // area grows. Flat ground: the centre sits far below and the push is nearly
+    // straight. A limb thinner than the dab: the centre lands near its axis, so it
+    // fattens all round. Algebraic (Kasa) fit, linear: |q - c|^2 = r^2 becomes
+    // 2 c.q - s = |q|^2 with s = |c|^2 - r^2, in dab-local units (q = (p - anchor) / R)
+    // so the 4x4 stays well conditioned. On flat data the depth of c is undetermined;
+    // a light pull toward a point 4 R below the anchor settles it.
+    form_sign = 0.0f;
+    if (want_form && renderer.plane_valid) {
+        static const bool form_on = [] {
+            const char* e = std::getenv("CHISEL_INFLATE_FORM");
+            return !(e && e[0] == '0');
+        }();
+        const float Rw = anchor_world_radius;
+        int r = (int)brush_radius;
+        if (r < 2) r = 2;
+        const int step = std::max(1, r / 16);           // at most ~33x33 taps
+        double M[4][5] = {};                            // normal equations, augmented
+        double wsum = 0.0;
+        int hits = 0;
+        for (int y = cy - r; form_on && y <= cy + r; y += step) {
+            if (y < 0 || y >= renderer.plane_h) continue;
+            for (int x = cx - r; x <= cx + r; x += step) {
+                if (x < 0 || x >= renderer.plane_w) continue;
+                const float dx = (float)(x - cx) / (float)r, dy = (float)(y - cy) / (float)r;
+                const float d2 = dx * dx + dy * dy;
+                if (d2 > 1.0f) continue;
+                const size_t i = (size_t)y * renderer.plane_w + x;
+                const float* n = &renderer.plane_norm[i * 3];
+                const float l2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+                if (!(l2 >= 0.25f && l2 <= 4.0f)) continue;     // background / bad texel
+                const float d = renderer.plane_depth[i];
+                // Another surface seen past the dab's (a body behind a finger) is not
+                // this form: keep taps within a band around the anchor's depth.
+                if (!std::isfinite(d) || std::fabs(d - hit_depth) > 1.5f * Rw) continue;
+                const float hh = cam.half_height_at(d), hw = hh * aspect;
+                const float ndx = 2.0f * ((float)x + 0.5f) / (float)screen_w - 1.0f;
+                const float ndy = 1.0f - 2.0f * ((float)y + 0.5f) / (float)screen_h;
+                const Vec3 p = cam_pos + fwd * d + right * (ndx * hw) + up * (ndy * hh);
+                const Vec3 q = (p - anchor_pos) * (1.0f / Rw);
+                const double a[4] = { 2.0 * q.x, 2.0 * q.y, 2.0 * q.z, -1.0 };
+                const double t = (double)q.dot(q), w = 1.0 - d2;
+                for (int ii = 0; ii < 4; ii++) {
+                    for (int jj = 0; jj < 4; jj++) M[ii][jj] += w * a[ii] * a[jj];
+                    M[ii][4] += w * a[ii] * t;
+                }
+                wsum += w;
+                hits++;
+            }
+        }
+        if (hits >= 12) {
+            const double an[3] = { area_normal_x, area_normal_y, area_normal_z };
+            const double K = 4.0, lam = 0.01 * wsum;
+            for (int k = 0; k < 3; k++) { M[k][k] += lam; M[k][4] += lam * (-an[k] * K); }
+            bool ok = true;
+            for (int col = 0; col < 4 && ok; col++) {        // Gauss, partial pivot
+                int piv = col;
+                for (int rr = col + 1; rr < 4; rr++)
+                    if (std::fabs(M[rr][col]) > std::fabs(M[piv][col])) piv = rr;
+                if (std::fabs(M[piv][col]) < 1e-12 * wsum) { ok = false; break; }
+                if (piv != col) for (int k = 0; k < 5; k++) std::swap(M[col][k], M[piv][k]);
+                for (int rr = 0; rr < 4; rr++) {
+                    if (rr == col) continue;
+                    const double f = M[rr][col] / M[col][col];
+                    for (int k = col; k < 5; k++) M[rr][k] -= f * M[col][k];
+                }
+            }
+            if (ok) {
+                const double c[3] = { M[0][4] / M[0][0], M[1][4] / M[1][1], M[2][4] / M[2][2] };
+                if (std::isfinite(c[0]) && std::isfinite(c[1]) && std::isfinite(c[2])) {
+                    form_center = anchor_pos + Vec3((float)c[0], (float)c[1], (float)c[2]) * Rw;
+                    form_sign = (c[0] * an[0] + c[1] * an[1] + c[2] * an[2]) < 0.0 ? 1.0f : -1.0f;
+                }
+            }
+        }
     }
 
     // (anchor_world_radius / anchor_cos_tilt / screen_slack are computed above — the
@@ -1815,7 +1897,7 @@ void BrushStroke::apply_draw(DabContext& ctx, float dab_x, float dab_y,
     dirty_verts.clear();
 
     set_anchor(ctx.mesh, ctx.cam, dab_x, dab_y, ctx.eff_brush_size, ctx.win_h, ctx.renderer,
-               /*want_area_depth=*/clay);
+               /*want_area_depth=*/clay, /*want_form=*/inflate);
     if (!ctx.compute.supported || !ctx.compute.has_draw() || !anchor_valid) {
         return;
     }
@@ -1887,6 +1969,10 @@ void BrushStroke::apply_draw(DabContext& ctx, float dab_x, float dab_y,
     }
     params.vertex_count = ctx.mesh.vertex_count();
     params.inflate = inflate ? 1 : 0;
+    params.form_center_x = form_center.x;
+    params.form_center_y = form_center.y;
+    params.form_center_z = form_center.z;
+    params.form_sign = inflate ? form_sign : 0.0f;
     params.clay = clay ? 1 : 0;
     params.clay_sign = stroke_sign;
     params.clay_melt = clay ? ctx.input.clay_melt : 0.0f;

@@ -1,7 +1,7 @@
 // draw_accum.comp — GLSL 430 sibling of shaders/wgsl/draw_accum.wgsl.
 // Pass 1 of the draw/inflate brush: each thread owns one vertex, tests it against
 // the dab sphere, and deposits a displacement vector + unit weight into accum.
-// Same kernel, same ComputeBinding bindings, same 112-byte std140 Params UBO at
+// Same kernel, same ComputeBinding bindings, same 144-byte std140 Params UBO at
 // binding 63 (byte-identical to DrawAccumParamsGPU). Keep lockstep with the .wgsl.
 //
 // accum is 4 u32 per vertex { disp.x, disp.y, disp.z, weight } as float-bits. The
@@ -40,6 +40,10 @@ layout(std140, binding = 63) uniform Params {
     uint  clay;             // 100
     int   clay_sign;        // 104  (+1 build / -1 carve; clay's fill-clamp direction)
     float clay_melt;        // 108  (0 = phase-1 preserve; >0 melts proud verts)
+    vec3  form_center_a;    // 112..123  inflate: centre of the sphere fitted under the dab
+    float form_sign;        // 124  +1 convex, -1 concave, 0 = no fit (own normal)
+    vec3  form_center_b;    // 128..139  the mirrored lobe's centre
+    float _pad0;            // 140
 } P;
 
 // --- shared brush-alpha stamp (keep byte-identical across every dab kernel) ---
@@ -109,7 +113,21 @@ float brush_falloff(float dist, float radius) {
     return 1.0 - blend;
 }
 
-void deposit(uint v, vec3 anchor, vec3 view, vec3 anchor_n, vec3 vp, vec3 vn, uint mirrored) {
+// Inflate's push direction: radial from the form's fitted centre, handing back to the
+// vert's own normal where that turns away (see draw_accum.wgsl).
+vec3 inflate_dir(vec3 vp, vec3 vn, vec3 form_c) {
+    if (P.form_sign == 0.0) return vn;
+    vec3 d = (vp - form_c) * P.form_sign;
+    float L = length(d);
+    if (L < 1e-12) return vn;
+    vec3 rdir = d / L;
+    float k = smoothstep(-0.1, 0.3, dot(rdir, vn));
+    vec3 m = mix(vn, rdir, k);
+    float ml = length(m);
+    return ml < 1e-6 ? vn : m / ml;
+}
+
+void deposit(uint v, vec3 anchor, vec3 view, vec3 anchor_n, vec3 vp, vec3 vn, uint mirrored, vec3 form_c) {
     float dist = length(vp - anchor);
     if (dist >= P.world_radius) return;
     // Position-based gate (draw/clay; inflate self-limits by pushing every vert
@@ -144,7 +162,7 @@ void deposit(uint v, vec3 anchor, vec3 view, vec3 anchor_n, vec3 vp, vec3 vn, ui
                   : brush_falloff(dist, P.world_radius) * sample_alpha(vp - anchor, mirrored);
     w *= gate_w;
     if (w <= 0.0) return;
-    vec3 dir = (P.inflate != 0u) ? vn : anchor_n;
+    vec3 dir = (P.inflate != 0u) ? inflate_dir(vp, vn, form_c) : anchor_n;
 
     // Clay displaces TOWARD a plane instead of BY a fixed amount. The plane sits
     // disp_amount above the anchor along anchor_n; a vert's signed height above it
@@ -209,6 +227,6 @@ void main() {
     if (v >= P.vertex_count) return;
     vec3 vp = vec3(positions[v*3u + 0u], positions[v*3u + 1u], positions[v*3u + 2u]);
     vec3 vn = vec3(normals[v*3u + 0u],   normals[v*3u + 1u],   normals[v*3u + 2u]);
-    deposit(v, P.anchor_a, P.view_a, P.anchor_normal_a, vp, vn, 0u);
-    if (P.use_b != 0u) deposit(v, P.anchor_b, P.view_b, P.anchor_normal_b, vp, vn, 1u);
+    deposit(v, P.anchor_a, P.view_a, P.anchor_normal_a, vp, vn, 0u, P.form_center_a);
+    if (P.use_b != 0u) deposit(v, P.anchor_b, P.view_b, P.anchor_normal_b, vp, vn, 1u, P.form_center_b);
 }

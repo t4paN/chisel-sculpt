@@ -423,7 +423,7 @@ struct MaskParamsGPU {
 static_assert(sizeof(MaskParamsGPU) == 48, "Params UBO must be 48 bytes to match WGSL");
 
 // Draw-accum Params UBO — byte-identical to draw_accum.wgsl's Params (std140:
-// each vec3 fills a 16-byte slot, a trailing scalar packs into it). 112 bytes.
+// each vec3 fills a 16-byte slot, a trailing scalar packs into it). 144 bytes.
 struct DrawAccumParamsGPU {
     float anchor_a[3];          //   0..11
     float world_radius;         //  12
@@ -439,8 +439,12 @@ struct DrawAccumParamsGPU {
     uint32_t inflate;           //  92
     uint32_t vertex_count;      //  96
     uint32_t _pad0, _pad1, _pad2; // 100..111
+    float form_center_a[3];     // 112..123  inflate's form (unused here: form_sign 0)
+    float form_sign;            // 124
+    float form_center_b[3];     // 128..139
+    float _pad3;                // 140..143
 };
-static_assert(sizeof(DrawAccumParamsGPU) == 112, "draw_accum Params UBO must be 112 bytes");
+static_assert(sizeof(DrawAccumParamsGPU) == 144, "draw_accum Params UBO must be 144 bytes");
 
 // Tiny single-u32 Params UBOs (padded to 16) shared by draw_apply (vertex_count)
 // and compute_normals (dirty_count).
