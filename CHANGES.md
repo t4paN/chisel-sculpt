@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-18 — Scaling a mesh with levels scales its detail too
+- Scaling in Object mode used to resize the surface and the base but not the detail stored on the subdivision levels, so the next rebuild (a level change, or reopening the file) put the detail back at the old size; deep creases folded through themselves into spikes.
+- Every level's detail now takes the scale when the drag ends, and undo/redo take it back; older strokes and level snapshots in the undo history follow too.
+- Console: `[xform] mesh N: detail on K level(s) resized by F`.
+
 ## 2026-12-18 — Replays follow the recorded group hops
 - A recording now keeps which mesh each press on a group member hopped to (or that it didn't); a replay takes that instead of picking again, so a press near the edge between two meshes can't send the rest of the replay into the wrong mesh.
 - Recordings made before this pick again, as they always did.

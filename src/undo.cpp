@@ -204,15 +204,20 @@ bool UndoStack::apply_level(const UndoEntry& e, MeshEntity& ent, bool forward) {
 }
 
 // Carry an entry's absolute positions through every object transform logged since it
-// was captured. Only absolute positions need it: a disp-layer stroke stores deltas in
-// the surface's own tangent frames, which turn and move with the surface (and an
-// object transform never rewrites disp), and mask/paint/density hold no positions.
+// was captured. A disp-layer stroke stores deltas in the surface's own tangent frames,
+// which turn and move with the surface, but they are LENGTHS: a scale resizes the
+// layers (resize_detail in object_xform.cpp), so they take the same factor here, as
+// do a level snapshot's layers. Mask/paint/density hold neither.
 void UndoStack::bring_to_pose(UndoEntry& e, Scene& scene) {
     if (e.pose_at >= pose_log.size()) return;
     const size_t from = e.pose_at;
     e.pose_at = pose_log.size();
     bool bends = false;
-    for (size_t i = from; i < pose_log.size(); i++) bends |= pose_log[i].bends();
+    float detail_f = 1.0f;
+    for (size_t i = from; i < pose_log.size(); i++) {
+        bends |= pose_log[i].bends();
+        detail_f *= pose_detail_factor(pose_log[i]);
+    }
 
     auto carry = [&](std::vector<float>& x, std::vector<float>& y, std::vector<float>& z) {
         const size_t n = std::min(x.size(), std::min(y.size(), z.size()));
@@ -236,9 +241,21 @@ void UndoStack::bring_to_pose(UndoEntry& e, Scene& scene) {
         std::printf("[undo-pose] stroke seq %llu: %zu verts carried through %zu transform%s\n",
                     (unsigned long long)e.seq, e.verts.size(), pose_log.size() - from,
                     pose_log.size() - from == 1 ? "" : "s");
+    } else if (e.kind == UndoEntry::Kind::STROKE && !e.targets_base && detail_f != 1.0f) {
+        // Same ring rule as above: the GPU apply would write the old size verbatim.
+        if (e.ring_offset != SIZE_MAX) {
+            if (!scene.compute().undo_ring_ssbo.handle) return;
+            spill_entry_from_ring(e, scene.compute());
+            unring(e);
+        }
+        for (auto* a : {&e.old_x, &e.old_y, &e.old_z, &e.new_x, &e.new_y, &e.new_z})
+            for (float& v : *a) v *= detail_f;
+        std::printf("[undo-pose] detail stroke seq %llu: %zu verts resized by %.4f\n",
+                    (unsigned long long)e.seq, e.verts.size(), detail_f);
     } else if ((e.kind == UndoEntry::Kind::PROJECTION || e.kind == UndoEntry::Kind::LEVEL)
                && !e.before.empty()) {
         if (e.before.has_base) carry(e.before.base_px, e.before.base_py, e.before.base_pz);
+        scale_detail_layers(e.before.disp, detail_f);
         // Stored frames are directions on the old surface; a turn leaves them pointing
         // the old way. Dropped, the restore leaves those layers' frames empty and the
         // next cascade rebuilds them on the surface as it now stands.

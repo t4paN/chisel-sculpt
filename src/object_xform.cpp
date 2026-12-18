@@ -67,6 +67,34 @@ void pose_map_points(const PoseStep& s, float* x, float* y, float* z, size_t n) 
     }
 }
 
+float pose_detail_factor(const PoseStep& s) {
+    if (s.kind != ObjectXform::Kind::SCALE) return 1.0f;
+    const float f = std::cbrt(s.t.scale.x * s.t.scale.y * s.t.scale.z);
+    return (s.inverse && f > 0.0f) ? 1.0f / f : f;
+}
+
+void scale_detail_layers(std::vector<std::vector<Vec3>>& disp, float f) {
+    if (f == 1.0f) return;
+    for (auto& layer : disp)
+        for (Vec3& d : layer) { d.x *= f; d.y *= f; d.z *= f; }
+}
+
+void ObjectXformStack::resize_detail(const ObjectXform& x, bool inverse, Scene& scene) {
+    if (x.kind != ObjectXform::Kind::SCALE) return;
+    scene.materialize_active_cpu();   // the active level's detail may still live in VRAM
+    for (const auto& t : x.targets) {
+        MeshEntity* e = scene.find_entity(t.entity_id);
+        if (!e || !e->multires.locked || e->multires.disp.empty()) continue;
+        const float f = pose_detail_factor(PoseStep{x.kind, t, inverse});
+        if (f == 1.0f) continue;
+        scale_detail_layers(e->multires.disp, f);
+        e->multires_gpu.cleanup();    // VRAM holds the old size; the caller re-uploads
+        detail_resized_ = true;
+        std::printf("[xform] mesh %u: detail on %zu level(s) resized by %.4f\n",
+                    t.entity_id, e->multires.disp.size(), f);
+    }
+}
+
 void spin_apply_points(const Vec3& pivot, const Vec3& axis, float angle, bool mirror_lobes,
                        float* px, float* py, float* pz, size_t n,
                        float* nxs, float* nys, float* nzs) {
@@ -293,6 +321,9 @@ void ObjectXformStack::commit(Scene& scene) {
     for (const auto& t : pending_.targets)
         if (MeshEntity* e = scene.find_entity(t.entity_id))
             land_pose_step(*e, PoseStep{pending_.kind, t, false});
+    // The live drag scaled the surface and the base frame by frame; the detail on the
+    // levels takes the whole gesture's factor once, here, as the undo replay does.
+    resize_detail(pending_, false, scene);
     undo_.push_back(std::move(pending_));
     pending_ = ObjectXform();
     while (undo_.size() > MAX_GESTURES) undo_.pop_front();
@@ -365,7 +396,7 @@ void ObjectXformStack::apply(const ObjectXform& x, bool inverse, Scene& scene) {
             if (bends) {
                 // Tangent frames are DIRECTIONS on the base surface and the disp
                 // layers are expressed in them. Translation and uniform scale
-                // leave them valid; a turn does not. Same invalidation the live
+                // leave them valid (a scale resizes the layers: resize_detail); a turn does not. Same invalidation the live
                 // spin does — sizes stay (frames.size() tracks disp.size()),
                 // contents go.
                 for (auto& lvl : e->multires.frames) lvl.clear();
@@ -380,6 +411,7 @@ void ObjectXformStack::apply(const ObjectXform& x, bool inverse, Scene& scene) {
         scene.sync_partial_entity(t.entity_id, dirty_);
     }
 
+    resize_detail(x, inverse, scene);
     last_spin_ = bent;
     last_kind_ = x.kind;
 }

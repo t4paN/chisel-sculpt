@@ -534,6 +534,7 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
         && input.drag_mode != InputState::DragMode::GIZMO
         && !rot_active)
         xforms.commit(scene);
+    if (xforms.take_detail_resized()) refresh_active_gpu_residency();
 
     // One-shot actions (IDLE only)
 
@@ -932,7 +933,7 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
             }
         } else if (xform_undo_next) {
             xforms.undo(scene);
-            if (xforms.last_bent_frames()) refresh_active_gpu_residency();
+            if (xforms.take_detail_resized() | xforms.last_bent_frames()) refresh_active_gpu_residency();
             mesh->compute_bounding_sphere(mesh_center, mesh_radius);
             std::snprintf(input.notification, sizeof(input.notification),
                           "Undid object %s", xforms.last_label());
@@ -961,7 +962,7 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
         input.redo_requested = false;
         if (xform_redo_next) {
             xforms.redo(scene);
-            if (xforms.last_bent_frames()) refresh_active_gpu_residency();
+            if (xforms.take_detail_resized() | xforms.last_bent_frames()) refresh_active_gpu_residency();
             mesh->compute_bounding_sphere(mesh_center, mesh_radius);
             std::snprintf(input.notification, sizeof(input.notification),
                           "Redid object %s", xforms.last_label());

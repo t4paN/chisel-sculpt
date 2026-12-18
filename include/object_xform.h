@@ -133,6 +133,14 @@ struct PoseStep {
 };
 void pose_map_points(const PoseStep& s, float* x, float* y, float* z, size_t n);
 
+// The detail on a mesh's levels (MultiresStack::disp) is stored as LENGTHS along the
+// surface's frames, so a scale has to resize it with the surface: left alone, the next
+// cascade (a level change, or loading the file) re-applies it at the old size, and deep
+// creases fold through themselves into spikes. The factor is the scale's mean (exact for
+// an even scale, the best one number does for an uneven one); 1 for a move or a turn.
+float pose_detail_factor(const PoseStep& s);
+void  scale_detail_layers(std::vector<std::vector<Vec3>>& disp, float f);
+
 class ObjectXformStack {
 public:
     // --- gesture accumulation ---
@@ -162,6 +170,9 @@ public:
     // scale that differs between axes? Tangent frames are directions on the base
     // surface, so only those invalidate them.
     bool last_bent_frames() const { return last_spin_; }
+    // Did it, or the last commit, rewrite the detail on some mesh's levels (a scale)?
+    // The caller then re-uploads the active level, as for bent frames. Reading clears it.
+    bool take_detail_resized() { const bool r = detail_resized_; detail_resized_ = false; return r; }
     // "move" / "scale" / "rotation" — for the notification line.
     const char* last_label() const;
 
@@ -173,6 +184,9 @@ private:
     ObjectXform pending_;
     bool        open_ = false;
     bool        last_spin_ = false;
+    bool        detail_resized_ = false;
+    // Resize the detail on every locked target's levels by its share of a scale.
+    void resize_detail(const ObjectXform& x, bool inverse, Scene& scene);
     ObjectXform::Kind last_kind_ = ObjectXform::Kind::MOVE;
     std::deque<ObjectXform> undo_, redo_;
     std::vector<uint32_t>   dirty_;   // reused full-range dirty list
