@@ -2,6 +2,9 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-19 — Dyntopo: a nudge to mirror-remesh lopsided meshes
+- With Mirror on, a dyntopo stroke on a mesh whose halves don't line up (under 70% of the laid points have a twin) says so once per mesh: remesh with M to even them, because mirrored dyntopo lays each side differently otherwise.
+
 ## 2026-12-19 — Paint: colour decals
 - A colour image loaded as a brush alpha becomes a decal: the paint brush stamps its own colours, its transparency soft (0 to 1), its shape. Grey images stay plain alphas.
 - It projects straight from the camera, as the see-through copy riding the cursor shows; the longer side spans the brush and the aspect is kept. Shift+Q / E turn it 5 degrees.
