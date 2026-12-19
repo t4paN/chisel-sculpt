@@ -551,6 +551,46 @@ void app_render_frame(App& a, int win_w, int win_h, bool imgui_wants_mouse) {
             draw_scene_brackets(scene, camera, win_w, win_h, input.ui_viewfinder_px,
                                 input.interaction_mode == InputState::InteractionMode::SELECT);
         draw_modern_ui(input, win_w, win_h, &alpha_lib, mres_info, st);
+        // Partial quad retopo: the masked part's box, for its panel to stand by. The world box is re-read from
+        // the mask between strokes only (a few times a second; the mask is CPU-side then), its corners projected
+        // every frame so the panel follows the camera.
+        input.partial_rect_ok = false;
+        if (input.partial_retopo) {
+            static Vec3 lo, hi;
+            static bool any = false;
+            static int tick = 0;
+            if (app_state == AppState::IDLE && (++tick % 8) == 1) {
+                const Mesh& m = scene.active_mesh();
+                any = false;
+                lo = Vec3(1e30f, 1e30f, 1e30f); hi = Vec3(-1e30f, -1e30f, -1e30f);
+                const uint32_t n = std::min<uint32_t>(m.vertex_count(), (uint32_t)m.mask.size());
+                for (uint32_t v = 0; v < n; v++) {
+                    if (m.mask[v] < 0.5f) continue;
+                    any = true;
+                    lo = Vec3(std::min(lo.x, m.pos_x[v]), std::min(lo.y, m.pos_y[v]), std::min(lo.z, m.pos_z[v]));
+                    hi = Vec3(std::max(hi.x, m.pos_x[v]), std::max(hi.y, m.pos_y[v]), std::max(hi.z, m.pos_z[v]));
+                }
+            }
+            if (any) {
+                float r[4] = {1e30f, 1e30f, -1e30f, -1e30f};
+                int seen = 0;
+                for (int c = 0; c < 8; c++) {
+                    const Vec3 q((c & 1) ? hi.x : lo.x, (c & 2) ? hi.y : lo.y, (c & 4) ? hi.z : lo.z);
+                    float sx, sy;
+                    if (!camera.world_to_screen(q, win_w, win_h, sx, sy)) continue;
+                    ++seen;
+                    r[0] = std::min(r[0], sx); r[1] = std::min(r[1], sy);
+                    r[2] = std::max(r[2], sx); r[3] = std::max(r[3], sy);
+                }
+                if (seen) {
+                    for (int k = 0; k < 4; k++) input.partial_rect[k] = r[k];
+                    input.partial_rect_ok = true;
+                    ImGui::GetBackgroundDrawList()->AddRect(ImVec2(r[0], r[1]), ImVec2(r[2], r[3]),
+                                                            IM_COL32(255, 255, 255, 70), 6.0f, 0, 1.5f);
+                }
+            }
+        }
+        draw_partial_retopo_panel(input, win_w, win_h);
         draw_skin_dialogs(input, win_w, win_h, dlg);
     }
 

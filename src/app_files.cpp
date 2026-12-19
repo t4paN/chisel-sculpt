@@ -1186,6 +1186,56 @@ void app_files_frame(App& a) {
         }
     }
 
+    // Dev hook: CHISEL_AUTO_PARTIAL_RETOPO=<y> masks everything above y, runs a partial quad retopo
+    // (CHISEL_AUTO_PARTIAL_SIZE=% quad size), writes the retopo to <CHISEL_AUTO_PARTIAL_OBJ> and quits.
+    {
+        static int pr_frames = -1;
+        static bool pr_sent = false;
+        if (pr_frames < 0) pr_frames = std::getenv("CHISEL_AUTO_PARTIAL_RETOPO") ? 1 : 0;
+        if (pr_frames > 0) {
+            input.wake_requested = true;
+            ++pr_frames;
+            if (!pr_sent && pr_frames > 12 && app_state == AppState::IDLE) {
+                pr_sent = true;
+                const float y0 = (float)std::atof(std::getenv("CHISEL_AUTO_PARTIAL_RETOPO"));
+                scene.materialize_active_cpu();
+                Mesh& m = scene.active_mesh();
+                m.mask.assign(m.vertex_count(), 0.0f);
+                const char* xs = std::getenv("CHISEL_AUTO_PARTIAL_X");   // and x > this (a mirrored test)
+                const float x0 = xs ? (float)std::atof(xs) : -1e30f;
+                for (uint32_t v = 0; v < m.vertex_count(); v++) if (m.pos_y[v] > y0 && m.pos_x[v] > x0) m.mask[v] = 1.0f;
+                if (const char* q = std::getenv("CHISEL_AUTO_PARTIAL_SIZE")) input.partial_retopo_size = (float)std::atof(q);
+                if (std::getenv("CHISEL_AUTO_PARTIAL_PANEL")) {   // the mode open, the button not pressed
+                    a.renderer.update_mask(m);
+                    input.partial_retopo = true;
+                    input.enter_sculpt_mode();
+                    input.switch_brush(BrushType::MASK);
+                    pr_frames = 0;
+                } else input.partial_retopo_requested = true;
+            } else if (pr_sent && !input.partial_retopo_running && !input.partial_retopo_requested && pr_frames > 20) {
+                const RetopoMesh& rm = scene.active_entity().retopo.result;
+                if (const char* op = std::getenv("CHISEL_AUTO_PARTIAL_OBJ")) {
+                    if (FILE* f = std::fopen(op, "w")) {
+                        for (const Vec3& v : rm.v) std::fprintf(f, "v %f %f %f\n", v.x, v.y, v.z);
+                        for (uint32_t fi = 0; fi < rm.face_count(); fi++) {
+                            std::fprintf(f, "f");
+                            for (uint32_t k = 0; k < rm.face_size(fi); k++) std::fprintf(f, " %u", rm.face(fi)[k] + 1);
+                            std::fprintf(f, "\n");
+                        }
+                        std::fclose(f);
+                    }
+                }
+                std::printf("[auto-partial] retopo now %zu points, %u faces\n", rm.v.size(), rm.face_count());
+                if (!std::getenv("CHISEL_AUTO_STROKE_HOLD")) {
+                    std::fflush(stdout);
+                    debug_console::pump();
+                    std::_Exit(0);
+                }
+                pr_frames = 0;
+            }
+        }
+    }
+
     // Dev hook: CHISEL_AUTO_REBUILD=<levels> fires one Rebuild levels once the scene
     // has settled (pairs with CHISEL_AUTO_IMPORT, CHISEL_REBUILD_DUMP, CHISEL_AUTO_QUIT).
     {

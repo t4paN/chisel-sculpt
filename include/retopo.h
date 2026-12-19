@@ -729,6 +729,11 @@ const char* retopo_contour(RetopoState& st, const Mesh& m, const std::vector<Vec
 // touches merge). Mirror: a twin too, when it sits on one side (corners on x = 0 are
 // shared with it). nullptr = made (one undo step), else why not (nothing changed).
 const char* retopo_point_quad(RetopoState& st, bool mirror);
+// Partial quad retopo: a ready-made patch (points, normals, faces as offsets + local indices) as one new edited
+// island, its twin too with `mirror` when it sits on one side of x = 0. One undo step. nullptr = added.
+const char* retopo_add_island(RetopoState& st, const std::vector<Vec3>& v, const std::vector<Vec3>& n,
+                              const std::vector<uint32_t>& face_off, const std::vector<uint32_t>& faces,
+                              const char* name, bool mirror);
 void retopo_grid_redo(RetopoState& st, const Mesh& m, int sides);
 void retopo_grid_close(RetopoState& st);
 void retopo_grid_cancel(RetopoState& st);

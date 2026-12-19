@@ -142,6 +142,8 @@ const IconDef kIcons[(int)Icon::Count] = {
     // A pyramid seen from a little to the side: two faces, the far base edge dashed out.
     /* ShapePyramid */ {{P("M12 3L3 18l8 3 10-4.5z"), P("M12 3l-1 18")}, 2},
     // Drawn here, for the file dialogs: back / forward / up, a folder with a plus.
+    // Drawn here: a quad grid inside a dashed box (the masked part, laid as quads).
+    /* RetopoPatch  */ {{D("M3 3h18v18H3z"), P("M7 7h10v10H7zM12 7v10M7 12h10")}, 2},
     /* NavBack      */ {{P("M15 5l-7 7 7 7")}, 1},
     /* NavForward   */ {{P("M9 5l7 7-7 7")}, 1},
     /* NavUp        */ {{P("M12 19V5M6 11l6-6 6 6")}, 1},
@@ -416,6 +418,7 @@ const unsigned short kPixel[(int)Icon::Count][16] = {
     /* cmd-plus        */ {0x0000,0x0000,0x0180,0x0180,0x0180,0x0180,0x0180,0x3FFC,0x3FFC,0x0180,0x0180,0x0180,0x0180,0x0180,0x0000,0x0000},
     /* shape-torus     */ {0x0000,0x0000,0x0000,0x0FF0,0x3C3C,0x700E,0x67E6,0xCC33,0xCC33,0x67E6,0x700E,0x3C3C,0x0FF0,0x0000,0x0000,0x0000},   // drawn here: a ring from above
     /* shape-pyramid   */ {0x0000,0x0180,0x0180,0x03C0,0x03C0,0x0660,0x0660,0x0C30,0x0C50,0x1848,0x1848,0x3044,0x3044,0x7FFE,0x0FFC,0x0000},   // drawn here: two faces and a base
+    /* retopo-patch    */ {0x0000,0x5554,0x0000,0x4002,0x0FF0,0x4892,0x0890,0x4892,0x0FF0,0x4892,0x0890,0x4FF2,0x0000,0x4002,0x5554,0x0000},   // drawn here: a quad grid in a dashed box
 };
 } // namespace
 

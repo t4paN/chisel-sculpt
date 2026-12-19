@@ -62,6 +62,9 @@ struct SkinStats {
 void draw_modern_ui(InputState& input, int win_w, int win_h, const AlphaLibrary* alpha_lib,
                     MultiresInfo mres, const SkinStats& stats);
 
+// Partial quad retopo's floating panel (Sculpt + Mask brush while input.partial_retopo), every skin but Classic.
+void draw_partial_retopo_panel(InputState& input, int win_w, int win_h);
+
 // What the remesh / SDF-merge dialogs need from the scene, gathered in main.cpp.
 struct DialogInfo {
     int   levels_to_bake = 0;    // see snapshot_levels_to_bake: -1 = too big to stash

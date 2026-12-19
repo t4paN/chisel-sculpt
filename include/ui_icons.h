@@ -31,6 +31,7 @@ enum class Icon {
     CmdDyntopo,                       // the top bar's dynamic topology switch: a quad cell, one quarter split again
     CmdMinus, CmdPlus,                // the top bar's subdivision stepper: a plain - and +
     ShapeTorus, ShapePyramid,         // the insert shapes added for 0.5.0
+    RetopoPatch,                      // Retopo's partial quad retopo: a quad grid inside a dashed (masked) box
     // The file dialogs' toolbar and Places pane (vector only: no pixel versions, the
     // dialogs draw these on every skin).
     NavBack, NavForward, NavUp, NewFolder,

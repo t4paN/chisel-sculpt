@@ -41,6 +41,8 @@
 #include "sdf.h"          // web_layout_run_job: the layout's fiber
 #endif
 #include <atomic>
+#include <unordered_map>
+#include <unordered_set>
 #include <chrono>
 #include <memory>
 #ifndef __EMSCRIPTEN__
@@ -1325,6 +1327,449 @@ static void app_masked_remesh_poll(App& a) {
     }
 }
 
+// ---- Partial quad retopo (road_to_05x.md item 3) -----------------------------------------------------------
+// The masked part of the sculpt laid as quads and handed to Retopo as a new island; the sculpt itself never
+// changes. Masked remesh lays at the mask edge's own spacing (one support quad per border edge), which on a dense
+// sculpt is the sculpt's density; a retopo wants far fewer. So on a COPY: the masked area and a margin round it are
+// first coarsened to the retopo's quad size by the tri remesher's rules (tri_dyntopo.cpp, every vertex's target
+// the same), the mask carried onto the new points, so the selection's edge becomes a clean loop at that spacing;
+// the Patch Layout lays that (masked remesh's engine, selection inverted); the laid points are snapped back onto
+// the real sculpt. A thread (the web: the layout's fiber), like masked remesh.
+namespace {
+struct PartialRun {
+    std::vector<float> x, y, z, mask;
+    std::vector<uint32_t> idx;
+    bool mirror = false, gpu = false;
+    float size_pct = 3.0f;   // quad size, % of the model's box diagonal
+    uint32_t entity = 0;
+    // out
+    std::vector<Vec3> v, n;
+    std::vector<uint32_t> face_off{0}, faces;
+    bool ok = false, twin = false;
+    std::string why;
+    int quads = 0, tris = 0;
+    float edge = 0;
+    double ms_coarse = 0, ms_lay = 0, ms_snap = 0;
+    std::atomic<bool> done{false};
+};
+std::shared_ptr<PartialRun> g_partial;
+
+void partial_run(PartialRun& r) {
+    using clk = std::chrono::steady_clock;
+    auto ms = [](clk::time_point t) { return std::chrono::duration<double, std::milli>(clk::now() - t).count(); };
+    const auto t0 = clk::now();
+    struct Done { PartialRun& r; ~Done() { r.done.store(true); } } done{r};
+    uint32_t vc = uint32_t(r.x.size()), tc = uint32_t(r.idx.size() / 3);
+    auto csr = [&](std::vector<uint32_t>& off, std::vector<uint32_t>& list) {
+        off.assign(vc + 1, 0);
+        for (uint32_t i : r.idx) off[i + 1]++;
+        for (uint32_t v = 0; v < vc; ++v) off[v + 1] += off[v];
+        list.assign(r.idx.size(), 0);
+        std::vector<uint32_t> fill(off.begin(), off.end() - 1);
+        for (uint32_t t = 0; t < tc; ++t) for (int k = 0; k < 3; ++k) list[fill[r.idx[3 * t + k]]++] = t;
+    };
+    std::vector<uint32_t> off, list;
+    csr(off, list);
+    auto P = [&](uint32_t v) { return Vec3(r.x[v], r.y[v], r.z[v]); };
+    auto sel = [&](uint32_t t) {
+        for (int k = 0; k < 3; ++k) if (r.mask[r.idx[3 * t + k]] < 0.5f) return false;
+        return true;
+    };
+    // the quad size: a share of the model's size (the panel's Quad size), so every patch on a model comes out alike
+    double area = 0, esum = 0; int en = 0;
+    float min_ax = 1e30f;
+    for (uint32_t t = 0; t < tc; ++t) {
+        if (!sel(t)) continue;
+        const Vec3 a = P(r.idx[3 * t]), b = P(r.idx[3 * t + 1]), c = P(r.idx[3 * t + 2]);
+        area += 0.5 * (b - a).cross(c - a).length();
+        esum += (b - a).length() + (c - b).length() + (a - c).length(); en += 3;
+        for (int k = 0; k < 3; ++k) min_ax = std::min(min_ax, std::fabs(r.x[r.idx[3 * t + k]]));
+    }
+    if (area <= 0) { r.why = "nothing masked: paint the part to retopo with the mask first"; return; }
+    float lo3[3] = {1e30f, 1e30f, 1e30f}, hi3[3] = {-1e30f, -1e30f, -1e30f};
+    for (uint32_t v = 0; v < vc; ++v) {
+        lo3[0] = std::min(lo3[0], r.x[v]); hi3[0] = std::max(hi3[0], r.x[v]);
+        lo3[1] = std::min(lo3[1], r.y[v]); hi3[1] = std::max(hi3[1], r.y[v]);
+        lo3[2] = std::min(lo3[2], r.z[v]); hi3[2] = std::max(hi3[2], r.z[v]);
+    }
+    const float diag = std::sqrt((hi3[0] - lo3[0]) * (hi3[0] - lo3[0]) + (hi3[1] - lo3[1]) * (hi3[1] - lo3[1])
+                                 + (hi3[2] - lo3[2]) * (hi3[2] - lo3[2]));
+    const float L = std::max(diag * r.size_pct * 0.01f, 1e-6f);
+    const float e0 = float(esum / std::max(1, en));
+    r.edge = L;
+    // Mirror: a selection clear of x = 0 is laid on +x only and its twin made in Retopo (vertex for vertex);
+    // one that reaches the middle is laid whole (both sides one piece, not twinned).
+    r.twin = r.mirror && min_ax > L;
+    if (r.twin) for (uint32_t v = 0; v < vc; ++v) if (r.x[v] < 0) r.mask[v] = 0.0f;
+    // the area to coarsen: the masked points and enough rings round them for the edge to land on coarse ground
+    std::vector<uint32_t> touched;
+    std::vector<char> inr(vc, 0);
+    for (uint32_t v = 0; v < vc; ++v) if (r.mask[v] >= 0.5f) { inr[v] = 1; touched.push_back(v); }
+    if (touched.empty()) { r.why = "nothing masked on the +x side"; return; }
+    {
+        const int rings = std::max(2, std::min(90, int(std::ceil(3.0f * L / std::max(e0, 1e-9f)))));
+        size_t a = 0;
+        for (int ring = 0; ring < rings; ++ring) {
+            const size_t b = touched.size();
+            for (size_t i = a; i < b; ++i) {
+                const uint32_t v = touched[i];
+                for (uint32_t j = off[v]; j < off[v + 1]; ++j) {
+                    const uint32_t* c = &r.idx[3 * size_t(list[j])];
+                    for (int k = 0; k < 3; ++k) if (!inr[c[k]]) { inr[c[k]] = 1; touched.push_back(c[k]); }
+                }
+            }
+            a = b;
+        }
+    }
+    const std::vector<char> near_sel = inr;   // the original triangles to snap back onto: those of this area
+    const std::vector<float> ox = r.x, oy = r.y, oz = r.z;   // the sculpt as it is (the copy changes below)
+    const std::vector<uint32_t> oidx = r.idx;
+    const std::vector<float> omask = r.mask;
+    // One coarsen + lay at quad size L. The layout picks its own spacing within that, so the count can miss
+    // the ask; the caller re-runs once with L corrected by the miss.
+    auto attempt = [&](float L) -> bool {
+    r.x = ox; r.y = oy; r.z = oz; r.idx = oidx; r.mask = omask;
+    r.v.clear(); r.n.clear(); r.faces.clear(); r.face_off.assign(1, 0); r.quads = r.tris = 0;
+    r.edge = L;
+    // ---- coarsen (the copy) ----
+    auto tc0 = clk::now();
+    {
+        std::vector<float> ref(vc, L);
+        tri_dyntopo::Params p;
+        p.size = 1.0f;
+        p.collapse_lo = 1.0f;   // the bar is then 0.55 x L, under half the split bar
+        p.rounds = 40;
+        p.max_new = 2000000;
+        tri_dyntopo::MeshView mv;
+        mv.x = r.x.data(); mv.y = r.y.data(); mv.z = r.z.data(); mv.vc = vc;
+        mv.idx = r.idx.data(); mv.tc = tc; mv.vt_off = off.data(); mv.vt_list = list.data();
+        tri_dyntopo::Result res;
+        tri_dyntopo::Stats st;
+        if (!tri_dyntopo::remesh_region(mv, ref, touched, p, res, st)) { r.why = "the selection is already that coarse?"; return false; }
+        std::printf("[partial-retopo] coarsened %d tris to %d (quad size %.4f, sculpt edge %.4f): %d collapses, %d splits, "
+                    "%d flips, %.0f ms\n", st.region_tris, st.tris_out, L, e0, st.collapses, st.splits, st.flips, st.ms);
+        // apply to the copy: new points (their mask from where they landed), the cut-out's triangles replaced
+        const size_t na = res.add_pos.size() / 3;
+        for (size_t i = 0; i < res.moved.size(); ++i) {
+            const uint32_t v = res.moved[i];
+            r.x[v] = res.moved_pos[3 * i]; r.y[v] = res.moved_pos[3 * i + 1]; r.z[v] = res.moved_pos[3 * i + 2];
+        }
+        for (size_t i = 0; i < na; ++i) {
+            r.x.push_back(res.add_pos[3 * i]); r.y.push_back(res.add_pos[3 * i + 1]); r.z.push_back(res.add_pos[3 * i + 2]);
+            float mk = 0;
+            for (int k = 0; k < 3; ++k) mk += res.add_bary[3 * i + k] * r.mask[res.add_src[3 * i + k]];
+            r.mask.push_back(mk);
+        }
+        std::vector<char> gone(tc, 0);
+        for (uint32_t t : res.removed_slots) gone[t] = 1;
+        std::vector<uint32_t> I;
+        I.reserve(r.idx.size());
+        for (uint32_t t = 0; t < tc; ++t) if (!gone[t]) I.insert(I.end(), {r.idx[3 * t], r.idx[3 * t + 1], r.idx[3 * t + 2]});
+        I.insert(I.end(), res.tris.begin(), res.tris.end());
+        r.idx.swap(I);
+    }
+    r.ms_coarse = ms(tc0);
+    // ---- lay (masked remesh's engine on the coarse copy; R = the selection) ----
+    auto tl = clk::now();
+    // compact: points no triangle uses any more go (the layout's border finder wants a clean mesh)
+    const uint32_t nv = uint32_t(r.x.size()), nt = uint32_t(r.idx.size() / 3);
+    std::vector<int32_t> remap(nv, -1);
+    patch_layout::LocalMesh in;
+    for (uint32_t i : r.idx) if (remap[i] < 0) {
+        remap[i] = int32_t(in.V.size() / 3);
+        in.V.insert(in.V.end(), {double(r.x[i]), double(r.y[i]), double(r.z[i])});
+    }
+    std::vector<float> cmask(in.V.size() / 3);
+    for (uint32_t v = 0; v < nv; ++v) if (remap[v] >= 0) cmask[size_t(remap[v])] = r.mask[v];
+    in.F.resize(r.idx.size());
+    for (size_t k = 0; k < r.idx.size(); ++k) in.F[k] = remap[r.idx[k]];
+    in.quad_diag.assign(nt, 0xFF);
+    std::vector<char> in_r(nt, 0);
+    int nr = 0;
+    for (uint32_t t = 0; t < nt; ++t) {
+        bool all = true;
+        for (int k = 0; k < 3; ++k) all &= cmask[size_t(in.F[3 * t + k])] >= 0.5f;
+        if (all) { in_r[t] = 1; ++nr; }
+    }
+    if (!nr) { r.why = "the selection is smaller than one quad: mask more, or lower Quad size"; return false; }
+    patch_layout::LocalBorder b;
+    patch_layout::local_border(in, in_r, b);
+    if (!b.ok) { r.why = "the selection's shape can't be laid (" + b.why + ")"; return false; }
+    patch_layout::LocalOptions lo;
+    lo.trace = false;
+    lo.detail = 1.0;
+#ifdef CHISEL_LAYOUT_GPU_WEB
+    if (r.gpu) {
+        lo.trace = true;
+        lo.count_solver = layout_gpu::solve_counts; lo.field_solver = layout_gpu::solve_field;
+        lo.loop_solver = layout_gpu::trace_loops; lo.relax_solver = layout_gpu::relax;
+    }
+#endif
+#ifdef CHISEL_LAYOUT_GPU_APP
+    struct Hold { bool on = false; ~Hold() { if (on) layout_gpu::app_end(); } } hold;
+    hold.on = r.gpu && layout_gpu::app_begin();
+    if (hold.on) {
+        lo.trace = true;
+        lo.count_solver = layout_gpu::solve_counts; lo.field_solver = layout_gpu::solve_field;
+        lo.loop_solver = layout_gpu::trace_loops; lo.relax_solver = layout_gpu::relax;
+    }
+#endif
+    patch_layout::LocalMesh out;
+    patch_layout::LocalStats ls;
+    if (!patch_layout::local_lay(in, in_r, b, lo, out, ls)) { r.why = "nothing laid (" + ls.why + ")"; return false; }
+    r.ms_lay = ms(tl);
+    std::printf("[partial-retopo] laid %d piece(s), %d quads (%s), %.0f ms\n", ls.pieces, ls.quads,
+                lo.trace ? "traced" : "one patch each", r.ms_lay);
+    // the laid triangles: every output triangle that isn't a kept one
+    std::unordered_set<uint64_t> kept;
+    auto key = [](int a, int b, int c) {
+        int s[3] = {a, b, c};
+        std::sort(s, s + 3);
+        return (uint64_t(uint32_t(s[0])) * 0x9E3779B97F4A7C15ull) ^ (uint64_t(uint32_t(s[1])) * 0xC2B2AE3D27D4EB4Full)
+             ^ (uint64_t(uint32_t(s[2])) * 0x165667B19E3779F9ull);
+    };
+    for (uint32_t t = 0; t < nt; ++t) if (!in_r[t]) kept.insert(key(in.F[3 * t], in.F[3 * t + 1], in.F[3 * t + 2]));
+    const uint32_t ot = uint32_t(out.F.size() / 3);
+    std::vector<char> laid(ot, 0);
+    std::unordered_map<uint64_t, uint32_t> half;   // directed hidden diagonal -> its laid triangle
+    for (uint32_t t = 0; t < ot; ++t) {
+        if (kept.count(key(out.F[3 * t], out.F[3 * t + 1], out.F[3 * t + 2]))) continue;
+        laid[t] = 1;
+        const uint8_t k = t < out.quad_diag.size() ? out.quad_diag[t] : 0xFF;
+        if (k <= 2) half[(uint64_t(uint32_t(out.F[3 * t + k])) << 32) | uint32_t(out.F[3 * t + (k + 1) % 3])] = t;
+    }
+    std::vector<int32_t> lid(out.V.size() / 3, -1);
+    auto use = [&](int32_t g) {
+        if (lid[size_t(g)] < 0) {
+            lid[size_t(g)] = int32_t(r.v.size());
+            r.v.push_back(Vec3(float(out.V[3 * size_t(g)]), float(out.V[3 * size_t(g) + 1]), float(out.V[3 * size_t(g) + 2])));
+        }
+        return uint32_t(lid[size_t(g)]);
+    };
+    std::vector<char> done_t(ot, 0);
+    for (uint32_t t = 0; t < ot; ++t) {
+        if (!laid[t] || done_t[t]) continue;
+        done_t[t] = 1;
+        const int32_t* f = &out.F[3 * size_t(t)];
+        const uint8_t k = t < out.quad_diag.size() ? out.quad_diag[t] : 0xFF;
+        if (k <= 2) {
+            const int32_t a = f[k], bb = f[(k + 1) % 3], c = f[(k + 2) % 3];
+            auto it = half.find((uint64_t(uint32_t(bb)) << 32) | uint32_t(a));
+            if (it != half.end() && !done_t[it->second]) {
+                const uint32_t u = it->second;
+                done_t[u] = 1;
+                int32_t d = a;
+                for (int i = 0; i < 3; ++i) { const int32_t x = out.F[3 * size_t(u) + i]; if (x != a && x != bb) d = x; }
+                // t runs a->b->c, its mate b->a->d: the quad is b, c, a, d
+                for (int32_t g : {bb, c, a, d}) r.faces.push_back(use(g));
+                r.face_off.push_back(uint32_t(r.faces.size()));
+                ++r.quads;
+                continue;
+            }
+        }
+        for (int i = 0; i < 3; ++i) r.faces.push_back(use(f[i]));
+        r.face_off.push_back(uint32_t(r.faces.size()));
+        ++r.tris;
+    }
+    return r.quads > 0;
+    };
+    if (!attempt(L)) { if (r.why.empty()) r.why = "the lay made no quads"; return; }
+
+    // ---- even it out: the mask's edge on the coarse copy zigzags across its triangles, so the open edge is
+    // smoothed along itself and the inside relaxed a little; the snap below puts it all back on the sculpt ----
+    {
+        const size_t nvv = r.v.size();
+        std::unordered_map<uint64_t, int> ecount;
+        auto ek = [](uint32_t a, uint32_t b) { return a < b ? (uint64_t(a) << 32) | b : (uint64_t(b) << 32) | a; };
+        for (size_t f = 0; f + 1 < r.face_off.size(); ++f) {
+            const uint32_t s0 = r.face_off[f], cnt = r.face_off[f + 1] - s0;
+            for (uint32_t k = 0; k < cnt; ++k) ecount[ek(r.faces[s0 + k], r.faces[s0 + (k + 1) % cnt])]++;
+        }
+        std::vector<std::vector<uint32_t>> nb(nvv), bnb(nvv);
+        for (const auto& e : ecount) {
+            const uint32_t a = uint32_t(e.first >> 32), bb = uint32_t(e.first & 0xFFFFFFFFu);
+            nb[a].push_back(bb); nb[bb].push_back(a);
+            if (e.second == 1) { bnb[a].push_back(bb); bnb[bb].push_back(a); }
+        }
+        std::vector<Vec3> q(nvv);
+        for (int it = 0; it < 8; ++it) {
+            for (size_t i = 0; i < nvv; ++i) {
+                q[i] = r.v[i];
+                if (bnb[i].size() == 2) q[i] = r.v[i] * 0.5f + (r.v[bnb[i][0]] + r.v[bnb[i][1]]) * 0.25f;
+                else if (bnb[i].empty() && !nb[i].empty() && it < 3) {
+                    Vec3 c(0, 0, 0);
+                    for (uint32_t j : nb[i]) c = c + r.v[j];
+                    q[i] = r.v[i] * 0.5f + c * (0.5f / float(nb[i].size()));
+                }
+            }
+            r.v.swap(q);
+        }
+    }
+    // ---- snap back onto the real sculpt (the copy's coarse triangles cut inside its curves) ----
+    auto ts = clk::now();
+    {
+        // the original triangles of the coarsened area, bucketed by their boxes
+        const float cell = std::max(r.edge, 1e-6f), inv = 1.0f / cell;
+        auto kc = [](int i, int j, int k) {
+            return (uint64_t(uint32_t(i + 1048576)) << 42) | (uint64_t(uint32_t(j + 1048576)) << 21) | uint64_t(uint32_t(k + 1048576));
+        };
+        auto OP = [&](uint32_t v) { return Vec3(ox[v], oy[v], oz[v]); };
+        std::unordered_map<uint64_t, std::vector<uint32_t>> grid;
+        std::vector<char> seen(tc, 0);
+        for (uint32_t v = 0; v < vc; ++v) {
+            if (!near_sel[v]) continue;
+            for (uint32_t j = off[v]; j < off[v + 1]; ++j) {
+                const uint32_t t = list[j];
+                if (seen[t]) continue;
+                seen[t] = 1;
+                Vec3 lo3 = OP(oidx[3 * t]), hi3 = lo3;
+                for (int k = 1; k < 3; ++k) {
+                    const Vec3 q = OP(oidx[3 * t + k]);
+                    lo3 = Vec3(std::min(lo3.x, q.x), std::min(lo3.y, q.y), std::min(lo3.z, q.z));
+                    hi3 = Vec3(std::max(hi3.x, q.x), std::max(hi3.y, q.y), std::max(hi3.z, q.z));
+                }
+                for (int i = int(std::floor(lo3.x * inv)); i <= int(std::floor(hi3.x * inv)); ++i)
+                    for (int jj = int(std::floor(lo3.y * inv)); jj <= int(std::floor(hi3.y * inv)); ++jj)
+                        for (int k = int(std::floor(lo3.z * inv)); k <= int(std::floor(hi3.z * inv)); ++k)
+                            grid[kc(i, jj, k)].push_back(t);
+            }
+        }
+        // each laid point's facing, from the laid faces round it
+        std::vector<Vec3> fn(r.v.size(), Vec3(0, 0, 0));
+        for (size_t f = 0; f + 1 < r.face_off.size(); ++f) {
+            const uint32_t s0 = r.face_off[f], cnt = r.face_off[f + 1] - s0;
+            Vec3 nsum(0, 0, 0);
+            for (uint32_t k = 0; k < cnt; ++k) {
+                const Vec3 a = r.v[r.faces[s0 + k]], bb = r.v[r.faces[s0 + (k + 1) % cnt]];
+                nsum = nsum + Vec3(a.y * bb.z - a.z * bb.y, a.z * bb.x - a.x * bb.z, a.x * bb.y - a.y * bb.x);   // Newell
+            }
+            for (uint32_t k = 0; k < cnt; ++k) fn[r.faces[s0 + k]] = fn[r.faces[s0 + k]] + nsum;
+        }
+        r.n.resize(r.v.size());
+        int snapped = 0;
+        for (size_t i = 0; i < r.v.size(); ++i) {
+            const Vec3 p = r.v[i];
+            Vec3 nn = fn[i];
+            const float nl = nn.length();
+            nn = nl > 0 ? nn * (1.0f / nl) : Vec3(0, 0, 1);
+            const int ci = int(std::floor(p.x * inv)), cj = int(std::floor(p.y * inv)), ck = int(std::floor(p.z * inv));
+            float best = 1e30f; Vec3 bq = p, bn = nn;
+            for (int i2 = ci - 1; i2 <= ci + 1; ++i2) for (int j2 = cj - 1; j2 <= cj + 1; ++j2) for (int k2 = ck - 1; k2 <= ck + 1; ++k2) {
+                auto it = grid.find(kc(i2, j2, k2));
+                if (it == grid.end()) continue;
+                for (uint32_t t : it->second) {
+                    const Vec3 a = OP(oidx[3 * t]), bb = OP(oidx[3 * t + 1]), c = OP(oidx[3 * t + 2]);
+                    Vec3 tn = (bb - a).cross(c - a);
+                    const float tl = tn.length();
+                    if (tl <= 0) continue;
+                    tn = tn * (1.0f / tl);
+                    if (tn.dot(nn) < 0.2f) continue;   // the other side of a thin wall
+                    // closest point on the triangle (Ericson 5.1.5)
+                    const Vec3 ab = bb - a, ac = c - a, ap = p - a;
+                    const float d1 = ab.dot(ap), d2 = ac.dot(ap);
+                    Vec3 q;
+                    const Vec3 bp = p - bb; const float d3 = ab.dot(bp), d4 = ac.dot(bp);
+                    const Vec3 cp = p - c;  const float d5 = ab.dot(cp), d6 = ac.dot(cp);
+                    const float vc_ = d1 * d4 - d3 * d2, vb_ = d5 * d2 - d1 * d6, va_ = d3 * d6 - d5 * d4;
+                    if (d1 <= 0 && d2 <= 0) q = a;
+                    else if (d3 >= 0 && d4 <= d3) q = bb;
+                    else if (vc_ <= 0 && d1 >= 0 && d3 <= 0) q = a + ab * (d1 / (d1 - d3));
+                    else if (d6 >= 0 && d5 <= d6) q = c;
+                    else if (vb_ <= 0 && d2 >= 0 && d6 <= 0) q = a + ac * (d2 / (d2 - d6));
+                    else if (va_ <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0) q = bb + (c - bb) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+                    else { const float den = 1.0f / (va_ + vb_ + vc_); q = a + ab * (vb_ * den) + ac * (vc_ * den); }
+                    const float dd = (q - p).dot(q - p);
+                    if (dd < best) { best = dd; bq = q; bn = tn; }
+                }
+            }
+            if (best < 1e29f) { r.v[i] = bq; r.n[i] = bn; ++snapped; }
+            else r.n[i] = nn;
+        }
+        if (snapped < int(r.v.size())) std::printf("[partial-retopo]   %zu of %zu points found no sculpt within a quad: left on the copy\n",
+                                                   r.v.size() - size_t(snapped), r.v.size());
+    }
+    r.ms_snap = ms(ts);
+    r.ok = true;
+    std::printf("[partial-retopo] %d quads + %d triangles, %zu points%s | coarsen %.0f ms, lay %.0f ms, snap %.0f ms, all %.0f ms\n",
+                r.quads, r.tris, r.v.size(), r.twin ? ", +x half (twin in Retopo)" : "", r.ms_coarse, r.ms_lay,
+                r.ms_snap, ms(t0));
+}
+}  // namespace
+
+// The floating button's press (input.partial_retopo_requested): the copy taken here, the work on a thread.
+static void app_partial_retopo_start(App& a) {
+    auto& input = a.input;
+    auto& scene = a.scene;
+    auto say = [&](const char* fmt, auto... args) {
+        std::snprintf(input.notification, sizeof(input.notification), fmt, args...);
+        input.notification_timer = 6.0f;
+        std::printf("[partial-retopo] %s\n", input.notification);
+    };
+    if (g_partial) return;
+    if (g_local || input.remesh_in_progress || input.qdt_busy) { say("%s", "Partial retopo: wait for the remesh to finish"); return; }
+    scene.materialize_active_cpu();
+    MeshEntity& ent = scene.active_entity();
+    Mesh& m = ent.mesh;
+    const uint32_t vc = m.vertex_count();
+    if (m.mask.size() != vc) { say("%s", "Partial retopo: mask the part to retopo first"); return; }
+    auto run = std::make_shared<PartialRun>();
+    run->x = m.pos_x; run->y = m.pos_y; run->z = m.pos_z;
+    run->idx = m.indices;
+    run->mask = m.mask;
+    run->mirror = input.mirror_x;
+    run->size_pct = input.partial_retopo_size;
+    run->entity = ent.id;
+#ifdef CHISEL_LAYOUT_GPU_APP
+    run->gpu = layout_gpu::app_context();
+#elif defined(CHISEL_LAYOUT_GPU_WEB)
+    run->gpu = true;
+#endif
+    std::printf("[partial-retopo] %u v / %zu t, quad size %.1f%%%s\n", vc, m.indices.size() / 3, run->size_pct,
+                run->mirror ? ", mirror" : "");
+    g_partial = run;
+    input.partial_retopo_running = true;
+#ifdef CHISEL_LAYOUT_GPU_WEB
+    if (!web_layout_run_job([run]() { partial_run(*run); })) {
+        g_partial.reset();
+        input.partial_retopo_running = false;
+        say("%s", "Partial retopo: a Patch Layout is still running, try again when it's done");
+    }
+#elif defined(__EMSCRIPTEN__)
+    partial_run(*run);
+#else
+    std::thread([run]() { partial_run(*run); }).detach();
+#endif
+}
+
+// Each frame: a press starts a run; a finished one goes into the mesh's retopo, and Retopo mode shows it.
+static void app_partial_retopo_poll(App& a) {
+    auto& input = a.input;
+    if (input.partial_retopo_requested) {
+        input.partial_retopo_requested = false;
+        app_partial_retopo_start(a);
+    }
+    if (!g_partial || !recorder::job_done("partial_retopo", g_partial->done)) return;
+    std::shared_ptr<PartialRun> run = std::move(g_partial);
+    input.partial_retopo_running = false;
+    auto say = [&](float secs, const char* fmt, auto... args) {
+        std::snprintf(input.notification, sizeof(input.notification), fmt, args...);
+        input.notification_timer = secs;
+        std::printf("[partial-retopo] %s\n", input.notification);
+    };
+    MeshEntity& ent = a.scene.active_entity();
+    if (ent.id != run->entity) { say(5.0f, "%s", "Partial retopo: the mesh changed while it ran, nothing added"); return; }
+    if (!run->ok) { say(6.0f, "Partial retopo: %s", run->why.c_str()); return; }
+    if (const char* why = retopo_add_island(ent.retopo, run->v, run->n, run->face_off, run->faces, "Quad patch", run->twin)) {
+        say(5.0f, "Partial retopo: %s", why);
+        return;
+    }
+    input.partial_retopo = false;
+    input.enter_retopo_mode();
+    say(6.0f, "Partial retopo: %d quads added as a Retopo island%s (Ctrl+Z takes it back)", run->quads,
+        run->twin ? ", mirrored" : "");
+    a.scene.mark_edited();
+}
+
 static void app_quad_dyntopo_collapse(App& a);   // quad dyntopo section below
 
 void app_ops_remesh_and_merge(App& a) {
@@ -1437,6 +1882,7 @@ void app_ops_remesh_and_merge(App& a) {
         }   // not a masked remesh
     }
     app_masked_remesh_poll(a);
+    app_partial_retopo_poll(a);
     app_quad_dyntopo_poll(a);
 
     // ---- Rebuild levels ----

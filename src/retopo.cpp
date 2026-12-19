@@ -7789,3 +7789,49 @@ void retopo_grid_cancel(RetopoState& st) {
     st.rev++;
     retopo_grid_close(st);
 }
+
+// Partial quad retopo (app_ops.cpp): a ready-made patch of quads (laid by the Patch Layout on the masked part of the
+// sculpt) as one new edited island, as a lasso grid arrives. With `mirror` and the patch wholly on one side of
+// x = 0, its twin too. One undo step.
+const char* retopo_add_island(RetopoState& st, const std::vector<Vec3>& v, const std::vector<Vec3>& n,
+                              const std::vector<uint32_t>& face_off, const std::vector<uint32_t>& faces,
+                              const char* name, bool mirror) {
+    if (v.empty() || face_off.size() < 2) return "Nothing to add";
+    st.checkpoint();
+    RetopoMesh& rm = st.result;
+    const uint32_t id = st.next_id++, v0 = (uint32_t)rm.v.size(), f0 = rm.face_count();
+    for (size_t i = 0; i < v.size(); i++) {
+        rm.v.push_back(v[i]);
+        rm.n.push_back(i < n.size() ? n[i] : Vec3(0, 0, 1));
+        rm.v_owner.push_back(id);
+        rm.mirror.push_back(~0u);
+    }
+    std::vector<uint32_t> q;
+    for (size_t f = 0; f + 1 < face_off.size(); f++) {
+        q.clear();
+        for (uint32_t k = face_off[f]; k < face_off[f + 1]; k++) q.push_back(v0 + faces[k]);
+        rm.add_face(q.data(), (int)q.size(), id);
+    }
+    rebuild_edges(rm);
+    bool pos = false, neg = false;
+    for (uint32_t i = v0; i < rm.v.size(); i++) { pos |= rm.v[i].x > 1e-6f; neg |= rm.v[i].x < -1e-6f; }
+    const bool twin = mirror && pos != neg;
+    if (twin) {
+        std::vector<uint32_t> touched;
+        reflect_new_faces(st, v0, f0, id, touched, false);
+        rebuild_edges(rm);
+    }
+    RetopoStroke stroke;
+    stroke.id = id;
+    stroke.frozen = true;
+    stroke.closed = true;
+    stroke.name = name ? name : "Patch";
+    for (RetopoStroke& o : st.strokes) o.selected = false;
+    stroke.selected = true;
+    st.strokes.push_back(stroke);
+    st.built = true;
+    st.rev++;
+    std::printf("[retopo] %s: %u faces, %zu points%s\n", stroke.name.c_str(), rm.face_count() - f0, v.size(),
+                twin ? ", twin too" : "");
+    return nullptr;
+}

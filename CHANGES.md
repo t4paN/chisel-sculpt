@@ -2,6 +2,12 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-19 — Partial quad retopo
+- Retopo's rail has a Partial quad retopo button: it drops into Sculpt with the Mask brush, and a panel floats beside the masked part's box with Quad size, Make quads, Clear mask and Cancel. Make quads lays the masked part as quads and adds them to Retopo as a new island; the sculpt itself never changes. Leaving Sculpt ends the tool.
+- How: on a copy, the masked area is first coarsened to the quad size with the tri remesher's rules, so its edge becomes a clean loop at that spacing; the Patch Layout lays it; the edge is evened out and every point snapped back onto the real sculpt. Without the coarsening the quads come out as dense as the sculpt, one per edge of the mask's rim.
+- Quad size is a share of the model's size, so patches made at the same setting match. With mirror on, a selection clear of the middle is laid on one side and twinned vertex for vertex; one that crosses the middle is laid whole.
+- One Ctrl+Z in Retopo takes the island back. The work runs off the main thread (the web: the layout's fiber).
+
 ## 2026-12-19 — Tri dyntopo
 - Dyntopo now works on triangle meshes too: at pen-up, the triangles a stroke stretched are remeshed in place with the remesher's rules (split, collapse, flip, slide and snap back onto the sculpt), on the stroke's patch alone, sewn back edge for edge into the untouched rest. Quad meshes keep quad dyntopo; the mesh decides.
 - Each vertex remembers its edge length from before any stroke, so Mid only re-tiles what stretched, at the density the mesh already had, and leaves a stroke's crown alone; High adds detail as you brush, up to about 1.5x finer; Low only steps in past about 2x stretch. A stroke never coarsens what it didn't squeeze.

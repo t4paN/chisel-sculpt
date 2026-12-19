@@ -945,6 +945,14 @@ struct InputState {
     // Rings go back to 1 after every stroke (user, 2026-10-25): more is a one-off.
     int   retopo_rings = 1;
     float retopo_density = 1.0f;
+    // Partial quad retopo (Retopo rail): the sculpt's Mask brush picks the part, the floating button by the mask's box
+    // lays it as quads into a new Retopo island (app_ops.cpp). partial_rect = that box on screen, set each frame.
+    bool  partial_retopo = false;
+    bool  partial_retopo_requested = false;
+    bool  partial_retopo_running = false;
+    float partial_retopo_size = 3.0f;      // quad size, % of the model's size
+    bool  partial_rect_ok = false;
+    float partial_rect[4] = {0, 0, 0, 0};   // x0, y0, x1, y1
     bool retopo_export_requested = false;
     // Mesh layers dock (Sculpt / Select): a row clicked (its entity id; Ctrl = add to /
     // take out of the selection), a trash confirmed, a rename or eye changed (mark the

@@ -1694,6 +1694,16 @@ void rail(InputState& input, int win_h, const AlphaLibrary* alpha_lib) {
             input.clear_smooth_lock();
             input.retopo_tool = RT::POINTS;
         }
+        // Partial quad retopo: off to Sculpt with the Mask brush; the part masked is laid as quads into a new
+        // island from the panel that floats by it (draw_partial_retopo_panel).
+        o.on = false; o.tip = "Partial quad retopo: mask a part of the sculpt, get it as quads";
+        o.key = nullptr; o.corner = nullptr;
+        if (icon_button("rPatch", Icon::RetopoPatch, kRailBtn, o)) {
+            input.clear_smooth_lock();
+            input.partial_retopo = true;
+            input.enter_sculpt_mode();
+            input.switch_brush(BrushType::MASK);
+        }
         o.on = !smooth_on && input.retopo_tool == RT::MASK; o.tip = "Mask: Ctrl unmasks, Shift softens the edge";
         o.key = input.key_label(KeyAction::RETOPO_MASK); o.corner = corner(KeyAction::RETOPO_MASK);
         if (icon_button("rMask", Icon::BrushMask, kRailBtn, o)) {
@@ -6934,4 +6944,57 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
     }
     ImGui::End();
     last_hover = st.uv_hover;
+}
+
+// Partial quad retopo's panel, by the masked part's box on screen (input.partial_rect, app_render.cpp): its quad
+// size, Make quads, Clear mask, Cancel. Sculpt mode with the Mask brush is the whole tool; leaving Sculpt ends it.
+void draw_partial_retopo_panel(InputState& input, int win_w, int win_h) {
+    if (!input.partial_retopo) return;
+    if (input.interaction_mode != InputState::InteractionMode::EDIT || input.paint_mode) {
+        if (!input.partial_retopo_running) input.partial_retopo = false;
+        return;
+    }
+    static ImVec2 size(290.0f, 130.0f);
+    // Clear of the docks: the rail on the left, the Meshes / layers column on the right.
+    const float left = 90.0f, right = win_w - 290.0f;
+    ImVec2 p;
+    if (input.partial_rect_ok) {
+        const float* r = input.partial_rect;
+        p = ImVec2(r[2] + 18.0f, 0.5f * (r[1] + r[3]) - 0.5f * size.y);     // right of the box, level with it
+        if (p.x + size.x > right) p.x = r[0] - 18.0f - size.x;              // else its left
+        if (p.x < left) {                                                   // else under it (or over it)
+            p.x = 0.5f * (r[0] + r[2]) - 0.5f * size.x;
+            p.y = r[3] + 14.0f;
+            if (p.y + size.y > win_h - 8.0f) p.y = r[1] - 14.0f - size.y;
+        }
+    } else {
+        p = ImVec2(0.5f * win_w - 0.5f * size.x, 90.0f);
+    }
+    p.x = std::max(left, std::min(p.x, right - size.x));
+    p.y = std::max(70.0f, std::min(p.y, win_h - 8.0f - size.y));
+    begin_panel("##partialRetopo", p, ImVec2(0, 0), ImVec2(10.0f, 8.0f), 6.0f, 12.0f);
+    label_item(UiFont::SansSemibold, 13.0f, kText, "Partial quad retopo", 0.0f, 20.0f);
+    const bool busy = input.partial_retopo_running;
+    label_item(UiFont::Sans, 12.0f, kMuted,
+               busy ? "Laying quads\xE2\x80\xA6" : input.partial_rect_ok ? "Masked part \xE2\x86\x92 a new Retopo island"
+                                                                       : "Mask the part to lay as quads", 0.0f, 18.0f);
+    char txt[48];
+    std::snprintf(txt, sizeof txt, "Quad size: %.1f%%", input.partial_retopo_size);
+    float wh = 0.0f;
+    const float t = retopo_slider("##prsize", 210.0f, 26.0f, (input.partial_retopo_size - 1.0f) / 9.0f, txt,
+                                  "How big the quads come out, as a share of the model's size (wheel steps it)",
+                                  TipSide::Below, &wh, busy);
+    if (t >= 0.0f) input.partial_retopo_size = 1.0f + std::round(t * 18.0f) * 0.5f;
+    if (wh != 0.0f)
+        input.partial_retopo_size = std::max(1.0f, std::min(10.0f, input.partial_retopo_size + (wh > 0.0f ? 0.5f : -0.5f)));
+    if (chip("Make quads", true, 28.0f, !busy && input.partial_rect_ok)) input.partial_retopo_requested = true;
+    ImGui::SameLine(0.0f, 6.0f);
+    if (chip("Clear mask", false, 28.0f, !busy && input.partial_rect_ok)) input.mask_clear_requested = true;
+    ImGui::SameLine(0.0f, 6.0f);
+    if (chip("Cancel", false, 28.0f, !busy)) {
+        input.partial_retopo = false;
+        input.enter_retopo_mode();
+    }
+    size = ImGui::GetWindowSize();
+    end_panel();
 }
