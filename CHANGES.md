@@ -2,6 +2,12 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-19 — Tri dyntopo
+- Dyntopo now works on triangle meshes too: at pen-up, the triangles a stroke stretched are remeshed in place with the remesher's rules (split, collapse, flip, slide and snap back onto the sculpt), on the stroke's patch alone, sewn back edge for edge into the untouched rest. Quad meshes keep quad dyntopo; the mesh decides.
+- Each vertex remembers its edge length from before any stroke, so Mid only re-tiles what stretched, at the density the mesh already had, and leaves a stroke's crown alone; High adds detail as you brush, up to about 1.5x finer; Low only steps in past about 2x stretch. A stroke never coarsens what it didn't squeeze.
+- One Ctrl+Z takes the stroke and its new triangles together. Masked triangles never change; Smooth strokes skip it.
+- The collapse-levels prompt offers itself on triangle meshes as well, and dyntopo's messages say "Dyntopo" rather than "Quad dyntopo".
+
 ## 2026-12-19 — Button colours
 - Burger menu > Appearance (Modern skin) has a row of nine button colours: Violet (the default), Aegean, Azure, Teal, Mint, Emerald, Orange, Rose, Orchid. The pick tints buttons, toggles, sliders, tabs and checkmarks, and is saved with the settings.
 
