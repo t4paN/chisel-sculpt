@@ -33,6 +33,7 @@ bool ComputeState::init_alpha() {
     alpha_tex_h = 1;
     alpha_params_ubo = gpu::create_buffer(gpu_dev, nullptr, sizeof(AlphaParamsGPU),
                                           gpu::Usage::Uniform);
+    upload_decal(nullptr, 0, 0);
     if (!alpha_tex_ssbo.handle || !alpha_params_ubo.handle) {
         std::printf("[compute] alpha buffers failed to allocate\n");
         return false;
@@ -80,4 +81,19 @@ void ComputeState::set_alpha_frame(const float tangent[3], const float bitangent
     u.tex_h        = alpha_tex_h;
     gpu::write_buffer(gpu_dev, alpha_params_ubo, 0, &u, sizeof(u));
     alpha_enabled = enabled;
+}
+
+void ComputeState::upload_decal(const uint32_t* rgba, uint32_t w, uint32_t h) {
+    if (!supported) return;
+    gpu::release_buffer(decal_tex_ssbo);
+    if (!rgba || w == 0 || h == 0) {
+        const uint32_t dummy = 0;
+        decal_tex_ssbo = gpu::create_buffer(gpu_dev, &dummy, sizeof(uint32_t), gpu::Usage::Storage);
+        decal_loaded = false;
+        return;
+    }
+    decal_tex_ssbo = gpu::create_buffer(gpu_dev, rgba, (uint64_t)w * h * sizeof(uint32_t),
+                                        gpu::Usage::Storage);
+    decal_loaded = decal_tex_ssbo.handle != 0;
+    std::printf("[compute] decal colours uploaded: %ux%u\n", w, h);
 }

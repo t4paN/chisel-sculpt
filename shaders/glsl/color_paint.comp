@@ -31,7 +31,7 @@ layout(std140, binding = 63) uniform Params {
     uint  use_b;          // 48
     uint  vertex_count;   // 52
     float paint_alpha;    // 56  target coverage: 1 = paint, 0 = erase
-    uint  _pad1;          // 60  (struct = 64)
+    uint  decal;          // 60  1 = stamp the decal's own colours (struct = 64)
 } P;
 
 // --- shared brush-alpha stamp (keep byte-identical across every dab kernel) ---
@@ -63,6 +63,36 @@ float sample_alpha(vec3 rel, uint mirrored) {
 }
 // --- end shared brush-alpha stamp ---
 
+// Decal: the image's colours, premultiplied RGBA8, the same size as alpha_tex (which
+// holds its shape). Only this kernel reads it. See the .wgsl for the projection.
+layout(std430, binding = 55) readonly buffer DecalBuf { uint decal_tex[]; };
+vec4 decal_bilinear(float u, float v) {
+    int W = int(AP.tex_w), H = int(AP.tex_h);
+    float fx = u * float(W) - 0.5, fy = v * float(H) - 0.5;
+    int x0i = int(floor(fx)), y0i = int(floor(fy));
+    float tx = fx - float(x0i), ty = fy - float(y0i);
+    int x0 = clamp(x0i, 0, W - 1), y0 = clamp(y0i, 0, H - 1);
+    int x1 = clamp(x0i + 1, 0, W - 1), y1 = clamp(y0i + 1, 0, H - 1);
+    vec4 c00 = unpackUnorm4x8(decal_tex[y0 * W + x0]);
+    vec4 c10 = unpackUnorm4x8(decal_tex[y0 * W + x1]);
+    vec4 c01 = unpackUnorm4x8(decal_tex[y1 * W + x0]);
+    vec4 c11 = unpackUnorm4x8(decal_tex[y1 * W + x1]);
+    return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+}
+vec4 decal_sample(vec3 rel, uint mirrored) {
+    vec3 tang = AP.tangent, bitan = AP.bitangent;
+    if (mirrored != 0u) { tang.x = -tang.x; bitan.x = -bitan.x; }
+    float half_d = 0.5 / max(AP.inv_diameter, 1e-12);
+    if (abs(dot(rel, cross(tang, bitan))) > half_d) return vec4(0.0);
+    float W = float(AP.tex_w), H = float(AP.tex_h), longest = max(W, H);
+    float u = dot(rel, tang) * AP.inv_diameter * (longest / W) + 0.5;
+    float v = dot(rel, bitan) * AP.inv_diameter * (longest / H) + 0.5;
+    if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) return vec4(0.0);
+    vec4 c = decal_bilinear(u, v);
+    vec3 rgb = c.rgb / max(c.a, 1.0 / 255.0);
+    return vec4(min(rgb, vec3(1.0)), alpha_bilinear(u, v));
+}
+
 float brush_falloff(float dist, float radius) {
     float t = dist / radius;
     // 0 fades from the centre; the h^4 term steepens the top so max is a crisp core
@@ -79,8 +109,17 @@ void try_paint(uint v, vec3 anchor, vec3 vp, uint mirrored) {
     if (P.use_b != 0u && anchor.x * vp.x < 0.0) return;
     float dist = length(vp - anchor);
     if (dist >= P.world_radius) return;
-    float w = brush_falloff(dist, P.world_radius);
-    w *= sample_alpha(vp - anchor, mirrored);
+    float w;
+    vec3 col = P.paint_color;
+    if (P.decal != 0u) {
+        // No falloff: the decal's own edges are its edge.
+        vec4 s = decal_sample(vp - anchor, mirrored);
+        w = s.a;
+        col = s.rgb;
+    } else {
+        w = brush_falloff(dist, P.world_radius);
+        w *= sample_alpha(vp - anchor, mirrored);
+    }
     if (w <= 0.0) return;
 
     // Sculpt mask shields paint too: masked verts (1) fully protected.
@@ -91,7 +130,7 @@ void try_paint(uint v, vec3 anchor, vec3 vp, uint mirrored) {
     // Premultiplied RGBA8, alpha = coverage: lerp all four channels toward the
     // premultiplied target (see the .wgsl).
     vec4 old_rgba = unpackUnorm4x8(color_buf[v]);
-    vec4 target_c = vec4(P.paint_color * P.paint_alpha, P.paint_alpha);
+    vec4 target_c = vec4(col * P.paint_alpha, P.paint_alpha);
     uint pk_rgba  = packUnorm4x8(mix(old_rgba, target_c, a));
     if (pk_rgba == color_buf[v]) return;
 

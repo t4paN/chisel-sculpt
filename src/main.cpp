@@ -1856,14 +1856,52 @@ int main(int argc, char* argv[]) {
         }
         int want_alpha = (input.current_brush == BrushType::CLAY)
                              ? AlphaLibrary::kSquareIndex : input.active_alpha;
+        // The toast's shape picker: a plain alpha cuts a decal with no transparency.
+        if (input.decal_shape_pick >= 0) {
+            AlphaEntry& de = alpha_lib.entries[input.active_alpha];
+            const int s = input.decal_shape_pick;
+            input.decal_shape_pick = -1;
+            if (de.is_decal() && !de.own_alpha && s < alpha_lib.count() && !alpha_lib.get(s).is_decal()) {
+                de.shape = s;
+                last_uploaded_alpha = -1;   // re-upload with the new cut
+            }
+        }
         if (want_alpha != last_uploaded_alpha) {
             const AlphaEntry& ae = alpha_lib.get(want_alpha);
-            if (ae.is_round || ae.data.empty())
+            if (ae.is_round || ae.data.empty()) {
                 compute.upload_alpha(nullptr, 0, 0);
-            else
+            } else if (ae.is_decal() && !ae.own_alpha && ae.shape > 0) {
+                // The picked alpha stretched over the decal's rectangle (bilinear), as
+                // its shape. Only on a pick or a switch, so the copy is no stroke cost.
+                const AlphaEntry& sh = alpha_lib.get(ae.shape);
+                std::vector<float> cut((size_t)ae.w * ae.h, 1.0f);
+                if (!sh.is_round && !sh.data.empty())
+                    for (uint32_t y = 0; y < ae.h; y++)
+                        for (uint32_t x = 0; x < ae.w; x++) {
+                            const float fx = (x + 0.5f) / ae.w * sh.w - 0.5f, fy = (y + 0.5f) / ae.h * sh.h - 0.5f;
+                            const int x0 = std::max(0, std::min((int)sh.w - 1, (int)std::floor(fx)));
+                            const int y0 = std::max(0, std::min((int)sh.h - 1, (int)std::floor(fy)));
+                            const int x1 = std::min((int)sh.w - 1, x0 + 1), y1 = std::min((int)sh.h - 1, y0 + 1);
+                            const float tx = std::max(0.0f, std::min(1.0f, fx - x0)), ty = std::max(0.0f, std::min(1.0f, fy - y0));
+                            auto at = [&](int xx, int yy) { return sh.data[(size_t)yy * sh.w + xx]; };
+                            cut[(size_t)y * ae.w + x] = (at(x0, y0) * (1 - tx) + at(x1, y0) * tx) * (1 - ty)
+                                                      + (at(x0, y1) * (1 - tx) + at(x1, y1) * tx) * ty;
+                        }
+                compute.upload_alpha(cut.data(), ae.w, ae.h);
+            } else {
                 compute.upload_alpha(ae.data.data(), ae.w, ae.h);
+            }
+            // A decal's colours ride beside its alpha; any other stamp clears them.
+            if (ae.is_decal()) compute.upload_decal(ae.rgba.data(), ae.w, ae.h);
+            else if (compute.decal_loaded) compute.upload_decal(nullptr, 0, 0);
             last_uploaded_alpha = want_alpha;
         }
+        // The paint brush is stamping a decal: its colours, the cursor billboard, the
+        // toast and Shift+Q/E's turn all key off this.
+        input.decal_brush = alpha_lib.get(input.active_alpha).is_decal()
+                         && input.interaction_mode == InputState::InteractionMode::EDIT
+                         && input.current_brush == BrushType::PAINT
+                         && !input.bucket_active && !input.color_pick_active && !input.paint_blend_active;
 
         // ---- File dialogs (ImGuiFileDialog) ----
         // Handled in the ImGui widget section below (after rendering).

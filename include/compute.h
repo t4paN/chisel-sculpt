@@ -68,6 +68,7 @@ enum ComputeBinding : GLuint {
     BIND_PAINT_LAYER_POOL  = 52, // uint   inactive visible layers: packed ids+values / dense values, offsets in the table
     BIND_SMOOTH_OWNED      = 53, // uint2  per-vertex {bits(owned surface), dab tag}: smooth_owned -> smooth_apply
     BIND_FOLD_COUNT        = 54, // uint   fold guard: folded verts met, one counter per pass (atomic)
+    BIND_DECAL_TEX         = 55, // uint   decal colours, premultiplied RGBA8, alpha_tex's size (paint only)
     // Per-dab dirty-list region (base word + id capacity) for the arena below. Shared
     // by every kernel that appends to the dirty list, so their own Params blocks stay
     // untouched. Written once per dab by set_dirty_region().
@@ -205,6 +206,7 @@ struct ColorPaintParams {
     float paint_strength;       // lerp factor toward paint_color (0..1, * falloff)
     float paint_r, paint_g, paint_b;  // brush albedo, linear [0,1]
     float paint_a = 1.0f;             // target coverage: 1 = paint, 0 = erase to transparent
+    bool  decal = false;              // stamp the uploaded decal's colours (paint only)
     uint32_t vertex_count;
     // Colour smooth only: Blend's stroke direction (world, unit) and how strictly the
     // pass follows it. flow_amt 0 = the plain smooth.
@@ -283,6 +285,10 @@ struct ComputeState {
     uint32_t    alpha_tex_w = 0;
     uint32_t    alpha_tex_h = 0;
     bool        alpha_enabled = false; // mirror of the last-set frame's enable
+    // Decal colours beside the alpha (which then holds the decal's shape): the paint
+    // kernel's alone. A 1x1 dummy when none is up, so its bind group stays complete.
+    gpu::Buffer decal_tex_ssbo;        // uint[w*h] premultiplied RGBA8, alpha_tex's size
+    bool        decal_loaded = false;
 
     // Symmetrized accumulation buffer (same shape as accum_ssbo). Populated by
     // the draw symmetrize pass when mirror_x is on; each paired (v, mv) gets
@@ -748,6 +754,9 @@ struct ComputeState {
     // upload_alpha: replace the bitmap. w==0 || h==0 || data==nullptr => alpha off
     // (reverts to a 1x1 dummy; set_alpha_frame will still report enabled=false).
     void upload_alpha(const float* data, uint32_t w, uint32_t h);
+    // upload_decal: the decal's colours, the same w*h as the alpha just uploaded.
+    // nullptr => none (decal_loaded false; the paint brush uses its own colour).
+    void upload_decal(const uint32_t* rgba, uint32_t w, uint32_t h);
     // set_alpha_frame: write the per-dab stamp frame UBO. `enabled` gates sampling in
     // the kernel (round brush when false). tangent/bitangent span the stamp plane;
     // inv_diameter maps a vertex's plane offset to [0,1] uv (0.5 / world_radius).

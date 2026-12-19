@@ -2,6 +2,12 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-19 — Paint: colour decals
+- A colour image loaded as a brush alpha becomes a decal: the paint brush stamps its own colours, its transparency soft (0 to 1), its shape. Grey images stay plain alphas.
+- It projects straight from the camera, as the see-through copy riding the cursor shows; the longer side spans the brush and the aspect is kept. Shift+Q / E turn it 5 degrees.
+- A toast bottom centre names it while it's on the brush; an image with no transparency gets a row of alphas there to cut its shape.
+- Stamps are plain layer paint (undo, save, mirror, Stipple all as usual), as sharp as the mesh is dense. Decal swatches show their colours.
+
 ## 2026-12-19 — Inserted boxes mirror cleanly
 - The Box split every square face on the same diagonal, so its left half wasn't the mirror of its right: two thirds of its triangles had no mirror twin, which mirrored strokes after subdividing trip over. Each face now takes the diagonal through its corner furthest from the middle, which its twin shares; the Pyramid, built from the Box, comes along. Boxes already in a scene are unchanged.
 

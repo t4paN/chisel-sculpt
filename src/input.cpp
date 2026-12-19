@@ -65,9 +65,9 @@ const KeyActionInfo kKeyActions[(int)KeyAction::COUNT] = {
         "Drag a curve: the shaded side is pushed onto it, through the whole model. Alt: a straight line. Ctrl: cut the other side. Masked parts stay", {GLFW_KEY_L, 0}, KeyScope::Sculpt},
     {"brush_mask",    "Brushes", "Mask",                nullptr, {GLFW_KEY_M, 0}},
     {"brush_prev",    "Brushes", "Previous alpha",
-        "Draw, Mask and Paint. In Object mode: hold to spin the selection; Shift+ turns it 5 degrees per press. Insert: change the shape.", {GLFW_KEY_Q, 0}},
+        "Draw, Mask and Paint; Shift+ turns a decal 5 degrees. In Object mode: hold to spin the selection; Shift+ turns it 5 degrees per press. Insert: change the shape.", {GLFW_KEY_Q, 0}},
     {"brush_next",    "Brushes", "Next alpha",
-        "Draw, Mask and Paint. In Object mode: hold to spin the selection; Shift+ turns it 5 degrees per press. Insert: change the shape.", {GLFW_KEY_E, 0}},
+        "Draw, Mask and Paint; Shift+ turns a decal 5 degrees. In Object mode: hold to spin the selection; Shift+ turns it 5 degrees per press. Insert: change the shape.", {GLFW_KEY_E, 0}},
     {"paint_bucket",  "Paint mode", "Fill bucket",      "Click an unmasked area to fill it. Ctrl: erase it", {GLFW_KEY_B, 0}, KeyScope::Paint},
     {"paint_picker",  "Paint mode", "Colour picker",    "Click the model to pick its colour", {GLFW_KEY_C, 0}, KeyScope::Paint},
     {"paint_brush",   "Paint mode", "Paint brush",
@@ -1979,7 +1979,10 @@ static void run_key_action(GLFWwindow* w, KeyAction a, bool repeat) {
     // Shift+Q/E in Select mode is a 5-degree step turn: held, it repeats like the size nudge.
     const bool step_spin = (a == KeyAction::BRUSH_PREV || a == KeyAction::BRUSH_NEXT) && in.shift_held
                         && in.interaction_mode == InputState::InteractionMode::SELECT;
-    if (repeat && a != KeyAction::SIZE_DOWN && a != KeyAction::SIZE_UP && !step_spin) return;
+    // Shift+Q/E with a decal on the paint brush turns it 5 degrees, repeating when held.
+    const bool decal_turn = (a == KeyAction::BRUSH_PREV || a == KeyAction::BRUSH_NEXT) && in.shift_held
+                         && in.decal_brush;
+    if (repeat && a != KeyAction::SIZE_DOWN && a != KeyAction::SIZE_UP && !step_spin && !decal_turn) return;
     const bool select_mode = in.interaction_mode == InputState::InteractionMode::SELECT;
     const bool insert_mode = in.interaction_mode == InputState::InteractionMode::INSERT;
 
@@ -2172,6 +2175,16 @@ static void run_key_action(GLFWwindow* w, KeyAction a, bool repeat) {
                 in.insert_shape = (InputState::InsertShape)(((int)in.insert_shape + d + n) % n);
                 static const char* names[InputState::kInsertShapes] = {"Sphere", "Box", "Cylinder", "Torus", "Pyramid"};
                 notify(names[(int)in.insert_shape], 1.0f);
+                break;
+            }
+            // Before the Smooth test: Shift is Smooth's hold, and this is Shift+Q/E.
+            if (decal_turn) {
+                const float step = 5.0f * 3.14159265f / 180.0f;
+                in.decal_angle += a == KeyAction::BRUSH_NEXT ? step : -step;
+                in.decal_angle -= 6.2831853f * std::floor(in.decal_angle / 6.2831853f + 0.5f);   // keep it in [-180, 180)
+                char buf[48];
+                std::snprintf(buf, sizeof(buf), "Decal turned %d\xC2\xB0", (int)std::lround(in.decal_angle * 180.0f / 3.14159265f));
+                notify(buf, 1.0f);
                 break;
             }
             if (in.interaction_mode != InputState::InteractionMode::EDIT || in.is_smooth_active()) break;

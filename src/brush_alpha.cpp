@@ -1,5 +1,6 @@
 #include "brush_alpha.h"
 #include "stb/stb_image.h"   // stbi_load — already vendored (used by window_icon too)
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -121,13 +122,33 @@ void AlphaLibrary::init_builtins() {
 
 int AlphaLibrary::load_custom(const char* path, const char* display_name) {
     int w = 0, h = 0, ch = 0;
-    // Force single-channel: stb converts to grayscale (luminance) for us.
-    unsigned char* pixels = stbi_load(path, &w, &h, &ch, 1);
+    unsigned char* pixels = stbi_load(path, &w, &h, &ch, 4);
     if (!pixels || w <= 0 || h <= 0) {
         std::printf("[alpha] load failed: %s\n", path ? path : "(null)");
         if (pixels) stbi_image_free(pixels);
         return -1;
     }
+
+    // Colour or not: a pixel counts as coloured when its channels spread past a few
+    // steps (JPEG noise on a grey image stays under it), and it takes more than a
+    // sprinkle of them (0.2%) to make a decal, so a stray tinted speck doesn't.
+    const size_t n = (size_t)w * h;
+    size_t coloured = 0;
+    bool see_through = false;
+    for (size_t i = 0; i < n; i++) {
+        const unsigned char* p = pixels + i * 4;
+        if (p[3] < 250) see_through = true;
+        if (p[3] < 8) continue;
+        const int mx = std::max(p[0], std::max(p[1], p[2])), mn = std::min(p[0], std::min(p[1], p[2]));
+        if (mx - mn > 12) coloured++;
+    }
+    const bool decal = coloured * 500 > n;
+
+    // Decals are capped at 1024 on the long side (box-filtered down): they ride the
+    // GPU twice (colour + alpha) and the web build's heap is small. Paint lives on the
+    // vertices, so a finer image than that would not show anyway.
+    uint32_t dw = (uint32_t)w, dh = (uint32_t)h, step = 1;
+    if (decal) while (std::max(dw, dh) > 1024) { step *= 2; dw = ((uint32_t)w + step - 1) / step; dh = ((uint32_t)h + step - 1) / step; }
 
     AlphaEntry e;
     if (display_name && display_name[0]) {
@@ -137,18 +158,58 @@ int AlphaLibrary::load_custom(const char* path, const char* display_name) {
         auto slash = s.find_last_of("/\\");
         e.name = (slash == std::string::npos) ? s : s.substr(slash + 1);
     }
-    e.w = (uint32_t)w;
-    e.h = (uint32_t)h;
-    e.data.resize((size_t)w * h);
-    for (size_t i = 0; i < e.data.size(); i++)
-        e.data[i] = pixels[i] / 255.0f;
+    if (!decal) {
+        // An alpha, as before: luminance, the stamp's strength (transparency ignored).
+        e.w = (uint32_t)w;
+        e.h = (uint32_t)h;
+        e.data.resize(n);
+        for (size_t i = 0; i < n; i++) {
+            const unsigned char* p = pixels + i * 4;
+            e.data[i] = (0.299f * p[0] + 0.587f * p[1] + 0.114f * p[2]) / 255.0f;
+        }
+    } else {
+        e.w = dw;
+        e.h = dh;
+        e.own_alpha = see_through;
+        e.data.resize((size_t)dw * dh);
+        e.rgba.resize((size_t)dw * dh);
+        for (uint32_t y = 0; y < dh; y++)
+            for (uint32_t x = 0; x < dw; x++) {
+                float acc[4] = {0, 0, 0, 0};   // premultiplied sums over the box
+                int cnt = 0;
+                for (uint32_t sy = y * step; sy < std::min((uint32_t)h, (y + 1) * step); sy++)
+                    for (uint32_t sx = x * step; sx < std::min((uint32_t)w, (x + 1) * step); sx++) {
+                        const unsigned char* p = pixels + ((size_t)sy * w + sx) * 4;
+                        const float a = p[3] / 255.0f;
+                        acc[0] += p[0] * a; acc[1] += p[1] * a; acc[2] += p[2] * a; acc[3] += a;
+                        cnt++;
+                    }
+                const float a = acc[3] / cnt;
+                auto b = [&](float v) { return (uint32_t)std::min(255.0f, v / cnt + 0.5f); };
+                e.rgba[(size_t)y * dw + x] = b(acc[0]) | b(acc[1]) << 8 | b(acc[2]) << 16
+                                           | (uint32_t)(a * 255.0f + 0.5f) << 24;
+                e.data[(size_t)y * dw + x] = a;
+            }
+        // The swatch's colours: un-premultiplied, so a soft edge keeps its hue (the
+        // preview's grey value already carries how much of it there is).
+        for (int py = 0; py < 16; py++)
+            for (int px = 0; px < 16; px++) {
+                uint32_t sx = std::min(dw - 1, (uint32_t)((px + 0.5f) / 16.0f * dw));
+                uint32_t sy = std::min(dh - 1, (uint32_t)((py + 0.5f) / 16.0f * dh));
+                const uint32_t c = e.rgba[(size_t)sy * dw + sx];
+                const float a = std::max(1e-3f, (c >> 24) / 255.0f);
+                auto u = [&](int sh) { return (uint32_t)std::min(255.0f, ((c >> sh) & 255u) / a + 0.5f); };
+                e.preview_rgb[py * 16 + px] = u(0) | u(8) << 8 | u(16) << 16 | 0xFF000000u;
+            }
+    }
     stbi_image_free(pixels);
     build_preview(e);
 
     std::string logged_name = e.name;
     entries.push_back(std::move(e));
-    std::printf("[alpha] loaded %s (%dx%d) as index %d\n",
-                logged_name.c_str(), w, h, count() - 1);
+    const AlphaEntry& le = entries.back();
+    std::printf("[alpha] loaded %s (%dx%d) as index %d%s\n", logged_name.c_str(), (int)le.w, (int)le.h,
+                count() - 1, le.is_decal() ? (le.own_alpha ? " — decal, own transparency" : " — decal, no transparency") : "");
     return count() - 1;
 }
 

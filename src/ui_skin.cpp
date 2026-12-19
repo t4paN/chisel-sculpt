@@ -724,7 +724,15 @@ void project_name(char* out, size_t n, const char* path) {
 
 // ---- Alpha swatch ------------------------------------------------------------
 // `bare`: no backing tile or inset; the stamp alone fills the square.
-void draw_alpha_preview(ImDrawList* dl, ImVec2 a, float size, const float* preview, bool bare = false) {
+// `rgb`: a decal's 16x16 colours (packed, R low); each cell is that colour scaled by
+// the preview's value, so the stamp's shape still reads. nullptr: the grey stamp.
+void draw_alpha_preview(ImDrawList* dl, ImVec2 a, float size, const float* preview, bool bare = false,
+                        const uint32_t* rgb = nullptr) {
+    auto tint = [rgb](int i, float v) {
+        const uint32_t c = rgb[i];
+        auto ch = [&](int sh) { return (int)(((c >> sh) & 255u) * v + 0.5f); };
+        return IM_COL32(ch(0), ch(8), ch(16), 255);
+    };
     if (!bare) {
         dl->AddRectFilled(a, ImVec2(a.x + size, a.y + size), g_dos ? cga::black : IM_COL32(0x0E, 0x0E, 0x11, 255),
                           rad(7.0f));
@@ -743,7 +751,8 @@ void draw_alpha_preview(ImDrawList* dl, ImVec2 a, float size, const float* previ
                 int g = (int)(v * 242.0f + 0.5f);
                 dl->AddRectFilled(ImVec2(a.x + inset + x * cell, a.y + inset + y * cell),
                                   ImVec2(a.x + inset + (x + 1) * cell, a.y + inset + (y + 1) * cell),
-                                  IM_COL32(g, g, (int)(g * 1.02f > 255 ? 255 : g * 1.02f), 255));
+                                  rgb ? tint(y * 16 + x, v)
+                                      : IM_COL32(g, g, (int)(g * 1.02f > 255 ? 255 : g * 1.02f), 255));
             }
         return;
     }
@@ -762,6 +771,7 @@ void draw_alpha_preview(ImDrawList* dl, ImVec2 a, float size, const float* previ
     }
     auto v = [&](int jx, int jy) { return preview[(jy >> 1) * 16 + (jx >> 1)]; };
     auto col = [&](int jx, int jy) {
+        if (rgb) return tint((jy >> 1) * 16 + (jx >> 1), std::max(0.0f, std::min(1.0f, v(jx, jy))));
         int c = (int)(std::max(0.0f, std::min(1.0f, v(jx, jy))) * 242.0f + 0.5f);
         return IM_COL32(c, c, std::min(255, (int)(c * 1.02f)), 255);
     };
@@ -1125,7 +1135,8 @@ SwatchSet alpha_set(const AlphaLibrary* lib, bool* plus, const char* plus_tip) {
     SwatchSet s;
     s.n = lib->count();
     s.draw = [lib](ImDrawList* dl, ImVec2 at, float size, int i, bool bare) {
-        draw_alpha_preview(dl, at, size, lib->get(i).preview, bare);
+        const AlphaEntry& e = lib->get(i);
+        draw_alpha_preview(dl, at, size, e.preview, bare, e.is_decal() ? e.preview_rgb : nullptr);
     };
     s.name = [lib](int i) { return lib->get(i).name.c_str(); };
     s.plus = plus;
@@ -1159,7 +1170,7 @@ SwatchSet shape_set(InputState& input) {
 // the tool says what a click does with it.
 enum class RailTool { Brush, Bucket, Picker, Stipple, Blend };
 bool alpha_picker_popup(InputState& input, const AlphaLibrary* alpha_lib, ImVec2 at, bool strip = false) {
-    return swatch_picker_popup(alpha_set(alpha_lib, &input.load_alpha_dialog_active, "Load a grayscale image"),
+    return swatch_picker_popup(alpha_set(alpha_lib, &input.load_alpha_dialog_active, "Load an image: grey makes an alpha, colour a decal"),
                                input.active_alpha, "##alphapick", "BRUSH ALPHA", at, strip);
 }
 bool pattern_picker_popup(InputState& input, ImVec2 at, bool strip = false) {
@@ -1799,7 +1810,9 @@ void rail(InputState& input, int win_h, const AlphaLibrary* alpha_lib) {
                                                 : alpha_picker_popup(input, alpha_lib, at, true); },
                  [&](ImDrawList* bg, ImVec2 c, float sz) {
                      int ai = std::max(0, std::min(active, lib->count() - 1));
-                     draw_alpha_preview(bg, ImVec2(c.x - sz * 0.5f, c.y - sz * 0.5f), sz, lib->get(ai).preview, true);
+                     const AlphaEntry& e = lib->get(ai);
+                     draw_alpha_preview(bg, ImVec2(c.x - sz * 0.5f, c.y - sz * 0.5f), sz, e.preview, true,
+                                        e.is_decal() ? e.preview_rgb : nullptr);
                  });
     }
 }
@@ -3179,7 +3192,8 @@ void y2k_left(InputState& in, int H, const AlphaLibrary* lib) {
         dl->AddRect(a, b, y2k::edge, 6.0f);
         int ai = std::max(0, std::min(in.active_alpha, lib->count() - 1));
         const AlphaEntry& ae = lib->get(ai);
-        draw_alpha_preview(dl, ImVec2((a.x + b.x) * 0.5f - 26, a.y + 10), 52.0f, ae.preview);
+        draw_alpha_preview(dl, ImVec2((a.x + b.x) * 0.5f - 26, a.y + 10), 52.0f, ae.preview, false,
+                           ae.is_decal() ? ae.preview_rgb : nullptr);
         if (hv) tooltip(a, b, TipSide::Right, ae.name.c_str(), nullptr);
         alpha_picker_popup(in, lib, ImVec2(kLeftW + 6.0f, y - 8.0f));
         y += 72 + 10;
@@ -3844,6 +3858,120 @@ void place_touch_mods(const InputState& input, int win_w, int win_h) {
 #endif
 }
 
+// ---- Decal: cursor billboard + toast ---------------------------------------------
+// While the paint brush holds a decal, a see-through copy of it rides the cursor at the
+// brush's size and turn, which is exactly how it will land (it projects straight from
+// the camera). The image lives in one 256x256 ImGui texture, the decal stretched into
+// it; the quad gives the aspect back. Rebuilt only when the decal or its shape changes.
+ImTextureData* g_decal_tex = nullptr;
+int g_decal_tex_idx = -1, g_decal_tex_shape = -1;
+
+void decal_billboard(const InputState& input, const AlphaLibrary* lib) {
+    const AlphaEntry& e = lib->get(input.active_alpha);
+    constexpr int kTex = 256;
+    if (!g_decal_tex) {
+        g_decal_tex = IM_NEW(ImTextureData)();
+        g_decal_tex->Create(ImTextureFormat_RGBA32, kTex, kTex);
+        ImGui::RegisterUserTexture(g_decal_tex);
+    }
+    if (g_decal_tex_idx != input.active_alpha || g_decal_tex_shape != e.shape) {
+        g_decal_tex_idx = input.active_alpha;
+        g_decal_tex_shape = e.shape;
+        const AlphaEntry* cut = (!e.own_alpha && e.shape > 0) ? &lib->get(e.shape) : nullptr;
+        if (cut && (cut->is_round || cut->data.empty())) cut = nullptr;
+        unsigned char* px = (unsigned char*)g_decal_tex->GetPixels();
+        for (int y = 0; y < kTex; y++)
+            for (int x = 0; x < kTex; x++) {
+                const uint32_t sx = std::min(e.w - 1, (uint32_t)((x + 0.5f) / kTex * e.w));
+                const uint32_t sy = std::min(e.h - 1, (uint32_t)((y + 0.5f) / kTex * e.h));
+                const uint32_t c = e.rgba[(size_t)sy * e.w + sx];
+                const float a = (c >> 24) / 255.0f;
+                float shape = a;
+                if (cut) {
+                    const uint32_t cx = std::min(cut->w - 1, (uint32_t)((x + 0.5f) / kTex * cut->w));
+                    const uint32_t cy = std::min(cut->h - 1, (uint32_t)((y + 0.5f) / kTex * cut->h));
+                    shape = cut->data[(size_t)cy * cut->w + cx];
+                }
+                unsigned char* o = px + ((size_t)y * kTex + x) * 4;
+                for (int k = 0; k < 3; k++)   // un-premultiply: the texture blends straight alpha
+                    o[k] = (unsigned char)std::min(255.0f, ((c >> (8 * k)) & 255u) / std::max(a, 1e-3f) + 0.5f);
+                o[3] = (unsigned char)(std::max(0.0f, std::min(1.0f, shape)) * 255.0f + 0.5f);
+            }
+        if (g_decal_tex->Status == ImTextureStatus_OK) {
+            ImTextureRect r = {0, 0, (unsigned short)kTex, (unsigned short)kTex};
+            g_decal_tex->Updates.resize(0);   // ImGui resets this list for its font atlas only
+            g_decal_tex->Updates.push_back(r);
+            g_decal_tex->UpdateRect = r;
+            g_decal_tex->SetStatus(ImTextureStatus_WantUpdates);
+        }
+    }
+    if (ImGui::GetIO().WantCaptureMouse) return;   // over a panel: no stamp lands there
+
+    const bool held = input.slider_mode != InputState::SliderMode::NONE;
+    const ImVec2 c(held ? (float)input.slider_start_x : (float)input.mouse_x,
+                   held ? (float)input.slider_start_y : (float)input.mouse_y);
+    // The longer side spans the brush's diameter, as in the paint kernel.
+    const float longest = (float)std::max(e.w, e.h), R = input.brush_size;
+    const float hu = R * e.w / longest, hv = R * e.h / longest;
+    const float cs = std::cos(input.decal_angle), sn = std::sin(input.decal_angle);
+    const ImVec2 tu(cs * hu, sn * hu), tv(-sn * hv, cs * hv);   // screen y runs down
+    auto corner = [&](float su, float sv) { return ImVec2(c.x + tu.x * su + tv.x * sv, c.y + tu.y * su + tv.y * sv); };
+    const ImVec2 p0 = corner(-1, -1), p1 = corner(1, -1), p2 = corner(1, 1), p3 = corner(-1, 1);
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    dl->AddImageQuad(g_decal_tex->GetTexRef(), p0, p1, p2, p3, ImVec2(0, 0), ImVec2(1, 0), ImVec2(1, 1),
+                     ImVec2(0, 1), IM_COL32(255, 255, 255, 160));
+    dl->AddQuad(p0, p1, p2, p3, IM_COL32(255, 255, 255, 70), 1.0f);
+}
+
+// Bottom centre, for as long as the paint brush holds a decal: what it is, how to turn
+// it, and (when the image has no transparency) a row of the plain alphas to cut its
+// shape with. Not a timed notification: it goes when the decal or the brush does.
+void decal_toast(InputState& input, const AlphaLibrary* lib, int win_w, int win_h) {
+    const AlphaEntry& e = lib->get(input.active_alpha);
+    const float y = (float)win_h - kEdge - 44.0f - 56.0f - 10.0f;   // just above the notifications
+    if (!begin_panel("##decalToast", ImVec2(win_w * 0.5f, y), ImVec2(0.5f, 1.0f), ImVec2(16, 10), 6.0f, 12.0f)) {
+        end_panel();
+        return;
+    }
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    char line[160];
+    std::snprintf(line, sizeof(line), "Decal: %s  \xC2\xB7  paints its own colours  \xC2\xB7  Shift+Q / E turn it",
+                  e.name.c_str());
+    ImVec2 ts = text_size(UiFont::Sans, 14.0f, line);
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    text_at(dl, UiFont::Sans, 14.0f, p, g_dos ? cga::light_green : kText, line);
+    ImGui::Dummy(ts);
+    const char* hint = "Sharper on denser mesh: paint sits on the vertices";
+    ImVec2 hs = text_size(UiFont::Sans, 12.0f, hint);
+    p = ImGui::GetCursorScreenPos();
+    text_at(dl, UiFont::Sans, 12.0f, p, kMuted, hint);
+    ImGui::Dummy(hs);
+    if (!e.own_alpha) {
+        // Shape: tile 0 is the whole rectangle (Round's slot), then every plain alpha.
+        p = ImGui::GetCursorScreenPos();
+        text_at(dl, UiFont::Sans, 12.0f, ImVec2(p.x, p.y + 8.0f), kMuted, "Shape");
+        ImGui::Dummy(ImVec2(text_size(UiFont::Sans, 12.0f, "Shape").x + 4.0f, 28.0f));
+        for (int i = 0; i < lib->count(); i++) {
+            const AlphaEntry& s = lib->get(i);
+            if (s.is_decal()) continue;
+            ImGui::SameLine();
+            ImGui::PushID(i);
+            const ImVec2 at = ImGui::GetCursorScreenPos();
+            if (ImGui::InvisibleButton("##shape", ImVec2(28, 28))) input.decal_shape_pick = i;
+            if (i == e.shape) dl->AddRectFilled(ImVec2(at.x - 2, at.y - 2), ImVec2(at.x + 30, at.y + 30), kAccent, rad(5.0f));
+            if (i == 0) {
+                dl->AddRectFilled(at, ImVec2(at.x + 28, at.y + 28), IM_COL32(0, 0, 0, 255));
+                dl->AddRectFilled(ImVec2(at.x + 6, at.y + 9), ImVec2(at.x + 22, at.y + 19), IM_COL32(236, 236, 240, 255));
+            } else {
+                draw_alpha_preview(dl, at, 28.0f, s.preview, true);
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", i == 0 ? "Whole image" : s.name.c_str());
+            ImGui::PopID();
+        }
+    }
+    end_panel();
+}
+
 void draw_modern_ui(InputState& input, int win_w, int win_h, const AlphaLibrary* alpha_lib,
                     MultiresInfo mres, const SkinStats& stats) {
     // DOS and Y2K don't bounce: neither era did.
@@ -3863,6 +3991,12 @@ void draw_modern_ui(InputState& input, int win_w, int win_h, const AlphaLibrary*
         options_panel(input, win_h);
         status_panel(input, win_w, win_h, stats, mres, std::max(g_brush_right, g_opts_right), bh);
         place_touch_mods(input, win_w, win_h);
+        ImGui::PopStyleVar();
+    }
+    if (input.decal_brush && alpha_lib->get(input.active_alpha).is_decal()) {
+        decal_billboard(input, alpha_lib);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+        decal_toast(input, alpha_lib, win_w, win_h);
         ImGui::PopStyleVar();
     }
 

@@ -21,7 +21,7 @@ struct ColorPaintParamsGPU {
     float    anchor_a[3];    float world_radius;     // 16
     float    anchor_b[3];    float hardness;         // 16
     float    paint_color[3]; float paint_strength;   // 16
-    uint32_t use_b; uint32_t vertex_count; float paint_alpha; uint32_t _pad1; // 16
+    uint32_t use_b; uint32_t vertex_count; float paint_alpha; uint32_t decal; // 16
 };
 static_assert(sizeof(ColorPaintParamsGPU) == 64, "color paint Params UBO must be 64 bytes");
 
@@ -62,12 +62,13 @@ bool ComputeState::init_color() {
         { BIND_DIRTY_VERTS,  gpu::Bind::StorageReadWrite, 0 },
         { BIND_ALPHA_TEX,    gpu::Bind::StorageRead,      0 },
         { BIND_ALPHA_PARAMS, gpu::Bind::Uniform,          48 },
+        { BIND_DECAL_TEX,    gpu::Bind::StorageRead,      0 },
         { BIND_BLOCK_LIST,   gpu::Bind::StorageRead,      0 },
         { BIND_DIRTY_REGION, gpu::Bind::Uniform,          sizeof(DirtyRegionGPU) },
         { BIND_PARAMS,       gpu::Bind::Uniform,          sizeof(ColorPaintParamsGPU) },
     };
     color_paint_pipeline = gpu::create_compute_pipeline(gpu_dev,
-                               gpu::embedded_shader("color_paint"), paint_layout, 9);
+                               gpu::embedded_shader("color_paint"), paint_layout, 10);
     if (!color_paint_pipeline.handle) {
         std::printf("[compute] color_paint pipeline failed to compile\n");
         return false;
@@ -133,6 +134,7 @@ void ComputeState::dispatch_color_paint(const ColorPaintParams& p, const gpu::Bu
     u.paint_color[0] = p.paint_r; u.paint_color[1] = p.paint_g; u.paint_color[2] = p.paint_b;
     u.paint_strength = p.paint_strength;
     u.paint_alpha = p.paint_a;
+    u.decal = p.decal && decal_loaded ? 1u : 0u;
     u.use_b = (uint32_t)p.use_b;
     u.vertex_count = vc;
     gpu::write_buffer(gpu_dev, color_paint_ubo, 0, &u, sizeof(u));
@@ -145,11 +147,12 @@ void ComputeState::dispatch_color_paint(const ColorPaintParams& p, const gpu::Bu
         { BIND_DIRTY_VERTS,  &smooth_dirty_ssbo, smooth_dirty_ssbo.size },
         { BIND_ALPHA_TEX,    &alpha_tex_ssbo,   (uint64_t)alpha_tex_w * alpha_tex_h * sizeof(float) },
         { BIND_ALPHA_PARAMS, &alpha_params_ubo, 48 },
+        { BIND_DECAL_TEX,    &decal_tex_ssbo,   decal_tex_ssbo.size },
         { BIND_BLOCK_LIST,   &block_list_ssbo,   block_list_ssbo.size },
         { BIND_DIRTY_REGION, &dirty_region_ubo,  sizeof(DirtyRegionGPU) },
         { BIND_PARAMS,       &color_paint_ubo, sizeof(ColorPaintParamsGPU) },
     };
-    gpu::BindGroup grp = gpu::create_bind_group(gpu_dev, color_paint_pipeline, bg, 9);
+    gpu::BindGroup grp = gpu::create_bind_group(gpu_dev, color_paint_pipeline, bg, 10);
 
     gpu::ComputeBatch b = gpu::begin_compute(gpu_dev);
     dispatch_blocks_or_full(b, color_paint_pipeline, grp, vc);

@@ -1270,7 +1270,7 @@ float BrushStroke::falloff(float dist, float radius, float hardness) const {
     return 1.0f - blend;
 }
 
-void BrushStroke::set_alpha_dab(DabContext& ctx, bool allow) {
+void BrushStroke::set_alpha_dab(DabContext& ctx, bool allow, bool decal) {
     // Round brush unless the calling brush supports alphas (draw/clay/stipple/mask/paint)
     // AND a stamp is selected AND uploaded (tex_w > 1 means the 1x1 dummy has been
     // replaced). Clay ignores the picker — it always stamps Square (the main loop
@@ -1283,6 +1283,23 @@ void BrushStroke::set_alpha_dab(DabContext& ctx, bool allow) {
     if (!enabled || anchor_world_radius <= 0.0f) {
         float t[3] = {1.0f, 0.0f, 0.0f}, b[3] = {0.0f, 1.0f, 0.0f};
         ctx.compute.set_alpha_frame(t, b, 0.0f, false);
+        return;
+    }
+
+    // A decal is projected from the camera, the way the cursor shows it: its frame is
+    // the screen's right and DOWN (image rows run top to bottom), turned by its angle
+    // and by Stipple's random spin. No surface tilt, no rake.
+    if (decal) {
+        float vm[16];
+        ctx.cam.get_view_matrix(vm);
+        Vec3 t = Vec3(vm[0], vm[4], vm[8]).normalized();
+        Vec3 b = (Vec3(vm[1], vm[5], vm[9]) * -1.0f).normalized();
+        const float a = ctx.input.decal_angle + stamp_spin, cs = std::cos(a), sn = std::sin(a);
+        const Vec3 tr = t * cs + b * sn;
+        b = b * cs - t * sn;
+        t = tr;
+        const float tf[3] = {t.x, t.y, t.z}, bf[3] = {b.x, b.y, b.z};
+        ctx.compute.set_alpha_frame(tf, bf, 0.5f / anchor_world_radius, true);
         return;
     }
 
@@ -2654,7 +2671,13 @@ void BrushStroke::apply_color_gpu(DabContext& ctx, float dab_x, float dab_y,
     }
     p.vertex_count = ctx.mesh.vertex_count();
 
-    set_alpha_dab(ctx, true);
+    // A decal stamps its own colours (erasing: in its shape). Its rectangle and depth
+    // window reach past the brush sphere (corners at up to sqrt(3) radii), so the
+    // kernel's outer gate and the block culling get the wider radius; the stamp's
+    // own size still comes from the real one, in the alpha frame.
+    p.decal = ctx.input.decal_brush && ctx.compute.decal_loaded;
+    if (p.decal) p.world_radius = anchor_world_radius * 1.74f;
+    set_alpha_dab(ctx, true, p.decal);
     ctx.compute.dispatch_color_paint(p, ctx.renderer.vbo_pos);
     composite_after_color_dab(ctx, p.vertex_count);
 

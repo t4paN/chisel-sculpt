@@ -7,7 +7,7 @@
 //
 // Bindings mirror the ComputeBinding enum in include/compute.h:
 //   0 positions (read)   6 dirty (read_write)   12 mask (read)
-//   28 color (read_write)                        63 params UBO (BIND_PARAMS)
+//   28 color (read_write)   55 decal (read)      63 params UBO (BIND_PARAMS)
 
 struct Params {
     anchor_a       : vec3<f32>,   // world_radius packs into .w
@@ -19,7 +19,7 @@ struct Params {
     use_b          : u32,
     vertex_count   : u32,
     paint_alpha    : f32,         // target coverage: 1 = paint, 0 = erase to transparent
-    _pad1          : u32,
+    decal          : u32,         // 1 = stamp the decal's own colours (see decal_sample)
 };
 
 struct DirtyRegion {
@@ -88,6 +88,59 @@ fn sample_alpha(rel : vec3<f32>, mirrored : u32) -> f32 {
 }
 // --- end shared brush-alpha stamp ---
 
+// Decal: the image's colours, premultiplied RGBA8, the same size as alpha_tex (which
+// holds its shape). Only this kernel reads it.
+@group(0) @binding(55) var<storage, read> decal_tex : array<u32>;
+fn decal_bilinear(u : f32, v : f32) -> vec4<f32> {
+    let W = i32(AP.tex_w);
+    let H = i32(AP.tex_h);
+    let fx = u * f32(W) - 0.5;
+    let fy = v * f32(H) - 0.5;
+    let x0i = i32(floor(fx));
+    let y0i = i32(floor(fy));
+    let tx = fx - f32(x0i);
+    let ty = fy - f32(y0i);
+    let x0 = clamp(x0i, 0, W - 1);
+    let y0 = clamp(y0i, 0, H - 1);
+    let x1 = clamp(x0i + 1, 0, W - 1);
+    let y1 = clamp(y0i + 1, 0, H - 1);
+    let c00 = unpack4x8unorm(decal_tex[y0 * W + x0]);
+    let c10 = unpack4x8unorm(decal_tex[y0 * W + x1]);
+    let c01 = unpack4x8unorm(decal_tex[y1 * W + x0]);
+    let c11 = unpack4x8unorm(decal_tex[y1 * W + x1]);
+    return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+}
+// A decal is projected straight along the view, as it shows on the cursor: tangent and
+// bitangent are the camera's right and down (turned by the decal's spin), so a slanted
+// surface stretches it like a projected sticker. The image's longer side spans the
+// brush diameter and the other keeps its ratio. Depth is cut at a brush radius in front
+// and behind, so it doesn't run through the whole model. Returns the colour (straight,
+// not premultiplied) and in .a how much lands: the shape, 0 outside the rectangle.
+fn decal_sample(rel : vec3<f32>, mirrored : u32) -> vec4<f32> {
+    var tang = AP.tangent;
+    var bitan = AP.bitangent;
+    if (mirrored != 0u) {
+        tang.x = -tang.x;
+        bitan.x = -bitan.x;
+    }
+    let half_d = 0.5 / max(AP.inv_diameter, 1e-12);
+    let depth = dot(rel, cross(tang, bitan));
+    if (abs(depth) > half_d) {
+        return vec4<f32>(0.0);
+    }
+    let W = f32(AP.tex_w);
+    let H = f32(AP.tex_h);
+    let longest = max(W, H);
+    let u = dot(rel, tang) * AP.inv_diameter * (longest / W) + 0.5;
+    let v = dot(rel, bitan) * AP.inv_diameter * (longest / H) + 0.5;
+    if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) {
+        return vec4<f32>(0.0);
+    }
+    let c = decal_bilinear(u, v);
+    let rgb = c.rgb / max(c.a, 1.0 / 255.0);
+    return vec4<f32>(min(rgb, vec3<f32>(1.0)), alpha_bilinear(u, v));
+}
+
 fn brush_falloff(dist : f32, radius : f32) -> f32 {
     let t = dist / radius;
     // 0 fades from the centre; the h^4 term steepens the top so max is a crisp core
@@ -110,8 +163,17 @@ fn try_paint(v : u32, anchor : vec3<f32>, vp : vec3<f32>, mirrored : u32) {
     if (dist >= P.world_radius) {
         return;
     }
-    var w = brush_falloff(dist, P.world_radius);
-    w = w * sample_alpha(vp - anchor, mirrored);
+    var w : f32;
+    var col = P.paint_color;
+    if (P.decal != 0u) {
+        // No falloff: the decal's own edges are its edge.
+        let s = decal_sample(vp - anchor, mirrored);
+        w = s.a;
+        col = s.rgb;
+    } else {
+        w = brush_falloff(dist, P.world_radius);
+        w = w * sample_alpha(vp - anchor, mirrored);
+    }
     if (w <= 0.0) {
         return;
     }
@@ -126,7 +188,7 @@ fn try_paint(v : u32, anchor : vec3<f32>, vp : vec3<f32>, mirrored : u32) {
     // lerp of all four channels toward the premultiplied target: (colour, 1) paints,
     // (0, 0) erases. On an opaque layer alpha stays 1 and this is the old rgb lerp.
     let old_rgba = unpack4x8unorm(color_buf[v]);
-    let target_c = vec4<f32>(P.paint_color * P.paint_alpha, P.paint_alpha);
+    let target_c = vec4<f32>(col * P.paint_alpha, P.paint_alpha);
     let pk_rgba  = pack4x8unorm(mix(old_rgba, target_c, a));
     if (pk_rgba == color_buf[v]) {
         return;

@@ -600,7 +600,7 @@ struct BrushStroke {
     // A no-op-equivalent (enabled=false) is written when no alpha is selected or the
     // calling brush doesn't support alphas (`allow` = false; only draw/mask/paint do),
     // so the round brush is preserved. Call once per dab, after set_anchor().
-    void set_alpha_dab(DabContext& ctx, bool allow);
+    void set_alpha_dab(DabContext& ctx, bool allow, bool decal = false);
 
 private:
     float falloff(float dist, float radius, float hardness) const;

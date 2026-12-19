@@ -359,6 +359,14 @@ struct InputState {
     int  active_alpha = 0;
     int  alpha_step = 0;   // pending Q/E steps through the alphas; main applies + wraps
     int  spin_step  = 0;   // pending Shift+Q/E 5-degree turns in Select mode; app_idle applies
+    // Decal (a colour image in the alpha pool, see AlphaEntry): decal_brush is set by
+    // the main loop each frame when the paint brush is stamping one; decal_angle is its
+    // turn on screen (Shift+Q/E, 5 degrees a press), radians, clockwise.
+    // decal_shape_pick: a one-frame request from the toast's picker, the plain alpha
+    // that cuts the decal's shape (0 = the full rectangle), -1 = none.
+    bool  decal_brush = false;
+    float decal_angle = 0.0f;
+    int   decal_shape_pick = -1;
     bool load_alpha_dialog_active = false;
     // Clay melt (0..1): how strongly clay pulls verts on the WRONG side of its plane
     // (proud on a build, sunk on a carve) back toward it. 0 (default) = ride over:

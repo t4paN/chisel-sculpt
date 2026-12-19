@@ -1286,7 +1286,7 @@ void draw_button_islands(InputState& input, int win_w, int win_h,
                 input.active_alpha = i;
         }
         ImGui::SameLine();
-        if (alpha_swatch("AlphaLoad", nullptr, "Load a grayscale image as a brush alpha", sw, false))
+        if (alpha_swatch("AlphaLoad", nullptr, "Load an image: grey makes a brush alpha, colour a decal", sw, false))
             input.load_alpha_dialog_active = true;
     }
 

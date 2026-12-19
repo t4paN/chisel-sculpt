@@ -17,6 +17,16 @@ struct AlphaEntry {
     std::vector<float> data;          // w*h, 0..1, row-major (empty when is_round)
     float              preview[256];  // 16x16 downsample for the toolbar swatch
     bool               is_round = false;
+    // Decal: a colour image. rgba is w*h packed RGBA8 (R in the low byte), the colour
+    // PREMULTIPLIED by the image's own alpha so bilinear sampling never drags in the
+    // (often black) colour of see-through pixels; data is that alpha (all 1 without
+    // one). The paint brush stamps these colours instead of the paint colour; every
+    // other brush only sees data, as a plain stamp.
+    std::vector<uint32_t> rgba;
+    uint32_t           preview_rgb[256];  // 16x16 colours for the swatch (decals only)
+    bool               own_alpha = false; // the image had transparency
+    int                shape = 0;         // no own alpha: a plain alpha's index cuts its shape (0 = the full rectangle)
+    bool is_decal() const { return !rgba.empty(); }
 };
 
 struct AlphaLibrary {
@@ -29,9 +39,10 @@ struct AlphaLibrary {
     // Populate index 0 (Round) + the procedural presets. Call once at startup.
     void init_builtins();
 
-    // Load a grayscale bitmap (any stb-supported format) as a new appended entry.
-    // Colour images are averaged to luminance. Returns the new index, or -1 on
-    // failure. `display_name` labels it in the picker (falls back to the filename).
+    // Load a bitmap (any stb-supported format) as a new appended entry. A grayscale
+    // image is an alpha (its luminance); one with colour is a decal (see AlphaEntry).
+    // Returns the new index, or -1 on failure. `display_name` labels it in the picker
+    // (falls back to the filename).
     int load_custom(const char* path, const char* display_name = nullptr);
 
     int count() const { return (int)entries.size(); }
