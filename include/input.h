@@ -432,6 +432,7 @@ struct InputState {
     UiSkin ui_skin      = UiSkin::MODERN;
     bool  ui_classic() const { return ui_skin == UiSkin::CLASSIC; }
     float ui_material   = 45.0f;
+    int   ui_accent     = 0;   // Modern skin's button colour: kAccents[] in ui_skin.cpp (0 = the violet, 9 of them)
     bool  ui_motion     = true;
     bool  ui_viewfinder = false;
     float ui_viewfinder_px = 1.5f;   // UV mode's mesh outline and brackets: line width

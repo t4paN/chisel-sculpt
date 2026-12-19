@@ -70,6 +70,28 @@ constexpr ImU32 amber = IM_COL32(0xFF, 0xB3, 0x47, 255), value = IM_COL32(0xFF, 
 constexpr ImU32 on_text = IM_COL32(0x2A, 0x15, 0x00, 255);
 }
 
+// Modern skin's accent (Appearance > Button colour). Index 0 is the original violet; the
+// rest run round the colour wheel from it and back, all at about its weight, so the
+// white icons and text on them read the same. Lighter and darker shades are derived.
+struct Accent { int r, g, b; const char* name; };
+// New colours go on the END (the index is what settings save); kAccentOrder lays the
+// row out round the wheel. Mint is the user's own (their mouse's tail-light green): far
+// lighter than the rest, so text on it gets less contrast than on the others.
+constexpr int kAccentCount = 9;
+const Accent kAccents[kAccentCount] = {
+    {0x76, 0x50, 0xE0, "Violet"}, {0x0F, 0x6A, 0xB4, "Aegean"}, {0x34, 0x7F, 0xE4, "Azure"},
+    {0x1E, 0x9A, 0xA6, "Teal"},   {0x2E, 0xA0, 0x6A, "Emerald"}, {0xD0, 0x4C, 0x96, "Rose"},
+    {0xA8, 0x4C, 0xD8, "Orchid"}, {0xE0, 0x78, 0x2E, "Orange"},  {0x2E, 0xE6, 0x7A, "Mint"},
+};
+const int kAccentOrder[kAccentCount] = {0, 1, 2, 3, 8, 4, 7, 5, 6};
+int g_accent = 0;   // which one the theme was last built with
+// t = 0: the accent itself; 1: white; negative darkens toward black.
+ImU32 accent_shade(float t, int alpha = 255) {
+    const Accent& a = kAccents[g_accent];
+    auto ch = [t](int c) { return (int)(t >= 0.0f ? c + (255 - c) * t : c * (1.0f + t) + 0.5f); };
+    return IM_COL32(ch(a.r), ch(a.g), ch(a.b), alpha);
+}
+
 void set_theme(bool dos, bool y2k = false) {
     g_dos = dos;
     g_y2k = y2k;
@@ -96,11 +118,11 @@ void set_theme(bool dos, bool y2k = false) {
         kMuted     = IM_COL32(0xA9, 0xA6, 0xB6, 255);
         kDim       = IM_COL32(0x9C, 0x99, 0xAA, 255);
         kStatus    = IM_COL32(0xC9, 0xC6, 0xD4, 255);
-        kAccent    = IM_COL32(0x76, 0x50, 0xE0, 255);
-        kAccentHi  = IM_COL32(0x8A, 0x68, 0xF0, 255);
-        kAccentLo  = IM_COL32(0x6B, 0x46, 0xD8, 255);
-        kTint      = IM_COL32(118, 80, 224, 82);     // toggles that are on
-        kTintText  = IM_COL32(0xE2, 0xD9, 0xFF, 255);
+        kAccent    = accent_shade(0.0f);
+        kAccentHi  = accent_shade(0.15f);
+        kAccentLo  = accent_shade(-0.07f);
+        kTint      = accent_shade(0.0f, 82);         // toggles that are on
+        kTintText  = accent_shade(0.82f);
         kBrush     = IM_COL32(0xF5, 0x9E, 0x3B, 255);
         kUnsaved   = IM_COL32(0xF5, 0xB2, 0x6B, 255);
         kAlert     = IM_COL32(0xFF, 0x8A, 0x80, 255);
@@ -663,7 +685,7 @@ bool chip(const char* label, bool on, float h = 30.0f, bool enabled = true) {
     }
     if (on) dl->AddRectFilled(a, b, kTint, 8.0f);
     else if (hovered) dl->AddRectFilled(a, b, IM_COL32(255, 255, 255, 18), 8.0f);
-    dl->AddRect(a, b, on ? IM_COL32(118, 80, 224, 140) : kBorder, 8.0f);
+    dl->AddRect(a, b, on ? accent_shade(0.0f, 140) : kBorder, 8.0f);
     text_at(dl, UiFont::Sans, 13.0f * s, ImVec2(c.x - ts.x * 0.5f * s, c.y - ts.y * 0.5f * s),
             on ? kTintText : enabled ? kText : kMuted, label);
     return clicked;
@@ -823,6 +845,20 @@ void end_skin_popup() {
 }
 
 // ---- Style -------------------------------------------------------------------
+// The ImGui colours that carry the accent: rerun alone when only the accent changes.
+void apply_accent_style() {
+    ImVec4* c = ImGui::GetStyle().Colors;
+    auto v = [](ImU32 u, float a) { ImVec4 f = ImGui::ColorConvertU32ToFloat4(u); f.w = a; return f; };
+    c[ImGuiCol_CheckMark]           = v(accent_shade(0.82f), 1.0f);
+    c[ImGuiCol_SliderGrab]          = v(accent_shade(0.15f), 1.0f);
+    c[ImGuiCol_SliderGrabActive]    = v(accent_shade(0.35f), 1.0f);
+    c[ImGuiCol_ButtonActive]        = v(accent_shade(0.0f), 0.55f);
+    c[ImGuiCol_Header]              = v(accent_shade(0.0f), 0.30f);
+    c[ImGuiCol_HeaderActive]        = v(accent_shade(0.0f), 0.45f);
+    c[ImGuiCol_TabSelected]         = v(accent_shade(0.0f), 0.40f);
+    c[ImGuiCol_TabSelectedOverline] = v(accent_shade(0.15f), 1.0f);
+}
+
 void apply_modern_style() {
     ImGuiStyle& s = ImGui::GetStyle();
     s.WindowRounding = 12.0f; s.PopupRounding = 12.0f; s.ChildRounding = 8.0f;
@@ -848,20 +884,13 @@ void apply_modern_style() {
     c[ImGuiCol_FrameBgActive]     = rgba(255, 255, 255, 0.17f);
     c[ImGuiCol_TitleBg]           = rgba(18, 18, 22, 1.0f);
     c[ImGuiCol_TitleBgActive]     = rgba(30, 28, 38, 1.0f);
-    c[ImGuiCol_CheckMark]         = rgba(0xE2, 0xD9, 0xFF, 1.0f);
-    c[ImGuiCol_SliderGrab]        = rgba(0x8A, 0x68, 0xF0, 1.0f);
-    c[ImGuiCol_SliderGrabActive]  = rgba(0xA6, 0x8B, 0xFF, 1.0f);
+    apply_accent_style();
     c[ImGuiCol_Button]            = rgba(255, 255, 255, 0.06f);
     c[ImGuiCol_ButtonHovered]     = rgba(255, 255, 255, 0.11f);
-    c[ImGuiCol_ButtonActive]      = rgba(118, 80, 224, 0.55f);
-    c[ImGuiCol_Header]            = rgba(118, 80, 224, 0.30f);
     c[ImGuiCol_HeaderHovered]     = rgba(255, 255, 255, 0.08f);
-    c[ImGuiCol_HeaderActive]      = rgba(118, 80, 224, 0.45f);
     c[ImGuiCol_Separator]         = rgba(255, 255, 255, 0.12f);
     c[ImGuiCol_Tab]               = rgba(255, 255, 255, 0.04f);
     c[ImGuiCol_TabHovered]        = rgba(255, 255, 255, 0.10f);
-    c[ImGuiCol_TabSelected]       = rgba(118, 80, 224, 0.40f);
-    c[ImGuiCol_TabSelectedOverline] = rgba(0x8A, 0x68, 0xF0, 1.0f);
     c[ImGuiCol_ScrollbarBg]       = rgba(0, 0, 0, 0.0f);
     c[ImGuiCol_ScrollbarGrab]     = rgba(255, 255, 255, 0.14f);
     c[ImGuiCol_ModalWindowDimBg]  = rgba(8, 8, 10, 0.55f);
@@ -3619,6 +3648,14 @@ void ui_skin_begin_frame(const InputState& input) {
     }
     InputState::UiSkin want = g_fonts[0] ? input.ui_skin : InputState::UiSkin::CLASSIC;
     if (want == InputState::UiSkin::DOS && !g_bitmap_font) want = InputState::UiSkin::MODERN;
+    const int accent = std::max(0, std::min(kAccentCount - 1, input.ui_accent));
+    if (accent != g_accent) {
+        g_accent = accent;
+        if (g_active_skin == InputState::UiSkin::MODERN && want == InputState::UiSkin::MODERN) {
+            set_theme(false);
+            apply_accent_style();
+        }
+    }
     if (want != g_active_skin) {
         // Keep the app's own non-colour tweaks (hover delays) across the swap.
         float hn = s.HoverDelayNormal, hs = s.HoverDelayShort;
@@ -3792,9 +3829,30 @@ void draw_appearance_menu_items(InputState& input) {
         viewfinder_menu_rows(input, 268.0f);
     if (input.ui_skin != InputState::UiSkin::MODERN) return;
 
+    const float w = 268.0f;
+    {   // Button colour: the swatches in a row, round the wheel, the picked one ringed.
+        ImGui::TextUnformatted("Button colour");
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const float sw = 26.0f, gap = (w - kAccentCount * sw) / (kAccentCount - 1);
+        for (int j = 0; j < kAccentCount; j++) {
+            const int i = kAccentOrder[j];
+            if (j) ImGui::SameLine(0.0f, gap);
+            ImGui::PushID(i);
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            if (ImGui::InvisibleButton("##accent", ImVec2(sw, sw))) input.ui_accent = i;
+            const bool hov = ImGui::IsItemHovered();
+            const Accent& a = kAccents[i];
+            dl->AddRectFilled(p, ImVec2(p.x + sw, p.y + sw), IM_COL32(a.r, a.g, a.b, 255), 7.0f);
+            if (i == input.ui_accent)
+                dl->AddRect(ImVec2(p.x - 3, p.y - 3), ImVec2(p.x + sw + 3, p.y + sw + 3), IM_COL32(255, 255, 255, 230), 9.0f, 0, 2.0f);
+            else if (hov)
+                dl->AddRect(ImVec2(p.x - 2, p.y - 2), ImVec2(p.x + sw + 2, p.y + sw + 2), IM_COL32(255, 255, 255, 90), 8.0f, 0, 1.0f);
+            if (hov) ui_skin_menu_tip("%s", a.name);
+            ImGui::PopID();
+        }
+    }
     const float m = input.ui_material;
     const char* mname = m < 20.0f ? "Clear" : (m < 75.0f ? "Tinted" : "Solid");
-    const float w = 268.0f;
     ImGui::TextUnformatted("Panel material");
     ImGui::SameLine(w - ImGui::CalcTextSize(mname).x + ImGui::GetStyle().WindowPadding.x * 0.0f);
     ImFont* mono = ui_skin_font(UiFont::Mono);

@@ -213,6 +213,7 @@ std::string serialize(const InputState& in) {
     append_kv(s, "show_fps",            in.show_fps);
     append_kv(s, "ui_skin",             (int)in.ui_skin);
     append_kv(s, "ui_material",         in.ui_material);
+    append_kv(s, "ui_accent",           in.ui_accent);
     append_kv(s, "ui_motion",           in.ui_motion);
     append_kv(s, "ui_viewfinder",       in.ui_viewfinder);
     append_kv(s, "ui_viewfinder_px",    in.ui_viewfinder_px);
@@ -395,6 +396,10 @@ void apply_global_key(InputState& in, const std::string& key, const std::string&
                 break;
             }
         }
+    }
+    else if (key == "ui_accent") {
+        int k = (int)std::strtol(val.c_str(), nullptr, 10);
+        if (k >= 0 && k < 9) in.ui_accent = k;   // kAccentCount, ui_skin.cpp
     }
     else if (key == "ui_skin") {
         int k = (int)std::strtol(val.c_str(), nullptr, 10);
@@ -606,6 +611,7 @@ void settings_reset(InputState& input) {
     input.browse_default_dir = fresh.browse_default_dir;
     input.ui_skin            = fresh.ui_skin;
     input.ui_material        = fresh.ui_material;
+    input.ui_accent          = fresh.ui_accent;
     input.ui_motion          = fresh.ui_motion;
     input.ui_viewfinder      = fresh.ui_viewfinder;
     input.ui_viewfinder_px   = fresh.ui_viewfinder_px;

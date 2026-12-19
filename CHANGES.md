@@ -2,6 +2,9 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-19 — Button colours
+- Burger menu > Appearance (Modern skin) has a row of nine button colours: Violet (the default), Aegean, Azure, Teal, Mint, Emerald, Orange, Rose, Orchid. The pick tints buttons, toggles, sliders, tabs and checkmarks, and is saved with the settings.
+
 ## 2026-12-19 — File menu: Open, Save As, Save numbered copy
 - The filename menu top left now lists Open, Save, Save As and Save numbered copy, each with its shortcut, instead of Save alone with Ctrl held for Save As.
 
