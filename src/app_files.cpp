@@ -1068,9 +1068,43 @@ void app_files_frame(App& a) {
         // level's positions (raw float32: all x, then y, then z), so two builds or two
         // settings can be checked for making the same sculpt, not just the same speed.
         static bool stroke_dumped = false;
+        // CHISEL_AUTO_STROKE_UNDO=1: before the dump, Ctrl+Z once, write <dump>.undo.obj, Ctrl+Shift+Z once, then
+        // the dump as usual (the redone mesh): undo / redo of a dyntopo stroke checked against before / after.
+        static int undo_phase = 0;
+        if (!stroke_dumped && bench::auto_stroke_done() && multires && std::getenv("CHISEL_AUTO_STROKE_UNDO")
+            && undo_phase < 40) {
+            input.wake_requested = true;
+            ++undo_phase;
+            if (undo_phase == 1) input.undo_requested = true;
+            if (undo_phase == 15) {
+                const char* dp = std::getenv("CHISEL_AUTO_STROKE_DUMP");
+                std::string up = std::string(dp ? dp : "stroke.obj") + ".undo.obj";
+                scene.materialize_active_cpu();
+                if (FILE* f = std::fopen(up.c_str(), "w")) {
+                    const Mesh& m = scene.active_entity().mesh;
+                    m.write_obj(f, "undo", 0);
+                    std::fclose(f);
+                    std::printf("[auto-stroke] undone: wrote %u verts, %u tris to %s\n", m.vertex_count(), m.tri_count(), up.c_str());
+                }
+            }
+            if (undo_phase == 20) input.redo_requested = true;
+            if (undo_phase < 40) return;
+        }
         if (!stroke_dumped && bench::auto_stroke_done() && multires) {
             stroke_dumped = true;
-            if (const char* dp = std::getenv("CHISEL_AUTO_STROKE_DUMP")) {
+            const char* dp = std::getenv("CHISEL_AUTO_STROKE_DUMP");
+            const size_t dl = dp ? std::strlen(dp) : 0;
+            if (dl > 4 && !std::strcmp(dp + dl - 4, ".obj")) {   // ...or the mesh as an OBJ (topology too: dyntopo)
+                scene.materialize_active_cpu();
+                if (FILE* f = std::fopen(dp, "w")) {
+                    const Mesh& m = scene.active_entity().mesh;
+                    m.write_obj(f, "stroke", 0);
+                    std::fclose(f);
+                    std::printf("[auto-stroke] wrote %u verts, %u tris to %s\n", m.vertex_count(), m.tri_count(), dp);
+                }
+                dp = nullptr;
+            }
+            if (dp) {
                 scene.materialize_active_cpu();
                 std::vector<float> surf;
                 top_surface(surf);
@@ -1079,6 +1113,11 @@ void app_files_frame(App& a) {
                 if (f) std::fclose(f);
                 std::printf("[auto-stroke] dumped %zu verts to %s%s\n", surf.size() / 3, dp,
                             wrote == surf.size() ? "" : " (WRITE FAILED)");
+            }
+            if (std::getenv("CHISEL_AUTO_STROKE_UNDO")) {   // ran with the window held open: done now
+                std::fflush(stdout);
+                debug_console::pump();
+                std::_Exit(0);
             }
         }
     }

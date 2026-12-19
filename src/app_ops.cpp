@@ -32,6 +32,7 @@
 #include "scene_snapshot.h"
 #include "object_xform.h"
 #include "quad_dyntopo.h"
+#include "tri_dyntopo.h"
 #include "patch_layout.h"
 #if defined(CHISEL_LAYOUT_GPU_APP) || defined(CHISEL_LAYOUT_GPU_WEB)
 #include "layout_gpu.h"
@@ -1878,6 +1879,25 @@ void app_ops_remesh_and_merge(App& a) {
 namespace {
 quad_dyntopo::Cache g_qdt;
 bool g_qdt_ok = false;   // this stroke's pen-down found a mesh it can refine
+// Tri dyntopo (tri_dyntopo.h): the dyntopo switch on a triangle mesh (anything that isn't mostly quads), or on any
+// mesh with CHISEL_TDT=1. Each vertex's edge length before any stroke, kept while the mesh it was measured on is.
+struct TriCache {
+    std::vector<float> ref;
+    bool valid = false;
+    uint32_t entity = 0, vc = 0, tc = 0, topo = 0;
+};
+TriCache g_tdt;
+bool g_tdt_on = false;   // this stroke's pen-down chose the triangle path
+}
+static void app_tri_dyntopo_after_stroke(App& a);
+
+// Mostly quads (half its triangles paired, or more): quad dyntopo's. Anything else is a triangle mesh.
+static bool mesh_is_quads(const Mesh& m) {
+    std::vector<int32_t> mate;
+    if (!m.quad_mates(mate)) return false;
+    size_t paired = 0;
+    for (int32_t x : mate) paired += x >= 0;
+    return paired * 2 >= mate.size();
 }
 
 void app_topology_changed(App& a) {
@@ -1968,16 +1988,39 @@ void app_quad_dyntopo_pen_down(App& a) {
     auto& input = a.input;
     auto& scene = a.scene;
     g_qdt_ok = false;
+    g_tdt_on = false;
     if (input.interaction_mode != InputState::InteractionMode::EDIT || input.paint_mode) return;
     MeshEntity& ent = scene.active_entity();
     const char* why = nullptr;
     const MultiresStack& mr = ent.multires;
     if (mr.locked && (!mr.disp.empty() || mr.current_level != mr.base_level))
-        why = "Quad dyntopo: not on a mesh with subdivision levels";
+        why = "Dyntopo: not on a mesh with subdivision levels";
     else if (ent.mesh.has_uv() || ent.mesh.texture || ent.mesh.normal_map)
-        why = "Quad dyntopo: not on a mesh with UVs";
+        why = "Dyntopo: not on a mesh with UVs";
+    else if (!ent.mesh.paint_layers.empty())
+        why = "Dyntopo: not on a mesh with paint layers yet";
     if (!why) {
         scene.materialize_active_cpu();
+        static const bool force_tri = std::getenv("CHISEL_TDT") && std::atoi(std::getenv("CHISEL_TDT")) != 0;
+        if (force_tri || !mesh_is_quads(ent.mesh)) {
+            // the triangle path: (re)measure each vertex's edge length if the mesh isn't the one it was measured on
+            Mesh& m = ent.mesh;
+            if (!g_tdt.valid || g_tdt.entity != ent.id || g_tdt.vc != m.vertex_count() || g_tdt.tc != m.tri_count()
+                || g_tdt.topo != m.topo_version || g_tdt.ref.size() < m.vertex_count()) {
+                const auto t0 = std::chrono::steady_clock::now();
+                if (m.vert_tri_offset.size() != size_t(m.vertex_count()) + 1) m.build_adjacency();
+                tri_dyntopo::MeshView mv;
+                mv.x = m.pos_x.data(); mv.y = m.pos_y.data(); mv.z = m.pos_z.data(); mv.vc = m.vertex_count();
+                mv.idx = m.indices.data(); mv.tc = m.tri_count();
+                tri_dyntopo::measure_ref(mv, g_tdt.ref);
+                g_tdt.valid = true; g_tdt.entity = ent.id; g_tdt.vc = m.vertex_count(); g_tdt.tc = m.tri_count();
+                g_tdt.topo = m.topo_version;
+                std::printf("[tri-dyntopo] measured %u verts' edge lengths (%.1f ms)\n", m.vertex_count(),
+                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            }
+            g_tdt_on = true;
+            return;
+        }
         g_qdt_ok = quad_dyntopo::cache_ensure(g_qdt, ent.mesh, ent.id, why);
     }
     if (why) {
@@ -1992,6 +2035,7 @@ void app_quad_dyntopo_pen_down(App& a) {
 }
 
 void app_quad_dyntopo_after_smooth(App& a) {
+    g_tdt_on = false;   // tri: a Smooth stroke evens triangles out, nothing to refine
     if (!g_qdt_ok) return;
     g_qdt_ok = false;
     MeshEntity& ent = a.scene.active_entity();
@@ -2100,6 +2144,7 @@ static void qdt_finish(App& a, QdtRun& r) {
 void app_quad_dyntopo_after_stroke(App& a) {
     auto& input = a.input;
     auto& scene = a.scene;
+    if (g_tdt_on) { g_tdt_on = false; app_tri_dyntopo_after_stroke(a); return; }
     if (!g_qdt_ok) return;
     g_qdt_ok = false;
     UndoStack& undo = scene.active_undo();
@@ -2235,4 +2280,161 @@ void app_quad_dyntopo_poll(App& a) {
         if (secs > 0.25) std::printf("[quad-dyntopo]   laid in the background: %.2f s from pen-up to written back\n", secs);
     }
     qdt_finish(a, *run);
+}
+
+// ---- Tri dyntopo ------------------------------------------------------------------------------------------------
+// Pen-up on a triangle mesh: what the stroke stretched is remeshed in place (tri_dyntopo.cpp) and written as one
+// TOPO undo entry riding on the stroke's, like quad dyntopo's. Fast enough to run right here on the main thread
+// (a stroke's few thousand triangles: a few ms), on every platform.
+static void app_tri_dyntopo_after_stroke(App& a) {
+    auto& input = a.input;
+    auto& scene = a.scene;
+    UndoStack& undo = scene.active_undo();
+    const UndoEntry* top = undo.peek_undo();
+    if (!top || top->kind != UndoEntry::Kind::STROKE) return;      // a paint or mask stroke
+    MeshEntity& ent = scene.active_entity();
+    Mesh& m = ent.mesh;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<uint32_t> touched;
+    scene.materialize_active_cpu(&touched);
+    if (touched.empty()) touched = top->verts;
+    const double ms_pull = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (!g_tdt.valid || g_tdt.entity != ent.id || g_tdt.ref.size() < m.vertex_count()) return;
+    if (m.vert_tri_offset.size() != size_t(m.vertex_count()) + 1) m.build_adjacency();
+
+    tri_dyntopo::Params p;
+    p.size = input.quad_dyntopo_size / 1.2f;   // the meter's 50% (x1.2 for quads) = x1: what stretched, at the mesh's own density
+    if (const char* e = std::getenv("CHISEL_TDT_SIZE")) p.size = float(std::atof(e));
+    if (const char* e = std::getenv("CHISEL_TDT_ROUNDS")) p.rounds = std::atoi(e);
+    tri_dyntopo::MeshView mv;
+    mv.x = m.pos_x.data(); mv.y = m.pos_y.data(); mv.z = m.pos_z.data(); mv.vc = m.vertex_count();
+    mv.idx = m.indices.data(); mv.tc = m.tri_count();
+    mv.vt_off = m.vert_tri_offset.data(); mv.vt_list = m.vert_tri_list.data();
+    mv.mask = m.mask.size() == m.vertex_count() ? m.mask.data() : nullptr;
+    tri_dyntopo::Result r;
+    tri_dyntopo::Stats st;
+    const bool changed = tri_dyntopo::remesh_region(mv, g_tdt.ref, touched, p, r, st);
+    std::printf("[tri-dyntopo] stroke touched %zu verts: %d tris (%d rim verts) -> %d | %d splits, %d collapses (%d refused), "
+                "%d flips | +%d -%d verts%s | %.1f ms (cut %.1f, remesh %.1f, snap %.1f), pull %.1f ms\n",
+                touched.size(), st.region_tris, st.pinned, st.tris_out, st.splits, st.collapses, st.refused_collapse,
+                st.flips, st.verts_added, st.verts_gone, st.capped ? " CAPPED" : "", st.ms, st.ms_cut, st.ms_remesh,
+                st.ms_project, ms_pull);
+    if (!changed) return;
+
+    // ---- the TopoPatch: removed slots take the new triangles, more go on the end; slots left over are filled
+    // from the end of the list, which then shrinks
+    const auto t1 = std::chrono::steady_clock::now();
+    const uint32_t vc0 = m.vertex_count(), tc0 = m.tri_count();
+    if (m.quad_diag.size() != tc0) m.quad_diag.assign(tc0, 0xFF);   // no quads: the same as no list, sized for the patch
+    const size_t nn = r.tris.size() / 3;
+    std::vector<uint32_t> idx1;             // the new list's rows for the slots that change
+    std::vector<uint8_t>  qd1;
+    std::vector<uint32_t> slots;
+    const std::vector<uint32_t>& freed = r.removed_slots;   // ascending
+    uint32_t tc1 = tc0;
+    {
+        size_t k = 0;
+        for (size_t i = 0; i < freed.size() && k < nn; ++i, ++k) {
+            slots.push_back(freed[i]);
+            idx1.insert(idx1.end(), {r.tris[3 * k], r.tris[3 * k + 1], r.tris[3 * k + 2]});
+            qd1.push_back(0xFF);
+        }
+        if (k < nn) {   // more than went: on the end
+            for (; k < nn; ++k) {
+                slots.push_back(tc1++);
+                idx1.insert(idx1.end(), {r.tris[3 * k], r.tris[3 * k + 1], r.tris[3 * k + 2]});
+                qd1.push_back(0xFF);
+            }
+        } else if (nn < freed.size()) {   // fewer: the list shrinks, rows past its new end move into the holes below it
+            const std::vector<uint32_t> holes(freed.begin() + nn, freed.end());   // ascending
+            tc1 = tc0 - uint32_t(holes.size());
+            std::vector<char> gone(tc0 - tc1, 0);
+            for (uint32_t h : holes) if (h >= tc1) gone[h - tc1] = 1;
+            uint32_t src = tc1;
+            for (uint32_t dst : holes) {
+                if (dst >= tc1) break;
+                while (gone[src - tc1]) ++src;
+                slots.push_back(dst);
+                idx1.insert(idx1.end(), {m.indices[3 * size_t(src)], m.indices[3 * size_t(src) + 1], m.indices[3 * size_t(src) + 2]});
+                qd1.push_back(m.quad_diag[src]);
+                ++src;
+            }
+        }
+    }
+    auto patch = std::make_shared<quad_dyntopo::TopoPatch>();
+    quad_dyntopo::TopoPatch& tp = *patch;
+    tp.vc0 = vc0; tp.vc1 = vc0 + uint32_t(r.add_pos.size() / 3); tp.tc0 = tc0; tp.tc1 = tc1;
+    {   // slots in ascending order, and every slot past the shorter count in it (topo_patch_apply's rule)
+        std::vector<size_t> ord(slots.size());
+        for (size_t i = 0; i < ord.size(); ++i) ord[i] = i;
+        std::sort(ord.begin(), ord.end(), [&](size_t x, size_t y) { return slots[x] < slots[y]; });
+        for (size_t i : ord) {
+            const uint32_t sl = slots[i];
+            tp.slots.push_back(sl);
+            for (int k = 0; k < 3; ++k) {
+                tp.idx0.push_back(sl < tc0 ? m.indices[3 * size_t(sl) + k] : 0);
+                tp.idx1.push_back(sl < tc1 ? idx1[3 * i + k] : 0);
+            }
+            tp.qd0.push_back(sl < tc0 ? m.quad_diag[sl] : 0xFF);
+            tp.qd1.push_back(sl < tc1 ? qd1[i] : 0xFF);
+        }
+        // rows cut off the end (tc1 < tc0) that no move touched: still in the patch, so undo puts them back
+        if (tc1 < tc0) {
+            std::vector<char> in(tc0 - tc1, 0);
+            for (uint32_t sl : tp.slots) if (sl >= tc1 && sl < tc0) in[sl - tc1] = 1;
+            for (uint32_t sl = tc1; sl < tc0; ++sl) if (!in[sl - tc1]) {
+                tp.slots.push_back(sl);
+                for (int k = 0; k < 3; ++k) { tp.idx0.push_back(m.indices[3 * size_t(sl) + k]); tp.idx1.push_back(0); }
+                tp.qd0.push_back(m.quad_diag[sl]); tp.qd1.push_back(0xFF);
+            }
+        }
+    }
+    for (size_t i = 0; i < r.moved.size(); ++i) {
+        const uint32_t v = r.moved[i];
+        tp.moved.push_back(v);
+        tp.moved0.insert(tp.moved0.end(), {m.pos_x[v], m.pos_y[v], m.pos_z[v]});
+        tp.moved1.insert(tp.moved1.end(), {r.moved_pos[3 * i], r.moved_pos[3 * i + 1], r.moved_pos[3 * i + 2]});
+    }
+    const size_t na = r.add_pos.size() / 3;
+    const bool has_c = m.color.size() == vc0, has_m = m.mask.size() == vc0, has_d = m.density.size() == vc0;
+    tp.add_pos = r.add_pos;
+    if (has_c) tp.add_color.resize(na);
+    if (has_m) tp.add_mask.resize(na);
+    if (has_d) tp.add_density.resize(na);
+    for (size_t i = 0; i < na; ++i) {
+        const uint32_t* c = &r.add_src[3 * i];
+        const float* w = &r.add_bary[3 * i];
+        if (has_c) {
+            float ch[4] = {0, 0, 0, 0};
+            for (int k = 0; k < 3; ++k)
+                for (int j = 0; j < 4; ++j) ch[j] += w[k] * float((m.color[c[k]] >> (8 * j)) & 0xFF);
+            uint32_t col = 0;
+            for (int j = 0; j < 4; ++j) col |= uint32_t(std::min(255.0f, std::max(0.0f, ch[j] + 0.5f))) << (8 * j);
+            tp.add_color[i] = col;
+        }
+        if (has_m) { float mk = 0; for (int k = 0; k < 3; ++k) mk += w[k] * m.mask[c[k]]; tp.add_mask[i] = mk; }
+        if (has_d) { float dn = 0; for (int k = 0; k < 3; ++k) dn += w[k] * m.density[c[k]]; tp.add_density[i] = dn; }
+    }
+    const double ms_patch = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+    const auto t2 = std::chrono::steady_clock::now();
+    quad_dyntopo::topo_patch_apply(m, tp, true);
+    const int level = ent.multires.base_level;
+    ent.multires = MultiresStack{};
+    multires_stack_init_from_lock(ent.multires, m, level, false);
+    UndoEntry e;
+    e.kind          = UndoEntry::Kind::TOPO;
+    e.topo          = patch;
+    e.with_previous = true;      // one Ctrl+Z takes it and the stroke under it
+    e.level         = level;
+    undo.push(std::move(e));
+    scene.mark_edited();
+    app_topology_changed(a);
+    // the new vertices' edge lengths before any stroke = their parents'; the cache follows the mesh it now is
+    Mesh& m2 = scene.active_mesh();
+    g_tdt.ref.resize(vc0);
+    g_tdt.ref.insert(g_tdt.ref.end(), r.add_ref.begin(), r.add_ref.end());
+    g_tdt.vc = m2.vertex_count(); g_tdt.tc = m2.tri_count(); g_tdt.topo = m2.topo_version;
+    std::printf("[tri-dyntopo]   %u v / %u t -> %u v / %u t | patch %.1f ms, write + refresh %.1f ms, undo %zu KB\n",
+                vc0, tc0, m2.vertex_count(), m2.tri_count(), ms_patch,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t2).count(), tp.bytes() >> 10);
 }

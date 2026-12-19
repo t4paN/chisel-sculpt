@@ -1,0 +1,68 @@
+#pragma once
+// Tri dyntopo: after a sculpt stroke, the triangles it stretched are remeshed in place with the tri remesher's
+// rules (split long edges, collapse squeezed ones, flip toward valence 6, slide tangentially and snap back onto the
+// sculpted surface), on a cut-out of just the stroke's triangles. The cut-out's rim is pinned, so it sews back
+// edge for edge: no band, no stitch.
+//
+// What counts as long: each vertex keeps `ref`, the length of its edges before any stroke (new vertices take
+// their parents'). An edge splits past split_hi x size x ref. So by default (size 1) only what the stroke
+// stretched gets triangles, at the density the mesh already had there, and the crown of a stroke, which barely
+// stretches, keeps its own. size < 1 asks for finer triangles than the mesh had (brushing adds detail, up to a
+// point it reaches and stops at); size > 1 only refines what stretched well past that.
+// An edge collapses only once it was squeezed: shorter than collapse_lo x its ref AND than 0.8 x the target. A
+// stroke never coarsens what it didn't squeeze.
+#include <cstdint>
+#include <vector>
+
+namespace tri_dyntopo {
+
+struct Params {
+    float size        = 1.0f;    // target edge length = size x ref
+    float split_hi    = 1.33f;   // split edges longer than this x target
+    float collapse_lo = 0.5f;    // collapse edges shorter than this x their ref (and than 0.8 x target)
+    int   rounds      = 4;       // split / collapse / flip / relax rounds
+    int   relax_iters = 2;       // tangential slides per round
+    int   max_new     = 400000;  // never add more vertices than this in one go
+    bool  project     = true;    // snap moved vertices back onto the sculpted surface (keeps detail)
+};
+
+struct Stats {
+    int region_tris = 0, region_verts = 0, pinned = 0;
+    int splits = 0, collapses = 0, flips = 0, refused_collapse = 0;
+    int tris_out = 0, verts_added = 0, verts_gone = 0;
+    double ms = 0, ms_cut = 0, ms_remesh = 0, ms_project = 0;
+    bool capped = false;
+};
+
+// Read-only view of the whole mesh (the app's SOA arrays, or a harness's).
+struct MeshView {
+    const float* x = nullptr; const float* y = nullptr; const float* z = nullptr;
+    uint32_t vc = 0;
+    const uint32_t* idx = nullptr; uint32_t tc = 0;
+    const uint32_t* vt_off = nullptr; const uint32_t* vt_list = nullptr;   // vertex -> triangles (CSR)
+    const float* mask = nullptr;   // optional, 0..1 per vertex: 0.5 and up is never touched
+};
+
+// What to write: triangle slots taken out and the triangles that replace them (global ids; ids from vc0 on are
+// new vertices), the new vertices (position, and where they sit on the old surface: three old vertices and their
+// weights, for colour / mask / density), old vertices that moved, and old vertices no triangle uses any more.
+struct Result {
+    std::vector<uint32_t> removed_slots;   // ascending
+    std::vector<uint32_t> tris;            // 3 per new triangle
+    std::vector<float>    add_pos;         // xyz per new vertex (ids vc0, vc0+1, ...)
+    std::vector<uint32_t> add_src;         // 3 per new vertex: the old triangle's corners it landed on
+    std::vector<float>    add_bary;        // 3 per new vertex: their weights
+    std::vector<float>    add_ref;         // per new vertex: its ref
+    std::vector<uint32_t> moved;           // old ids
+    std::vector<float>    moved_pos;       // xyz each
+    std::vector<uint32_t> gone;            // old ids with no triangle left
+};
+
+// `ref`: per vertex of m (may be longer). `touched`: what the stroke moved. False = nothing to change.
+bool remesh_region(const MeshView& m, const std::vector<float>& ref, const std::vector<uint32_t>& touched,
+                   const Params& p, Result& out, Stats& st);
+
+// Mean length of each vertex's edges (0 for a vertex with none).
+void measure_ref(const MeshView& m, std::vector<float>& ref);
+
+}  // namespace tri_dyntopo
