@@ -537,7 +537,8 @@ struct InputState {
     bool     qdt_collapse_confirm_pending = false;
     bool     qdt_collapse_requested = false;
     int      qdt_collapse_level = 0;      // for the prompt: the level that stays
-    uint32_t qdt_collapse_quads = 0;      // ...and its quads
+    uint32_t qdt_collapse_quads = 0;      // ...and its quads (triangles when qdt_collapse_tris)
+    bool     qdt_collapse_tris = false;   // a triangle mesh: tri dyntopo
     bool reset_settings_requested = false;
     bool drop_level_requested = false;
 

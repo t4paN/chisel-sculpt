@@ -443,7 +443,7 @@ void draw_reset_confirm(TextOverlay& text, int win_w, int win_h) {
 }
 
 // Quad dyntopo's first stroke on a mesh with levels: collapse them at this one? (Classic skin)
-void draw_qdt_collapse_confirm(TextOverlay& text, int level, uint32_t quads, int levels_to_bake, int win_w, int win_h) {
+void draw_qdt_collapse_confirm(TextOverlay& text, int level, uint32_t quads, bool tris, int levels_to_bake, int win_w, int win_h) {
     text.draw_panel(0, 0, (float)win_w, (float)win_h,
                    win_w, win_h, 0.0f, 0.0f, 0.0f, 0.5f);
     const char* msg = "Collapse subdiv levels? (Y/N)";
@@ -451,7 +451,8 @@ void draw_qdt_collapse_confirm(TextOverlay& text, int level, uint32_t quads, int
     text.draw_text(msg, cx - std::strlen(msg) * 8.0f * msg_scale * 0.5f, msg_y,
                   msg_scale, win_w, win_h, CGA(yellow), 1.0f);
     char sub[128];
-    std::snprintf(sub, sizeof sub, "Quad dyntopo works on one level: L%d (%u quads) stays, the others go.", level, quads);
+    std::snprintf(sub, sizeof sub, "Dyntopo works on one level: L%d (%u %s) stays, the others go.", level, quads,
+                  tris ? "triangles" : "quads");
     const float sx = cx - std::strlen(sub) * 8.0f * 1.5f * 0.5f;   // the revert line starts under it
     text.draw_text(sub, sx, msg_y + 40.0f, 1.5f, win_w, win_h, CGA(light_gray), 1.0f);
     draw_rescue_line(text, levels_to_bake, sx, msg_y + 70.0f, 1.5f, win_w, win_h);

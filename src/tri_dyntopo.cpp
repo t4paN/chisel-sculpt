@@ -224,7 +224,9 @@ static int collapse_pass(Local& L, const Params& p, int& refused) {
             int a = L.T[3 * t + k], b = L.T[3 * t + (k + 1) % 3];
             if (a > b) continue;
             if (L.pin[a] && L.pin[b]) continue;
-            float lim = std::min(p.collapse_lo * 0.5f * (L.ref[a] + L.ref[b]), 0.8f * target(L, p, a, b));
+            // ...and well under half the split bar: halving an edge must never leave pieces this collapses again
+            // (at fine detail it did: a split, its two halves collapsed, split again, every round)
+            float lim = std::min(p.collapse_lo * 0.5f * (L.ref[a] + L.ref[b]), 0.55f * target(L, p, a, b));
             V3 d = sub(L.P[a], L.P[b]); float l2 = dot(d, d);
             if (l2 < lim * lim) es.push_back({l2, a, b});
         }
@@ -377,9 +379,23 @@ static void relax(Local& L, const RefSurface& R, const Params& p, int iters, dou
             auto t0 = Clock::now();
             for (int v : todo) {
                 V3 q; float w[3];
-                R.walk(L.P[v], L.home[v], q, w);
-                L.P[v] = q;
+                int home = L.home[v];
+                R.walk(L.P[v], home, q, w);
                 L.dirty[v] = 0;
+                // Snapping onto a faceted surface can pile neighbours onto one corner or crease line of it: only
+                // take the snap if no triangle round v flips or collapses to a sliver
+                bool ok = true;
+                for (int t : L.vt[v]) {
+                    V3 c[3];
+                    for (int k = 0; k < 3; ++k) { int u = L.T[3 * t + k]; c[k] = u == v ? q : L.P[u]; }
+                    V3 n1 = cross(sub(c[1], c[0]), sub(c[2], c[0]));
+                    V3 n0 = L.tnormal(t);
+                    float l0 = len(n0), l1 = len(n1);
+                    float e2 = std::max({dot(sub(c[1], c[0]), sub(c[1], c[0])), dot(sub(c[2], c[1]), sub(c[2], c[1])),
+                                         dot(sub(c[0], c[2]), sub(c[0], c[2]))});
+                    if (l1 < 0.05f * e2 || dot(n0, n1) < 0.2f * l0 * l1) { ok = false; break; }
+                }
+                if (ok) { L.P[v] = q; L.home[v] = home; }
             }
             ms_project += ms_since(t0);
         }
@@ -432,6 +448,31 @@ bool remesh_region(const MeshView& m, const std::vector<float>& ref, const std::
         }
     }
     if (tris.empty()) return false;
+    // ...grown by the triangles across any rim edge the stroke stretched past the split bar: a rim edge is never
+    // split (its other side is outside), and the stroke's edge would keep a row of long thin teeth along it
+    {
+        std::unordered_map<uint32_t, uint8_t> in;
+        in.reserve(tris.size() * 2);
+        for (uint32_t t : tris) in.emplace(t, 1);
+        const size_t n0 = tris.size();
+        for (size_t i = 0; i < n0; ++i) {
+            const uint32_t* c = &m.idx[3 * size_t(tris[i])];
+            for (int k = 0; k < 3; ++k) {
+                const uint32_t a = c[k], b = c[(k + 1) % 3];
+                const float dx = m.x[a] - m.x[b], dy = m.y[a] - m.y[b], dz = m.z[a] - m.z[b];
+                const float ra = a < ref.size() ? ref[a] : 0.0f, rb = b < ref.size() ? ref[b] : 0.0f;
+                const float lim = p.split_hi * p.size * 0.5f * (ra + rb);
+                if (dx * dx + dy * dy + dz * dz <= lim * lim) continue;
+                for (uint32_t j = m.vt_off[a]; j < m.vt_off[a + 1]; ++j) {
+                    const uint32_t t = m.vt_list[j];
+                    const uint32_t* d = &m.idx[3 * size_t(t)];
+                    if (d[0] != b && d[1] != b && d[2] != b) continue;
+                    if (masked(d[0]) || masked(d[1]) || masked(d[2])) continue;
+                    if (in.emplace(t, 1).second) tris.push_back(t);
+                }
+            }
+        }
+    }
     std::sort(tris.begin(), tris.end());
 
     Local L;

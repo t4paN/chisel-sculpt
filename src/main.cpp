@@ -1803,7 +1803,7 @@ int main(int argc, char* argv[]) {
             if (input.quad_dyntopo) {   // every refine renumbers one side alone: no pairs
                 input.mirror_topological = false;
                 std::snprintf(input.notification, sizeof(input.notification),
-                              "Quad dyntopo: mirror is World Space");
+                              "Dyntopo: mirror is World Space");
                 input.notification_timer = 2.5f;
                 return;
             }

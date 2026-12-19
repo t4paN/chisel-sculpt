@@ -414,7 +414,7 @@ void app_render_frame(App& a, int win_w, int win_h, bool imgui_wants_mouse) {
     if (bitmap_dialogs && input.subdiv_confirm_pending)
         draw_subdiv_confirm(text, input.subdiv_confirm_tris, glfwGetTime(), win_w, win_h);
     if (bitmap_dialogs && input.qdt_collapse_confirm_pending)
-        draw_qdt_collapse_confirm(text, input.qdt_collapse_level, input.qdt_collapse_quads, dlg.levels_to_bake,
+        draw_qdt_collapse_confirm(text, input.qdt_collapse_level, input.qdt_collapse_quads, input.qdt_collapse_tris, dlg.levels_to_bake,
                                   win_w, win_h);
     if (bitmap_dialogs && input.voxel_merge_confirm_pending)
         draw_voxel_merge_confirm(text, input.voxel_merge_resolution, input.voxel_merge_close_holes,

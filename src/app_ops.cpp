@@ -1935,13 +1935,16 @@ bool app_quad_dyntopo_ask_collapse(App& a) {
         return false;
     }
     if (asked == ent.id) return false;
-    // Only where collapsing is all it takes: a quad mesh (its levels are quads too), no UVs, no paint layers.
+    // Only where collapsing is all it takes: no UVs, no paint layers. A quad mesh's levels are quads (quad dyntopo),
+    // a triangle mesh's triangles (tri dyntopo).
     const Mesh& m = ent.mesh;
-    if (m.quad_diag.size() != m.tri_count() || m.has_uv() || m.texture || m.normal_map || !m.paint_layers.empty())
+    if (m.has_uv() || m.texture || m.normal_map || !m.paint_layers.empty())
         return false;
     asked = ent.id;
+    static const bool force_tri = std::getenv("CHISEL_TDT") && std::atoi(std::getenv("CHISEL_TDT")) != 0;
+    input.qdt_collapse_tris = force_tri || !mesh_is_quads(m);
     input.qdt_collapse_level = mr.current_level;
-    input.qdt_collapse_quads = m.tri_count() / 2;
+    input.qdt_collapse_quads = input.qdt_collapse_tris ? m.tri_count() : m.tri_count() / 2;
     input.qdt_collapse_confirm_pending = true;
     std::printf("[quad-dyntopo] mesh %u has subdivision levels: asking to collapse at L%d\n", ent.id, mr.current_level);
     return true;
@@ -1980,7 +1983,7 @@ static void app_quad_dyntopo_collapse(App& a) {
     std::printf("[quad-dyntopo] collapsed levels L0..L%d at L%d: %u verts, %u quads\n",
                 top, level, m.vertex_count(), m.tri_count() / 2);
     std::snprintf(input.notification, sizeof(input.notification),
-                  "Levels collapsed: L%d is the mesh now - quad dyntopo is on", level);
+                  "Levels collapsed: L%d is the mesh now - dyntopo is on", level);
     input.notification_timer = 3.0f;
 }
 

@@ -4432,10 +4432,10 @@ void draw_skin_dialogs(InputState& input, int win_w, int win_h, const DialogInfo
             ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, (avail - w) * 0.5f));
         };
         const char* title = "Collapse subdivision levels?";
-        const char* l1 = "Quad dyntopo works on a single level.";
+        const char* l1 = "Dyntopo works on a single level.";
         char l2[96];
-        std::snprintf(l2, sizeof l2, "L%d (%u quads) becomes the mesh; the other levels go.",
-                      input.qdt_collapse_level, input.qdt_collapse_quads);
+        std::snprintf(l2, sizeof l2, "L%d (%u %s) becomes the mesh; the other levels go.",
+                      input.qdt_collapse_level, input.qdt_collapse_quads, input.qdt_collapse_tris ? "triangles" : "quads");
         centre(text_size(UiFont::SansSemibold, 16.0f, title_case(title)).x);
         dlg_title(title);
         centre(text_size(UiFont::Sans, 13.0f, l1).x);
@@ -4447,10 +4447,10 @@ void draw_skin_dialogs(InputState& input, int win_w, int win_h, const DialogInfo
         const float sp = ImGui::GetStyle().ItemSpacing.x;
         centre(dlg_button_w("Collapse", "Y") + dlg_button_w("Cancel", "N") + sp);
         if (dlg_button("##qcY", "Collapse", "Y", false, true)) press_dialog_key(GLFW_KEY_Y);
-        dlg_tip("Keep this level as the mesh and sculpt it with quad dyntopo");
+        dlg_tip("Keep this level as the mesh and sculpt it with dyntopo");
         ImGui::SameLine();
         if (dlg_button("##qcN", "Cancel", "N", true)) press_dialog_key(GLFW_KEY_N);
-        dlg_tip("Keep the levels; quad dyntopo stays off on this mesh (Esc works too)");
+        dlg_tip("Keep the levels; dyntopo stays off on this mesh (Esc works too)");
         end_dialog();
     }
 
