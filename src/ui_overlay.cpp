@@ -992,7 +992,6 @@ void draw_help_popup(InputState& input, int win_w, int win_h) {
         std::snprintf(d, sizeof(d), "Subdiv up  (%s: Down)", L(KeyAction::LEVEL_DOWN));
         help_row(L(KeyAction::LEVEL_UP), d);
         help_row(L(KeyAction::PROJECT),    "Project detail down");
-        help_row(L(KeyAction::MIRROR),     "Mirror");
         help_row(L(KeyAction::REMESH),     "Remesh");
         help_row(L(KeyAction::MERGE),      "SDF Remesh");
         help_row(L(KeyAction::AUTOSMOOTH), "Autosmooth");
@@ -1200,7 +1199,7 @@ void draw_button_islands(InputState& input, int win_w, int win_h,
             input.import_force_append = true;
     }
 
-    // Paint colour boxes: active (left) + alternate (right). Q/E swap them. Only
+    // Paint colour boxes: active (left) + alternate (right). X swaps them. Only
     // shown in paint mode. Drives input.paint_color / paint_color_alt.
     if (paint_on) {
         // Target selector: Colour paints albedo, Density paints the remesh-density
@@ -1228,7 +1227,7 @@ void draw_button_islands(InputState& input, int win_w, int win_h,
                                    : input.bucket_active   ? "Click to fill, Ctrl erases"
                                    : input.paint_stipple_active ? "Stipple - right-click for knobs - D brush"
                                    : input.paint_blend_active ? "Blend - drag to smear - D brush"
-                                                          : "Q/E swap - C pick - B fill - R stipple - G blend");
+                                                          : "X swap - C pick - B fill - R stipple - G blend");
             if (input.bucket_active) {
                 const AlphaLibrary& pl = fill_patterns();
                 const int pi = std::max(0, std::min(input.fill_pattern, pl.count() - 1));

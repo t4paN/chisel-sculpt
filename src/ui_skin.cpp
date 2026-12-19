@@ -2159,7 +2159,7 @@ void command_panel(InputState& input, int win_w, int win_h, MultiresInfo mres, c
     o.tip = input.mirror_x ? (input.mirror_topological ? "Mirror X: on, topological"
                                                        : "Mirror X: on, world space")
                            : "Mirror X: off";
-    o.key = input.key_label(KeyAction::MIRROR);
+    o.key = nullptr;   // no shortcut: the button is the one way
     if (icon_button("cMirror", Icon::ViewMirrorX, kBarBtn, o)) input.mirror_x = !input.mirror_x;
     ImGui::SameLine();
     o.on = false;
@@ -2532,7 +2532,7 @@ void options_panel(InputState& input, int win_h) {
                        input.color_pick_active ? "Picking... click the model"
                        : input.bucket_active && grad ? "Drag from main colour to second  \xC2\xB7  Ctrl erases"
                        : input.bucket_active   ? "Click to fill  \xC2\xB7  Ctrl erases"
-                                               : "Q / E swap  \xC2\xB7  C pick  \xC2\xB7  right-click: wheel");
+                                               : "X swap  \xC2\xB7  C pick  \xC2\xB7  right-click: wheel");
             // A tiling pattern's turn. Its repeat is the bucket's Size (the ring shows
             // one tile), its edge the Hardness, how strongly it lands the Strength.
             if (input.bucket_active && !grad && input.fill_pattern != kFillSolid) {
@@ -3308,7 +3308,7 @@ void y2k_right(InputState& in, int W, int H, MultiresInfo mres) {
         {"##yUp",   "Divide", "Subdivision up", in.key_label(KeyAction::LEVEL_UP), Icon::CmdLevelUp, true},
         {"##yDn",   "Lower", "Subdivision down", in.key_label(KeyAction::LEVEL_DOWN), Icon::CmdLevelDown, false},
         {"##yMrg",  "Merge", "SDF merge", in.key_label(KeyAction::MERGE), Icon::CmdMerge, false},
-        {"##yMir",  "Mirror X", "Mirror X", in.key_label(KeyAction::MIRROR), Icon::ViewMirrorX, true},
+        {"##yMir",  "Mirror X", "Mirror X", nullptr, Icon::ViewMirrorX, true},
         {"##yVis",  "Paint", in.paint_visible ? "Paint shown while sculpting" : "Paint hidden while sculpting",
                     nullptr, in.paint_visible ? Icon::ViewPaintShow : Icon::ViewPaintHide, false},
         {"##ySave", "Save", kSaveTip, in.key_label(KeyAction::SAVE), Icon::CmdSave, true},

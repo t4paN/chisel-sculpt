@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-19 — Paint keys: Q / E step alphas, X swaps colours, no Mirror key
+- In Paint mode Q / E step the brush alpha, as in Sculpt (not for the bucket, picker or Blend, which have no stamp); swapping the two colours moved to X, a Paint-only shortcut.
+- Mirror has no shortcut any more, in any mode: the top bar's button is the way. The key card, the hints and the manual follow.
+- The shortcut table is checked at build time to list every action in order.
+
 ## 2026-12-19 — Paint layers: six more blend modes
 - Screen, Overlay, Soft Light, Add, Darken and Lighten join Normal and Multiply, in the same formulas on the CPU (bake, export) and in both composite shaders, so the viewport and the export agree. Appended, so saved files keep their modes.
 - The mouse wheel over the closed mode box steps through the modes and applies each one; the panel doesn't scroll and the view doesn't zoom.

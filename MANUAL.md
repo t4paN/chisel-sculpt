@@ -153,7 +153,8 @@ crisp chisel rim, low melts the rim toward the centre.
 | Shift + LMB | Smooth (any brush) |
 | Double-tap Ctrl | Lock subtract mode (tap again to unlock) |
 | Double-tap Shift | Lock smooth mode (tap again to unlock) |
-| Q / E | Previous / next alpha (Draw, Mask); swap colours in Paint; nothing on other brushes |
+| Q / E | Previous / next alpha (Draw, Mask, Paint); nothing on other brushes |
+| X | Paint mode: swap the brush colour and the second colour |
 | B | Toggle autosmooth (a gentle smoothing pass folded into every stroke). Sculpt mode only; in Paint mode B is the fill bucket |
 
 ### Brush tuning — hold a key and drag left/right
@@ -225,7 +226,7 @@ The AppImage runs on Wayland where the desktop does and on X11 elsewhere. Start 
 
 ## Symmetry
 
-**X** toggles X-axis mirror. Strokes, masks, and paint apply symmetrically in real
+The top bar's **Mirror** button toggles X-axis mirror (no shortcut). Strokes, masks, and paint apply symmetrically in real
 time. The HUD shows which mirror mode is live. Meshes inserted while mirroring is on can
 be committed as a symmetric pair (see Object mode). Voxel merge can produce a
 mirror-symmetric result that stays cleanly editable under mirror afterwards.

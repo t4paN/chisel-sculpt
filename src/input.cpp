@@ -65,9 +65,9 @@ const KeyActionInfo kKeyActions[(int)KeyAction::COUNT] = {
         "Drag a curve: the shaded side is pushed onto it, through the whole model. Alt: a straight line. Ctrl: cut the other side. Masked parts stay", {GLFW_KEY_L, 0}, KeyScope::Sculpt},
     {"brush_mask",    "Brushes", "Mask",                nullptr, {GLFW_KEY_M, 0}},
     {"brush_prev",    "Brushes", "Previous alpha",
-        "Draw and Mask. In Paint mode: swap colours. In Object mode: hold to spin the selection; Shift+ turns it 5 degrees per press. Insert: change the shape.", {GLFW_KEY_Q, 0}},
+        "Draw, Mask and Paint. In Object mode: hold to spin the selection; Shift+ turns it 5 degrees per press. Insert: change the shape.", {GLFW_KEY_Q, 0}},
     {"brush_next",    "Brushes", "Next alpha",
-        "Draw and Mask. In Paint mode: swap colours. In Object mode: hold to spin the selection; Shift+ turns it 5 degrees per press. Insert: change the shape.", {GLFW_KEY_E, 0}},
+        "Draw, Mask and Paint. In Object mode: hold to spin the selection; Shift+ turns it 5 degrees per press. Insert: change the shape.", {GLFW_KEY_E, 0}},
     {"paint_bucket",  "Paint mode", "Fill bucket",      "Click an unmasked area to fill it. Ctrl: erase it", {GLFW_KEY_B, 0}, KeyScope::Paint},
     {"paint_picker",  "Paint mode", "Colour picker",    "Click the model to pick its colour", {GLFW_KEY_C, 0}, KeyScope::Paint},
     {"paint_brush",   "Paint mode", "Paint brush",
@@ -76,6 +76,8 @@ const KeyActionInfo kKeyActions[(int)KeyAction::COUNT] = {
         "Colour stamps: random spin, size and opacity. Right-click: colour, jitter and Scatter", {GLFW_KEY_R, 0}, KeyScope::Paint},
     {"paint_blend",   "Paint mode", "Blend",
         "Drags colour along the stroke, like a directional blur", {GLFW_KEY_G, 0}, KeyScope::Paint},
+    {"paint_swap",    "Paint mode", "Swap colours",
+        "The brush colour and the second colour trade places", {GLFW_KEY_X, 0}, KeyScope::Paint},
     {"retopo_build",  "Retopo mode", "Build",            "Turn the strokes into quads (the bar's Build)", {GLFW_KEY_SPACE, 0}, KeyScope::Retopo},
     {"retopo_draw",   "Retopo mode", "Draw polygon strips", nullptr, {GLFW_KEY_D, 0}, KeyScope::Retopo},
     {"retopo_grab",   "Retopo mode", "Grab polygon strips", "Drag the built quads around", {GLFW_KEY_G, 0}, KeyScope::Retopo},
@@ -98,7 +100,6 @@ const KeyActionInfo kKeyActions[(int)KeyAction::COUNT] = {
     {"level_up",      "Shape",   "Subdivision up",      nullptr, {GLFW_KEY_D, C}},
     {"level_down",    "Shape",   "Subdivision down",    nullptr, {GLFW_KEY_D, S}},
     {"project",       "Shape",   "Project detail down", nullptr, {GLFW_KEY_P, 0}},
-    {"mirror",        "Shape",   "Mirror X",            nullptr, {GLFW_KEY_X, 0}},
     {"remesh",        "Shape",   "Remesh",              nullptr, {GLFW_KEY_SLASH, 0}},
     {"merge",         "Shape",   "SDF merge",           nullptr, {GLFW_KEY_J, 0}},
     {"delete_mesh",   "Shape",   "Delete object",       "In Retopo mode: dissolve the picked edges", {GLFW_KEY_DELETE, 0}},
@@ -120,6 +121,8 @@ const KeyActionInfo kKeyActions[(int)KeyAction::COUNT] = {
 };
 }  // namespace
 
+static_assert(sizeof(kKeyActions) / sizeof(kKeyActions[0]) == (size_t)KeyAction::COUNT,
+              "kKeyActions must list every KeyAction, in enum order");
 const KeyActionInfo& key_action_info(KeyAction a) { return kKeyActions[(int)a]; }
 
 // US names, matching the key's place on the keyboard: GLFW codes are layout-independent
@@ -2109,6 +2112,10 @@ static void run_key_action(GLFWwindow* w, KeyAction a, bool repeat) {
             notify("Stipple: right-click for colour, jitter and Scatter", 1.5f);
             break;
 
+        case KeyAction::PAINT_SWAP:
+            // Paint mode's X: the brush colour and the second one trade places.
+            for (int c = 0; c < 3; c++) std::swap(in.paint_color[c], in.paint_color_alt[c]);
+            break;
         case KeyAction::PAINT_BLEND:
             // Paint mode's G: arm Blend. Again: back to the brush.
             in.interaction_mode = InputState::InteractionMode::EDIT;
@@ -2168,15 +2175,13 @@ static void run_key_action(GLFWwindow* w, KeyAction a, bool repeat) {
                 break;
             }
             if (in.interaction_mode != InputState::InteractionMode::EDIT || in.is_smooth_active()) break;
-            if (in.current_brush == BrushType::PAINT) {
-                // In paint mode both swap the active colour with the alternate.
-                for (int c = 0; c < 3; c++) std::swap(in.paint_color[c], in.paint_color_alt[c]);
-                break;
-            }
-            // Draw and Mask step through the alphas; the main loop owns the library,
-            // so it applies the step and wraps it. Brushes with no alpha: nothing.
+            // Draw, Mask, Stipple and the paint brush (and Paint's Stipple) step through the
+            // alphas; the main loop owns the library, so it applies the step and wraps it.
+            // Paint's bucket, picker and Blend have no stamp, and colour swapping is X now.
+            if (in.current_brush == BrushType::PAINT
+                && (in.bucket_active || in.color_pick_active || in.paint_blend_active)) break;
             if (in.current_brush == BrushType::DRAW || in.current_brush == BrushType::MASK
-                || in.current_brush == BrushType::STIPPLE)
+                || in.current_brush == BrushType::STIPPLE || in.current_brush == BrushType::PAINT)
                 in.alpha_step += (a == KeyAction::BRUSH_NEXT ? 1 : -1);
             break;
         }
@@ -2228,7 +2233,6 @@ static void run_key_action(GLFWwindow* w, KeyAction a, bool repeat) {
         case KeyAction::LEVEL_UP:   if (in.mesh_locked) in.level_switch_delta = +1; break;
         case KeyAction::LEVEL_DOWN: if (in.mesh_locked) in.level_switch_delta = -1; break;
         case KeyAction::PROJECT:    if (in.mesh_locked) in.project_requested = true; break;
-        case KeyAction::MIRROR:     in.mirror_x = !in.mirror_x; break;
         case KeyAction::REMESH:
             if (in.mesh_locked && !in.remesh_in_progress) in.remesh_confirm_pending = true;
             break;

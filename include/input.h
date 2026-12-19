@@ -123,11 +123,11 @@ enum class KeyAction : int {
     OBJ_SELECT, OBJ_MOVE, OBJ_INSERT, OBJ_SCALE, OBJ_ROTATE, OBJ_SELECT_ALL,
     BRUSH_DRAW, BRUSH_CLAY, BRUSH_INFLATE, BRUSH_CREASE, BRUSH_PINCH,
     BRUSH_MOVE, BRUSH_LIMB, BRUSH_POSE, BRUSH_STIPPLE, BRUSH_CLIP, BRUSH_MASK, BRUSH_PREV, BRUSH_NEXT,
-    PAINT_BUCKET, PAINT_PICKER, PAINT_BRUSH, PAINT_STIPPLE, PAINT_BLEND,
+    PAINT_BUCKET, PAINT_PICKER, PAINT_BRUSH, PAINT_STIPPLE, PAINT_BLEND, PAINT_SWAP,
     RETOPO_BUILD, RETOPO_DRAW, RETOPO_GRAB, RETOPO_CUT, RETOPO_ERASE, RETOPO_FILL, RETOPO_WAND, RETOPO_MASK,
     RETOPO_CONTOUR, RETOPO_POINTS, UV_SEAM_CUT, UV_SEAM_WELD,
     HOLD_SIZE, HOLD_STRENGTH, HOLD_HARDNESS, HOLD_SPACING, SIZE_DOWN, SIZE_UP, AUTOSMOOTH,
-    LEVEL_UP, LEVEL_DOWN, PROJECT, MIRROR, REMESH, MERGE, DELETE_MESH,
+    LEVEL_UP, LEVEL_DOWN, PROJECT, REMESH, MERGE, DELETE_MESH,   // Mirror: the top bar's button only, no key
     MASK_INVERT, MASK_CLEAR,
     FOCUS, VIEW_FRONT, VIEW_SIDE, VIEW_TOP, FULLSCREEN, WIREFRAME, FAST_NORMALS,
     UNDO, REDO, SAVE, SAVE_AS, OPEN, EXPORT,
@@ -533,7 +533,7 @@ struct InputState {
     bool drop_level_requested = false;
 
     // Paint brush albedo (RGB, [0,1]). paint_color is the active colour used by
-    // the brush; paint_color_alt is a stashed second colour. Q/E swap them while
+    // the brush; paint_color_alt is a stashed second colour. X swaps them while
     // the paint brush is active. RMB swatch / toolbar boxes edit both.
     float paint_color[3];
     float paint_color_alt[3];
