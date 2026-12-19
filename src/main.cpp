@@ -118,6 +118,16 @@ static StrokeSpeed g_stroke_speed;
 // re-entry), not a hand; anything near that speed already sits at the floor.
 static constexpr float SPEED_TELEPORT = 15000.0f;
 static StrokeSpeed g_hover_speed;
+// Speed falloff's soft landing, the mirror of a stroke's end: the hand is slowest right at
+// the press, so the speed term alone let every mouse stroke open at full strength and
+// width. Instead a stroke starts as if the hand were already moving at START_RAMP_SPEED,
+// an imagined speed that fades to 0 over START_RAMP_S (easing off, (1-u)^2); the speed term
+// takes the faster of it and the real one. So the start lands lighter, a little feathered
+// and thinner (never under SPEED_SIZE_FLOOR) by the very rules that taper a fast end.
+// Same gate as the speed term: no real pressure, not Move/Limb, not Stipple.
+static constexpr float START_RAMP_S     = 0.7f;
+static constexpr float START_RAMP_SPEED = 1200.0f;   // px/s: at full gain the first dab is ~1/4 strength
+static double g_stroke_t0 = 0.0;   // when the stroke went down (glfwGetTime)
 
 // The old MOUSE_STRENGTH_SCALE (0.6) lived here. It is now MOUSE_EFFECT_HOLDBACK
 // (input.h) under the one "max brush effect" slider (InputState::max_effect).
@@ -2249,6 +2259,7 @@ int main(int argc, char* argv[]) {
             brush_stroke.walk_y = (float)input.mouse_y;
             brush_stroke.walk_carry = 0.0f;
             g_stroke_speed = g_hover_speed;   // updated just above, this frame: a running start
+            g_stroke_t0 = glfwGetTime();
             pushes_at_stroke_start = UndoStack::global_pushes;
             stroke_was_smooth = input.is_smooth_active() || input.current_brush == BrushType::SMOOTH;
             app_state = AppState::SCULPTING;
@@ -2511,7 +2522,11 @@ int main(int argc, char* argv[]) {
                     // (SPEED_SIZE_FLOOR), and spacing and the density compensation below
                     // already follow eff_brush_size, as for a pen.
                     if (pressure_is_synthetic && !is_grab && !is_stipple && input.speed_gain > 0.0f) {
-                        const float k = input.speed_gain * g_stroke_speed.px_s / SPEED_REF;
+                        // The soft landing (START_RAMP_*): an imagined speed, fading.
+                        float u = (float)(now - g_stroke_t0) / START_RAMP_S;
+                        u = u < 0.0f ? 0.0f : (u > 1.0f ? 1.0f : u);
+                        const float landing = START_RAMP_SPEED * (1.0f - u) * (1.0f - u);
+                        const float k = input.speed_gain * std::max(g_stroke_speed.px_s, landing) / SPEED_REF;
                         eff_strength   *= std::max(SPEED_FLOOR, 1.0f / (1.0f + k));
                         const float hf  = std::max(SPEED_FLOOR, 1.0f / (1.0f + 0.5f * k));
                         // Paint feathers the softness instead: scaling hardness itself
