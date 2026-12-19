@@ -1449,8 +1449,16 @@ void partial_run(PartialRun& r) {
         if (r.x[v] > side_eps) has_pos[size_t(pi)] = 1;
         if (r.x[v] < -side_eps) has_neg[size_t(pi)] = 1;
     }
-    // what each piece gets: 0 = dropped (a mirror image), 1 = laid whole, 2 = laid and twinned
+    // what each piece gets: 0 = dropped (a mirror image, or a speck smaller than a quad), 1 = laid whole, 2 = twinned
     std::vector<int> plan(size_t(npieces), 1);
+    std::vector<double> parea(size_t(npieces), 0.0);
+    for (uint32_t t = 0; t < tc; ++t) {
+        if (!sel(t)) continue;
+        const int32_t pi = vpiece[r.idx[3 * size_t(t)]];
+        const Vec3 a = P(r.idx[3 * t]), b = P(r.idx[3 * t + 1]), c = P(r.idx[3 * t + 2]);
+        if (pi >= 0) parea[size_t(pi)] += 0.5 * (b - a).cross(c - a).length();
+    }
+    int specks = 0;
     if (r.mirror) {
         bool any_pos_only = false;
         for (int pi = 0; pi < npieces; ++pi) any_pos_only |= has_pos[size_t(pi)] && !has_neg[size_t(pi)];
@@ -1460,10 +1468,12 @@ void partial_run(PartialRun& r) {
             else if (any_pos_only ? neg_only : pos_only) plan[size_t(pi)] = 0;
         }
     }
+    for (int pi = 0; pi < npieces; ++pi) if (plan[size_t(pi)] && parea[size_t(pi)] < double(L) * L) { plan[size_t(pi)] = 0; ++specks; }
+    if (specks) std::printf("[partial-retopo] %d speck(s) of mask smaller than a quad: left out\n", specks);
     {
         int whole = 0, twin = 0, drop = 0;
         for (int pi = 0; pi < npieces; ++pi) (plan[size_t(pi)] == 2 ? twin : plan[size_t(pi)] == 1 ? whole : drop)++;
-        std::printf("[partial-retopo] %d piece(s): %d laid whole, %d laid and twinned, %d left to their twins\n",
+        std::printf("[partial-retopo] %d piece(s): %d laid whole, %d laid and twinned, %d left out (twins, specks)\n",
                     npieces, whole, twin, drop);
         r.twin = twin > 0;
     }
@@ -1774,7 +1784,11 @@ void partial_run(PartialRun& r) {
             const uint32_t a = uint32_t(e.first >> 32), b = uint32_t(e.first & 0xFFFFFFFFu);
             nb[a].push_back(b); nb[b].push_back(a);
         }
-        for (const auto& kv : nb) if (kv.second.size() != 2) return false;   // a rim touching itself: not a clean band
+        {
+            int pinch = 0;
+            for (const auto& kv : nb) if (kv.second.size() != 2) ++pinch;
+            if (pinch) { std::printf("[partial-retopo] piece %d: not a band (its rim touches itself at %d point(s))\n", pi, pinch); return false; }
+        }
         std::vector<std::vector<Vec3>> loops;
         std::vector<Vec3> loop_n;
         std::unordered_set<uint32_t> seen;
@@ -1790,7 +1804,24 @@ void partial_run(PartialRun& r) {
             }
             loops.push_back(std::move(L0)); loop_n.push_back(nsum);
         }
-        if (loops.size() != 2) return false;
+        // a hole in the mask a few quads round (a missed dab) isn't a rim: the grid covers it
+        {
+            std::vector<std::vector<Vec3>> keep; std::vector<Vec3> keep_n;
+            for (size_t li = 0; li < loops.size(); ++li) {
+                double pp = 0; const auto& l = loops[li];
+                for (size_t i = 0; i < l.size(); ++i) pp += (l[(i + 1) % l.size()] - l[i]).length();
+                if (pp >= 3.0 * L) { keep.push_back(l); keep_n.push_back(loop_n[li]); }
+            }
+            if (keep.size() == 2 && loops.size() > 2)
+                std::printf("[partial-retopo] piece %d: %zu small hole(s) in the mask covered over\n", pi, loops.size() - 2);
+            if (keep.size() == 2) { loops.swap(keep); loop_n.swap(keep_n); }
+        }
+        if (loops.size() != 2) {
+            std::printf("[partial-retopo] piece %d: not a band (%zu rims:", pi, loops.size());
+            for (const auto& l : loops) { double pp = 0; for (size_t i = 0; i < l.size(); ++i) pp += (l[(i + 1) % l.size()] - l[i]).length(); std::printf(" %.2f", pp / L); }
+            std::printf(" quads long)\n");
+            return false;
+        }
         auto perim = [](const std::vector<Vec3>& Lp) { double s2 = 0; for (size_t i = 0; i < Lp.size(); ++i) s2 += (Lp[(i + 1) % Lp.size()] - Lp[i]).length(); return s2; };
         const double p0 = perim(loops[0]), p1 = perim(loops[1]);
         const int N = std::max(4, int(std::lround(0.5 * (p0 + p1) / L)));
@@ -1888,6 +1919,27 @@ void partial_run(PartialRun& r) {
             B2.assign(size_t(N), Vec3(0, 0, 0));
             for (int i = 0; i < N; ++i) B2[size_t(i)] = B[size_t(((bs + bd * i) % N + N) % N)];
         }
+        if (const char* dd = std::getenv("CHISEL_PARTIAL_TUBE_DUMP")) {   // the rims and the matched columns, to look at
+            char fn[512]; std::snprintf(fn, sizeof fn, "%s-%d.obj", dd, pi);
+            if (FILE* f = std::fopen(fn, "w")) {
+                int base2 = 1;
+                for (int li = 0; li < 2; ++li) {
+                    std::fprintf(f, "o rim%d\n", li);
+                    for (const Vec3& q : loops[size_t(li)]) std::fprintf(f, "v %f %f %f\n", q.x, q.y, q.z);
+                    std::fprintf(f, "l");
+                    for (size_t i = 0; i < loops[size_t(li)].size(); ++i) std::fprintf(f, " %zu", base2 + i);
+                    std::fprintf(f, " %d\n", base2);
+                    base2 += int(loops[size_t(li)].size());
+                }
+                std::fprintf(f, "o columns\n");
+                for (int i = 0; i < N; ++i) {
+                    std::fprintf(f, "v %f %f %f\nv %f %f %f\nl %d %d\n", A[size_t(i)].x, A[size_t(i)].y, A[size_t(i)].z,
+                                 B2[size_t(i)].x, B2[size_t(i)].y, B2[size_t(i)].z, base2, base2 + 1);
+                    base2 += 2;
+                }
+                std::fclose(f);
+            }
+        }
         double span = 0; for (int i = 0; i < N; ++i) span += (A[size_t(i)] - B2[size_t(i)]).length();
         span /= N;
         const int M = std::max(1, int(std::lround(span / L)));
@@ -1896,13 +1948,16 @@ void partial_run(PartialRun& r) {
             const float t = float(j) / float(M);
             r.v.push_back(A[size_t(i)] * (1.0f - t) + B2[size_t(i)] * t);
         }
-        // winding: the quads face the way the sculpt does at the first rim
-        Vec3 fn(0, 0, 0);
+        // winding: the quads face out from the band's axis (a summed facing round a closed ring cancels to noise,
+        // so each quad is weighed against its own way out)
+        double outward = 0;
         for (int i = 0; i < N; ++i) {
             const Vec3 e1 = r.v[base + uint32_t((i + 1) % N)] - r.v[base + uint32_t(i)], e2 = r.v[base + uint32_t(N + i)] - r.v[base + uint32_t(i)];
-            fn = fn + e1.cross(e2);
+            Vec3 out = r.v[base + uint32_t(i)] - c0;
+            if (axl > 1e-9f) out = out - ax * out.dot(ax);
+            outward += e1.cross(e2).dot(out);
         }
-        const bool flip = fn.dot(loop_n[0]) < 0;
+        const bool flip = outward < 0;
         for (int j = 0; j < M; ++j) for (int i = 0; i < N; ++i) {
             const uint32_t a = base + uint32_t(j * N + i), b = base + uint32_t(j * N + (i + 1) % N);
             const uint32_t c = b + uint32_t(N), d = a + uint32_t(N);
@@ -2013,7 +2068,9 @@ void partial_run(PartialRun& r) {
 
     // ---- even it out: the mask's edge on the coarse copy zigzags across its triangles, so the open edge is
     // smoothed along itself and the inside relaxed a little; the snap below puts it all back on the sculpt ----
-    {
+    const bool raw = std::getenv("CHISEL_PARTIAL_RAW") != nullptr;   // dev: the lay as laid, no finish
+    if (raw) r.n.assign(r.v.size(), Vec3(0, 0, 1));
+    if (!raw) {
         const size_t nvv = r.v.size();
         std::unordered_map<uint64_t, int> ecount;
         auto ek = [](uint32_t a, uint32_t b) { return a < b ? (uint64_t(a) << 32) | b : (uint64_t(b) << 32) | a; };
@@ -2079,7 +2136,7 @@ void partial_run(PartialRun& r) {
     }
     // ---- snap back onto the real sculpt (the copy's coarse triangles cut inside its curves) ----
     auto ts = clk::now();
-    {
+    if (!raw) {
         // the original triangles of the coarsened area, bucketed by their boxes
         const float cell = std::max(r.edge, 1e-6f), inv = 1.0f / cell;
         auto kc = [](int i, int j, int k) {

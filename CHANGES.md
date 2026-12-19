@@ -8,7 +8,7 @@ Short, chronological log of notable changes. Newest on top.
 - Quad size is a share of the model's size, so patches made at the same setting match. With mirror on, a selection clear of the middle is laid on one side and twinned vertex for vertex; one that crosses the middle is laid whole.
 - One Ctrl+Z in Retopo takes the island back. The work runs off the main thread (the web: the layout's fiber).
 - Each separate part of the selection is laid on its own, with its own retries; one stubborn part no longer drags the rest through a worse layout. With mirror on, every part that stays on one side is laid there and twinned, so both legs come out alike.
-- A band (a limb between two parts left unmasked) is laid as rings: both rims walked and given one column every 360/N degrees round the limb's axis, so columns run straight however slanted a rim is, rows filled between. Rings round the limb, columns along it.
+- A band (a limb between two parts left unmasked) is laid as rings: both rims walked and given one column every 360/N degrees round the limb's axis, so columns run straight however slanted a rim is, rows filled between. Small holes in the mask (a missed dab) are covered over; specks of mask smaller than a quad are left out. Rings round the limb, columns along it.
 - Other shapes the layout can't lay at first are retried at slightly different quad sizes, and only then with the rim mended. Leftover triangles pair into quads or get a point on the open edge.
 - The finish relaxes points along the surface and snaps them back, a few rounds, so coarse quads wrapped round a curve come out even without shrinking it.
 
