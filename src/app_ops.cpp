@@ -1812,16 +1812,82 @@ void partial_run(PartialRun& r) {
             }
             return out;
         };
-        std::vector<Vec3> A = resample(loops[0], p0), B = resample(loops[1], p1);
-        // line B up with A: the start and direction that put each A point nearest its B point
-        double best = 1e300; int bs = 0, bd = 1;
-        for (int d2 : {1, -1}) for (int s0 = 0; s0 < N; ++s0) {
-            double c2 = 0;
-            for (int i = 0; i < N && c2 < best; ++i) { const Vec3 q = A[size_t(i)] - B[size_t(((s0 + d2 * i) % N + N) % N)]; c2 += q.dot(q); }
-            if (c2 < best) { best = c2; bs = s0; bd = d2; }
+        // Columns by the clock: each rim point's angle round the band's axis (rim centre to rim centre), one column
+        // every 360/N degrees on both rims, so a column stays put round the limb however slanted or long a rim is
+        // (spacing by length along a slanted rim shears every column). A rim that doubles back on the clock (not
+        // round the axis) falls back to spacing by length, lined up by nearest points.
+        Vec3 c0(0, 0, 0), c1(0, 0, 0);
+        for (const Vec3& q : loops[0]) c0 = c0 + q;
+        for (const Vec3& q : loops[1]) c1 = c1 + q;
+        c0 = c0 * (1.0f / float(loops[0].size())); c1 = c1 * (1.0f / float(loops[1].size()));
+        Vec3 ax = c1 - c0;
+        const float axl = ax.length();
+        std::vector<Vec3> A, B2;
+        bool clock = axl > 1e-9f;
+        if (clock) {
+            ax = ax * (1.0f / axl);
+            Vec3 u = std::fabs(ax.x) < 0.9f ? Vec3(1, 0, 0) : Vec3(0, 1, 0);
+            u = u - ax * u.dot(ax); u = u * (1.0f / u.length());
+            const Vec3 w = ax.cross(u);
+            auto by_clock = [&](std::vector<Vec3> Lp, const Vec3& c, std::vector<Vec3>& out) {
+                const size_t n = Lp.size();
+                auto th = [&](const Vec3& q) { const Vec3 d = q - c; return std::atan2(d.dot(w), d.dot(u)); };
+                auto unwrap = [&](std::vector<double>& t) {
+                    t.resize(n); t[0] = th(Lp[0]);
+                    for (size_t i = 1; i < n; ++i) {
+                        double d = th(Lp[i]) - th(Lp[i - 1]);
+                        while (d > M_PI) d -= 2 * M_PI;
+                        while (d < -M_PI) d += 2 * M_PI;
+                        t[i] = t[i - 1] + d;
+                    }
+                };
+                std::vector<double> t;
+                unwrap(t);
+                double d_end = th(Lp[0]) - th(Lp[n - 1]);
+                while (d_end > M_PI) d_end -= 2 * M_PI;
+                while (d_end < -M_PI) d_end += 2 * M_PI;
+                if (t[n - 1] + d_end - t[0] < 0) { std::reverse(Lp.begin(), Lp.end()); unwrap(t); d_end = -d_end; }
+                // once round, and never back by more than a little (a rim that isn't round the axis)
+                double tn = t[n - 1];
+                { double d = th(Lp[0]) - th(Lp[n - 1]); while (d > M_PI) d -= 2 * M_PI; while (d < -M_PI) d += 2 * M_PI; tn += d; }
+                if (std::fabs(tn - t[0] - 2 * M_PI) > 0.2) return false;
+                double back = 0, run = t[0];
+                for (size_t i = 1; i < n; ++i) { run = std::max(run, t[i]); back = std::max(back, run - t[i]); }
+                if (back > 0.35) return false;
+                // monotone clock: a running max, then sample at each column's angle
+                std::vector<double> m(n + 1);
+                double mx = t[0];
+                for (size_t i = 0; i < n; ++i) { mx = std::max(mx, t[i]); m[i] = mx; }
+                m[n] = t[0] + 2 * M_PI;
+                out.assign(size_t(N), Vec3(0, 0, 0));
+                size_t i = 0;
+                for (int k = 0; k < N; ++k) {
+                    double want = 2 * M_PI * k / N;   // column k at angle 2 pi k / N
+                    while (want < m[0]) want += 2 * M_PI;
+                    while (want >= m[0] + 2 * M_PI) want -= 2 * M_PI;
+                    i = 0;
+                    while (i < n && m[i + 1] < want) ++i;
+                    const double t0 = m[i], t1 = m[i + 1];
+                    const float f = t1 > t0 ? float((want - t0) / (t1 - t0)) : 0.0f;
+                    const Vec3 pa = Lp[i % n], pb = Lp[(i + 1) % n];
+                    out[size_t(k)] = pa + (pb - pa) * f;
+                }
+                return true;
+            };
+            clock = by_clock(loops[0], c0, A) && by_clock(loops[1], c1, B2);
         }
-        std::vector<Vec3> B2(static_cast<size_t>(N));
-        for (int i = 0; i < N; ++i) B2[size_t(i)] = B[size_t(((bs + bd * i) % N + N) % N)];
+        if (!clock) {
+            A = resample(loops[0], p0);
+            std::vector<Vec3> B = resample(loops[1], p1);
+            double best = 1e300; int bs = 0, bd = 1;
+            for (int d2 : {1, -1}) for (int s0 = 0; s0 < N; ++s0) {
+                double c2 = 0;
+                for (int i = 0; i < N && c2 < best; ++i) { const Vec3 q = A[size_t(i)] - B[size_t(((s0 + d2 * i) % N + N) % N)]; c2 += q.dot(q); }
+                if (c2 < best) { best = c2; bs = s0; bd = d2; }
+            }
+            B2.assign(size_t(N), Vec3(0, 0, 0));
+            for (int i = 0; i < N; ++i) B2[size_t(i)] = B[size_t(((bs + bd * i) % N + N) % N)];
+        }
         double span = 0; for (int i = 0; i < N; ++i) span += (A[size_t(i)] - B2[size_t(i)]).length();
         span /= N;
         const int M = std::max(1, int(std::lround(span / L)));
@@ -1831,13 +1897,11 @@ void partial_run(PartialRun& r) {
             r.v.push_back(A[size_t(i)] * (1.0f - t) + B2[size_t(i)] * t);
         }
         // winding: the quads face the way the sculpt does at the first rim
-        const Vec3 q0 = (r.v[base + 1] - r.v[base]).cross(r.v[base + uint32_t(N)] - r.v[base]);
         Vec3 fn(0, 0, 0);
         for (int i = 0; i < N; ++i) {
             const Vec3 e1 = r.v[base + uint32_t((i + 1) % N)] - r.v[base + uint32_t(i)], e2 = r.v[base + uint32_t(N + i)] - r.v[base + uint32_t(i)];
             fn = fn + e1.cross(e2);
         }
-        (void)q0;
         const bool flip = fn.dot(loop_n[0]) < 0;
         for (int j = 0; j < M; ++j) for (int i = 0; i < N; ++i) {
             const uint32_t a = base + uint32_t(j * N + i), b = base + uint32_t(j * N + (i + 1) % N);
@@ -1847,8 +1911,8 @@ void partial_run(PartialRun& r) {
             r.face_off.push_back(uint32_t(r.faces.size()));
             ++r.quads;
         }
-        std::printf("[partial-retopo] piece %d: a band, laid as rings: %d round x %d along (rims %.0f%% apart in length)\n",
-                    pi, N, M, 100.0 * std::fabs(p0 - p1) / std::max(p0, p1));
+        std::printf("[partial-retopo] piece %d: a band, laid as rings: %d round x %d along (rims %.0f%% apart in length), "
+                    "columns %s\n", pi, N, M, 100.0 * std::fabs(p0 - p1) / std::max(p0, p1), clock ? "by the clock" : "by length");
         return true;
     };
     {
