@@ -2,6 +2,15 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-19 — Left rail wraps, Tool Options pinned, Dyntopo on the top bar
+- The Tool Options panel stays pinned bottom left under the rail at any window size; it used to jump beside the rail when the rail didn't fit above it.
+- The sculpt and paint rails stop above that panel; brushes that don't fit go to a small second column on the rail's right, bottom-aligned, each beside a first-column button. The alpha tab moves out to that column's edge where the two meet.
+- Limb moved to the bottom of the sculpt rail, under Mask.
+- Dynamic topology moved from the Tool Options panel to the top bar, between Subdivision up and SDF merge: a click switches it, hovering drops its detail as Low / Mid / High, in front of every dock. The panel is now one height for every brush, so the rail's wrap no longer shifts with the brush.
+- The subdivision stepper is a plain - and + around a narrower "SubDiv / L2/5" readout; the tri count stays in the status panel.
+- New icons for Dynamic topology and SDF merge (a box welded to a ball), and the SDF merge dialog's buttons are centred.
+- Vector icons drop repeated points inside a path: a line ending where an arc begins made a zero-length segment that flickered as the docks' springs moved.
+
 ## 2026-12-19 — Copy / paste meshes from the Meshes dock
 - Right-click a mesh's row: Copy, Paste, Duplicate. The pasted mesh lands on top of its source, active and selected; Ctrl+Z takes it back out.
 - Copy takes a lean snapshot (a mesh with levels keeps only its stack), so it survives sculpting or deleting the source and File > Open: meshes travel between projects.

@@ -28,6 +28,8 @@ enum class Icon {
     ShapeSphere, ShapeCylinder,       // Object mode's insert shapes (the box is ModeInsert)
     ObjScale, ObjRotate,              // Object mode's Scale and Rotate tools
     BrushClip,                        // Clip curve: a ball cut flat along a line
+    CmdDyntopo,                       // the top bar's dynamic topology switch: a quad cell, one quarter split again
+    CmdMinus, CmdPlus,                // the top bar's subdivision stepper: a plain - and +
     // The file dialogs' toolbar and Places pane (vector only: no pixel versions, the
     // dialogs draw these on every skin).
     NavBack, NavForward, NavUp, NewFolder,

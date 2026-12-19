@@ -1189,12 +1189,12 @@ const RailBrush kRailBrushes[] = {
     {"bCrease",  "Crease",  KeyAction::BRUSH_CREASE,  Icon::BrushCrease,  BrushType::CREASE},
     {"bPinch",   "Pinch",   KeyAction::BRUSH_PINCH,   Icon::BrushPinch,   BrushType::PINCH},
     {"bMove",    "Move",    KeyAction::BRUSH_MOVE,    Icon::BrushMove,    BrushType::MOVE},
-    {"bLimb",    "Limb",    KeyAction::BRUSH_LIMB,    Icon::BrushLimb,    BrushType::LIMB},
     {"bPose",    "Pose",    KeyAction::BRUSH_POSE,    Icon::BrushPose,    BrushType::POSE},
     {"bStipple", "Stipple", KeyAction::BRUSH_STIPPLE, Icon::BrushStipple, BrushType::STIPPLE},
     {"bClip",    "Clip",    KeyAction::BRUSH_CLIP,    Icon::BrushClip,    BrushType::CLIP},
     {"bSmooth",  "Smooth",  KeyAction::COUNT,         Icon::BrushSmooth,  BrushType::SMOOTH},
     {"bMask",    "Mask",    KeyAction::BRUSH_MASK,    Icon::BrushMask,    BrushType::MASK},
+    {"bLimb",    "Limb",    KeyAction::BRUSH_LIMB,    Icon::BrushLimb,    BrushType::LIMB},
 };
 constexpr int kRailBrushCount = (int)(sizeof kRailBrushes / sizeof kRailBrushes[0]);
 
@@ -1677,6 +1677,33 @@ void rail(InputState& input, int win_h, const AlphaLibrary* alpha_lib) {
     }
 
     bool strip_open = false;
+    // One brush button (Smooth toggles the lock; the rest pick the brush), in whichever
+    // column it lands.
+    auto rail_button = [&](const RailBrush& b, const char* shift2) {
+        o.tip = b.name;
+        if (b.type == BrushType::SMOOTH) {
+            o.on = smooth_on && editing;
+            o.key = "Shift Shift"; o.corner = shift2;
+            if (icon_button(b.id, b.icon, kRailBtn, o)) {
+                if (!input.smooth_locked) {
+                    // Same two lines as the double-tap-Shift path in input.cpp.
+                    input.smooth_locked = true;
+                    input.sync_live_settings();
+                } else {
+                    input.clear_smooth_lock();
+                }
+            }
+            return;
+        }
+        const bool on = rail_brush_on(input, b, smooth_on);
+        if (on) alpha_at = ImGui::GetCursorScreenPos();
+        o.on = editing && on;
+        o.key = input.key_label(b.key); o.corner = corner(b.key);
+        if (icon_button(b.id, b.icon, kRailBtn, o)) rail_pick(input, b);
+    };
+    constexpr int kMaxRailRows = 24;
+    float row_y[kMaxRailRows] = {};
+    int fit = brush_count;   // brushes in the first column; the rest wrap (desktop only)
     if (input.touch_mode) {
         alpha_at = ImGui::GetCursorScreenPos();
         strip_open = touch_brush_picker(input, o, smooth_on, editing);
@@ -1684,29 +1711,26 @@ void rail(InputState& input, int win_h, const AlphaLibrary* alpha_lib) {
         // Shift-Shift: the glyph if the face has it, else spelled out.
         ImFont* mono = F(UiFont::MonoMedium);
         const char* shift2 = (mono && mono->IsGlyphInFont(0x21E7)) ? "\xE2\x87\xA7\xE2\x87\xA7" : "SS";
-        for (int bi = 0; bi < brush_count; bi++) {
+        // The column stops above the Tool Options panel (pinned bottom left, under it);
+        // what doesn't fit goes to a second column to its right, bottom-aligned, so the
+        // last brushes sit beside the last ones of the first. The panel's top is last
+        // frame's (it draws after the rail); it only moves when the window does.
+        const float step = kRailBtn + 2.0f;   // a button plus the rail's item gap
+        fit = brush_count;
+        if (g_brush_top > 0.0f) {
+            const float limit = g_brush_top - 12.0f - 5.0f;   // the gap, the rail's padding
+            float y = ImGui::GetCursorScreenPos().y;
+            for (int bi = 0; bi < brush_count; bi++) {
+                if (brushes[bi].type == BrushType::SMOOTH) y += 7.0f + 2.0f;   // its divider
+                if (y + kRailBtn > limit) { fit = std::max(1, bi); break; }
+                y += step;
+            }
+        }
+        for (int bi = 0; bi < fit; bi++) {
             const RailBrush& b = brushes[bi];
             if (b.type == BrushType::SMOOTH) hdivider(kRailBtn, 10.0f, kDividerLo, 7.0f);
-            o.tip = b.name;
-            if (b.type == BrushType::SMOOTH) {
-                o.on = smooth_on && editing;
-                o.key = "Shift Shift"; o.corner = shift2;
-                if (icon_button(b.id, b.icon, kRailBtn, o)) {
-                    if (!input.smooth_locked) {
-                        // Same two lines as the double-tap-Shift path in input.cpp.
-                        input.smooth_locked = true;
-                        input.sync_live_settings();
-                    } else {
-                        input.clear_smooth_lock();
-                    }
-                }
-                continue;
-            }
-            const bool on = rail_brush_on(input, b, smooth_on);
-            if (on) alpha_at = ImGui::GetCursorScreenPos();
-            o.on = editing && on;
-            o.key = input.key_label(b.key); o.corner = corner(b.key);
-            if (icon_button(b.id, b.icon, kRailBtn, o)) rail_pick(input, b);
+            if (bi < kMaxRailRows) row_y[bi] = ImGui::GetCursorScreenPos().y;
+            rail_button(b, shift2);
         }
     }
 
@@ -1716,6 +1740,38 @@ void rail(InputState& input, int win_h, const AlphaLibrary* alpha_lib) {
     g_strip_open = strip_open;
     alpha_edge = ImGui::GetWindowPos().x + ImGui::GetWindowSize().x;
     end_panel();
+
+    // The wrapped brushes: their own small dock against the rail's right edge, each
+    // button on the row of the first-column button it sits beside.
+    if (fit < brush_count) {
+        const int k = brush_count - fit;
+        const int first = std::max(0, fit - k);   // the column-1 row the wrap starts on
+        auto wrap_y = [&](int r) {                // row r's y; past column 1, keep stepping
+            const int last = std::min(fit, kMaxRailRows) - 1;
+            return r <= last ? row_y[r] : row_y[last] + (float)(r - last) * (kRailBtn + 2.0f);
+        };
+        const float rail_edge = alpha_edge;
+        if (begin_panel("##mRail2", ImVec2(rail_edge, wrap_y(first) - 5.0f), ImVec2(0, 0),
+                        ImVec2(5, 5), 2.0f, 14.0f)) {
+            ImFont* mono = F(UiFont::MonoMedium);
+            const char* shift2 = (mono && mono->IsGlyphInFont(0x21E7)) ? "\xE2\x87\xA7\xE2\x87\xA7" : "SS";
+            const float x0 = ImGui::GetCursorScreenPos().x;
+            const ImVec2 was_at = alpha_at;
+            for (int j = 0; j < k; j++) {
+                ImGui::SetCursorScreenPos(ImVec2(x0, wrap_y(first + j)));
+                rail_button(brushes[fit + j], shift2);
+            }
+            const float edge2 = ImGui::GetWindowPos().x + ImGui::GetWindowSize().x;
+            // The alpha tab hangs off whichever dock edge is free at its row: this one's
+            // when its button wrapped here, or sits on a row this dock covers.
+            const bool moved = alpha_at.x != was_at.x || alpha_at.y != was_at.y;
+            const float top2 = wrap_y(first) - 5.0f;
+            if (moved || (alpha_at.y >= top2 - 1.0f && alpha_at.y < top2 + k * (kRailBtn + 2.0f)))
+                alpha_edge = edge2;
+            g_rail_right = edge2;
+        }
+        end_panel();
+    }
 
     // Current alpha (stamp), beside the button of the brush it serves — Draw, Mask or
     // Paint only. Closed, it is just the swatch: 88% of a rail button, its top a fifth
@@ -1940,6 +1996,85 @@ void file_panel(InputState& input, const SkinStats& st) {
     end_panel();
 }
 
+// The dyntopo button's drop-down, hung under it while the pointer is on either (a short
+// grace covers the gap between them). On/off is the button; this only sets the detail,
+// three stops on the same quad-size scale the old meter used (InputState::dyntopo_feel):
+// Low = x1.87 the surrounding quads, Mid = x1.2 (the default), High = x0.77.
+static void dyntopo_drop(InputState& input, ImVec2 btn, float bb, bool btn_hover) {
+    static bool open = false;
+    static double left_at = 0.0;
+    static bool dragging = false;
+    if (btn_hover) { open = true; left_at = 0.0; }
+    if (!open) return;
+    static const float kStops[3] = {0.25f, 0.5f, 0.75f};
+    static const char* kNames[3] = {"Low", "Mid", "High"};
+    // Which stop the current size is nearest to (on the log scale the sizes live on).
+    int cur = 0;
+    {
+        // set_dyntopo_feel's sizes at the three stops (0.25 / 0.5 / 0.75).
+        static const float kSizes[3] = {1.2f * std::sqrt(2.9f / 1.2f), 1.2f, 1.2f * std::sqrt(0.5f / 1.2f)};
+        float best = 1e9f;
+        for (int i = 0; i < 3; i++) {
+            const float d = std::fabs(std::log(input.quad_dyntopo_size / kSizes[i]));
+            if (d < best) { best = d; cur = i; }
+        }
+    }
+    const float w = 180.0f;
+    bool over = false;
+    if (begin_panel("##mDynDrop", ImVec2(btn.x + bb * 0.5f, btn.y + bb + 4.0f), ImVec2(0.5f, 0.0f),
+                    ImVec2(14, 10), 6.0f, 12.0f)) {
+        // In front of every dock it hangs over (the Meshes dock sits right under the bar).
+        ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        {   // Heading: the name, and whether it's on (the button switches it).
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            ImGui::Dummy(ImVec2(w, 20.0f));
+            text_at(dl, UiFont::SansSemibold, 13.0f, ImVec2(p.x, p.y + 2.0f), kText, "Dynamic topology");
+            const char* st = input.quad_dyntopo ? "On" : "Off";
+            const ImVec2 ss = text_size(UiFont::Mono, 12.0f, st);
+            text_at(dl, UiFont::Mono, 12.0f, ImVec2(p.x + w - ss.x, p.y + 3.0f),
+                    input.quad_dyntopo ? kAccent : kMuted, st);
+        }
+        {   // Detail: a track with three stops; click or drag snaps to the nearest.
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            const float h = 38.0f, pad = 16.0f, ty = p.y + 12.0f;
+            ImGui::InvisibleButton("##dynDetail", ImVec2(w, h));
+            const bool hov = ImGui::IsItemHovered();
+            dragging = ImGui::IsItemActive();
+            if (dragging) {
+                const float t = (ImGui::GetIO().MousePos.x - (p.x + pad)) / (w - 2.0f * pad);
+                const int pick = std::max(0, std::min(2, (int)std::floor(t * 2.0f + 0.5f)));
+                if (pick != cur) {
+                    const bool was = input.quad_dyntopo;   // the detail never switches it
+                    input.set_dyntopo_feel(kStops[pick]);
+                    input.quad_dyntopo = was;
+                    cur = pick;
+                }
+            }
+            const ImU32 on_col = input.quad_dyntopo ? kAccent : kMuted;
+            const float x0 = p.x + pad, x1 = p.x + w - pad;
+            dl->AddLine(ImVec2(x0, ty), ImVec2(x1, ty), kBorder, 3.0f);
+            for (int i = 0; i < 3; i++) {
+                const float x = x0 + (x1 - x0) * (float)i * 0.5f;
+                dl->AddCircleFilled(ImVec2(x, ty), i == cur ? 7.0f : 4.0f,
+                                    i == cur ? on_col : (hov ? kText : kMuted));
+                const ImVec2 ls = text_size(UiFont::Sans, 12.0f, kNames[i]);
+                text_at(dl, UiFont::Sans, 12.0f, ImVec2(x - ls.x * 0.5f, ty + 10.0f),
+                        i == cur ? kText : kMuted, kNames[i]);
+            }
+        }
+        over = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+    }
+    end_panel();
+    // Closes a moment after the pointer is off both (not mid-drag); frames keep coming
+    // meanwhile, so it closes on time even when nothing else is moving.
+    if (btn_hover || over || dragging) { left_at = 0.0; return; }
+    const double now = ImGui::GetTime();
+    if (left_at == 0.0) left_at = now;
+    if (now - left_at > 0.3) { open = false; left_at = 0.0; }
+    else input.wake_requested = true;
+}
+
 void command_panel(InputState& input, int win_w, int win_h, MultiresInfo mres, const SkinStats& st) {
     static DockGrow dock;
     dock_pre(dock, input.touch_mode);
@@ -1958,7 +2093,7 @@ void command_panel(InputState& input, int win_w, int win_h, MultiresInfo mres, c
     // Subdivision stepper: − / L6 / 9 over the triangle count / +.
     o.enabled = input.mesh_locked;
     o.tip = "Subdivision down"; o.key = input.key_label(KeyAction::LEVEL_DOWN);
-    if (icon_button("cLvlDn", Icon::CmdLevelDown, kBarBtn, o)) input.level_switch_delta = -1;
+    if (icon_button("cLvlDn", Icon::CmdMinus, kBarBtn, o)) input.level_switch_delta = -1;
     ImGui::SameLine(0.0f, 2.0f * k);
     {
         ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -1979,26 +2114,41 @@ void command_panel(InputState& input, int win_w, int win_h, MultiresInfo mres, c
             text_at(dl, UiFont::Mono, 16.0f, ImVec2(p.x + (wd - a.x) * 0.5f, top), cga::light_green, lv);
             text_at(dl, UiFont::Mono, 8.0f, ImVec2(p.x + (wd - t.x) * 0.5f, top + 20.0f), cga::light_gray, tris);
         } else {
-        ImGui::Dummy(ImVec2(w, bb));
+        // "SubDiv" small on top, the level big under it ("L2/5", the top level dimmed).
+        // The tri count lives in the status panel; this only says where on the stack you are.
+        const float ws = 48.0f * k;
+        ImGui::Dummy(ImVec2(ws, bb));
         std::snprintf(lv, sizeof lv, "L%d", st.level);
-        if (mres.locked) std::snprintf(mx, sizeof mx, " / %d", mres.lmax);
+        if (mres.locked) std::snprintf(mx, sizeof mx, "/%d", mres.lmax);
         else mx[0] = '\0';
-        fmt_k(tris, sizeof tris, st.tris);
-        std::strncat(tris, " tris", sizeof tris - std::strlen(tris) - 1);
-        ImVec2 a = text_size(UiFont::MonoMedium, 15.0f * k, lv);
-        ImVec2 b = text_size(UiFont::MonoMedium, 15.0f * k, mx);
-        ImVec2 t = text_size(UiFont::Sans, 11.0f * k, tris);
-        float top = p.y + (bb - (a.y + t.y - 2.0f * k)) * 0.5f;
-        float x0 = p.x + (w - (a.x + b.x)) * 0.5f;
-        text_at(dl, UiFont::MonoMedium, 15.0f * k, ImVec2(x0, top), kText, lv);
-        text_at(dl, UiFont::MonoMedium, 15.0f * k, ImVec2(x0 + a.x, top), kDim, mx);
-        text_at(dl, UiFont::Sans, 11.0f * k, ImVec2(p.x + (w - t.x) * 0.5f, top + a.y - 2.0f * k), kMuted, tris);
+        (void)tris; (void)w;
+        const char* cap = "SubDiv";
+        ImVec2 c = text_size(UiFont::Sans, 12.0f * k, cap);
+        ImVec2 a = text_size(UiFont::MonoMedium, 14.0f * k, lv);
+        ImVec2 b = text_size(UiFont::MonoMedium, 14.0f * k, mx);
+        float top = p.y + (bb - (c.y + a.y - 1.0f * k)) * 0.5f;
+        text_at(dl, UiFont::Sans, 12.0f * k, ImVec2(p.x + (ws - c.x) * 0.5f, top), kMuted, cap);
+        float x0 = p.x + (ws - (a.x + b.x)) * 0.5f;
+        text_at(dl, UiFont::MonoMedium, 14.0f * k, ImVec2(x0, top + c.y - 1.0f * k), kText, lv);
+        text_at(dl, UiFont::MonoMedium, 14.0f * k, ImVec2(x0 + a.x, top + c.y - 1.0f * k), kDim, mx);
         }
     }
     ImGui::SameLine(0.0f, 2.0f * k);
     o.tip = "Subdivision up"; o.key = input.key_label(KeyAction::LEVEL_UP);
-    if (icon_button("cLvlUp", Icon::CmdLevelUp, kBarBtn, o)) input.level_switch_delta = +1;
+    if (icon_button("cLvlUp", Icon::CmdPlus, kBarBtn, o)) input.level_switch_delta = +1;
     o.enabled = true;
+    ImGui::SameLine();
+    // Dynamic topology: a click switches it, hovering drops its detail (Low / Mid / High)
+    // below. It used to be the Tool Options panel's last row, shown only for the brushes
+    // that reshape: the panel changed height with the brush and the rail's wrap moved.
+    {
+        const ImVec2 at = ImGui::GetCursorScreenPos();
+        o.on = input.quad_dyntopo;
+        o.tip = nullptr; o.key = nullptr;   // the drop-down is its tooltip
+        if (icon_button("cDyn", Icon::CmdDyntopo, kBarBtn, o)) input.quad_dyntopo = !input.quad_dyntopo;
+        o.on = false;
+        dyntopo_drop(input, at, bb, ImGui::IsItemHovered());
+    }
     vdivider();
 
     o.tip = "SDF merge"; o.key = input.key_label(KeyAction::MERGE);
@@ -2190,7 +2340,8 @@ float brush_panel(InputState& input, int win_h) {
     rail_max = std::max(rail_max, g_rail_bottom);
     // Touch mode: the modifier buttons stack under the rail too, so "under" needs room
     // for them as well, and "beside" has to clear their column, not just the rail's.
-    const bool under = rail_max + 12.0f <= (float)win_h - kEdge - panel_max;
+    // Desktop: always under, pinned bottom left (the rail wraps to clear it instead).
+    const bool under = !input.touch_mode || rail_max + 12.0f <= (float)win_h - kEdge - panel_max;
     // Beside the rail means beside its real width: the touch brush button is 1.5x.
     const float x = under ? kEdge : std::max(kEdge + kRailW, g_rail_right) + kEdge;
     g_brush_left = x;
@@ -2299,7 +2450,6 @@ float brush_panel(InputState& input, int win_h) {
         heading(input.brush_name(), " - Tool Options");
         static const char* ids[4] = {"##mS", "##mW", "##mA", "##mO"};
         for (int i = 0; i < 4; i++) meter_widget(ids[i], input, i, w, k, !can_grow || big);
-        if (input.dyntopo_brush()) meter_widget("##mDyn", input, 6, w, k, !can_grow || big);
     }
     if (can_grow) {
         const ImGuiIO& io = ImGui::GetIO();
@@ -4508,6 +4658,17 @@ void draw_skin_dialogs(InputState& input, int win_w, int win_h, const DialogInfo
         }
 
         ImGui::Dummy(ImVec2(0.0f, 4.0f));
+        {   // The buttons centred under the settings, as in the other dialogs.
+            const float sp = ImGui::GetStyle().ItemSpacing.x;
+            float bw = dlg_button_w("Merge", "Y") + dlg_button_w("Mirror merge", "M")
+                     + dlg_button_w("Cancel", "N") + 2.0f * sp;
+            if (info.n_unselected > 0) {
+                std::snprintf(line, sizeof line, "Subtract %d touching", info.n_unselected);
+                bw += dlg_button_w(line, "-") + sp;
+            }
+            const float avail = ImGui::GetContentRegionAvail().x;
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, (avail - bw) * 0.5f));
+        }
         if (dlg_button("##mgY", "Merge", "Y", true)) press_dialog_key(GLFW_KEY_Y);
         dlg_tip("Weld the selection into one watertight mesh");
         ImGui::SameLine();

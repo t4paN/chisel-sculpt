@@ -67,8 +67,12 @@ const IconDef kIcons[(int)Icon::Count] = {
     /* CmdOpen      */ {{P("M3 6.5A1.5 1.5 0 0 1 4.5 5H9l2 2.5h8.5A1.5 1.5 0 0 1 21 9v9.5"
                            "a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5z")}, 1},
     /* CmdExport    */ {{P("M12 15V3M7 8l5-5 5 5"), P("M5 13v7h14v-7")}, 2},
-    /* CmdMerge     */ {{P("M8.5 7a5 5 0 1 0 0 10c1.5 0 2.5-.8 3.5-1.6 1 .8 2 1.6 3.5 1.6"
-                           "a5 5 0 1 0 0-10c-1.5 0-2.5.8-3.5 1.6C11 7.8 10 7 8.5 7z")}, 1},
+    // A box merging into a ball: the box's right corners round off straight into the
+    // ball's outline, so the two read as one welded surface.
+    // Both rest on one floor (y 20); the box stands as tall as the dyntopo cell (18), the ball's outline runs from
+    // the box's side round to where it touches the floor, and the floor line joins them.
+    /* CmdMerge     */ {{P("M3 2H13.5a1.5 1.5 0 0 1 1.5 1.5V9.46A5.5 5.5 0 1 1 17.2 20H3"
+                           "a1.5 1.5 0 0 1-1.5-1.5V3.5A1.5 1.5 0 0 1 3 2z")}, 1},
     /* UiFullscreen    */ {{P("M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5")}, 1},
     /* UiFullscreenExit*/ {{P("M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5")}, 1},
     // Drawn here, not from the handoff: a tipped bucket half full, a drop off its lip.
@@ -127,6 +131,11 @@ const IconDef kIcons[(int)Icon::Count] = {
     /* ObjRotate    */ {{P("M19.5 12a7.5 7.5 0 1 1-2.2-5.3"), P("M13.5 7L17.3 6.7L17.6 2.9")}, 2},
     // Drawn here: a ball with its top cut off flat, the cut's line running on past it.
     /* BrushClip    */ {{P("M6 9A7.5 7.5 0 1 0 18 9Z"), P("M2 9h2M20 9h2")}, 2},
+    // Drawn here: a quad cell split off-centre, three small quarters and a big one split
+    // again (what dyntopo does where the stroke stretched it).
+    /* CmdDyntopo   */ {{R(3, 3, 18, 18, 1.5f), P("M10 3v18M3 10h18"), P("M15.5 10v11M10 15.5h11")}, 3},
+    /* CmdMinus     */ {{P("M6 12h12")}, 1},
+    /* CmdPlus      */ {{P("M6 12h12M12 6v12")}, 1},
     // Drawn here, for the file dialogs: back / forward / up, a folder with a plus.
     /* NavBack      */ {{P("M15 5l-7 7 7 7")}, 1},
     /* NavForward   */ {{P("M9 5l7 7-7 7")}, 1},
@@ -184,6 +193,16 @@ struct Emitter {
         // width along it (the knife's top line came out 1 to 2 px thick at the tip,
         // flickering as the dock's springs moved it by fractions of a pixel). Drop it.
         ImVector<ImVec2>& pts = dl->_Path;
+        // The same inside a path: an arc starts on the point the line before it ended on
+        // (PathArcTo emits its first point), so a line-then-arc corner repeats a point and
+        // gets the same rounding-noise join. Squeeze out every consecutive repeat.
+        if (pts.Size > 2) {
+            int w = 1;
+            for (int i = 1; i < pts.Size; i++)
+                if (std::fabs(pts[i].x - pts[w - 1].x) >= 0.01f || std::fabs(pts[i].y - pts[w - 1].y) >= 0.01f)
+                    pts[w++] = pts[i];
+            pts.resize(w);
+        }
         if ((kind == Kind::FillPath || closed) && pts.Size > 3
             && std::fabs(pts.back().x - pts[0].x) < 0.01f && std::fabs(pts.back().y - pts[0].y) < 0.01f)
             pts.pop_back();
@@ -363,7 +382,7 @@ const unsigned short kPixel[(int)Icon::Count][16] = {
     /* cmd-save-copy   */ {0x0000,0x0000,0x1FF0,0x3FF8,0x3C78,0x3FEC,0x37EC,0x300C,0x3008,0x3018,0x3018,0x307E,0x3FFE,0x1F98,0x0018,0x0000},
     /* cmd-open        */ {0x0000,0x0000,0x1C00,0x7E00,0x63FC,0x61FE,0x6006,0x6006,0x6006,0x6006,0x6006,0x6006,0x7FFE,0x3FFC,0x0000,0x0000},
     /* cmd-export      */ {0x0000,0x0180,0x03C0,0x07E0,0x0FF0,0x0DB0,0x0180,0x0180,0x1188,0x318C,0x318C,0x300C,0x3FFC,0x1FF8,0x0000,0x0000},
-    /* cmd-merge       */ {0x0000,0x0000,0x0000,0x0420,0x1FF8,0x3BDC,0x6006,0x6006,0x6006,0x6006,0x3BDC,0x1FF8,0x0420,0x0000,0x0000,0x0000},
+    /* cmd-merge       */ {0x0000,0x0000,0x0000,0x7F80,0x7FF8,0x600C,0x6006,0x6006,0x6006,0x6006,0x600C,0x7FF8,0x7F80,0x0000,0x0000,0x0000},   // drawn here: a box merging into a ball
     /* ui-fullscreen   */ {0x0000,0x0000,0x3C3C,0x3C3C,0x300C,0x300C,0x0000,0x0000,0x0000,0x0000,0x300C,0x300C,0x3C3C,0x3C3C,0x0000,0x0000},   // drawn here: corners out
     /* ui-fs-exit      */ {0x0000,0x0000,0x0C30,0x0C30,0x3C3C,0x3C3C,0x0000,0x0000,0x0000,0x0000,0x3C3C,0x3C3C,0x0C30,0x0C30,0x0000,0x0000},   // drawn here: corners in
     /* paint-bucket    */ {0x0000,0x0000,0x0300,0x0780,0x0CC0,0x1860,0x3030,0x6018,0xFFFC,0x7FF8,0x3FF2,0x1FE7,0x0FC7,0x0782,0x0300,0x0000},   // drawn here
@@ -387,6 +406,9 @@ const unsigned short kPixel[(int)Icon::Count][16] = {
     /* obj-scale       */ {0x0000,0x0000,0x00FC,0x007C,0x003C,0x007C,0x00EC,0x7FC4,0x7F80,0x6180,0x6180,0x6180,0x6180,0x7F80,0x7F80,0x0000},   // drawn here: box + arrow out
     /* obj-rotate      */ {0x0000,0x0018,0x03D8,0x0FF8,0x1CF8,0x18E0,0x3000,0x300C,0x300C,0x300C,0x1818,0x1C38,0x0FF0,0x03C0,0x0000,0x0000},   // drawn here: turning ring
     /* brush-clip      */ {0x0000,0x0000,0x0000,0x0000,0x9FF9,0x300C,0x300C,0x2004,0x300C,0x300C,0x1818,0x1C38,0x0FF0,0x03C0,0x0000,0x0000},   // drawn here: ball cut flat
+    /* cmd-dyntopo     */ {0x0000,0x7FFE,0x4202,0x4202,0x4202,0x4202,0x7FFE,0x4222,0x4222,0x4222,0x43FE,0x4222,0x4222,0x4222,0x7FFE,0x0000},   // drawn here: three small quarters, a big one split again
+    /* cmd-minus       */ {0x0000,0x0000,0x0000,0x0000,0x0000,0x0000,0x0000,0x3FFC,0x3FFC,0x0000,0x0000,0x0000,0x0000,0x0000,0x0000,0x0000},
+    /* cmd-plus        */ {0x0000,0x0000,0x0180,0x0180,0x0180,0x0180,0x0180,0x3FFC,0x3FFC,0x0180,0x0180,0x0180,0x0180,0x0180,0x0000,0x0000},
 };
 } // namespace
 
