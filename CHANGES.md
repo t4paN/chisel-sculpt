@@ -2,6 +2,9 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-19 — File menu: Open, Save As, Save numbered copy
+- The filename menu top left now lists Open, Save, Save As and Save numbered copy, each with its shortcut, instead of Save alone with Ctrl held for Save As.
+
 ## 2026-12-19 — Dyntopo: a nudge to mirror-remesh lopsided meshes
 - With Mirror on, a dyntopo stroke on a mesh whose halves don't line up (under 70% of the laid points have a twin) says so once per mesh: remesh with M to even them, because mirrored dyntopo lays each side differently otherwise.
 

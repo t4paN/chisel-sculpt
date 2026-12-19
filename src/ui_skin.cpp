@@ -1868,6 +1868,8 @@ void file_menu(InputState& input, const SkinStats& st, ImVec2 at) {
         if (st.dirty) { input.quit_requested = true; input.quit_to_new = true; }
         else          input.new_project_requested = true;
     }
+    // The file bar's Open button, as a menu row (the dialog asks before dropping unsaved work).
+    if (ImGui::MenuItem("Open...", input.key_label(KeyAction::OPEN))) input.import_dialog_active = true;
 #ifndef __EMSCRIPTEN__
     // Submenus are their own popup windows: give them the solid dropdown backing,
     // or they'd draw see-through (begin_skin_popup clears PopupBg for its glass).
@@ -1898,6 +1900,14 @@ void file_menu(InputState& input, const SkinStats& st, ImVec2 at) {
         }
         ImGui::EndMenu();
     }
+    ImGui::Separator();
+    if (ImGui::MenuItem("Save", input.key_label(KeyAction::SAVE))) {
+        if (save_as_held(input)) input.save_as_requested = true;
+        else                     input.save_requested = true;
+    }
+    if (ImGui::MenuItem("Save As...", input.key_label(KeyAction::SAVE_AS))) input.save_as_requested = true;
+    if (ImGui::MenuItem("Save numbered copy")) input.save_incremental_requested = true;
+    if (ImGui::IsItemHovered()) ui_skin_menu_tip("Saves under the next free number, beside the file");
     // Session recorder (special projects): input since launch, kept for a replay that shows a bug as it happened.
     if (recorder::available()) {
         ImGui::Separator();
@@ -1920,11 +1930,6 @@ void file_menu(InputState& input, const SkinStats& st, ImVec2 at) {
     }
 #endif
     ImGui::Separator();
-    if (ImGui::MenuItem("Save", input.key_label(KeyAction::SAVE))) {
-        if (save_as_held(input)) input.save_as_requested = true;
-        else                     input.save_requested = true;
-    }
-    if (ImGui::IsItemHovered()) ui_skin_menu_tip("Press Ctrl for \"Save As\"");
     if (ImGui::MenuItem("About")) input.about_open = true;
 #ifndef __EMSCRIPTEN__
     ImGui::Separator();
