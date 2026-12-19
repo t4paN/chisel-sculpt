@@ -945,6 +945,12 @@ struct InputState {
     char     mesh_layer_rename_to[64] = {};
     bool     mesh_layers_changed = false;
     bool     mesh_dock_folded = false;
+    // A row's right-click menu: Copy (its id), Paste, Duplicate (= both, one frame).
+    // The copy is a snapshot taken at Copy, so it survives File > Open: a mesh can go
+    // from one project to another. mesh_clip_name says what's held ("" = nothing).
+    uint32_t mesh_layer_copy = 0;
+    bool     mesh_layer_paste = false;
+    char     mesh_clip_name[64] = {};
     // Which mode's shortcuts are live: Paint while painting (EDIT in paint mode), else
     // Sculpt (Insert and Select keep the sculpt keys, as before the split). Retopo has
     // its own, so no brush key reaches into it.

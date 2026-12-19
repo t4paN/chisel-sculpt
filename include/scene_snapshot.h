@@ -5,6 +5,7 @@
 
 class Scene;
 struct ComputeState;
+struct MeshEntity;
 
 // Rescue copy of the scene, taken immediately before an operation that wipes the
 // undo history. Only the two remeshers ('/' and 'J') get one, and not because
@@ -82,6 +83,11 @@ int snapshot_levels_to_bake(const Scene& scene);
 // The op about to run wipes that history anyway, so spending it first costs
 // nothing and takes up to 1 GB out of the peak.
 int snapshot_prepare(Scene& scene, ComputeState& compute);
+
+// One entity as a standalone record, stripped to what can't be recomputed (Scene::
+// add_entity rebuilds the rest): the Meshes dock's clipboard. Materialize it first if
+// it's the active one.
+EntityRecord entity_record_lean(const MeshEntity& e);
 
 // Copy the prepared scene. Call snapshot_prepare first and only on a >= 0 return.
 void snapshot_capture(SceneSnapshot& snap, Scene& scene, const char* op);

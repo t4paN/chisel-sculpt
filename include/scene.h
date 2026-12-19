@@ -205,6 +205,9 @@ public:
     // still held: its name and edits left (0 = none held), for the countdown toast.
     int      age_deleted(std::string& name, bool& freed);
     void     clear_mesh_ops() { mesh_ops_.clear(); }
+    // Paste from the Meshes dock: `rec` (an entity_record_lean copy) becomes a new mesh
+    // with a fresh id, active and selected; Ctrl+Z takes it out again. Syncs. Returns its id.
+    uint32_t add_entity(EntityRecord&& rec);
 
     // ---- INSERT preview lifecycle ----
     uint32_t add_preview(const Mesh& src, uint32_t subdiv_level);
@@ -252,6 +255,7 @@ private:
         uint32_t id  = 0;
         std::string old_name;                // rename: what it was called before
         std::unique_ptr<MeshEntity> gone;    // delete: the mesh itself
+        bool added = false;                  // paste: undo removes mesh `id`
     };
     std::vector<MeshOp> mesh_ops_;           // oldest first
 
@@ -261,6 +265,7 @@ private:
     MeshEntity*       active_entity_();
     const MeshEntity* active_entity_() const;
     MeshEntity*       new_entity_(Mesh m, uint32_t subdiv_level);
+    std::unique_ptr<MeshEntity> build_entity_(EntityRecord& rec, RetopoState* live);
     void              remove_entity_(uint32_t id);
 
     // Swap the working set to entity `id`: flush the outgoing active entity to

@@ -603,6 +603,85 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
         if (scene.find_entity(id) && (id == scene.active_mesh_id() || scene.select(id)))
             input.delete_mesh_requested = true;
     }
+    // ...or its menu's Copy / Paste (Duplicate asks for both in one frame: copy first).
+    // The clipboard is a lean snapshot, not an id: the source may be sculpted on, deleted
+    // or left behind by File > Open before the paste, and the paste is still what was
+    // copied. Lean = a locked mesh's stack only, its surface comes back by cascade.
+    {
+        static EntityRecord clip;
+        static bool clip_held = false;
+        if (input.mesh_layer_copy) {
+            const uint32_t id = input.mesh_layer_copy;
+            input.mesh_layer_copy = 0;
+            if (const MeshEntity* e = scene.find_entity(id)) {
+                if (id == scene.active_mesh_id()) scene.materialize_active_cpu();   // GPU may be ahead
+                clip = entity_record_lean(*e);
+                char buf[24];
+                std::string nm = Scene::display_name(*e, buf, sizeof buf);
+                if (nm.size() > 58) nm.resize(58);
+                // The family name: copying a copy ("Head copy 02") pastes as another
+                // "Head copy NN", not "Head copy 02 copy".
+                {
+                    std::string base = nm;
+                    size_t k = base.size();
+                    while (k > 0 && std::isdigit((unsigned char)base[k - 1])) k--;
+                    if (k < base.size() && k > 0 && base[k - 1] == ' ') base.resize(k - 1);
+                    if (base.size() > 5 && base.compare(base.size() - 5, 5, " copy") == 0)
+                        base.resize(base.size() - 5);
+                    clip.name = base;
+                }
+                clip_held = true;
+                std::snprintf(input.mesh_clip_name, sizeof input.mesh_clip_name, "%s", nm.c_str());
+                std::printf("[mesh-clip] copied mesh %u (%s): %u tris, level %d, %s\n", id, nm.c_str(),
+                            e->mesh.tri_count(), e->multires.current_level,
+                            e->multires.locked ? "stack" : "plain mesh");
+                if (!input.mesh_layer_paste) {
+                    std::snprintf(input.notification, sizeof(input.notification), "Copied %s", nm.c_str());
+                    input.notification_timer = 1.5f;
+                }
+            }
+        }
+        if (input.mesh_layer_paste) {
+            input.mesh_layer_paste = false;
+            if (clip_held) {
+                EntityRecord rec = clip;   // the clipboard stays: paste again for another
+                // "<name> copy", then "<name> copy 01", 02...: the first name no mesh has.
+                {
+                    auto taken = [&](const std::string& want) {
+                        char b[24];
+                        for (auto& up : scene.entities())
+                            if (up && up->alive && !up->preview && want == Scene::display_name(*up, b, sizeof b))
+                                return true;
+                        return false;
+                    };
+                    std::string want = clip.name + " copy";
+                    for (int k = 1; taken(want) && k < 1000; k++) {
+                        char suf[16];
+                        std::snprintf(suf, sizeof suf, " copy %02d", k);
+                        want = clip.name + suf;
+                    }
+                    rec.name = want;
+                }
+                const uint32_t nid = scene.add_entity(std::move(rec));
+                std::printf("[mesh-clip] pasted as mesh %u: %u tris\n", nid, scene.active_mesh().tri_count());
+                std::fflush(stdout);
+                mesh = &scene.active_mesh();
+                multires = &scene.active_multires();
+                scene.refresh_mirror_map();
+                refresh_active_gpu_residency();
+                mesh->compute_bounding_sphere(mesh_center, mesh_radius);
+                brush_stroke.vertex_count = 0;
+                brush_stroke.phase = StrokePhase::NONE;
+                screen_buffers_dirty = true;
+                char buf[24];
+                std::snprintf(input.notification, sizeof(input.notification),
+                              "Pasted %s on top of the original - %s moves it (Object mode)",
+                              Scene::display_name(scene.active_entity(), buf, sizeof buf),
+                              input.key_label(KeyAction::OBJ_MOVE));
+                input.notification_timer = 2.5f;
+            }
+        }
+    }
 
     // Delete selected mesh (+ mirror pair if linked)
     if (input.delete_mesh_requested) {

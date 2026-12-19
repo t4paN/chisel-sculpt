@@ -127,6 +127,16 @@ static EntityRecord lean_record(const MeshEntity& e) {
     return rec;
 }
 
+// The Meshes dock's Copy: the same lean record, plus the quad pairing (a locked
+// entity's record drops its working mesh, and the pairing lives there). The caller
+// materializes the active entity first; the paste gives it a fresh id.
+EntityRecord entity_record_lean(const MeshEntity& e) {
+    EntityRecord rec = lean_record(e);
+    rec.keep_live_retopo = false;
+    if (e.multires.locked) rec.mesh.quad_diag = e.mesh.quad_diag;
+    return rec;
+}
+
 static void collect_lean(const Scene& scene, std::vector<EntityRecord>& out) {
     out.clear();
     for (const auto& up : scene.entities()) {

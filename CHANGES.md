@@ -2,6 +2,13 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-19 — Copy / paste meshes from the Meshes dock
+- Right-click a mesh's row: Copy, Paste, Duplicate. The pasted mesh lands on top of its source, active and selected; Ctrl+Z takes it back out.
+- Copy takes a lean snapshot (a mesh with levels keeps only its stack), so it survives sculpting or deleting the source and File > Open: meshes travel between projects.
+- Levels, mask, paint layers and the retopo come along; the bake and the undo history don't.
+- Pastes are named `X copy`, then `X copy 01`, `02`…; copying a copy continues the same series.
+- `load_entities`' per-mesh rebuild is now `Scene::build_entity_`, shared by load and paste.
+
 ## 2026-12-19 — Fold repair for saved models (dev switch)
 - Models saved before the fold guard still carry folded fans. New `FoldRepair` (fold_repair.cpp) applies the fold guard's rule offline to a whole file: folded verts and their ring relax toward their neighbours, nothing else moves.
 - Models with levels are repaired level by level from the base up; each fix goes into that level's base positions or detail layer, so the levels above rebuild from the repaired surface.

@@ -4701,6 +4701,9 @@ void draw_mesh_layers_dock(InputState& input, MeshLayerRow* rows, int n, int win
     static uint32_t rename_id = 0;
     static bool rename_focus = false;
     static char rename_buf[64];
+    static uint32_t menu_id = 0;    // the row whose right-click menu is up
+    static bool menu_open = false;  // set by the right-click, opened after the list
+    static char menu_name[64];
     static uint32_t arm_id = 0;     // a trash clicked once: the next click on it deletes
     static double arm_t = 0.0;
     if (arm_id && ImGui::GetTime() - arm_t > 3.0) arm_id = 0;
@@ -4781,6 +4784,11 @@ void draw_mesh_layers_dock(InputState& input, MeshLayerRow* rows, int n, int win
                     input.mesh_layers_changed = true;
                 }
             }
+            if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+                menu_id = r.id;
+                menu_open = true;
+                std::snprintf(menu_name, sizeof menu_name, "%s", r.shown);
+            }
             if (ImGui::IsItemHovered()) {
                 if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
                     rename_id = r.id;
@@ -4788,7 +4796,8 @@ void draw_mesh_layers_dock(InputState& input, MeshLayerRow* rows, int n, int win
                     std::snprintf(rename_buf, sizeof(rename_buf), "%s", r.shown);
                 }
                 tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Left,
-                        "Click works on it, Ctrl+click adds it to the selection, double-click renames", nullptr);
+                        "Click works on it, Ctrl+click adds it to the selection, double-click renames, "
+                        "right-click copies / pastes", nullptr);
             }
         }
         ImGui::SameLine(0.0f, 4.0f);
@@ -4811,6 +4820,48 @@ void draw_mesh_layers_dock(InputState& input, MeshLayerRow* rows, int n, int win
     }
     ImGui::Dummy(ImVec2(0.0f, 0.0f));
     ImGui::EndChild();
+
+    // A row's right-click menu, at the pointer: Copy takes a snapshot of that mesh, Paste
+    // adds the snapshot as a new mesh on top of where its source was, Duplicate is both.
+    // app_idle does the work at the next idle frame; a click anywhere else closes it.
+    if (menu_open) {
+        menu_open = false;
+        ImGui::SetNextWindowPos(ImGui::GetIO().MousePos, ImGuiCond_Always);
+        ImGui::OpenPopup("##meshRowMenu");
+    }
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 8.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 6.0f));
+    if (ImGui::BeginPopup("##meshRowMenu", ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings)) {
+        window_panel(12.0f);
+        label_item(UiFont::SansSemibold, 13.0f, kText, menu_name, 0.0f, 20.0f);
+        const bool held = input.mesh_clip_name[0] != 0;
+        if (chip("Copy", false, bh)) {
+            input.mesh_layer_copy = menu_id;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (chip("Paste", false, bh, held)) {
+            input.mesh_layer_paste = true;
+            ImGui::CloseCurrentPopup();
+        }
+        if (ImGui::IsItemHovered())
+            tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Below,
+                    held ? "Adds the copied mesh as a new one, where it was copied from"
+                         : "Nothing copied yet", nullptr);
+        ImGui::SameLine();
+        if (chip("Duplicate", false, bh)) {
+            input.mesh_layer_copy = menu_id;
+            input.mesh_layer_paste = true;
+            ImGui::CloseCurrentPopup();
+        }
+        if (held) {
+            char clip[96];
+            std::snprintf(clip, sizeof clip, "Copied: %s", input.mesh_clip_name);
+            label_item(UiFont::Mono, 11.0f, kMuted, clip, 0.0f, 16.0f);
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleVar(2);
     end_panel();
 }
 

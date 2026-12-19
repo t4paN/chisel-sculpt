@@ -615,84 +615,9 @@ void Scene::load_entities(std::vector<EntityRecord>& records,
     load_flattened_  = 0;
 
     for (EntityRecord& rec : records) {
-        auto up = std::make_unique<MeshEntity>();
-        up->id           = rec.id;
-        up->subdiv_level = rec.subdiv_level;
-        up->alive        = true;
-        up->preview      = false;
-        up->mesh         = std::move(rec.mesh);
-        up->multires     = std::move(rec.multires);
-        up->name         = std::move(rec.name);
-        up->visible      = rec.visible;
         auto kept = std::find_if(live.begin(), live.end(),
                                  [&](const std::pair<uint32_t, RetopoState>& l) { return l.first == rec.id; });
-        if (kept != live.end()) up->retopo = std::move(kept->second);
-        else                    retopo_load(up->retopo, std::move(rec.retopo));
-        // The quad pairing (QUAD chunk) is for the working mesh's triangles: a locked stack rebuilds that mesh below,
-        // so it steps aside and comes back if the triangles still line up.
-        std::vector<uint8_t> saved_quads = std::move(up->mesh.quad_diag);
-        up->mesh.quad_diag.clear();
-
-        // A locked stack stores base + displacement layers; the on-disk mesh is
-        // only the cached current-level surface. Regenerate it from the stack
-        // (matching the legacy single-mesh load), preserving the saved mask.
-        if (up->multires.locked) {
-            auto saved_mask  = std::move(up->mesh.mask);
-            auto saved_color = std::move(up->mesh.color);
-            bool stack_ok = true;
-            if (rec.legacy_numbering && !up->multires.disp.empty())
-                stack_ok = migrate_legacy_numbering(up->multires, up->mesh);
-            if (stack_ok) {
-                cascade_to_level(up->multires, up->mesh, up->multires.current_level, nullptr, true);
-            } else {
-                // v<=3 file saved on a different platform: its disp layers can't
-                // be decoded here, but the cached surface is ground truth. Keep
-                // it and relock the stack flat at the current level — geometry
-                // correct, lower levels lost. (Re-saving on the origin platform
-                // migrates the file properly to v4.)
-                std::printf("[load] entity %u: foreign legacy multires — "
-                            "flattened at level %d\n",
-                            up->id, up->multires.current_level);
-                int lvl = up->multires.current_level;
-                up->mesh.build_adjacency();
-                multires_stack_init_from_lock(up->multires, up->mesh, lvl);
-                load_flattened_++;
-            }
-            // v7 files omit the cached surface entirely, so the cascade above is
-            // the only source of geometry — say so loudly if it disagrees with
-            // what the file recorded. The regenerated mesh stays ground truth
-            // (same as for older files); this is an alarm, not a failure.
-            if (rec.stored_vertex_count &&
-                rec.stored_vertex_count != up->mesh.vertex_count())
-                std::printf("[load] entity %u: cascade produced %u verts, file "
-                            "recorded %u\n",
-                            up->id, up->mesh.vertex_count(), rec.stored_vertex_count);
-            if (!saved_mask.empty() && saved_mask.size() == up->mesh.vertex_count())
-                up->mesh.mask = std::move(saved_mask);
-            if (!saved_color.empty() && saved_color.size() == up->mesh.vertex_count())
-                up->mesh.color = std::move(saved_color);
-            // Reconcile the finest-level paint planes with the cached surface:
-            // for v5 files this is a no-op diff; for older files (no planes on
-            // disk) it initialises them from the working mesh at current-level
-            // fidelity — the same fallback pattern the v3->v4 migration uses.
-            multires_sync_paint(up->multires, up->mesh);
-        }
-        if (!saved_quads.empty()) {
-            if (saved_quads.size() == up->mesh.tri_count()) {
-                up->mesh.quad_diag = std::move(saved_quads);
-                // the file keeps only this level's pairing: the base's is derived back from it
-                if (up->multires.locked) multires_adopt_quads(up->multires, up->mesh);
-            } else std::printf("[load] entity %u: quad pairing is for %zu tris, the mesh has %u: loads as triangles\n",
-                             up->id, saved_quads.size(), up->mesh.tri_count());
-        }
-        up->mesh.recompute_normals();
-        up->mesh.build_adjacency();
-        // Per-entity mirror map so any entity is ready to symmetrize when it
-        // becomes active (bind_active_ re-uploads it). The active entity's map
-        // is refreshed/cached again by the caller's refresh_mirror_map.
-        up->mesh.build_mirror_x_map();
-
-        entities_.push_back(std::move(up));
+        entities_.push_back(build_entity_(rec, kept != live.end() ? &kept->second : nullptr));
     }
 
     // Restore bookkeeping, then sanitize selection against what actually loaded.
@@ -716,6 +641,106 @@ void Scene::load_entities(std::vector<EntityRecord>& records,
     for (auto& up : entities_)
         if (up && up->id >= next_id_) next_id_ = up->id + 1;
     // caller must sync()
+}
+
+// One saved record made a live entity (consumes it): the stack cascaded back to its
+// level, the quad pairing re-checked, normals, adjacency and mirror map rebuilt. Shared
+// by a whole-scene load and a single paste. `live` = a retopo to keep instead of the
+// record's (an in-session rebuild's survivor), else the record's is loaded.
+std::unique_ptr<MeshEntity> Scene::build_entity_(EntityRecord& rec, RetopoState* live) {
+    auto up = std::make_unique<MeshEntity>();
+    up->id           = rec.id;
+    up->subdiv_level = rec.subdiv_level;
+    up->alive        = true;
+    up->preview      = false;
+    up->mesh         = std::move(rec.mesh);
+    up->multires     = std::move(rec.multires);
+    up->name         = std::move(rec.name);
+    up->visible      = rec.visible;
+    if (live) up->retopo = std::move(*live);
+    else      retopo_load(up->retopo, std::move(rec.retopo));
+    // The quad pairing (QUAD chunk) is for the working mesh's triangles: a locked stack rebuilds that mesh below,
+    // so it steps aside and comes back if the triangles still line up.
+    std::vector<uint8_t> saved_quads = std::move(up->mesh.quad_diag);
+    up->mesh.quad_diag.clear();
+
+    // A locked stack stores base + displacement layers; the on-disk mesh is
+    // only the cached current-level surface. Regenerate it from the stack
+    // (matching the legacy single-mesh load), preserving the saved mask.
+    if (up->multires.locked) {
+        auto saved_mask  = std::move(up->mesh.mask);
+        auto saved_color = std::move(up->mesh.color);
+        bool stack_ok = true;
+        if (rec.legacy_numbering && !up->multires.disp.empty())
+            stack_ok = migrate_legacy_numbering(up->multires, up->mesh);
+        if (stack_ok) {
+            cascade_to_level(up->multires, up->mesh, up->multires.current_level, nullptr, true);
+        } else {
+            // v<=3 file saved on a different platform: its disp layers can't
+            // be decoded here, but the cached surface is ground truth. Keep
+            // it and relock the stack flat at the current level — geometry
+            // correct, lower levels lost. (Re-saving on the origin platform
+            // migrates the file properly to v4.)
+            std::printf("[load] entity %u: foreign legacy multires — "
+                        "flattened at level %d\n",
+                        up->id, up->multires.current_level);
+            int lvl = up->multires.current_level;
+            up->mesh.build_adjacency();
+            multires_stack_init_from_lock(up->multires, up->mesh, lvl);
+            load_flattened_++;
+        }
+        // v7 files omit the cached surface entirely, so the cascade above is
+        // the only source of geometry — say so loudly if it disagrees with
+        // what the file recorded. The regenerated mesh stays ground truth
+        // (same as for older files); this is an alarm, not a failure.
+        if (rec.stored_vertex_count &&
+            rec.stored_vertex_count != up->mesh.vertex_count())
+            std::printf("[load] entity %u: cascade produced %u verts, file "
+                        "recorded %u\n",
+                        up->id, up->mesh.vertex_count(), rec.stored_vertex_count);
+        if (!saved_mask.empty() && saved_mask.size() == up->mesh.vertex_count())
+            up->mesh.mask = std::move(saved_mask);
+        if (!saved_color.empty() && saved_color.size() == up->mesh.vertex_count())
+            up->mesh.color = std::move(saved_color);
+        // Reconcile the finest-level paint planes with the cached surface:
+        // for v5 files this is a no-op diff; for older files (no planes on
+        // disk) it initialises them from the working mesh at current-level
+        // fidelity — the same fallback pattern the v3->v4 migration uses.
+        multires_sync_paint(up->multires, up->mesh);
+    }
+    if (!saved_quads.empty()) {
+        if (saved_quads.size() == up->mesh.tri_count()) {
+            up->mesh.quad_diag = std::move(saved_quads);
+            // the file keeps only this level's pairing: the base's is derived back from it
+            if (up->multires.locked) multires_adopt_quads(up->multires, up->mesh);
+        } else std::printf("[load] entity %u: quad pairing is for %zu tris, the mesh has %u: loads as triangles\n",
+                         up->id, saved_quads.size(), up->mesh.tri_count());
+    }
+    up->mesh.recompute_normals();
+    up->mesh.build_adjacency();
+    // Per-entity mirror map so any entity is ready to symmetrize when it
+    // becomes active (bind_active_ re-uploads it). The active entity's map
+    // is refreshed/cached again by the caller's refresh_mirror_map.
+    up->mesh.build_mirror_x_map();
+    return up;
+}
+
+// Paste: the record (a copy taken earlier) joins the scene as a new mesh under a fresh
+// id, active and alone in the selection. One mesh op, so Ctrl+Z takes it back out.
+uint32_t Scene::add_entity(EntityRecord&& rec) {
+    rec.id = next_id_++;
+    rec.keep_live_retopo = false;
+    entities_.push_back(build_entity_(rec, nullptr));
+    const uint32_t id = entities_.back()->id;
+    MeshOp op;
+    op.seq   = UndoStack::next_seq();
+    op.id    = id;
+    op.added = true;
+    mesh_ops_.push_back(std::move(op));
+    set_active(id);
+    sync();
+    mark_edited();
+    return id;
 }
 
 // ---- Reset ----
@@ -866,6 +891,21 @@ uint32_t Scene::undo_mesh_op(std::string& what) {
     mesh_ops_.pop_back();
     mark_edited();
     char buf[24];
+    if (op.added) {
+        // A paste taken back. Never the last mesh (it could be, if its source was deleted
+        // since): then there's nothing to step back to, and the op is just dropped.
+        MeshEntity* e = find_entity(op.id);
+        if (alive_count() <= 1) { what = "Nothing to undo"; return 0; }
+        what = std::string("Took back the pasted ") + display_name(*e, buf, sizeof buf);
+        selected_ids_.erase(std::remove(selected_ids_.begin(), selected_ids_.end(), op.id), selected_ids_.end());
+        const bool was_active = op.id == active_id_;
+        remove_entity_(op.id);
+        if (was_active)
+            for (auto& up : entities_)
+                if (up && up->alive && !up->preview) { set_active(up->id); break; }
+        sync();
+        return active_id_;
+    }
     if (op.gone) {
         op.gone->alive = true;
         op.gone->gpu.dirty = true;
