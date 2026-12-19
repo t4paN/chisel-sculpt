@@ -2,6 +2,9 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-19 — Inserted boxes mirror cleanly
+- The Box split every square face on the same diagonal, so its left half wasn't the mirror of its right: two thirds of its triangles had no mirror twin, which mirrored strokes after subdividing trip over. Each face now takes the diagonal through its corner furthest from the middle, which its twin shares; the Pyramid, built from the Box, comes along. Boxes already in a scene are unchanged.
+
 ## 2026-12-19 — Paint keys: Q / E step alphas, X swaps colours, no Mirror key
 - In Paint mode Q / E step the brush alpha, as in Sculpt (not for the bucket, picker or Blend, which have no stamp); swapping the two colours moved to X, a Paint-only shortcut.
 - Mirror has no shortcut any more, in any mode: the top bar's button is the way. The key card, the hints and the manual follow.

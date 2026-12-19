@@ -365,6 +365,27 @@ Mesh uv_sphere(int segments, int rings) {
     return m;
 }
 
+// Re-split every quad (two consecutive triangles a,b,c + a,c,d, as box_primitive emits them)
+// so the triangulation is mirror-symmetric under x -> -x: the diagonal runs through the corner
+// with the largest (|x|, y, z) key, which its mirror twin's matching corner shares. (A fixed
+// diagonal on every quad mirrors to the other one: see uv_sphere on what that breaks.)
+static void mirror_quad_diagonals(Mesh& m) {
+    auto key = [&](uint32_t v) {
+        const Vec3 p = m.get_pos(v);
+        return std::make_tuple(std::lround(std::fabs(p.x) * 1e5f), std::lround(p.y * 1e5f), std::lround(p.z * 1e5f));
+    };
+    for (size_t t = 0; t + 5 < m.indices.size(); t += 6) {
+        const uint32_t a = m.indices[t], b = m.indices[t + 1], c = m.indices[t + 2], d = m.indices[t + 5];
+        uint32_t q[4] = {a, b, c, d};
+        int top = 0;
+        for (int k = 1; k < 4; k++) if (key(q[k]) > key(q[top])) top = k;
+        if (top == 0 || top == 2) continue;   // already split through it (a-c)
+        // b-d: (a,b,d) + (b,c,d), the same winding
+        m.indices[t] = a; m.indices[t + 1] = b; m.indices[t + 2] = d;
+        m.indices[t + 3] = b; m.indices[t + 4] = c; m.indices[t + 5] = d;
+    }
+}
+
 Mesh box_primitive(int seg) {
     if (seg < 1) seg = 1;
     Mesh m;
@@ -416,6 +437,7 @@ Mesh box_primitive(int seg) {
     emit_face(2, seg, 0, 1);  // +Z: sweep X,Y
     emit_face(2, 0,   1, 0);  // -Z: sweep Y,X
 
+    mirror_quad_diagonals(m);   // a fixed diagonal per quad mirrors to the other one
     finalize_primitive(m);
     return m;
 }
@@ -466,27 +488,6 @@ Mesh torus_primitive(int major, int minor) {
     return m;
 }
 
-// Re-split every quad (two consecutive triangles a,b,c + a,c,d, as box_primitive emits them)
-// so the triangulation is mirror-symmetric under x -> -x: the diagonal runs through the corner
-// with the largest (|x|, y, z) key, which its mirror twin's matching corner shares. (A fixed
-// diagonal on every quad mirrors to the other one: see uv_sphere on what that breaks.)
-static void mirror_quad_diagonals(Mesh& m) {
-    auto key = [&](uint32_t v) {
-        const Vec3 p = m.get_pos(v);
-        return std::make_tuple(std::lround(std::fabs(p.x) * 1e5f), std::lround(p.y * 1e5f), std::lround(p.z * 1e5f));
-    };
-    for (size_t t = 0; t + 5 < m.indices.size(); t += 6) {
-        const uint32_t a = m.indices[t], b = m.indices[t + 1], c = m.indices[t + 2], d = m.indices[t + 5];
-        uint32_t q[4] = {a, b, c, d};
-        int top = 0;
-        for (int k = 1; k < 4; k++) if (key(q[k]) > key(q[top])) top = k;
-        if (top == 0 || top == 2) continue;   // already split through it (a-c)
-        // b-d: (a,b,d) + (b,c,d), the same winding
-        m.indices[t] = a; m.indices[t + 1] = b; m.indices[t + 2] = d;
-        m.indices[t + 3] = b; m.indices[t + 4] = c; m.indices[t + 5] = d;
-    }
-}
-
 // The box's grid, tapered: a square base on -Y, the sides leaning in to a small flat tip
 // (kTip of the base) rather than a point, so every face stays a quad and dyntopo / levels
 // treat it like the box. Height is 0.8 of the base width.
@@ -503,8 +504,7 @@ Mesh pyramid_primitive(int seg) {
         m.pos_z[i] *= s;
         m.pos_y[i] *= kHeight;
     }
-    mirror_quad_diagonals(m);
-    finalize_primitive(m);
+    finalize_primitive(m);   // box_primitive already split its quads mirror-symmetrically
     return m;
 }
 
