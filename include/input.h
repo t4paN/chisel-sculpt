@@ -859,7 +859,8 @@ struct InputState {
     bool retopo_tools_on() const { return interaction_mode == InteractionMode::RETOPO && !uv_mode; }
 
     // Insert-mode primitive selected in the shape picker (INSERT mode UI).
-    enum class InsertShape { SPHERE, BOX, CYLINDER };
+    enum class InsertShape { SPHERE, BOX, CYLINDER, TORUS, PYRAMID };
+    static constexpr int kInsertShapes = 5;
     InsertShape insert_shape;
 
     // Which sphere "sphere" means — persisted, and deliberately ONE setting for both

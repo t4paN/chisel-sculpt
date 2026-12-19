@@ -2161,9 +2161,9 @@ static void run_key_action(GLFWwindow* w, KeyAction a, bool repeat) {
             }
             // Insert: step through the shapes, the way they step the alphas.
             if (insert_mode) {
-                const int n = 3, d = a == KeyAction::BRUSH_NEXT ? 1 : -1;
+                const int n = InputState::kInsertShapes, d = a == KeyAction::BRUSH_NEXT ? 1 : -1;
                 in.insert_shape = (InputState::InsertShape)(((int)in.insert_shape + d + n) % n);
-                static const char* names[3] = {"Sphere", "Box", "Cylinder"};
+                static const char* names[InputState::kInsertShapes] = {"Sphere", "Box", "Cylinder", "Torus", "Pyramid"};
                 notify(names[(int)in.insert_shape], 1.0f);
                 break;
             }

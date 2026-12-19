@@ -136,6 +136,11 @@ const IconDef kIcons[(int)Icon::Count] = {
     /* CmdDyntopo   */ {{R(3, 3, 18, 18, 1.5f), P("M10 3v18M3 10h18"), P("M15.5 10v11M10 15.5h11")}, 3},
     /* CmdMinus     */ {{P("M6 12h12")}, 1},
     /* CmdPlus      */ {{P("M6 12h12M12 6v12")}, 1},
+    // A ring seen from a little above: the outer and inner rims, the near half of the tube's top.
+    /* ShapeTorus   */ {{P("M2.5 12a9.5 5.5 0 1 0 19 0a9.5 5.5 0 1 0-19 0"), P("M8 11a4 1.8 0 1 0 8 0a4 1.8 0 1 0-8 0"),
+                         P("M5 14.5a7 3 0 0 0 14 0")}, 3},
+    // A pyramid seen from a little to the side: two faces, the far base edge dashed out.
+    /* ShapePyramid */ {{P("M12 3L3 18l8 3 10-4.5z"), P("M12 3l-1 18")}, 2},
     // Drawn here, for the file dialogs: back / forward / up, a folder with a plus.
     /* NavBack      */ {{P("M15 5l-7 7 7 7")}, 1},
     /* NavForward   */ {{P("M9 5l7 7-7 7")}, 1},
@@ -409,6 +414,8 @@ const unsigned short kPixel[(int)Icon::Count][16] = {
     /* cmd-dyntopo     */ {0x0000,0x7FFE,0x4202,0x4202,0x4202,0x4202,0x7FFE,0x4222,0x4222,0x4222,0x43FE,0x4222,0x4222,0x4222,0x7FFE,0x0000},   // drawn here: three small quarters, a big one split again
     /* cmd-minus       */ {0x0000,0x0000,0x0000,0x0000,0x0000,0x0000,0x0000,0x3FFC,0x3FFC,0x0000,0x0000,0x0000,0x0000,0x0000,0x0000,0x0000},
     /* cmd-plus        */ {0x0000,0x0000,0x0180,0x0180,0x0180,0x0180,0x0180,0x3FFC,0x3FFC,0x0180,0x0180,0x0180,0x0180,0x0180,0x0000,0x0000},
+    /* shape-torus     */ {0x0000,0x0000,0x0000,0x0FF0,0x3C3C,0x700E,0x67E6,0xCC33,0xCC33,0x67E6,0x700E,0x3C3C,0x0FF0,0x0000,0x0000,0x0000},   // drawn here: a ring from above
+    /* shape-pyramid   */ {0x0000,0x0180,0x0180,0x03C0,0x03C0,0x0660,0x0660,0x0C30,0x0C50,0x1848,0x1848,0x3044,0x3044,0x7FFE,0x0FFC,0x0000},   // drawn here: two faces and a base
 };
 } // namespace
 

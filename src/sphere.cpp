@@ -1,3 +1,4 @@
+#include <tuple>
 #include "mesh.h"
 #include <algorithm>
 #include <cmath>
@@ -415,6 +416,94 @@ Mesh box_primitive(int seg) {
     emit_face(2, seg, 0, 1);  // +Z: sweep X,Y
     emit_face(2, 0,   1, 0);  // -Z: sweep Y,X
 
+    finalize_primitive(m);
+    return m;
+}
+
+// A ring round Y with a round tube: `major` segments round the ring, `minor` round the tube,
+// both multiples of 4 so vertex columns land exactly on x = 0 (the mirror plane) and on z = 0.
+// All quads. Diagonals by side, as uv_sphere's: quad i mirrors to quad (major/2 - 1 - i) round
+// the ring, which swaps its a-c diagonal for b-d, so each side takes the one its twin maps to.
+Mesh torus_primitive(int major, int minor) {
+    major = std::max(8, (major + 3) / 4 * 4);
+    minor = std::max(4, (minor + 3) / 4 * 4);
+    const float R = 1.0f, r = 0.4f;
+    Mesh m;
+    for (int i = 0; i < major; i++) {
+        // th = 0 on +Z: x = sin, so columns i = 0 and major/2 sit on x = 0 exactly.
+        const float th = 2.0f * (float)M_PI * (float)i / (float)major;
+        const float sx = (i == 0 || 2 * i == major) ? 0.0f : std::sin(th), cz = std::cos(th);
+        for (int j = 0; j < minor; j++) {
+            const float ph = 2.0f * (float)M_PI * (float)j / (float)minor;
+            const float w = R + r * std::cos(ph);
+            m.pos_x.push_back(w * sx);
+            m.pos_y.push_back(r * std::sin(ph));
+            m.pos_z.push_back(w * cz);
+        }
+    }
+    auto v = [&](int i, int j) -> uint32_t { return (uint32_t)((i % major) * minor + (j % minor)); };
+    for (int i = 0; i < major; i++) {
+        // Side of x = 0 this quad sits on: x > 0 for i in [0, major/2).
+        const bool right = i < major / 2;
+        for (int j = 0; j < minor; j++) {
+            uint32_t a = v(i, j), b = v(i + 1, j), c = v(i + 1, j + 1), d = v(i, j + 1);
+            // Outward winding: check against the tube's outward normal at the quad's middle.
+            const float thm = 2.0f * (float)M_PI * ((float)i + 0.5f) / (float)major;
+            const float phm = 2.0f * (float)M_PI * ((float)j + 0.5f) / (float)minor;
+            const Vec3 out(std::cos(phm) * std::sin(thm), std::sin(phm), std::cos(phm) * std::cos(thm));
+            const Vec3 pa = m.get_pos(a), pb = m.get_pos(b), pc = m.get_pos(c);
+            if ((pb - pa).cross(pc - pa).dot(out) < 0.0f) { std::swap(b, d); }
+            if (right) {
+                m.indices.push_back(a); m.indices.push_back(b); m.indices.push_back(c);
+                m.indices.push_back(a); m.indices.push_back(c); m.indices.push_back(d);
+            } else {
+                m.indices.push_back(a); m.indices.push_back(b); m.indices.push_back(d);
+                m.indices.push_back(b); m.indices.push_back(c); m.indices.push_back(d);
+            }
+        }
+    }
+    finalize_primitive(m);
+    return m;
+}
+
+// Re-split every quad (two consecutive triangles a,b,c + a,c,d, as box_primitive emits them)
+// so the triangulation is mirror-symmetric under x -> -x: the diagonal runs through the corner
+// with the largest (|x|, y, z) key, which its mirror twin's matching corner shares. (A fixed
+// diagonal on every quad mirrors to the other one: see uv_sphere on what that breaks.)
+static void mirror_quad_diagonals(Mesh& m) {
+    auto key = [&](uint32_t v) {
+        const Vec3 p = m.get_pos(v);
+        return std::make_tuple(std::lround(std::fabs(p.x) * 1e5f), std::lround(p.y * 1e5f), std::lround(p.z * 1e5f));
+    };
+    for (size_t t = 0; t + 5 < m.indices.size(); t += 6) {
+        const uint32_t a = m.indices[t], b = m.indices[t + 1], c = m.indices[t + 2], d = m.indices[t + 5];
+        uint32_t q[4] = {a, b, c, d};
+        int top = 0;
+        for (int k = 1; k < 4; k++) if (key(q[k]) > key(q[top])) top = k;
+        if (top == 0 || top == 2) continue;   // already split through it (a-c)
+        // b-d: (a,b,d) + (b,c,d), the same winding
+        m.indices[t] = a; m.indices[t + 1] = b; m.indices[t + 2] = d;
+        m.indices[t + 3] = b; m.indices[t + 4] = c; m.indices[t + 5] = d;
+    }
+}
+
+// The box's grid, tapered: a square base on -Y, the sides leaning in to a small flat tip
+// (kTip of the base) rather than a point, so every face stays a quad and dyntopo / levels
+// treat it like the box. Height is 0.8 of the base width.
+Mesh pyramid_primitive(int seg) {
+    const float kTip = 0.06f, kHeight = 0.8f;
+    Mesh m = box_primitive(seg);   // unit bounding radius: the cube's half-width is 1/sqrt(3)
+    float h = 0.0f;
+    for (uint32_t i = 0; i < m.vertex_count(); i++) h = std::max(h, m.pos_y[i]);
+    if (h <= 0.0f) return m;
+    for (uint32_t i = 0; i < m.vertex_count(); i++) {
+        const float t = (m.pos_y[i] / h + 1.0f) * 0.5f;          // 0 at the base, 1 at the tip
+        const float s = 1.0f + (kTip - 1.0f) * t;
+        m.pos_x[i] *= s;
+        m.pos_z[i] *= s;
+        m.pos_y[i] *= kHeight;
+    }
+    mirror_quad_diagonals(m);
     finalize_primitive(m);
     return m;
 }

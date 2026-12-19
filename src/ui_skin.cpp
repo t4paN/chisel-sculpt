@@ -1134,8 +1134,9 @@ SwatchSet alpha_set(const AlphaLibrary* lib, bool* plus, const char* plus_tip) {
 }
 
 // Object mode's Insert shapes, as a swatch set: the "+" opens a mesh to add.
-const Icon kShapeIcon[3] = {Icon::ShapeSphere, Icon::ModeInsert, Icon::ShapeCylinder};
-const char* const kShapeName[3] = {"Sphere", "Box", "Cylinder"};
+const Icon kShapeIcon[InputState::kInsertShapes] = {Icon::ShapeSphere, Icon::ModeInsert, Icon::ShapeCylinder,
+                                                    Icon::ShapeTorus, Icon::ShapePyramid};
+const char* const kShapeName[InputState::kInsertShapes] = {"Sphere", "Box", "Cylinder", "Torus", "Pyramid"};
 // A shape tile looks like an alpha stamp: a black square, the shape drawn light on it.
 void draw_shape_tile(ImDrawList* dl, ImVec2 at, float size, int i) {
     dl->AddRectFilled(at, ImVec2(at.x + size, at.y + size), IM_COL32(0, 0, 0, 255));
@@ -1146,7 +1147,7 @@ void draw_shape_tile(ImDrawList* dl, ImVec2 at, float size, int i) {
 }
 SwatchSet shape_set(InputState& input) {
     SwatchSet s;
-    s.n = 3;
+    s.n = InputState::kInsertShapes;
     s.draw = [](ImDrawList* dl, ImVec2 at, float size, int i, bool) { draw_shape_tile(dl, at, size, i); };
     s.name = [](int i) { return kShapeName[i]; };
     s.plus = &input.import_force_append;
@@ -2369,8 +2370,7 @@ float brush_panel(InputState& input, int win_h) {
     };
     auto hint = [&](const char* s) { label_item(UiFont::Sans, 12.0f, kMuted, s, 0.0f, g_dos ? 18.0f : 16.0f); };
     if (mode == InputState::InteractionMode::INSERT) {
-        static const char* names[3] = {"Sphere", "Box", "Cylinder"};
-        heading(names[(int)input.insert_shape], nullptr);
+        heading(kShapeName[(int)input.insert_shape], nullptr);
         hint("Click the model to place");
         hint("Drag to size it");
         hint("Q / E: change the shape");
@@ -3051,10 +3051,8 @@ void y2k_left(InputState& in, int H, const AlphaLibrary* lib) {
     {
         Icon icon = in.paint_mode ? Icon::ModePaint : Icon::BrushDraw;
         const char* nm = in.paint_mode ? "Paint" : "Draw";
-        static const Icon shape_icon[3] = {Icon::ShapeSphere, Icon::ModeInsert, Icon::ShapeCylinder};
-        static const char* shape_nm[3] = {"Sphere", "Box", "Cylinder"};
         if (mode == InputState::InteractionMode::INSERT) {
-            icon = shape_icon[(int)in.insert_shape]; nm = shape_nm[(int)in.insert_shape];
+            icon = kShapeIcon[(int)in.insert_shape]; nm = kShapeName[(int)in.insert_shape];
         }
         else if (mode == InputState::InteractionMode::SELECT) {
             static const Icon ti[4] = {Icon::ModeSelect, Icon::BrushMove, Icon::ObjScale, Icon::ObjRotate};
@@ -3111,12 +3109,14 @@ void y2k_left(InputState& in, int H, const AlphaLibrary* lib) {
         y += 3 * (th + 4.0f) + 6.0f;
         ytext(dl, true, 11.0f, ImVec2(x0 + 2, y), y2k::label, "Shape");
         y += 18;
-        const float sw = (w - 12.0f) / 4.0f;
-        for (int i = 0; i < 4; i++) {
+        // The shapes, then the "+" (add from a file), one row.
+        const int tiles = InputState::kInsertShapes + 1;
+        const float sw = (w - 4.0f * (float)(tiles - 1)) / (float)tiles;
+        for (int i = 0; i < tiles; i++) {
             ImVec2 a(x0 + i * (sw + 4.0f), y), b(a.x + sw, a.y + 36);
             bool hv, held;
             char id[16]; std::snprintf(id, sizeof id, "##ySh%d", i);
-            const bool plus = i == 3;
+            const bool plus = i == tiles - 1;
             if (hit(id, a, ImVec2(sw, 36), &hv, &held)) {
                 if (plus) in.import_force_append = true;
                 else { in.insert_shape = (InputState::InsertShape)i; in.interaction_mode = IM::INSERT; }

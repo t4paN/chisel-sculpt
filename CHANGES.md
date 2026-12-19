@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-19 — Insert: Torus and Pyramid
+- Two new shapes in Object mode's Insert picker: a torus lying flat (tube 0.4 of the ring) and a square pyramid cut off near the top in a small flat tip (6% of the base), so every face stays a quad.
+- Both are mirror-symmetric down to the triangle: the pyramid re-splits its quads so each one's diagonal mirrors its twin's (a fixed diagonal on every quad mirrors to the other one).
+- New icons; Q / E steps through all five shapes; the Y2K skin's shape row grows to fit.
+
 ## 2026-12-19 — Speed falloff lands softly at the stroke start
 - A mouse stroke opened at full strength and width: the hand is slowest right at the press, so the speed term read it as full. Now a stroke starts as if the hand were already moving fast, an imagined speed that fades to nothing over its first 0.7 s, and the speed term takes the faster of it and the real one.
 - The start tapers by the same rules as a fast end: lighter, a little feathered, a little thinner (never under 80% width). Only with Speed falloff on and no real pressure; Move, Limb, Pose and Stipple are left out as before.

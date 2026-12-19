@@ -284,6 +284,12 @@ void InsertController::tick(InputState& input, Camera& camera,
                     case InputState::InsertShape::CYLINDER:
                         prim = cylinder_primitive(32, 8);
                         break;
+                    case InputState::InsertShape::TORUS:
+                        prim = torus_primitive(32, 16);
+                        break;
+                    case InputState::InsertShape::PYRAMID:
+                        prim = pyramid_primitive(12);
+                        break;
                     case InputState::InsertShape::SPHERE:
                     default:
                         // One setting decides what "sphere" means everywhere — the

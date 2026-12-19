@@ -259,6 +259,8 @@ Mesh icosphere(int subdivisions);
 //             the common stock UV sphere vertex-for-vertex.
 Mesh box_primitive(int seg);
 Mesh cylinder_primitive(int radial, int height_seg);
+Mesh torus_primitive(int major, int minor);   // lying flat (ring round Y), tube 0.4 of the ring
+Mesh pyramid_primitive(int seg);              // square base on -Y, a small flat tip on +Y
 Mesh uv_sphere(int segments, int rings);
 
 // Packed-RGBA8 vertex-colour blending used to carry paint across topology
