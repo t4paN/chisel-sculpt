@@ -1354,6 +1354,24 @@ struct PartialRun {
 };
 std::shared_ptr<PartialRun> g_partial;
 
+// Quads caved in (a corner bent back against the face's own facing).
+int partial_caved(const PartialRun& r) {
+    int n = 0;
+    for (size_t f = 0; f + 1 < r.face_off.size(); ++f) {
+        const uint32_t s0 = r.face_off[f], cnt = r.face_off[f + 1] - s0;
+        Vec3 nn(0, 0, 0);
+        for (uint32_t k = 0; k < cnt; ++k) {
+            const Vec3 a = r.v[r.faces[s0 + k]], bb = r.v[r.faces[s0 + (k + 1) % cnt]];
+            nn = nn + Vec3(a.y * bb.z - a.z * bb.y, a.z * bb.x - a.x * bb.z, a.x * bb.y - a.y * bb.x);
+        }
+        for (uint32_t k = 0; k < cnt; ++k) {
+            const Vec3 p0 = r.v[r.faces[s0 + k]], p1 = r.v[r.faces[s0 + (k + 1) % cnt]], p2 = r.v[r.faces[s0 + (k + 2) % cnt]];
+            if ((p1 - p0).cross(p2 - p1).dot(nn) < 0) { ++n; break; }
+        }
+    }
+    return n;
+}
+
 void partial_run(PartialRun& r) {
     using clk = std::chrono::steady_clock;
     auto ms = [](clk::time_point t) { return std::chrono::duration<double, std::milli>(clk::now() - t).count(); };
@@ -1427,7 +1445,7 @@ void partial_run(PartialRun& r) {
     const std::vector<float> omask = r.mask;
     // One coarsen + lay at quad size L. The layout picks its own spacing within that, so the count can miss
     // the ask; the caller re-runs once with L corrected by the miss.
-    auto attempt = [&](float L) -> bool {
+    auto attempt = [&](float L, bool mend) -> bool {
     r.x = ox; r.y = oy; r.z = oz; r.idx = oidx; r.mask = omask;
     r.v.clear(); r.n.clear(); r.faces.clear(); r.face_off.assign(1, 0); r.quads = r.tris = 0;
     r.edge = L;
@@ -1492,6 +1510,113 @@ void partial_run(PartialRun& r) {
         if (all) { in_r[t] = 1; ++nr; }
     }
     if (!nr) { r.why = "the selection is smaller than one quad: mask more, or lower Quad size"; return false; }
+    // Rim mending, on the coarse copy (a retry only: the plain rim lays most selections, and mending it moves the
+    // whole layout). All-quad patches need an even number of border edges, and a band (a limb's
+    // stretch between two unmasked parts) has its two rims tied together by its rows, so they want the same count:
+    // a cone-shaped band's short rim is split until it matches the long one (or an odd rim once). A split cuts a
+    // rim edge's selected triangle and the one across it in two; the new point sits on the rim, so it is selected.
+    if (mend) {
+        auto ek = [](int32_t a, int32_t b) { return a < b ? (uint64_t(uint32_t(a)) << 32) | uint32_t(b) : (uint64_t(uint32_t(b)) << 32) | uint32_t(a); };
+        auto split = [&](int32_t a, int32_t c, int32_t t0, int32_t t1) {
+            const int32_t m = int32_t(in.V.size() / 3);
+            for (int k = 0; k < 3; ++k) in.V.push_back(0.5 * (in.V[3 * size_t(a) + k] + in.V[3 * size_t(c) + k]));
+            cmask.push_back(1.0f);
+            for (int32_t t : {t0, t1}) {
+                int32_t* f = &in.F[3 * size_t(t)];
+                int k = 0;
+                while (!((f[k] == a && f[(k + 1) % 3] == c) || (f[k] == c && f[(k + 1) % 3] == a))) ++k;
+                const int32_t p = f[k], q2 = f[(k + 1) % 3], o = f[(k + 2) % 3];
+                f[0] = p; f[1] = m; f[2] = o;                              // p -> m -> o, then m -> q2 -> o
+                in.F.insert(in.F.end(), {m, q2, o});
+                in.quad_diag.push_back(0xFF);
+                in_r.push_back(in_r[size_t(t)]);
+            }
+        };
+        int splits = 0;
+        for (int round = 0; round < 400; ++round) {
+            // the rim: edges between a selected triangle and an unselected one, chained into loops, loops by piece
+            std::unordered_map<uint64_t, std::pair<int32_t, int32_t>> et;
+            const int32_t ntt = int32_t(in.F.size() / 3);
+            for (int32_t t = 0; t < ntt; ++t) for (int k = 0; k < 3; ++k) {
+                auto ins = et.emplace(ek(in.F[3 * t + k], in.F[3 * t + (k + 1) % 3]), std::make_pair(t, int32_t(-1)));
+                if (!ins.second) ins.first->second.second = t;
+            }
+            std::unordered_map<int32_t, std::vector<uint64_t>> at;   // rim vertex -> its rim edges
+            std::vector<uint64_t> rim;
+            for (const auto& e : et) {
+                const int32_t t0 = e.second.first, t1 = e.second.second;
+                if (bool(in_r[size_t(t0)]) == (t1 >= 0 && in_r[size_t(t1)])) continue;
+                rim.push_back(e.first);
+                at[int32_t(e.first >> 32)].push_back(e.first);
+                at[int32_t(e.first & 0xFFFFFFFFu)].push_back(e.first);
+            }
+            // pieces: selected triangles joined across edges
+            std::vector<int32_t> pc(size_t(ntt), -1);
+            int npc = 0;
+            for (int32_t t = 0; t < ntt; ++t) {
+                if (!in_r[size_t(t)] || pc[size_t(t)] >= 0) continue;
+                std::vector<int32_t> st{t}; pc[size_t(t)] = npc;
+                while (!st.empty()) {
+                    const int32_t u = st.back(); st.pop_back();
+                    for (int k = 0; k < 3; ++k) {
+                        const auto& pr = et[ek(in.F[3 * u + k], in.F[3 * u + (k + 1) % 3])];
+                        const int32_t w = pr.first == u ? pr.second : pr.first;
+                        if (w >= 0 && in_r[size_t(w)] && pc[size_t(w)] < 0) { pc[size_t(w)] = npc; st.push_back(w); }
+                    }
+                }
+                ++npc;
+            }
+            struct Loop { std::vector<uint64_t> e; int piece = -1; double len = 0; };
+            std::vector<Loop> loops;
+            std::unordered_set<uint64_t> seen;
+            bool messy = false;
+            for (uint64_t e0 : rim) {
+                if (seen.count(e0)) continue;
+                Loop L0;
+                uint64_t e = e0;
+                int32_t v = int32_t(e0 >> 32);
+                while (e && !seen.count(e)) {
+                    seen.insert(e); L0.e.push_back(e);
+                    const int32_t a = int32_t(e >> 32), c = int32_t(e & 0xFFFFFFFFu);
+                    double d = 0; for (int k = 0; k < 3; ++k) { const double x = in.V[3 * size_t(a) + k] - in.V[3 * size_t(c) + k]; d += x * x; }
+                    L0.len += std::sqrt(d);
+                    v = (a == v) ? c : a;
+                    const auto& nx = at[v];
+                    if (nx.size() != 2) messy = true;   // a pinch (a rim touching itself): leave it to the layout
+                    e = 0;
+                    for (uint64_t f : nx) if (!seen.count(f)) { e = f; break; }
+                }
+                const auto& pr = et[e0];
+                L0.piece = pc[size_t(in_r[size_t(pr.first)] ? pr.first : pr.second)];
+                loops.push_back(std::move(L0));
+            }
+            if (messy) break;
+            // what to split: per piece, two loops -> the shorter count up to the longer; else an odd total -> one
+            const Loop* want = nullptr;
+            for (int pi = 0; pi < npc && !want; ++pi) {
+                std::vector<const Loop*> pl;
+                long tot = 0;
+                for (const Loop& l : loops) if (l.piece == pi) { pl.push_back(&l); tot += long(l.e.size()); }
+                if (pl.size() == 2) {
+                    const Loop* lo2 = pl[0]->e.size() < pl[1]->e.size() ? pl[0] : pl[1];
+                    const Loop* hi2 = lo2 == pl[0] ? pl[1] : pl[0];
+                    if (lo2->e.size() < hi2->e.size() && hi2->e.size() <= 2 * lo2->e.size()) want = lo2;
+                } else if (tot & 1) want = pl.empty() ? nullptr : pl[0];
+            }
+            if (!want) break;
+            double best = -1; uint64_t be = 0;
+            for (uint64_t e : want->e) {
+                if (et[e].second < 0) continue;
+                const int32_t a = int32_t(e >> 32), c = int32_t(e & 0xFFFFFFFFu);
+                double d = 0; for (int k = 0; k < 3; ++k) { const double x = in.V[3 * size_t(a) + k] - in.V[3 * size_t(c) + k]; d += x * x; }
+                if (d > best) { best = d; be = e; }
+            }
+            if (best <= 0) break;
+            split(int32_t(be >> 32), int32_t(be & 0xFFFFFFFFu), et[be].first, et[be].second);
+            ++splits;
+        }
+        if (splits) std::printf("[partial-retopo]   rim mended: %d edge split(s)\n", splits);
+    }
     patch_layout::LocalBorder b;
     patch_layout::local_border(in, in_r, b);
     if (!b.ok) { r.why = "the selection's shape can't be laid (" + b.why + ")"; return false; }
@@ -1528,7 +1653,8 @@ void partial_run(PartialRun& r) {
         return (uint64_t(uint32_t(s[0])) * 0x9E3779B97F4A7C15ull) ^ (uint64_t(uint32_t(s[1])) * 0xC2B2AE3D27D4EB4Full)
              ^ (uint64_t(uint32_t(s[2])) * 0x165667B19E3779F9ull);
     };
-    for (uint32_t t = 0; t < nt; ++t) if (!in_r[t]) kept.insert(key(in.F[3 * t], in.F[3 * t + 1], in.F[3 * t + 2]));
+    for (uint32_t t = 0; t < uint32_t(in.F.size() / 3); ++t)
+        if (!in_r[t]) kept.insert(key(in.F[3 * t], in.F[3 * t + 1], in.F[3 * t + 2]));
     const uint32_t ot = uint32_t(out.F.size() / 3);
     std::vector<char> laid(ot, 0);
     std::unordered_map<uint64_t, uint32_t> half;   // directed hidden diagonal -> its laid triangle
@@ -1573,7 +1699,73 @@ void partial_run(PartialRun& r) {
     }
     return r.quads > 0;
     };
-    if (!attempt(L)) { if (r.why.empty()) r.why = "the lay made no quads"; return; }
+    // A rim the layout can't share out between its patch sides fails the lay; a slightly different quad size gives
+    // a different rim, which usually can.
+    {
+        bool ok = false;
+        const float tries[][2] = {{1.0f, 0}, {1.0f, 1}, {0.93f, 1}, {1.08f, 1}, {0.86f, 1}};
+        for (const auto& t : tries) {
+            r.why.clear();
+            if (t[1] != 0) std::printf("[partial-retopo] that rim didn't lay: again, rim mended, at quad size x%.2f\n", t[0]);
+            if (attempt(L * t[0], t[1] != 0)) { ok = true; break; }
+        }
+        if (!ok) { if (r.why.empty()) r.why = "the lay made no quads"; return; }
+    }
+    // ---- leftover triangles: two side by side become one quad; one on the open edge becomes a quad by a new
+    // point on that edge (nothing lies across it). One inside, alone, stays. ----
+    if (r.tris) {
+        auto ek = [](uint32_t a, uint32_t b) { return a < b ? (uint64_t(a) << 32) | b : (uint64_t(b) << 32) | a; };
+        const size_t nf = r.face_off.size() - 1;
+        std::unordered_map<uint64_t, std::vector<uint32_t>> ef;
+        for (size_t f = 0; f < nf; ++f) {
+            const uint32_t s0 = r.face_off[f], cnt = r.face_off[f + 1] - s0;
+            for (uint32_t k = 0; k < cnt; ++k) ef[ek(r.faces[s0 + k], r.faces[s0 + (k + 1) % cnt])].push_back(uint32_t(f));
+        }
+        auto fsz = [&](size_t f) { return r.face_off[f + 1] - r.face_off[f]; };
+        std::vector<std::vector<uint32_t>> F(nf);
+        for (size_t f = 0; f < nf; ++f) F[f].assign(r.faces.begin() + r.face_off[f], r.faces.begin() + r.face_off[f + 1]);
+        std::vector<char> gone(nf, 0);
+        int merged = 0, split = 0;
+        for (size_t f = 0; f < nf; ++f) {
+            if (gone[f] || F[f].size() != 3) continue;
+            for (int k = 0; k < 3 && F[f].size() == 3; ++k) {   // a triangle neighbour across edge k
+                const uint32_t a = F[f][size_t(k)], b2 = F[f][size_t((k + 1) % 3)], c = F[f][size_t((k + 2) % 3)];
+                for (uint32_t g : ef[ek(a, b2)]) {
+                    if (g == f || gone[g] || F[g].size() != 3 || fsz(g) != 3) continue;
+                    uint32_t d = ~0u;
+                    for (uint32_t x : F[g]) if (x != a && x != b2) d = x;
+                    F[f] = {a, d, b2, c};   // f runs a->b2->c; g runs b2->a->d: the quad a, d, b2, c
+                    gone[g] = 1; ++merged;
+                    break;
+                }
+            }
+        }
+        for (size_t f = 0; f < nf; ++f) {
+            if (gone[f] || F[f].size() != 3) continue;
+            double best = -1; int bk = -1;
+            for (int k = 0; k < 3; ++k) {
+                const uint32_t a = F[f][size_t(k)], b2 = F[f][size_t((k + 1) % 3)];
+                if (ef[ek(a, b2)].size() != 1) continue;
+                const Vec3 dv = r.v[a] - r.v[b2];
+                if (dv.dot(dv) > best) { best = dv.dot(dv); bk = k; }
+            }
+            if (bk < 0) continue;
+            const uint32_t a = F[f][size_t(bk)], b2 = F[f][size_t((bk + 1) % 3)], c = F[f][size_t((bk + 2) % 3)];
+            const uint32_t m = uint32_t(r.v.size());
+            r.v.push_back((r.v[a] + r.v[b2]) * 0.5f);
+            F[f] = {a, m, b2, c};
+            ++split;
+        }
+        r.faces.clear(); r.face_off.assign(1, 0); r.quads = r.tris = 0;
+        for (size_t f = 0; f < nf; ++f) {
+            if (gone[f]) continue;
+            r.faces.insert(r.faces.end(), F[f].begin(), F[f].end());
+            r.face_off.push_back(uint32_t(r.faces.size()));
+            (F[f].size() == 4 ? r.quads : r.tris)++;
+        }
+        std::printf("[partial-retopo]   leftover triangles: %d pairs made quads, %d on the edge made quads, %d stay\n",
+                    merged, split, r.tris);
+    }
 
     // ---- even it out: the mask's edge on the coarse copy zigzags across its triangles, so the open edge is
     // smoothed along itself and the inside relaxed a little; the snap below puts it all back on the sculpt ----
@@ -1592,6 +1784,7 @@ void partial_run(PartialRun& r) {
             if (e.second == 1) { bnb[a].push_back(bb); bnb[bb].push_back(a); }
         }
         std::vector<Vec3> q(nvv);
+
         for (int it = 0; it < 8; ++it) {
             for (size_t i = 0; i < nvv; ++i) {
                 q[i] = r.v[i];
@@ -1604,6 +1797,41 @@ void partial_run(PartialRun& r) {
             }
             r.v.swap(q);
         }
+        // The layout leaves a few quads caved in (a corner bent back), mostly at the rim's corners; the smoothing
+        // above straightens most. What's left gets more of it, on its own points only.
+        for (int pass = 0; pass < 12; ++pass) {
+            std::vector<char> hot(nvv, 0);
+            int bad = 0;
+            for (size_t f = 0; f + 1 < r.face_off.size(); ++f) {
+                const uint32_t s0 = r.face_off[f], cnt = r.face_off[f + 1] - s0;
+                Vec3 nn(0, 0, 0);
+                for (uint32_t k = 0; k < cnt; ++k) {
+                    const Vec3 a = r.v[r.faces[s0 + k]], bb = r.v[r.faces[s0 + (k + 1) % cnt]];
+                    nn = nn + Vec3(a.y * bb.z - a.z * bb.y, a.z * bb.x - a.x * bb.z, a.x * bb.y - a.y * bb.x);
+                }
+                bool concave = false;
+                for (uint32_t k = 0; k < cnt && !concave; ++k) {
+                    const Vec3 p0 = r.v[r.faces[s0 + k]], p1 = r.v[r.faces[s0 + (k + 1) % cnt]], p2 = r.v[r.faces[s0 + (k + 2) % cnt]];
+                    concave = (p1 - p0).cross(p2 - p1).dot(nn) < 0;
+                }
+                if (!concave) continue;
+                ++bad;
+                for (uint32_t k = 0; k < cnt; ++k) hot[r.faces[s0 + k]] = 1;
+            }
+            if (!bad) break;
+            for (size_t i = 0; i < nvv; ++i) {
+                q[i] = r.v[i];
+                if (!hot[i]) continue;
+                if (bnb[i].size() == 2) q[i] = r.v[i] * 0.5f + (r.v[bnb[i][0]] + r.v[bnb[i][1]]) * 0.25f;
+                else if (bnb[i].empty() && !nb[i].empty()) {
+                    Vec3 c(0, 0, 0);
+                    for (uint32_t j : nb[i]) c = c + r.v[j];
+                    q[i] = c * (1.0f / float(nb[i].size()));
+                }
+            }
+            r.v.swap(q);
+        }
+
     }
     // ---- snap back onto the real sculpt (the copy's coarse triangles cut inside its curves) ----
     auto ts = clk::now();
@@ -1688,6 +1916,7 @@ void partial_run(PartialRun& r) {
         if (snapped < int(r.v.size())) std::printf("[partial-retopo]   %zu of %zu points found no sculpt within a quad: left on the copy\n",
                                                    r.v.size() - size_t(snapped), r.v.size());
     }
+    if (const int cv = partial_caved(r)) std::printf("[partial-retopo]   %d quad(s) bent at a sharp spot (Retopo Smooth evens them)\n", cv);
     r.ms_snap = ms(ts);
     r.ok = true;
     std::printf("[partial-retopo] %d quads + %d triangles, %zu points%s | coarsen %.0f ms, lay %.0f ms, snap %.0f ms, all %.0f ms\n",

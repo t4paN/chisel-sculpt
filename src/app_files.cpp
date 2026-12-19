@@ -1203,7 +1203,9 @@ void app_files_frame(App& a) {
                 m.mask.assign(m.vertex_count(), 0.0f);
                 const char* xs = std::getenv("CHISEL_AUTO_PARTIAL_X");   // and x > this (a mirrored test)
                 const float x0 = xs ? (float)std::atof(xs) : -1e30f;
-                for (uint32_t v = 0; v < m.vertex_count(); v++) if (m.pos_y[v] > y0 && m.pos_x[v] > x0) m.mask[v] = 1.0f;
+                const char* ys = std::getenv("CHISEL_AUTO_PARTIAL_YMAX");   // and y < this (a band: a tube)
+                const float y1 = ys ? (float)std::atof(ys) : 1e30f;
+                for (uint32_t v = 0; v < m.vertex_count(); v++) if (m.pos_y[v] > y0 && m.pos_y[v] < y1 && m.pos_x[v] > x0) m.mask[v] = 1.0f;
                 if (const char* q = std::getenv("CHISEL_AUTO_PARTIAL_SIZE")) input.partial_retopo_size = (float)std::atof(q);
                 if (std::getenv("CHISEL_AUTO_PARTIAL_PANEL")) {   // the mode open, the button not pressed
                     a.renderer.update_mask(m);

@@ -7,6 +7,7 @@ Short, chronological log of notable changes. Newest on top.
 - How: on a copy, the masked area is first coarsened to the quad size with the tri remesher's rules, so its edge becomes a clean loop at that spacing; the Patch Layout lays it; the edge is evened out and every point snapped back onto the real sculpt. Without the coarsening the quads come out as dense as the sculpt, one per edge of the mask's rim.
 - Quad size is a share of the model's size, so patches made at the same setting match. With mirror on, a selection clear of the middle is laid on one side and twinned vertex for vertex; one that crosses the middle is laid whole.
 - One Ctrl+Z in Retopo takes the island back. The work runs off the main thread (the web: the layout's fiber).
+- Bands (a limb between two parts left unmasked) and cone-shaped selections lay: when the plain rim fails, it is mended (the short rim split to match the long one, an odd rim made even) and retried at slightly different quad sizes. Leftover triangles pair into quads or get a point on the open edge; quads the layout left bent are smoothed straight.
 
 ## 2026-12-19 — Tri dyntopo
 - Dyntopo now works on triangle meshes too: at pen-up, the triangles a stroke stretched are remeshed in place with the remesher's rules (split, collapse, flip, slide and snap back onto the sculpt), on the stroke's patch alone, sewn back edge for edge into the untouched rest. Quad meshes keep quad dyntopo; the mesh decides.
