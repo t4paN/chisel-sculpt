@@ -50,11 +50,40 @@ struct DirtyRegion {
 const SRC_PACKED : u32 = 0u;
 const SRC_DENSE  : u32 = 1u;
 
-const MODE_MULTIPLY : u32 = 1u;
+const MODE_MULTIPLY   : u32 = 1u;
+const MODE_SCREEN     : u32 = 2u;
+const MODE_OVERLAY    : u32 = 3u;
+const MODE_SOFT_LIGHT : u32 = 4u;
+const MODE_ADD        : u32 = 5u;
+const MODE_DARKEN     : u32 = 6u;
+const MODE_LIGHTEN    : u32 = 7u;
 
 fn blend_channel(d : vec3<f32>, s : vec3<f32>, mode : u32) -> vec3<f32> {
+    let one = vec3<f32>(1.0);
     if (mode == MODE_MULTIPLY) {
         return d * s;
+    }
+    if (mode == MODE_SCREEN) {
+        return one - (one - d) * (one - s);
+    }
+    if (mode == MODE_OVERLAY) {
+        // Comparison on its own line: Tint reads an inline `<` inside select() as a template.
+        let darks = d < vec3<f32>(0.5);
+        let lo = 2.0 * d * s;
+        let hi = one - 2.0 * (one - d) * (one - s);
+        return select(hi, lo, darks);
+    }
+    if (mode == MODE_SOFT_LIGHT) {
+        return (one - 2.0 * s) * d * d + 2.0 * s * d;
+    }
+    if (mode == MODE_ADD) {
+        return min(d + s, one);
+    }
+    if (mode == MODE_DARKEN) {
+        return min(d, s);
+    }
+    if (mode == MODE_LIGHTEN) {
+        return max(d, s);
     }
     return s;   // MODE_NORMAL (0) and anything unknown
 }

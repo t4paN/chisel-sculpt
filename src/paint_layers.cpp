@@ -18,6 +18,12 @@ const char* blend_mode_name(BlendMode m) {
     switch (m) {
         case BlendMode::Normal:   return "Normal";
         case BlendMode::Multiply: return "Multiply";
+        case BlendMode::Screen:    return "Screen";
+        case BlendMode::Overlay:   return "Overlay";
+        case BlendMode::SoftLight: return "Soft Light";
+        case BlendMode::Add:       return "Add";
+        case BlendMode::Darken:    return "Darken";
+        case BlendMode::Lighten:   return "Lighten";
         default:                  return "?";
     }
 }
@@ -26,7 +32,13 @@ const char* blend_mode_name(BlendMode m) {
 // defined on the CPU; the shader twins carry the same switch.
 static inline float paint_blend_channel(float d, float s, BlendMode mode) {
     switch (mode) {
-        case BlendMode::Multiply: return d * s;
+        case BlendMode::Multiply:  return d * s;
+        case BlendMode::Screen:    return 1.0f - (1.0f - d) * (1.0f - s);
+        case BlendMode::Overlay:   return d < 0.5f ? 2.0f * d * s : 1.0f - 2.0f * (1.0f - d) * (1.0f - s);
+        case BlendMode::SoftLight: return (1.0f - 2.0f * s) * d * d + 2.0f * s * d;
+        case BlendMode::Add:       return std::min(1.0f, d + s);
+        case BlendMode::Darken:    return std::min(d, s);
+        case BlendMode::Lighten:   return std::max(d, s);
         case BlendMode::Normal:
         default:                  return s;
     }

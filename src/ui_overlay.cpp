@@ -2770,7 +2770,18 @@ void draw_paint_layers_panel(InputState& input, Scene& scene, int win_w, int /*w
     if (!st.empty() && st.active >= 0) {
         PaintLayer& A = st.layers[st.active];
         ImGui::SetNextItemWidth(180.0f);
-        if (ImGui::BeginCombo("##mode", blend_mode_name(A.mode))) {
+        const bool mode_open = ImGui::BeginCombo("##mode", blend_mode_name(A.mode));
+        // The wheel over the closed box steps the mode and applies it, no need to open it.
+        // It takes the wheel, so the panel doesn't scroll along (nor the view zoom).
+        if (!mode_open && ImGui::IsItemHovered() && ImGui::SetItemKeyOwner(ImGuiKey_MouseWheelY)) {
+            const float wh = ImGui::GetIO().MouseWheel;
+            if (wh != 0.0f) {
+                const int n = (int)BlendMode::Count, d = wh > 0.0f ? -1 : 1;   // up = the one above in the list
+                A.mode = (BlendMode)(((int)A.mode + d + n) % n);
+                props();
+            }
+        }
+        if (mode_open) {
             for (int m = 0; m < (int)BlendMode::Count; m++) {
                 const bool sel = (int)A.mode == m;
                 if (ImGui::Selectable(blend_mode_name((BlendMode)m), sel) && !sel) {

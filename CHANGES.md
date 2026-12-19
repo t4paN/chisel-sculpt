@@ -2,6 +2,10 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-19 — Paint layers: six more blend modes
+- Screen, Overlay, Soft Light, Add, Darken and Lighten join Normal and Multiply, in the same formulas on the CPU (bake, export) and in both composite shaders, so the viewport and the export agree. Appended, so saved files keep their modes.
+- The mouse wheel over the closed mode box steps through the modes and applies each one; the panel doesn't scroll and the view doesn't zoom.
+
 ## 2026-12-19 — Insert: Torus and Pyramid
 - Two new shapes in Object mode's Insert picker: a torus lying flat (tube 0.4 of the ring) and a square pyramid cut off near the top in a small flat tip (6% of the base), so every face stays a quad.
 - Both are mirror-symmetric down to the triangle: the pyramid re-splits its quads so each one's diagonal mirrors its twin's (a fixed diagonal on every quad mirrors to the other one).

@@ -37,8 +37,14 @@
 // mode = one enum value + one case in paint_blend_channel() + the same case in both
 // shader twins. Values are written to project files: append, never renumber.
 enum class BlendMode : uint8_t {
-    Normal   = 0,
-    Multiply = 1,
+    Normal    = 0,
+    Multiply  = 1,
+    Screen    = 2,   // 1-(1-d)(1-s): Multiply's opposite, lightens
+    Overlay   = 3,   // Multiply in the darks, Screen in the lights: contrast
+    SoftLight = 4,   // a gentle Overlay, (1-2s)d^2 + 2sd
+    Add       = 5,   // d+s, capped: glow
+    Darken    = 6,   // the darker of the two
+    Lighten   = 7,   // the lighter of the two
     Count
 };
 const char* blend_mode_name(BlendMode m);

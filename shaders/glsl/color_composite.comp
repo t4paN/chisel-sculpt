@@ -29,10 +29,29 @@ layout(std140, binding = 63) uniform Params {
 const uint SRC_PACKED = 0u;
 const uint SRC_DENSE  = 1u;
 
-const uint MODE_MULTIPLY = 1u;
+const uint MODE_MULTIPLY   = 1u;
+const uint MODE_SCREEN     = 2u;
+const uint MODE_OVERLAY    = 3u;
+const uint MODE_SOFT_LIGHT = 4u;
+const uint MODE_ADD        = 5u;
+const uint MODE_DARKEN     = 6u;
+const uint MODE_LIGHTEN    = 7u;
 
 vec3 blend_channel(vec3 d, vec3 s, uint mode) {
+    const vec3 one = vec3(1.0);
     if (mode == MODE_MULTIPLY) return d * s;
+    if (mode == MODE_SCREEN) return one - (one - d) * (one - s);
+    if (mode == MODE_OVERLAY) {
+        // step(0.5, d): 0 below half (lo), 1 from half up (hi), as the .wgsl's select.
+        // (mix with a bvec needs GLSL 450; this is 430.)
+        vec3 lo = 2.0 * d * s;
+        vec3 hi = one - 2.0 * (one - d) * (one - s);
+        return mix(lo, hi, step(vec3(0.5), d));
+    }
+    if (mode == MODE_SOFT_LIGHT) return (one - 2.0 * s) * d * d + 2.0 * s * d;
+    if (mode == MODE_ADD) return min(d + s, one);
+    if (mode == MODE_DARKEN) return min(d, s);
+    if (mode == MODE_LIGHTEN) return max(d, s);
     return s;   // MODE_NORMAL (0) and anything unknown
 }
 
