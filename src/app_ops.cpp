@@ -1346,6 +1346,8 @@ struct PartialRun {
     std::vector<Vec3> v, n;
     std::vector<uint32_t> face_off{0}, faces;
     bool ok = false, twin = false;
+    int pieces_failed = 0;
+    uint32_t twin_v0 = 0, twin_f0 = 0;   // the twinned pieces' points and faces come last, from these on
     std::string why;
     int quads = 0, tris = 0;
     float edge = 0;
@@ -1415,16 +1417,62 @@ void partial_run(PartialRun& r) {
     const float L = std::max(diag * r.size_pct * 0.01f, 1e-6f);
     const float e0 = float(esum / std::max(1, en));
     r.edge = L;
-    // Mirror: a selection clear of x = 0 is laid on +x only and its twin made in Retopo (vertex for vertex);
-    // one that reaches the middle is laid whole (both sides one piece, not twinned).
-    r.twin = r.mirror && min_ax > L;
-    if (r.twin) for (uint32_t v = 0; v < vc; ++v) if (r.x[v] < 0) r.mask[v] = 0.0f;
-    // the area to coarsen: the masked points and enough rings round them for the edge to land on coarse ground
-    std::vector<uint32_t> touched;
-    std::vector<char> inr(vc, 0);
-    for (uint32_t v = 0; v < vc; ++v) if (r.mask[v] >= 0.5f) { inr[v] = 1; touched.push_back(v); }
-    if (touched.empty()) { r.why = "nothing masked on the +x side"; return; }
+    // Pieces: the selection's parts not joined to each other (two legs with the knees left out = four). Each is
+    // laid on its own, with its own retries: one stubborn piece no longer drags the others through a mended rim.
+    // Mirror on: a piece wholly on one side is laid there and twinned in Retopo vertex for vertex (its mirror
+    // piece is dropped), one across the middle is laid whole.
+    std::vector<int32_t> vpiece(vc, -1);
+    int npieces = 0;
+    for (uint32_t v0 = 0; v0 < vc; ++v0) {
+        if (r.mask[v0] < 0.5f || vpiece[v0] >= 0) continue;
+        std::vector<uint32_t> st{v0}; vpiece[v0] = npieces;
+        while (!st.empty()) {
+            const uint32_t v = st.back(); st.pop_back();
+            for (uint32_t j = off[v]; j < off[v + 1]; ++j) {
+                const uint32_t t = list[j];
+                if (!sel(t)) continue;
+                for (int k = 0; k < 3; ++k) {
+                    const uint32_t w = r.idx[3 * size_t(t) + k];
+                    if (vpiece[w] < 0) { vpiece[w] = npieces; st.push_back(w); }
+                }
+            }
+        }
+        ++npieces;
+    }
+    const float side_eps = 1e-4f * diag;
+    std::vector<char> has_pos(size_t(npieces), 0), has_neg(size_t(npieces), 0);
+    std::vector<int> pverts(size_t(npieces), 0);
+    for (uint32_t v = 0; v < vc; ++v) {
+        const int32_t pi = vpiece[v];
+        if (pi < 0) continue;
+        ++pverts[size_t(pi)];
+        if (r.x[v] > side_eps) has_pos[size_t(pi)] = 1;
+        if (r.x[v] < -side_eps) has_neg[size_t(pi)] = 1;
+    }
+    // what each piece gets: 0 = dropped (a mirror image), 1 = laid whole, 2 = laid and twinned
+    std::vector<int> plan(size_t(npieces), 1);
+    if (r.mirror) {
+        bool any_pos_only = false;
+        for (int pi = 0; pi < npieces; ++pi) any_pos_only |= has_pos[size_t(pi)] && !has_neg[size_t(pi)];
+        for (int pi = 0; pi < npieces; ++pi) {
+            const bool pos_only = has_pos[size_t(pi)] && !has_neg[size_t(pi)], neg_only = has_neg[size_t(pi)] && !has_pos[size_t(pi)];
+            if (any_pos_only ? pos_only : neg_only) plan[size_t(pi)] = 2;
+            else if (any_pos_only ? neg_only : pos_only) plan[size_t(pi)] = 0;
+        }
+    }
     {
+        int whole = 0, twin = 0, drop = 0;
+        for (int pi = 0; pi < npieces; ++pi) (plan[size_t(pi)] == 2 ? twin : plan[size_t(pi)] == 1 ? whole : drop)++;
+        std::printf("[partial-retopo] %d piece(s): %d laid whole, %d laid and twinned, %d left to their twins\n",
+                    npieces, whole, twin, drop);
+        r.twin = twin > 0;
+    }
+    // the area to coarsen for one piece: its points and enough rings round them for the edge to land on coarse ground
+    std::vector<uint32_t> touched;
+    const std::vector<uint32_t> oidx = r.idx;                 // the sculpt's triangles (attempts swap in the copy's)
+    auto grow = [&](int pi, std::vector<char>& inr) {
+        touched.clear();
+        for (uint32_t v = 0; v < vc; ++v) if (vpiece[v] == pi) { inr[v] = 1; touched.push_back(v); }
         const int rings = std::max(2, std::min(90, int(std::ceil(3.0f * L / std::max(e0, 1e-9f)))));
         size_t a = 0;
         for (int ring = 0; ring < rings; ++ring) {
@@ -1432,22 +1480,26 @@ void partial_run(PartialRun& r) {
             for (size_t i = a; i < b; ++i) {
                 const uint32_t v = touched[i];
                 for (uint32_t j = off[v]; j < off[v + 1]; ++j) {
-                    const uint32_t* c = &r.idx[3 * size_t(list[j])];
+                    const uint32_t* c = &oidx[3 * size_t(list[j])];
                     for (int k = 0; k < 3; ++k) if (!inr[c[k]]) { inr[c[k]] = 1; touched.push_back(c[k]); }
                 }
             }
             a = b;
         }
-    }
-    const std::vector<char> near_sel = inr;   // the original triangles to snap back onto: those of this area
+    };
+    std::vector<char> near_sel(vc, 0);   // the original triangles to snap back onto: those of every laid piece's area
+    for (int pi = 0; pi < npieces; ++pi) if (plan[size_t(pi)]) { std::vector<char> inr(vc, 0); grow(pi, inr); for (uint32_t v = 0; v < vc; ++v) near_sel[v] |= inr[v]; }
     const std::vector<float> ox = r.x, oy = r.y, oz = r.z;   // the sculpt as it is (the copy changes below)
-    const std::vector<uint32_t> oidx = r.idx;
-    const std::vector<float> omask = r.mask;
+    const std::vector<float> mask0 = r.mask;                  // the selection as asked (attempts overwrite r.mask)
+    std::vector<float> omask;                                 // the piece being laid's mask
+    size_t vbase = 0, fbase = 0, obase = 1;                   // the output so far (earlier pieces)
+    int qbase = 0, tbase = 0;
+    std::vector<char> face_twin;                              // per output face: its piece is twinned
     // One coarsen + lay at quad size L. The layout picks its own spacing within that, so the count can miss
     // the ask; the caller re-runs once with L corrected by the miss.
     auto attempt = [&](float L, bool mend) -> bool {
     r.x = ox; r.y = oy; r.z = oz; r.idx = oidx; r.mask = omask;
-    r.v.clear(); r.n.clear(); r.faces.clear(); r.face_off.assign(1, 0); r.quads = r.tris = 0;
+    r.v.resize(vbase); r.faces.resize(fbase); r.face_off.resize(obase); r.quads = qbase; r.tris = tbase;
     r.edge = L;
     // ---- coarsen (the copy) ----
     auto tc0 = clk::now();
@@ -1697,19 +1749,144 @@ void partial_run(PartialRun& r) {
         r.face_off.push_back(uint32_t(r.faces.size()));
         ++r.tris;
     }
-    return r.quads > 0;
+    return r.quads > qbase;
     };
     // A rim the layout can't share out between its patch sides fails the lay; a slightly different quad size gives
     // a different rim, which usually can.
-    {
-        bool ok = false;
-        const float tries[][2] = {{1.0f, 0}, {1.0f, 1}, {0.93f, 1}, {1.08f, 1}, {0.86f, 1}};
-        for (const auto& t : tries) {
-            r.why.clear();
-            if (t[1] != 0) std::printf("[partial-retopo] that rim didn't lay: again, rim mended, at quad size x%.2f\n", t[0]);
-            if (attempt(L * t[0], t[1] != 0)) { ok = true; break; }
+    // A band (a piece with exactly two rims: a limb between two unmasked parts) as a ring grid: both rims walked
+    // on the sculpt, spaced to the same count (round the limb / the quad size), lined up so the grid doesn't twist,
+    // rows filled between them; the smoothing and snap below put it on the surface. Rings round the limb and
+    // columns along it, which the general layout doesn't give a tube.
+    auto tube = [&](int pi) -> bool {
+        auto ek = [](uint32_t a, uint32_t b) { return a < b ? (uint64_t(a) << 32) | b : (uint64_t(b) << 32) | a; };
+        auto OP = [&](uint32_t v) { return Vec3(ox[v], oy[v], oz[v]); };
+        std::unordered_map<uint64_t, int> ec;
+        std::vector<Vec3> vn(vc, Vec3(0, 0, 0));   // the sculpt's facing at the rim points
+        for (uint32_t t = 0; t < tc; ++t) {
+            const uint32_t* c = &oidx[3 * size_t(t)];
+            if (vpiece[c[0]] != pi || mask0[c[0]] < 0.5f || mask0[c[1]] < 0.5f || mask0[c[2]] < 0.5f) continue;
+            for (int k = 0; k < 3; ++k) ec[ek(c[k], c[(k + 1) % 3])]++;
+            const Vec3 n = (OP(c[1]) - OP(c[0])).cross(OP(c[2]) - OP(c[0]));
+            for (int k = 0; k < 3; ++k) vn[c[k]] = vn[c[k]] + n;
         }
-        if (!ok) { if (r.why.empty()) r.why = "the lay made no quads"; return; }
+        std::unordered_map<uint32_t, std::vector<uint32_t>> nb;
+        for (const auto& e : ec) if (e.second == 1) {
+            const uint32_t a = uint32_t(e.first >> 32), b = uint32_t(e.first & 0xFFFFFFFFu);
+            nb[a].push_back(b); nb[b].push_back(a);
+        }
+        for (const auto& kv : nb) if (kv.second.size() != 2) return false;   // a rim touching itself: not a clean band
+        std::vector<std::vector<Vec3>> loops;
+        std::vector<Vec3> loop_n;
+        std::unordered_set<uint32_t> seen;
+        for (const auto& kv : nb) {
+            if (seen.count(kv.first)) continue;
+            std::vector<Vec3> L0; Vec3 nsum(0, 0, 0);
+            uint32_t prev = ~0u, v = kv.first;
+            while (!seen.count(v)) {
+                seen.insert(v); L0.push_back(OP(v)); nsum = nsum + vn[v];
+                const auto& n2 = nb[v];
+                const uint32_t nx = n2[0] != prev ? n2[0] : n2[1];
+                prev = v; v = nx;
+            }
+            loops.push_back(std::move(L0)); loop_n.push_back(nsum);
+        }
+        if (loops.size() != 2) return false;
+        auto perim = [](const std::vector<Vec3>& Lp) { double s2 = 0; for (size_t i = 0; i < Lp.size(); ++i) s2 += (Lp[(i + 1) % Lp.size()] - Lp[i]).length(); return s2; };
+        const double p0 = perim(loops[0]), p1 = perim(loops[1]);
+        const int N = std::max(4, int(std::lround(0.5 * (p0 + p1) / L)));
+        auto resample = [&](const std::vector<Vec3>& Lp, double per) {
+            std::vector<Vec3> out; out.reserve(size_t(N));
+            double acc = 0; size_t i = 0;
+            for (int k = 0; k < N; ++k) {
+                const double want = per * k / N;
+                while (true) {
+                    const Vec3 a = Lp[i % Lp.size()], b = Lp[(i + 1) % Lp.size()];
+                    const double seg = (b - a).length();
+                    if (acc + seg >= want || i > 4 * Lp.size()) {
+                        const float t = seg > 0 ? float((want - acc) / seg) : 0.0f;
+                        out.push_back(a + (b - a) * t);
+                        break;
+                    }
+                    acc += seg; ++i;
+                }
+            }
+            return out;
+        };
+        std::vector<Vec3> A = resample(loops[0], p0), B = resample(loops[1], p1);
+        // line B up with A: the start and direction that put each A point nearest its B point
+        double best = 1e300; int bs = 0, bd = 1;
+        for (int d2 : {1, -1}) for (int s0 = 0; s0 < N; ++s0) {
+            double c2 = 0;
+            for (int i = 0; i < N && c2 < best; ++i) { const Vec3 q = A[size_t(i)] - B[size_t(((s0 + d2 * i) % N + N) % N)]; c2 += q.dot(q); }
+            if (c2 < best) { best = c2; bs = s0; bd = d2; }
+        }
+        std::vector<Vec3> B2(static_cast<size_t>(N));
+        for (int i = 0; i < N; ++i) B2[size_t(i)] = B[size_t(((bs + bd * i) % N + N) % N)];
+        double span = 0; for (int i = 0; i < N; ++i) span += (A[size_t(i)] - B2[size_t(i)]).length();
+        span /= N;
+        const int M = std::max(1, int(std::lround(span / L)));
+        const uint32_t base = uint32_t(r.v.size());
+        for (int j = 0; j <= M; ++j) for (int i = 0; i < N; ++i) {
+            const float t = float(j) / float(M);
+            r.v.push_back(A[size_t(i)] * (1.0f - t) + B2[size_t(i)] * t);
+        }
+        // winding: the quads face the way the sculpt does at the first rim
+        const Vec3 q0 = (r.v[base + 1] - r.v[base]).cross(r.v[base + uint32_t(N)] - r.v[base]);
+        Vec3 fn(0, 0, 0);
+        for (int i = 0; i < N; ++i) {
+            const Vec3 e1 = r.v[base + uint32_t((i + 1) % N)] - r.v[base + uint32_t(i)], e2 = r.v[base + uint32_t(N + i)] - r.v[base + uint32_t(i)];
+            fn = fn + e1.cross(e2);
+        }
+        (void)q0;
+        const bool flip = fn.dot(loop_n[0]) < 0;
+        for (int j = 0; j < M; ++j) for (int i = 0; i < N; ++i) {
+            const uint32_t a = base + uint32_t(j * N + i), b = base + uint32_t(j * N + (i + 1) % N);
+            const uint32_t c = b + uint32_t(N), d = a + uint32_t(N);
+            if (!flip) r.faces.insert(r.faces.end(), {a, b, c, d});
+            else       r.faces.insert(r.faces.end(), {a, d, c, b});
+            r.face_off.push_back(uint32_t(r.faces.size()));
+            ++r.quads;
+        }
+        std::printf("[partial-retopo] piece %d: a band, laid as rings: %d round x %d along (rims %.0f%% apart in length)\n",
+                    pi, N, M, 100.0 * std::fabs(p0 - p1) / std::max(p0, p1));
+        return true;
+    };
+    {
+        // Plain first, at the asked size and either side of it (a different rim, often one that lays); only then
+        // the rim mended, which lays nearly anything but squeezes the short rim's quads.
+        const float tries[][2] = {{1.0f, 0}, {0.93f, 0}, {1.08f, 0}, {1.0f, 1}, {0.93f, 1}, {1.08f, 1}, {0.86f, 1}};
+        int laid = 0, failed = 0;
+        std::string why;
+        for (int pass = 0; pass < 2; ++pass)   // the pieces laid whole first, the twinned ones after (Retopo twins a tail)
+        for (int pi = 0; pi < npieces; ++pi) {
+            if (plan[size_t(pi)] != (pass == 0 ? 1 : 2)) continue;
+            omask.assign(vc, 0.0f);
+            for (uint32_t v = 0; v < vc; ++v) if (vpiece[v] == pi) omask[v] = mask0[v];
+            std::vector<char> inr(vc, 0);
+            grow(pi, inr);
+            bool ok = false;
+            if (tube(pi)) {
+                ok = true;
+            } else
+            for (const auto& t : tries) {
+                r.why.clear();
+                if (&t != &tries[0]) std::printf("[partial-retopo] piece %d didn't lay: again%s at quad size x%.2f\n", pi,
+                                                 t[1] != 0 ? ", rim mended," : "", t[0]);
+                if (attempt(L * t[0], t[1] != 0)) { ok = true; break; }
+            }
+            if (!ok) {   // this piece left out, the others kept
+                r.v.resize(vbase); r.faces.resize(fbase); r.face_off.resize(obase); r.quads = qbase; r.tris = tbase;
+                ++failed;
+                if (why.empty()) why = r.why;
+                continue;
+            }
+            ++laid;
+            face_twin.resize(r.face_off.size() - 1, char(plan[size_t(pi)] == 2));
+            vbase = r.v.size(); fbase = r.faces.size(); obase = r.face_off.size(); qbase = r.quads; tbase = r.tris;
+        }
+        if (!laid) { r.why = why.empty() ? "the lay made no quads" : why; return; }
+        if (failed) std::printf("[partial-retopo] %d piece(s) didn't lay (%s): left out\n", failed, why.c_str());
+        r.pieces_failed = failed;
     }
     // ---- leftover triangles: two side by side become one quad; one on the open edge becomes a quad by a new
     // point on that edge (nothing lies across it). One inside, alone, stays. ----
@@ -1757,12 +1934,15 @@ void partial_run(PartialRun& r) {
             ++split;
         }
         r.faces.clear(); r.face_off.assign(1, 0); r.quads = r.tris = 0;
+        std::vector<char> ft;
         for (size_t f = 0; f < nf; ++f) {
             if (gone[f]) continue;
             r.faces.insert(r.faces.end(), F[f].begin(), F[f].end());
             r.face_off.push_back(uint32_t(r.faces.size()));
+            ft.push_back(f < face_twin.size() ? face_twin[f] : 0);
             (F[f].size() == 4 ? r.quads : r.tris)++;
         }
+        face_twin.swap(ft);
         std::printf("[partial-retopo]   leftover triangles: %d pairs made quads, %d on the edge made quads, %d stay\n",
                     merged, split, r.tris);
     }
@@ -1862,6 +2042,40 @@ void partial_run(PartialRun& r) {
                             grid[kc(i, jj, k)].push_back(t);
             }
         }
+        // neighbours, for the relax between snaps (rim points slide along the rim only)
+        std::vector<std::vector<uint32_t>> rnb(r.v.size()), rbn(r.v.size());
+        {
+            std::unordered_map<uint64_t, int> ec;
+            auto ek = [](uint32_t a2, uint32_t b2) { return a2 < b2 ? (uint64_t(a2) << 32) | b2 : (uint64_t(b2) << 32) | a2; };
+            for (size_t f = 0; f + 1 < r.face_off.size(); ++f) {
+                const uint32_t s0 = r.face_off[f], cnt = r.face_off[f + 1] - s0;
+                for (uint32_t k = 0; k < cnt; ++k) ec[ek(r.faces[s0 + k], r.faces[s0 + (k + 1) % cnt])]++;
+            }
+            for (const auto& e : ec) {
+                const uint32_t a2 = uint32_t(e.first >> 32), b2 = uint32_t(e.first & 0xFFFFFFFFu);
+                rnb[a2].push_back(b2); rnb[b2].push_back(a2);
+                if (e.second == 1) { rbn[a2].push_back(b2); rbn[b2].push_back(a2); }
+            }
+        }
+        int snapped = 0;
+        // Snap, then a few rounds of relax-and-snap: each point moves toward its neighbours' middle within the
+        // surface's tangent plane only (never into the limb), and is snapped again. Evens a coarse grid wrapped
+        // round a curve without shrinking it.
+        for (int round = 0; round < 5; ++round) {
+        if (round > 0) {
+            std::vector<Vec3> q2 = r.v;
+            for (size_t i = 0; i < r.v.size(); ++i) {
+                const auto& ns = rbn[i].size() == 2 ? rbn[i] : rnb[i];
+                if (ns.empty() || (!rbn[i].empty() && rbn[i].size() != 2)) continue;
+                Vec3 c(0, 0, 0);
+                for (uint32_t j : ns) c = c + r.v[j];
+                Vec3 d = c * (1.0f / float(ns.size())) - r.v[i];
+                const Vec3 n = r.n[i];
+                d = d - n * d.dot(n);
+                q2[i] = r.v[i] + d * 0.6f;
+            }
+            r.v.swap(q2);
+        }
         // each laid point's facing, from the laid faces round it
         std::vector<Vec3> fn(r.v.size(), Vec3(0, 0, 0));
         for (size_t f = 0; f + 1 < r.face_off.size(); ++f) {
@@ -1874,7 +2088,7 @@ void partial_run(PartialRun& r) {
             for (uint32_t k = 0; k < cnt; ++k) fn[r.faces[s0 + k]] = fn[r.faces[s0 + k]] + nsum;
         }
         r.n.resize(r.v.size());
-        int snapped = 0;
+        snapped = 0;
         for (size_t i = 0; i < r.v.size(); ++i) {
             const Vec3 p = r.v[i];
             Vec3 nn = fn[i];
@@ -1913,11 +2127,35 @@ void partial_run(PartialRun& r) {
             if (best < 1e29f) { r.v[i] = bq; r.n[i] = bn; ++snapped; }
             else r.n[i] = nn;
         }
+        }
         if (snapped < int(r.v.size())) std::printf("[partial-retopo]   %zu of %zu points found no sculpt within a quad: left on the copy\n",
                                                    r.v.size() - size_t(snapped), r.v.size());
     }
     if (const int cv = partial_caved(r)) std::printf("[partial-retopo]   %d quad(s) bent at a sharp spot (Retopo Smooth evens them)\n", cv);
     r.ms_snap = ms(ts);
+    // the twinned pieces last, points and faces, so Retopo reflects exactly them (pieces share no points)
+    if (r.twin) {
+        const size_t nf = r.face_off.size() - 1, nvv = r.v.size();
+        std::vector<char> vt(nvv, 0);
+        for (size_t f = 0; f < nf; ++f) if (face_twin[f]) for (uint32_t k = r.face_off[f]; k < r.face_off[f + 1]; ++k) vt[r.faces[k]] = 1;
+        std::vector<uint32_t> nid(nvv);
+        std::vector<Vec3> nv2, nn2;
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass == 1) r.twin_v0 = uint32_t(nv2.size());
+            for (size_t i = 0; i < nvv; ++i) if (vt[i] == pass) { nid[i] = uint32_t(nv2.size()); nv2.push_back(r.v[i]); nn2.push_back(r.n[i]); }
+        }
+        std::vector<uint32_t> nf2, no2{0};
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass == 1) r.twin_f0 = uint32_t(no2.size() - 1);
+            for (size_t f = 0; f < nf; ++f) {
+                if (face_twin[f] != pass) continue;
+                for (uint32_t k = r.face_off[f]; k < r.face_off[f + 1]; ++k) nf2.push_back(nid[r.faces[k]]);
+                no2.push_back(uint32_t(nf2.size()));
+            }
+        }
+        r.v.swap(nv2); r.n.swap(nn2); r.faces.swap(nf2); r.face_off.swap(no2);
+        if (r.twin_f0 + 1 >= r.face_off.size()) r.twin = false;   // every twinned piece failed
+    }
     r.ok = true;
     std::printf("[partial-retopo] %d quads + %d triangles, %zu points%s | coarsen %.0f ms, lay %.0f ms, snap %.0f ms, all %.0f ms\n",
                 r.quads, r.tris, r.v.size(), r.twin ? ", +x half (twin in Retopo)" : "", r.ms_coarse, r.ms_lay,
@@ -1955,6 +2193,19 @@ static void app_partial_retopo_start(App& a) {
 #endif
     std::printf("[partial-retopo] %u v / %zu t, quad size %.1f%%%s\n", vc, m.indices.size() / 3, run->size_pct,
                 run->mirror ? ", mirror" : "");
+    // CHISEL_PARTIAL_DUMP=<file>: this press's input as it goes in (CHISEL_PARTIAL_LOAD runs it again, alone)
+    if (const char* dp = std::getenv("CHISEL_PARTIAL_DUMP")) {
+        if (FILE* f = std::fopen(dp, "wb")) {
+            const uint64_t nv = run->x.size(), ni = run->idx.size();
+            const int32_t mir = run->mirror;
+            std::fwrite(&nv, 8, 1, f); std::fwrite(&ni, 8, 1, f);
+            std::fwrite(&run->size_pct, 4, 1, f); std::fwrite(&mir, 4, 1, f);
+            std::fwrite(run->x.data(), 4, nv, f); std::fwrite(run->y.data(), 4, nv, f); std::fwrite(run->z.data(), 4, nv, f);
+            std::fwrite(run->mask.data(), 4, nv, f); std::fwrite(run->idx.data(), 4, ni, f);
+            std::fclose(f);
+            std::printf("[partial-retopo] input written to %s\n", dp);
+        }
+    }
     g_partial = run;
     input.partial_retopo_running = true;
 #ifdef CHISEL_LAYOUT_GPU_WEB
@@ -1973,6 +2224,47 @@ static void app_partial_retopo_start(App& a) {
 // Each frame: a press starts a run; a finished one goes into the mesh's retopo, and Retopo mode shows it.
 static void app_partial_retopo_poll(App& a) {
     auto& input = a.input;
+    // CHISEL_PARTIAL_LOAD=<file> (from CHISEL_PARTIAL_DUMP): that input laid alone, on this thread, the result to
+    // CHISEL_AUTO_PARTIAL_OBJ, then quit. A test bench on the user's own selection.
+    static bool bench_done = false;
+    if (!bench_done) {
+        bench_done = true;
+        if (const char* lp = std::getenv("CHISEL_PARTIAL_LOAD")) {
+            PartialRun r;
+            if (FILE* f = std::fopen(lp, "rb")) {
+                uint64_t nv = 0, ni = 0; int32_t mir = 0;
+                bool ok = std::fread(&nv, 8, 1, f) == 1 && std::fread(&ni, 8, 1, f) == 1 && std::fread(&r.size_pct, 4, 1, f) == 1
+                       && std::fread(&mir, 4, 1, f) == 1;
+                r.x.resize(nv); r.y.resize(nv); r.z.resize(nv); r.mask.resize(nv); r.idx.resize(ni);
+                ok = ok && std::fread(r.x.data(), 4, nv, f) == nv && std::fread(r.y.data(), 4, nv, f) == nv
+                        && std::fread(r.z.data(), 4, nv, f) == nv && std::fread(r.mask.data(), 4, nv, f) == nv
+                        && std::fread(r.idx.data(), 4, ni, f) == ni;
+                std::fclose(f);
+                r.mirror = mir != 0;
+                if (const char* q = std::getenv("CHISEL_AUTO_PARTIAL_SIZE")) r.size_pct = (float)std::atof(q);
+#ifdef CHISEL_LAYOUT_GPU_APP
+                r.gpu = layout_gpu::app_context();
+#endif
+                if (ok) { std::thread t([&r]() { partial_run(r); }); t.join(); }   // as the app runs it (its own GPU context)
+                std::printf("[partial-bench] %s: %s, %d quads, %d triangles, %d bent\n", lp, r.ok ? "laid" : r.why.c_str(),
+                            r.quads, r.tris, r.ok ? partial_caved(r) : 0);
+                if (const char* op = std::getenv("CHISEL_AUTO_PARTIAL_OBJ"); op && r.ok) {
+                    if (FILE* o = std::fopen(op, "w")) {
+                        for (const Vec3& v : r.v) std::fprintf(o, "v %f %f %f\n", v.x, v.y, v.z);
+                        for (size_t fi = 0; fi + 1 < r.face_off.size(); fi++) {
+                            std::fprintf(o, "f");
+                            for (uint32_t k = r.face_off[fi]; k < r.face_off[fi + 1]; k++) std::fprintf(o, " %u", r.faces[k] + 1);
+                            std::fprintf(o, "\n");
+                        }
+                        std::fclose(o);
+                    }
+                }
+            } else std::printf("[partial-bench] can't read %s\n", lp);
+            std::fflush(stdout);
+            debug_console::pump();
+            std::_Exit(0);
+        }
+    }
     if (input.partial_retopo_requested) {
         input.partial_retopo_requested = false;
         app_partial_retopo_start(a);
@@ -1988,14 +2280,19 @@ static void app_partial_retopo_poll(App& a) {
     MeshEntity& ent = a.scene.active_entity();
     if (ent.id != run->entity) { say(5.0f, "%s", "Partial retopo: the mesh changed while it ran, nothing added"); return; }
     if (!run->ok) { say(6.0f, "Partial retopo: %s", run->why.c_str()); return; }
-    if (const char* why = retopo_add_island(ent.retopo, run->v, run->n, run->face_off, run->faces, "Quad patch", run->twin)) {
+    if (const char* why = retopo_add_island(ent.retopo, run->v, run->n, run->face_off, run->faces, "Quad patch",
+                                            run->twin, run->twin_v0, run->twin_f0)) {
         say(5.0f, "Partial retopo: %s", why);
         return;
     }
     input.partial_retopo = false;
     input.enter_retopo_mode();
-    say(6.0f, "Partial retopo: %d quads added as a Retopo island%s (Ctrl+Z takes it back)", run->quads,
-        run->twin ? ", mirrored" : "");
+    if (run->pieces_failed)
+        say(8.0f, "Partial retopo: %d quads added%s; %d part(s) wouldn't lay, try another Quad size for them", run->quads,
+            run->twin ? ", mirrored" : "", run->pieces_failed);
+    else
+        say(6.0f, "Partial retopo: %d quads added as a Retopo island%s (Ctrl+Z takes it back)", run->quads,
+            run->twin ? ", mirrored" : "");
     a.scene.mark_edited();
 }
 

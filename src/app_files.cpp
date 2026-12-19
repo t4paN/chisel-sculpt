@@ -1195,17 +1195,86 @@ void app_files_frame(App& a) {
         if (pr_frames > 0) {
             input.wake_requested = true;
             ++pr_frames;
-            if (!pr_sent && pr_frames > 12 && app_state == AppState::IDLE) {
+            // CHISEL_AUTO_PARTIAL_ENTITY=<name>: that mesh made active first (as a click on its row would);
+            // CHISEL_AUTO_PARTIAL_RETOPO=keep then uses the mask it was saved with.
+            static bool pr_picked = false;
+            if (!pr_picked && pr_frames > 12 && app_state == AppState::IDLE) {
+                pr_picked = true;
+                if (const char* en = std::getenv("CHISEL_AUTO_PARTIAL_ENTITY")) {
+                    for (auto& up : scene.entities()) {
+                        if (!up || !up->alive) continue;
+                        char nb[64];
+                        std::printf("[auto-partial] mesh %s: %zu retopo islands, %u faces, %zu points, built %d\n",
+                                    Scene::display_name(*up, nb, sizeof nb), up->retopo.strokes.size(),
+                                    up->retopo.result.face_count(), up->retopo.result.v.size(), (int)up->retopo.built);
+                        if (std::strcmp(Scene::display_name(*up, nb, sizeof nb), en) == 0) input.mesh_layer_pick = up->id;
+                    }
+                    pr_frames = 4;   // a few frames for the switch
+                }
+            }
+            if (pr_picked && !pr_sent && pr_frames > 12 && app_state == AppState::IDLE) {
                 pr_sent = true;
+                const bool keep = std::strcmp(std::getenv("CHISEL_AUTO_PARTIAL_RETOPO"), "keep") == 0;
                 const float y0 = (float)std::atof(std::getenv("CHISEL_AUTO_PARTIAL_RETOPO"));
                 scene.materialize_active_cpu();
                 Mesh& m = scene.active_mesh();
-                m.mask.assign(m.vertex_count(), 0.0f);
+                if (!keep) m.mask.assign(m.vertex_count(), 0.0f);
+                // CHISEL_AUTO_PARTIAL_RETOPO=island: the mask rebuilt from the mesh's first Retopo island (a sculpt
+                // point on that island's surface = masked), the island kept to compare with (CHISEL_AUTO_PARTIAL_OBJ0)
+                const bool from_island = std::strcmp(std::getenv("CHISEL_AUTO_PARTIAL_RETOPO"), "island") == 0;
+                if (from_island) {
+                    const RetopoState& rs = scene.active_entity().retopo;
+                    const RetopoMesh& rm = rs.result;
+                    m.mask.assign(m.vertex_count(), 0.0f);
+                    std::vector<Vec3> T;   // the island as triangles
+                    double el = 0; int en = 0;
+                    for (uint32_t fi = 0; fi < rm.face_count(); fi++) {
+                        const uint32_t* f = rm.face(fi); const uint32_t k = rm.face_size(fi);
+                        for (uint32_t j = 1; j + 1 < k; j++) { T.push_back(rm.v[f[0]]); T.push_back(rm.v[f[j]]); T.push_back(rm.v[f[j + 1]]); }
+                        for (uint32_t j = 0; j < k; j++) { el += (rm.v[f[j]] - rm.v[f[(j + 1) % k]]).length(); ++en; }
+                    }
+                    const float tol = float(0.2 * el / std::max(1, en));
+                    int nm = 0;
+                    for (uint32_t v = 0; v < m.vertex_count(); v++) {
+                        const Vec3 p(m.pos_x[v], m.pos_y[v], m.pos_z[v]);
+                        float best = 1e30f;
+                        for (size_t t = 0; t + 2 < T.size() && best > tol * tol; t += 3) {
+                            const Vec3 a = T[t], b = T[t + 1], c = T[t + 2];
+                            const Vec3 ab = b - a, ac = c - a, ap = p - a;
+                            const float d1 = ab.dot(ap), d2 = ac.dot(ap);
+                            const Vec3 bp = p - b; const float d3 = ab.dot(bp), d4 = ac.dot(bp);
+                            const Vec3 cp = p - c; const float d5 = ab.dot(cp), d6 = ac.dot(cp);
+                            const float vc_ = d1 * d4 - d3 * d2, vb_ = d5 * d2 - d1 * d6, va_ = d3 * d6 - d5 * d4;
+                            Vec3 q;
+                            if (d1 <= 0 && d2 <= 0) q = a;
+                            else if (d3 >= 0 && d4 <= d3) q = b;
+                            else if (vc_ <= 0 && d1 >= 0 && d3 <= 0) q = a + ab * (d1 / (d1 - d3));
+                            else if (d6 >= 0 && d5 <= d6) q = c;
+                            else if (vb_ <= 0 && d2 >= 0 && d6 <= 0) q = a + ac * (d2 / (d2 - d6));
+                            else if (va_ <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0) q = b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+                            else { const float den = 1.0f / (va_ + vb_ + vc_); q = a + ab * (vb_ * den) + ac * (vc_ * den); }
+                            best = std::min(best, (q - p).dot(q - p));
+                        }
+                        if (best <= tol * tol) { m.mask[v] = 1.0f; ++nm; }
+                    }
+                    std::printf("[auto-partial] mask from the island: %d of %u points (tolerance %.4f)\n", nm, m.vertex_count(), tol);
+                    if (const char* o0 = std::getenv("CHISEL_AUTO_PARTIAL_OBJ0")) {
+                        if (FILE* f = std::fopen(o0, "w")) {
+                            for (const Vec3& v : rm.v) std::fprintf(f, "v %f %f %f\n", v.x, v.y, v.z);
+                            for (uint32_t fi = 0; fi < rm.face_count(); fi++) {
+                                std::fprintf(f, "f");
+                                for (uint32_t k = 0; k < rm.face_size(fi); k++) std::fprintf(f, " %u", rm.face(fi)[k] + 1);
+                                std::fprintf(f, "\n");
+                            }
+                            std::fclose(f);
+                        }
+                    }
+                }
                 const char* xs = std::getenv("CHISEL_AUTO_PARTIAL_X");   // and x > this (a mirrored test)
                 const float x0 = xs ? (float)std::atof(xs) : -1e30f;
                 const char* ys = std::getenv("CHISEL_AUTO_PARTIAL_YMAX");   // and y < this (a band: a tube)
                 const float y1 = ys ? (float)std::atof(ys) : 1e30f;
-                for (uint32_t v = 0; v < m.vertex_count(); v++) if (m.pos_y[v] > y0 && m.pos_y[v] < y1 && m.pos_x[v] > x0) m.mask[v] = 1.0f;
+                if (!keep && !from_island) for (uint32_t v = 0; v < m.vertex_count(); v++) if (m.pos_y[v] > y0 && m.pos_y[v] < y1 && m.pos_x[v] > x0) m.mask[v] = 1.0f;
                 if (const char* q = std::getenv("CHISEL_AUTO_PARTIAL_SIZE")) input.partial_retopo_size = (float)std::atof(q);
                 if (std::getenv("CHISEL_AUTO_PARTIAL_PANEL")) {   // the mode open, the button not pressed
                     a.renderer.update_mask(m);
@@ -1218,8 +1287,11 @@ void app_files_frame(App& a) {
                 const RetopoMesh& rm = scene.active_entity().retopo.result;
                 if (const char* op = std::getenv("CHISEL_AUTO_PARTIAL_OBJ")) {
                     if (FILE* f = std::fopen(op, "w")) {
+                        // the newest island only
+                        const uint32_t last = scene.active_entity().retopo.strokes.empty() ? ~0u : scene.active_entity().retopo.strokes.back().id;
                         for (const Vec3& v : rm.v) std::fprintf(f, "v %f %f %f\n", v.x, v.y, v.z);
                         for (uint32_t fi = 0; fi < rm.face_count(); fi++) {
+                            if (rm.face_owner[fi] != last) continue;
                             std::fprintf(f, "f");
                             for (uint32_t k = 0; k < rm.face_size(fi); k++) std::fprintf(f, " %u", rm.face(fi)[k] + 1);
                             std::fprintf(f, "\n");

@@ -7791,11 +7791,11 @@ void retopo_grid_cancel(RetopoState& st) {
 }
 
 // Partial quad retopo (app_ops.cpp): a ready-made patch of quads (laid by the Patch Layout on the masked part of the
-// sculpt) as one new edited island, as a lasso grid arrives. With `mirror` and the patch wholly on one side of
-// x = 0, its twin too. One undo step.
+// sculpt) as one new edited island, as a lasso grid arrives. With `twin`, the faces from twin_f0 on (whose points,
+// from twin_v0 on, they share with nothing before) are reflected across x = 0 too. One undo step.
 const char* retopo_add_island(RetopoState& st, const std::vector<Vec3>& v, const std::vector<Vec3>& n,
                               const std::vector<uint32_t>& face_off, const std::vector<uint32_t>& faces,
-                              const char* name, bool mirror) {
+                              const char* name, bool twin, uint32_t twin_v0, uint32_t twin_f0) {
     if (v.empty() || face_off.size() < 2) return "Nothing to add";
     st.checkpoint();
     RetopoMesh& rm = st.result;
@@ -7813,12 +7813,9 @@ const char* retopo_add_island(RetopoState& st, const std::vector<Vec3>& v, const
         rm.add_face(q.data(), (int)q.size(), id);
     }
     rebuild_edges(rm);
-    bool pos = false, neg = false;
-    for (uint32_t i = v0; i < rm.v.size(); i++) { pos |= rm.v[i].x > 1e-6f; neg |= rm.v[i].x < -1e-6f; }
-    const bool twin = mirror && pos != neg;
     if (twin) {
         std::vector<uint32_t> touched;
-        reflect_new_faces(st, v0, f0, id, touched, false);
+        reflect_new_faces(st, v0 + twin_v0, f0 + twin_f0, id, touched, false);
         rebuild_edges(rm);
     }
     RetopoStroke stroke;
