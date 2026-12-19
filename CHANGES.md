@@ -5,6 +5,7 @@ Short, chronological log of notable changes. Newest on top.
 ## 2026-12-19 — Speed falloff lands softly at the stroke start
 - A mouse stroke opened at full strength and width: the hand is slowest right at the press, so the speed term read it as full. Now a stroke starts as if the hand were already moving fast, an imagined speed that fades to nothing over its first 0.7 s, and the speed term takes the faster of it and the real one.
 - The start tapers by the same rules as a fast end: lighter, a little feathered, a little thinner (never under 80% width). Only with Speed falloff on and no real pressure; Move, Limb, Pose and Stipple are left out as before.
+- Clay's dab is a flat-topped slab, so a lighter one stays just as wide; its start narrows harder (to ~57% width), its fast end as before.
 
 ## 2026-12-19 — Left rail wraps, Tool Options pinned, Dyntopo on the top bar
 - The Tool Options panel stays pinned bottom left under the rail at any window size; it used to jump beside the rail when the rail didn't fit above it.

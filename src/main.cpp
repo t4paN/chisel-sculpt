@@ -127,6 +127,7 @@ static StrokeSpeed g_hover_speed;
 // Same gate as the speed term: no real pressure, not Move/Limb, not Stipple.
 static constexpr float START_RAMP_S     = 0.7f;
 static constexpr float START_RAMP_SPEED = 1200.0f;   // px/s: at full gain the first dab is ~1/4 strength
+static constexpr float CLAY_LANDING_SIZE_FLOOR = 0.5f; // Clay's landing narrows further (see the dab loop)
 static double g_stroke_t0 = 0.0;   // when the stroke went down (glfwGetTime)
 
 // The old MOUSE_STRENGTH_SCALE (0.6) lived here. It is now MOUSE_EFFECT_HOLDBACK
@@ -2536,7 +2537,15 @@ int main(int argc, char* argv[]) {
                             eff_hardness = std::max(0.0f, 1.0f - (1.0f - eff_hardness) / hf);
                         else
                             eff_hardness *= hf;
-                        eff_brush_size *= std::max(SPEED_SIZE_FLOOR, 1.0f / (1.0f + 0.1f * k));
+                        float size_k = std::max(SPEED_SIZE_FLOOR, 1.0f / (1.0f + 0.1f * k));
+                        // Clay's dab is a flat-topped slab, so a lighter one is thinner but
+                        // just as wide: the landing's 20% narrowing barely shows. Its landing
+                        // (not a fast end) narrows harder, to ~57% at full gain.
+                        if (bt == BrushType::CLAY) {
+                            const float kl = input.speed_gain * landing / SPEED_REF;
+                            size_k = std::min(size_k, std::max(CLAY_LANDING_SIZE_FLOOR, 1.0f / (1.0f + 0.25f * kl)));
+                        }
+                        eff_brush_size *= size_k;
                     }
                 }
 
