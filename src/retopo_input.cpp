@@ -133,6 +133,34 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
     static bool retopo_masking = false;
     static bool retopo_mask_smooth = false;     // Shift was held at the press: soften the edge
     static bool retopo_pointing = false;        // Points: this press has placed (or dropped) its point
+    retopo.refresh_hidden();   // and locked: the selection may have changed since last frame
+    // A press on an island outside the selection only selects it (Ctrl adds it), whatever the tool:
+    // the rest of that press does nothing, the next press works on it. Not while something is half
+    // made (a line, an open grid or wand, Points picks, the contour counts), which a press finishes.
+    static bool swallowed = false;
+    if (!input.mouse1_down) swallowed = false;
+    {
+        static bool was_down = false;
+        const bool down = retopo_on && input.drag_mode == InputState::DragMode::RETOPO;
+        if (down && !was_down && !retopo.drawing && !retopo.extruding && !retopo.cutting && !retopo.grid_open
+            && !retopo.wand_open && retopo.points.empty() && !input.retopo_contour_panel) {
+            const uint32_t id = retopo_pick(retopo, camera, win_w, win_h, (float)input.mouse_x,
+                                            (float)input.mouse_y, input.mirror_x);
+            const RetopoStroke* s = id ? retopo.find(id) : nullptr;
+            if (s && !s->selected) {
+                const bool add = input.ctrl_held && input.retopo_tool != InputState::RetopoTool::ERASE;
+                if (const char* msg = retopo.click_select(id, add)) {
+                    std::snprintf(input.notification, sizeof(input.notification), "%s", msg);
+                    input.notification_timer = 2.0f;
+                }
+                if (!add) retopo.loop_edges.clear();
+                retopo.refresh_hidden();
+                swallowed = true;
+            }
+        }
+        was_down = down;
+        if (swallowed) input.drag_mode = InputState::DragMode::NONE;
+    }
     const bool retopo_press = retopo_on && input.drag_mode == InputState::DragMode::RETOPO;
     // Mouths (a capped tube's open end) are holes too, but telling one takes the sculpt:
     // marked once an edit settles, so the wash shows on them. Every rebuild unmarks them.
@@ -453,7 +481,12 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
         }
         if (retopo_grabbing)
             retopo_grab_drag(retopo, camera, win_w, win_h,
-                             (float)input.mouse_x - grab_x, (float)input.mouse_y - grab_y);
+                             (float)input.mouse_x - grab_x, (float)input.mouse_y - grab_y,
+                             // the sculpt under a screen spot, off the pen-down plane cache (none while stale)
+                             [&](float x, float y, Vec3& p, Vec3& n) {
+                                 float wpp;
+                                 return !screen_buffers_dirty && retopo_surface_at(x, y, p, n, wpp);
+                             });
     } else if (retopo_press && !retopo.drawing
                && (retopo_erasing || input.retopo_tool == InputState::RetopoTool::ERASE)) {
         // Erase: a dab at the press and each time the pointer moves on. Holding
@@ -826,7 +859,7 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
     // Ctrl+click with the eraser deletes a face; it doesn't pick.
     const bool path_mods = input.shift_held && input.ctrl_held
                         && input.retopo_tool == InputState::RetopoTool::DRAW;
-    if (retopo_on && input.mouse1_just_pressed && (!input.shift_held || path_mods) && !input.alt_held
+    if (retopo_on && input.mouse1_just_pressed && !swallowed && (!input.shift_held || path_mods) && !input.alt_held
         && !(input.ctrl_held && input.retopo_tool == InputState::RetopoTool::ERASE)) {
         click_armed = true;
         click_path = path_mods;

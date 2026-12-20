@@ -1545,7 +1545,7 @@ void after_edit(RetopoState& st, const std::vector<uint32_t>& moved, bool mirror
         float best_d2 = tol * tol;
         uint32_t best = ~0u;
         for (uint32_t b : border) {
-            if (b == a || !alive(rm, b) || !on_border(rm, b) || st.hidden(rm.v_owner[b])) continue;
+            if (b == a || !alive(rm, b) || !on_border(rm, b) || st.locked(rm.v_owner[b])) continue;
             const Vec3 d = rm.v[b] - rm.v[a];
             const float d2 = d.dot(d);
             if (d2 >= best_d2 || near_in_topology(rm, a, b)) continue;
@@ -1751,7 +1751,7 @@ int retopo_smooth_dab(RetopoState& st, const Camera& cam, int win_w, int win_h,
     int moved = 0;
     for (size_t i = 0; i < rm.v.size(); i++) {
         const float w = ring_weight(cam, win_w, win_h, cx, cy, r2, rm.v[i], rm.n[i]);
-        g_smooth_w[i] = rm.pinned[i] || st.hidden(rm.v_owner[i]) ? 0.0f : w * strength * (1.0f - rm.mask_at((uint32_t)i));
+        g_smooth_w[i] = rm.pinned[i] || st.locked(rm.v_owner[i]) ? 0.0f : w * strength * (1.0f - rm.mask_at((uint32_t)i));
         moved += g_smooth_w[i] > 0.0f;
     }
     if (!moved) return 0;
@@ -1789,7 +1789,7 @@ int retopo_grab_begin(RetopoState& st, const Camera& cam, int win_w, int win_h,
     for (size_t i = 0; i < rm.v.size(); i++) {
         const float w = ring_weight(cam, win_w, win_h, cx, cy, r2, rm.v[i], rm.n[i])
                       * (1.0f - rm.mask_at((uint32_t)i));
-        if (w <= 0.0f || st.hidden(rm.v_owner[i])) continue;
+        if (w <= 0.0f || st.locked(rm.v_owner[i])) continue;
         g_grab_idx.push_back((uint32_t)i);
         g_grab_w.push_back(w);
         g_grab_start.push_back(rm.v[i]);
@@ -1799,7 +1799,8 @@ int retopo_grab_begin(RetopoState& st, const Camera& cam, int win_w, int win_h,
 }
 
 void retopo_grab_drag(RetopoState& st, const Camera& cam, int win_w, int win_h,
-                      float dx_px, float dy_px) {
+                      float dx_px, float dy_px,
+                      const std::function<bool(float, float, Vec3&, Vec3&)>& surface_at) {
     RetopoMesh& rm = st.result;
     if (!st.built || g_grab_idx.empty()) return;
     const Vec3 cam_pos = cam.get_position();
@@ -1815,7 +1816,20 @@ void retopo_grab_drag(RetopoState& st, const Camera& cam, int win_w, int win_h,
         const float wpp = 2.0f * cam.half_height_at(cam.view_depth(p0)) / (float)win_h;
         const Vec3 d = (right * dx_px - up * dy_px) * (wpp * g_grab_w[k]);
         Vec3 q, qn;
-        if (g_smooth_grid.closest(p0 + d, q, qn, 8)) {
+        // Where the sculpt is under the point's new screen spot (the pen-down plane cache): it follows
+        // the surface down into dips and over creases. The nearest point to a slide parallel to the
+        // screen hopped across them instead, to whatever rim was closest in a straight line. Off the
+        // model, or landing on something far in front or behind (another part, the far side), it falls
+        // back to the nearest point.
+        float sx, sy;
+        bool on = false;
+        if (surface_at && cam.world_to_screen(p0, win_w, win_h, sx, sy)
+            && surface_at(sx + dx_px * g_grab_w[k], sy + dy_px * g_grab_w[k], q, qn)) {
+            const float dz = std::fabs(cam.view_depth(q) - cam.view_depth(p0));
+            on = dz < std::max(4.0f * d.length(), 30.0f * wpp);
+            if (on) { Vec3 q2, n2; if (g_smooth_grid.closest(q, q2, n2, 8)) { q = q2; qn = n2; } }
+        }
+        if (on || g_smooth_grid.closest(p0 + d, q, qn, 8)) {
             if (g_grab_mirror) hold_side(q, i);
             rm.v[i] = q; rm.n[i] = qn;
         }
@@ -1847,7 +1861,7 @@ void mask_weights(const RetopoState& st, const Camera& cam, int win_w, int win_h
     const RetopoMesh& rm = st.result;
     w.assign(rm.v.size(), 0.0f);
     for (size_t i = 0; i < rm.v.size(); i++) {
-        if (!alive(rm, (uint32_t)i) || st.hidden(rm.v_owner[i])) continue;
+        if (!alive(rm, (uint32_t)i) || st.locked(rm.v_owner[i])) continue;
         const Vec3 to_eye = cam.perspective ? cam.get_position() - rm.v[i] : cam.get_view_direction() * -1.0f;
         float x, y;
         if (rm.n[i].dot(to_eye) <= 0.0f || !cam.world_to_screen(rm.v[i], win_w, win_h, x, y)) continue;
@@ -2014,7 +2028,7 @@ uint32_t retopo_snap_vertex(const RetopoState& st, const Camera& cam, int win_w,
     constexpr float kStickPx = 3.0f;
     float best_d = px;
     for (uint32_t i = 0; i < (uint32_t)rm.v.size(); i++) {
-        if (!alive(rm, i) || st.hidden(rm.v_owner[i])) continue;
+        if (!alive(rm, i) || st.locked(rm.v_owner[i])) continue;
         const Vec3 to_eye = cam.perspective ? cam.get_position() - rm.v[i] : cam.get_view_direction() * -1.0f;
         float sx, sy;
         if (rm.n[i].dot(to_eye) <= 0.0f || !cam.world_to_screen(rm.v[i], win_w, win_h, sx, sy)) continue;
@@ -2033,7 +2047,7 @@ bool edge_under(const RetopoState& st, const Camera& cam, int win_w, int win_h, 
     float best = px;
     for (size_t e = 0; e + 1 < rm.edges.size(); e += 2) {
         const uint32_t a = rm.edges[e], b = rm.edges[e + 1];
-        if (a == b || st.hidden(rm.edge_owner[e / 2])) continue;
+        if (a == b || st.locked(rm.edge_owner[e / 2])) continue;
         float ax, ay, bx, by;
         bool ok = true;
         for (uint32_t i : {a, b}) {
@@ -2246,7 +2260,7 @@ int retopo_select_path(RetopoState& st, const Camera& cam, int win_w, int win_h,
             if (u == ta || u == tb) { end = u; break; }
             for (uint32_t k = rm.nb_off[u]; k < rm.nb_off[u + 1]; k++) {
                 const uint32_t w = rm.nb[k];
-                if (st.hidden(rm.v_owner[w])) continue;
+                if (st.locked(rm.v_owner[w])) continue;
                 const float nd = d + (rm.v[w] - rm.v[u]).length();
                 if (nd < dist[w]) { dist[w] = nd; prev[w] = u; q.push({nd, w}); }
             }
@@ -2313,7 +2327,7 @@ int retopo_cut(RetopoState& st, const Mesh& m, const Camera& cam, int win_w, int
     for (size_t i = 0; i < nv; i++) {
         const Vec3 to_eye = cam.perspective ? cam.get_position() - rm.v[i] : cam.get_view_direction() * -1.0f;
         vok[i] = cam.world_to_screen(rm.v[i], win_w, win_h, sx[i], sy[i]) && rm.n[i].dot(to_eye) > 0.0f
-              && !st.hidden(rm.v_owner[i]);
+              && !st.locked(rm.v_owner[i]);
     }
 
     // Every edge the line crosses, once (a line that doubles back keeps its first pass).
@@ -2808,7 +2822,7 @@ int retopo_erase_dab(RetopoState& st, const Camera& cam, int win_w, int win_h,
     for (size_t i = 0; i < nv; i++) {
         const Vec3 to_eye = cam.perspective ? cam.get_position() - rm.v[i] : cam.get_view_direction() * -1.0f;
         vok[i] = cam.world_to_screen(rm.v[i], win_w, win_h, sx[i], sy[i]) && rm.n[i].dot(to_eye) > 0.0f
-              && !st.hidden(rm.v_owner[i]) && rm.mask_at((uint32_t)i) < 0.5f;   // masked: leave it
+              && !st.locked(rm.v_owner[i]) && rm.mask_at((uint32_t)i) < 0.5f;   // masked: leave it
     }
     // The inner edge whose middle is nearest the centre, inside the ring.
     uint32_t ba = ~0u, bb = ~0u;
@@ -2849,7 +2863,7 @@ uint32_t retopo_face_at(const RetopoState& st, const Camera& cam, int win_w, int
     for (size_t f = 0; f < rm.face_count(); f++) {
         const uint32_t* q = rm.face(f);
         const uint32_t k = rm.face_size(f);
-        if (k < 3 || st.hidden(rm.face_owner[f])) continue;
+        if (k < 3 || st.locked(rm.face_owner[f])) continue;
         const Vec3 to_eye = cam.perspective ? cam.get_position() - rm.v[q[0]] : cam.get_view_direction() * -1.0f;
         if (rm.n[q[0]].dot(to_eye) <= 0.0f) continue;
         sx.resize(k); sy.resize(k);
@@ -4489,7 +4503,7 @@ int hole_under(const RetopoState& st, const Camera& cam, int win_w, int win_h, f
         Vec3 cen(0, 0, 0), ns(0, 0, 0);
         for (uint32_t i = 0; i < n && ok; i++) {
             const uint32_t v = rm.rim[k0 + i];
-            ok = !st.hidden(rm.v_owner[v]) && cam.world_to_screen(rm.v[v], win_w, win_h, sx[i], sy[i]);
+            ok = !st.locked(rm.v_owner[v]) && cam.world_to_screen(rm.v[v], win_w, win_h, sx[i], sy[i]);
             cen = cen + rm.v[v];
             ns = ns + rm.n[v];
         }
@@ -5695,7 +5709,7 @@ const char* retopo_lasso_cleanup(RetopoState& st, const Camera& cam, int win_w, 
     std::vector<uint8_t> in(nv, 0);
     std::vector<uint32_t> S;
     for (uint32_t v = 0; v < nv; v++) {
-        if (!alive(rm, v) || st.hidden(rm.v_owner[v])) continue;
+        if (!alive(rm, v) || st.locked(rm.v_owner[v])) continue;
         const Vec3 to_eye = cam.perspective ? cam.get_position() - rm.v[v] : cam.get_view_direction() * -1.0f;
         float x, y;
         if (rm.n[v].dot(to_eye) <= 0.0f || !cam.world_to_screen(rm.v[v], win_w, win_h, x, y)) continue;

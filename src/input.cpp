@@ -2282,8 +2282,8 @@ static void run_key_action(GLFWwindow* w, KeyAction a, bool repeat) {
             if (!insert_mode) in.fast_normals = !in.fast_normals;
             break;
 
-        case KeyAction::UNDO:    in.undo_requested = true; break;
-        case KeyAction::REDO:    in.redo_requested = true; break;
+        case KeyAction::UNDO:    in.undo_requested = true; std::printf("[key] undo\n"); break;
+        case KeyAction::REDO:    in.redo_requested = true; std::printf("[key] redo\n"); break;
         case KeyAction::SAVE:    in.save_requested = true; break;
         case KeyAction::SAVE_AS: in.save_as_requested = true; break;
         case KeyAction::OPEN:
@@ -2530,8 +2530,8 @@ static void key_callback(GLFWwindow* w, int key, int scancode, int action, int m
                        || glfwGetKey(w, GLFW_KEY_Q) == GLFW_PRESS || glfwGetKey(w, GLFW_KEY_E) == GLFW_PRESS;
         if (action != GLFW_RELEASE && !busy) {
             const int a = find_key_action(key, mods);
-            if (a == (int)KeyAction::UNDO) g_input->undo_requested = true;
-            if (a == (int)KeyAction::REDO) g_input->redo_requested = true;
+            if (a == (int)KeyAction::UNDO) { g_input->undo_requested = true; std::printf("[key] undo\n"); }
+            if (a == (int)KeyAction::REDO) { g_input->redo_requested = true; std::printf("[key] redo\n"); }
         }
         return;
     }

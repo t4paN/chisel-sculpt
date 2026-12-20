@@ -2,6 +2,12 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-20 — Retopo: islands keep to themselves, Grab follows the surface
+- The editing tools reach only selected islands: Grab no longer welds onto an unselected island's edge, Smooth, Erase, Mask, Cut, path and loop picks pass over them, and lines don't start or end on them. Two islands touch only when both are selected or merged.
+- A press on an unselected island only selects it (Ctrl adds it), whatever the tool; the next press works on it. Not while a line, grid, wand menu, Points picks or contour counts are half made.
+- Grab puts each point where the sculpt is under its new spot on screen, so points follow the surface into dips and over creases instead of hopping to the nearest rim; off the model or onto another part it falls back to the nearest point.
+- The debug log records toasts and undo/redo, so a tool that refused can be told from a missed press.
+
 ## 2026-12-20 — Partial quad retopo: Symmetric, and the mask's outline kept
 - The panel has a Symmetric toggle: mirror on for this tool, and a part across the middle comes out exactly mirrored, joined down the middle on shared points.
 - A part across the middle is laid whole on a mirrored copy (its one side joined to its reflection), so the layout lays from the middle out; laying a half alone ringed its edge and pinched rows where the middle met the rim.

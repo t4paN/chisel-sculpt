@@ -1038,6 +1038,17 @@ int main(int argc, char* argv[]) {
         else
 #endif
         glfwPollEvents();
+        // Toasts go to the log too: a refused tool otherwise leaves no trace there (a test report's
+        // "it did nothing" can't be told from a missed press).
+        {
+            static char last_toast[sizeof(input.notification)] = "";
+            if (input.notification_timer > 0.0f && std::strcmp(last_toast, input.notification) != 0) {
+                std::snprintf(last_toast, sizeof(last_toast), "%s", input.notification);
+                std::printf("[toast] %s\n", last_toast);
+            } else if (input.notification_timer <= 0.0f) {
+                last_toast[0] = 0;
+            }
+        }
         bench::auto_stroke_tick(input, window);   // CHISEL_AUTO_STROKE; inert unless set
         input_slider_capture_tick(window);
         input_slider_pen_lock_tick();

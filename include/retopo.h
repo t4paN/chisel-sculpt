@@ -324,9 +324,16 @@ struct RetopoState {
     // per vertex). The dock refreshes it every frame; an id past its end is visible.
     std::vector<uint8_t> hidden_ids;
     bool hidden(uint32_t owner) const { return owner < hidden_ids.size() && hidden_ids[owner]; }
+    // Locked: hidden, or not in the selection. The editing tools (grab, smooth, erase, mask, cut, the
+    // snaps lines start and end on, welds after an edit) reach only selected islands, so two islands
+    // never touch unless both are selected or merged. Build and UV seams still go by hidden alone.
+    std::vector<uint8_t> locked_ids;
+    bool locked(uint32_t owner) const { return owner < locked_ids.size() ? locked_ids[owner] != 0 : hidden(owner); }
     void refresh_hidden() {
         hidden_ids.assign(next_id, 0);
-        for (const RetopoStroke& s : strokes) if (!s.visible && s.id < next_id) hidden_ids[s.id] = 1;
+        locked_ids.assign(next_id, 0);
+        for (const RetopoStroke& s : strokes)
+            if (s.id < next_id) { hidden_ids[s.id] = !s.visible; locked_ids[s.id] = !s.visible || !s.selected; }
     }
     void clear_all();
     // Selection. A click picks one island (0 = clear); Ctrl adds or takes it out.
@@ -386,7 +393,8 @@ int  retopo_smooth_dab(RetopoState& st, const Camera& cam, int win_w, int win_h,
 int  retopo_grab_begin(RetopoState& st, const Camera& cam, int win_w, int win_h,
                        float cx, float cy, float radius_px, bool mirror);
 void retopo_grab_drag(RetopoState& st, const Camera& cam, int win_w, int win_h,
-                      float dx_px, float dy_px);
+                      float dx_px, float dy_px,
+                      const std::function<bool(float, float, Vec3&, Vec3&)>& surface_at = nullptr);
 
 // Mask (M in mode 0), the sculpt Mask brush on the built vertices: each dab adds
 // strength x falloff (the sculpt brush's curve, its hardness) within radius_px, or takes
