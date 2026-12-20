@@ -79,6 +79,9 @@ constexpr float kSnapPx = kRetopoDrawSnapPx;
 //   Edits (Grab, Smooth): a moved outline vertex welds to another outline vertex this
 //   close, as a share of its shortest edge: a deliberate push, not a near miss.
 constexpr float kEditWeldFrac = 0.4f;
+// ...and never more than this many pixels on screen: zoomed in for detail, an edge spans so many pixels that
+// 0.4 of it reached across gaps left on purpose. From afar the edge share is the smaller and still rules.
+constexpr float kEditWeldPx = 10.0f;
 //   Wand lasso: vertices closer than this share of their edges' mean length are one
 //   that missed its weld (hand merges, zips a hair off): the user's slivers sat at ~0.15.
 constexpr float kLassoMergeFrac = 0.35f;
@@ -1528,7 +1531,7 @@ void freeze_touched(RetopoState& st, std::vector<uint32_t>& touched);
 // After an edit moved `moved`: freeze their strokes, then weld any moved outer-edge
 // vertex that has reached another outer-edge vertex. The reach is 0.4 of the vertex's
 // shortest edge, so it takes a deliberate push, not a near miss, to zip two edges.
-void after_edit(RetopoState& st, const std::vector<uint32_t>& moved, bool mirror) {
+void after_edit(RetopoState& st, const std::vector<uint32_t>& moved, bool mirror, const Camera& cam, int win_h) {
     RetopoMesh& rm = st.result;
     std::vector<uint32_t> touched;
     for (uint32_t i : moved) if (i < rm.v_owner.size()) touched.push_back(rm.v_owner[i]);
@@ -1541,7 +1544,8 @@ void after_edit(RetopoState& st, const std::vector<uint32_t>& moved, bool mirror
         float emin = 1e30f;
         for (uint32_t k = rm.nb_off[a]; k < rm.nb_off[a + 1]; k++)
             emin = std::min(emin, (rm.v[rm.nb[k]] - rm.v[a]).length());
-        const float tol = kEditWeldFrac * emin;
+        const float wpp = 2.0f * cam.half_height_at(cam.view_depth(rm.v[a])) / (float)std::max(1, win_h);
+        const float tol = std::min(kEditWeldFrac * emin, kEditWeldPx * wpp);
         float best_d2 = tol * tol;
         uint32_t best = ~0u;
         for (uint32_t b : border) {
@@ -1774,7 +1778,7 @@ int retopo_smooth_dab(RetopoState& st, const Camera& cam, int win_w, int win_h,
     for (size_t i = 0; i < rm.v.size(); i++)
         if (g_smooth_w[i] > 0.0f) { list.push_back((uint32_t)i); in[i] = 1; }
     if (mirror) mirror_pairs(rm, list, in, both);
-    after_edit(st, mirror ? both : list, mirror);
+    after_edit(st, mirror ? both : list, mirror, cam, win_h);
     return moved;
 }
 
@@ -1838,7 +1842,7 @@ void retopo_grab_drag(RetopoState& st, const Camera& cam, int win_w, int win_h,
     if (g_grab_in.size() != rm.v.size()) g_grab_in.resize(rm.v.size(), 0);   // a weld can't add, but be safe
     static std::vector<uint32_t> both;
     if (g_grab_mirror) mirror_pairs(rm, g_grab_idx, g_grab_in, both);
-    after_edit(st, g_grab_mirror ? both : g_grab_idx, g_grab_mirror);
+    after_edit(st, g_grab_mirror ? both : g_grab_idx, g_grab_mirror, cam, win_h);
 }
 
 // ---- Mask -----------------------------------------------------------------------

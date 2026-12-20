@@ -2,6 +2,10 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-20 — Retopo weld reach capped on screen; Object mode select toggles
+- Grab and Smooth weld a moved edge point to another edge only within 10 pixels on screen as well as 0.4 of its edge: zoomed in, the edge share alone reached across gaps left on purpose.
+- Object mode: Ctrl+A with every mesh already selected deselects them all; Ctrl+I inverts the selection.
+
 ## 2026-12-20 — Retopo: islands keep to themselves, Grab follows the surface
 - The editing tools reach only selected islands: Grab no longer welds onto an unselected island's edge, Smooth, Erase, Mask, Cut, path and loop picks pass over them, and lines don't start or end on them. Two islands touch only when both are selected or merged.
 - A press on an unselected island only selects it (Ctrl adds it), whatever the tool; the next press works on it. Not while a line, grid, wand menu, Points picks or contour counts are half made.

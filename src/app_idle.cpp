@@ -538,18 +538,28 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
 
     // One-shot actions (IDLE only)
 
-    // Ctrl+A in Object mode: every visible mesh joins the selection (the active one kept).
-    if (input.select_all_requested) {
-        input.select_all_requested = false;
+    // Ctrl+A in Object mode: every visible mesh joins the selection; with all of them in already, none
+    // (the active mesh stays the working one, only unhighlighted). Ctrl+I: the visible meshes swap in and out.
+    if (input.select_all_requested || input.select_invert_requested) {
+        const bool invert = input.select_invert_requested;
+        input.select_all_requested = input.select_invert_requested = false;
         const std::vector<uint32_t> had = scene.selected_ids();
+        auto in_had = [&](uint32_t id) { return std::find(had.begin(), had.end(), id) != had.end(); };
+        bool all = true;
+        for (auto& up : scene.entities())
+            if (up && up->alive && !up->preview && up->visible && !in_had(up->id)) all = false;
+        const bool none = !invert && all;
         uint32_t n = 0;
         for (auto& up : scene.entities()) {
             if (!up || !up->alive || up->preview || !up->visible) continue;
-            n++;
-            if (std::find(had.begin(), had.end(), up->id) == had.end()) scene.toggle_selected(up->id);
+            const bool was = in_had(up->id), want = invert ? !was : !none;
+            if (want != was) scene.toggle_selected(up->id);
+            n += want;
         }
         screen_buffers_dirty = true;
-        std::snprintf(input.notification, sizeof(input.notification), "Selected all: %u meshes", n);
+        if (invert)    std::snprintf(input.notification, sizeof(input.notification), "Selection inverted: %u meshes", n);
+        else if (none) std::snprintf(input.notification, sizeof(input.notification), "Deselected all");
+        else           std::snprintf(input.notification, sizeof(input.notification), "Selected all: %u meshes", n);
         input.notification_timer = 1.5f;
     }
 

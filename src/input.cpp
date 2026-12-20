@@ -49,7 +49,8 @@ const KeyActionInfo kKeyActions[(int)KeyAction::COUNT] = {
         "Gizmo: drag an axis, the corner between two, or the centre ring for all three", {GLFW_KEY_S, 0}, KeyScope::Object},
     {"obj_rotate",    "Object mode", "Rotate",
         "Gizmo: drag a ring to turn about its axis; Shift turns in 5 degree steps", {GLFW_KEY_R, 0}, KeyScope::Object},
-    {"obj_select_all", "Object mode", "Select all", "Every mesh in the scene", {GLFW_KEY_A, C}, KeyScope::Object},
+    {"obj_select_all", "Object mode", "Select all", "Every mesh in the scene; with all selected, none", {GLFW_KEY_A, C}, KeyScope::Object},
+    {"obj_invert_selection", "Object mode", "Invert selection", "The unselected meshes instead", {GLFW_KEY_I, C}, KeyScope::Object},
     {"brush_draw",    "Sculpt brushes", "Draw",      nullptr, {GLFW_KEY_D, 0}, KeyScope::Sculpt},
     {"brush_clay",    "Sculpt brushes", "Clay",      nullptr, {GLFW_KEY_T, 0}, KeyScope::Sculpt},
     {"brush_inflate", "Sculpt brushes", "Inflate",   nullptr, {GLFW_KEY_I, 0}, KeyScope::Sculpt},
@@ -2008,6 +2009,9 @@ static void run_key_action(GLFWwindow* w, KeyAction a, bool repeat) {
             break;
         case KeyAction::OBJ_SELECT_ALL:
             in.select_all_requested = true;
+            break;
+        case KeyAction::OBJ_INVERT_SELECTION:
+            in.select_invert_requested = true;
             break;
         case KeyAction::OBJ_INSERT:
             in.interaction_mode = InputState::InteractionMode::INSERT;

@@ -120,7 +120,7 @@ constexpr float MOUSE_EFFECT_HOLDBACK = 0.6f;
 // the order the Key bindings window lists them in.
 enum class KeyAction : int {
     MODE_SCULPT, MODE_OBJECT, MODE_PAINT, MODE_RETOPO, MODE_UV,
-    OBJ_SELECT, OBJ_MOVE, OBJ_INSERT, OBJ_SCALE, OBJ_ROTATE, OBJ_SELECT_ALL,
+    OBJ_SELECT, OBJ_MOVE, OBJ_INSERT, OBJ_SCALE, OBJ_ROTATE, OBJ_SELECT_ALL, OBJ_INVERT_SELECTION,
     BRUSH_DRAW, BRUSH_CLAY, BRUSH_INFLATE, BRUSH_CREASE, BRUSH_PINCH,
     BRUSH_MOVE, BRUSH_LIMB, BRUSH_POSE, BRUSH_STIPPLE, BRUSH_CLIP, BRUSH_MASK, BRUSH_PREV, BRUSH_NEXT,
     PAINT_BUCKET, PAINT_PICKER, PAINT_BRUSH, PAINT_STIPPLE, PAINT_BLEND, PAINT_SWAP,
@@ -642,7 +642,8 @@ struct InputState {
     ObjectTool object_tool = ObjectTool::SELECT;
     // The gizmo handle being dragged (object_xform.h's GizmoHandle), -1 for none.
     int gizmo_handle = -1;
-    bool select_all_requested = false;   // Ctrl+A in Object mode (app_idle)
+    bool select_all_requested = false;   // Ctrl+A in Object mode (app_idle): all, or none if all already
+    bool select_invert_requested = false;   // Ctrl+I in Object mode (app_idle)
     // The half of a symmetrized pair last clicked in Object mode (Mirror off): a move
     // takes only that half, and the Move gizmo sits on it. Side 0 = no half chosen.
     uint32_t lobe_entity = 0;
