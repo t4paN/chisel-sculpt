@@ -951,6 +951,7 @@ struct InputState {
     bool  partial_retopo_requested = false;
     bool  partial_retopo_running = false;
     float partial_retopo_size = 3.0f;      // quad size, % of the model's size
+    bool  partial_retopo_sym = false;      // Symmetric: mirrored, a piece across the middle halved and twinned
     bool  partial_rect_ok = false;
     float partial_rect[4] = {0, 0, 0, 0};   // x0, y0, x1, y1
     bool retopo_export_requested = false;

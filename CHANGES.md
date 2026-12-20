@@ -2,6 +2,15 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-20 — Partial quad retopo: Symmetric, and the mask's outline kept
+- The panel has a Symmetric toggle: mirror on for this tool, and a part across the middle comes out exactly mirrored, joined down the middle on shared points.
+- A part across the middle is laid whole on a mirrored copy (its one side joined to its reflection), so the layout lays from the middle out; laying a half alone ringed its edge and pinched rows where the middle met the rim.
+- After the lay only one side is kept and Retopo mirrors it: faces across the middle are cut there, faces that are their own mirror image stay whole.
+- The quads' edge follows the mask's outline: it is placed on the outline before the lay, a point on each sharp corner (where the layout puts its edge poles), and only slides along it in the finish. A lay that comes out far too dense this way is redone on the plain edge.
+- A mirrored grid fallback takes its corners from the outline's sharpest corners (a band's ends), else a quarter in from the middle.
+- Fixed: a finished partial retopo or dyntopo pen-up waited for the next mouse move when the window had gone idle; a finished background job now wakes the frame loop.
+- Fixed: the 32-bit web build didn't compile (a test bench used threads).
+
 ## 2026-12-19 — Partial quad retopo
 - Retopo's rail has a Partial quad retopo button: it drops into Sculpt with the Mask brush, and a panel floats beside the masked part's box with Quad size, Make quads, Clear mask and Cancel. Make quads lays the masked part as quads and adds them to Retopo as a new island; the sculpt itself never changes. Leaving Sculpt ends the tool.
 - How: on a copy, the masked area is first coarsened to the quad size with the tri remesher's rules, so its edge becomes a clean loop at that spacing; the Patch Layout lays it; the edge is evened out and every point snapped back onto the real sculpt. Without the coarsening the quads come out as dense as the sculpt, one per edge of the mask's rim.

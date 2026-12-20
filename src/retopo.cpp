@@ -4951,7 +4951,7 @@ void reflect_new_faces(RetopoState& st, uint32_t first_v, uint32_t first_face, u
     std::vector<uint32_t> tw(end - first_v, ~0u);
     auto tw_of = [&](uint32_t v) {
         if (v < first_v) { touched.push_back(rm.v_owner[rm.mirror[v]]); return rm.mirror[v]; }
-        if (shared_seam && rm.mirror[v] == v) return v;
+        if (shared_seam && rm.mirror[v] != ~0u) return rm.mirror[v];   // on x = 0 (itself), or its twin already there
         uint32_t& w = tw[v - first_v];
         if (w == ~0u) {
             w = (uint32_t)rm.v.size();
@@ -7792,10 +7792,14 @@ void retopo_grid_cancel(RetopoState& st) {
 
 // Partial quad retopo (app_ops.cpp): a ready-made patch of quads (laid by the Patch Layout on the masked part of the
 // sculpt) as one new edited island, as a lasso grid arrives. With `twin`, the faces from twin_f0 on (whose points,
-// from twin_v0 on, they share with nothing before) are reflected across x = 0 too. One undo step.
+// from twin_v0 on, they share with nothing before) are reflected across x = 0 too; a point marked in `seam` (on
+// x = 0) is its own twin, so the two halves meet on it; `pair` (index of a point's twin among v, -1 = none) ties
+// the points of faces that are their own mirror image (sitting across the middle, not reflected) to the twinned
+// faces' reflections. One undo step.
 const char* retopo_add_island(RetopoState& st, const std::vector<Vec3>& v, const std::vector<Vec3>& n,
                               const std::vector<uint32_t>& face_off, const std::vector<uint32_t>& faces,
-                              const char* name, bool twin, uint32_t twin_v0, uint32_t twin_f0) {
+                              const char* name, bool twin, uint32_t twin_v0, uint32_t twin_f0,
+                              const std::vector<char>* seam, const std::vector<int32_t>* pair) {
     if (v.empty() || face_off.size() < 2) return "Nothing to add";
     st.checkpoint();
     RetopoMesh& rm = st.result;
@@ -7804,7 +7808,10 @@ const char* retopo_add_island(RetopoState& st, const std::vector<Vec3>& v, const
         rm.v.push_back(v[i]);
         rm.n.push_back(i < n.size() ? n[i] : Vec3(0, 0, 1));
         rm.v_owner.push_back(id);
-        rm.mirror.push_back(~0u);
+        uint32_t mi = ~0u;
+        if (twin && seam && i >= twin_v0 && i < seam->size() && (*seam)[i]) mi = v0 + (uint32_t)i;
+        else if (twin && pair && i < pair->size() && (*pair)[i] >= 0) mi = v0 + (uint32_t)(*pair)[i];
+        rm.mirror.push_back(mi);
     }
     std::vector<uint32_t> q;
     for (size_t f = 0; f + 1 < face_off.size(); f++) {
@@ -7815,7 +7822,7 @@ const char* retopo_add_island(RetopoState& st, const std::vector<Vec3>& v, const
     rebuild_edges(rm);
     if (twin) {
         std::vector<uint32_t> touched;
-        reflect_new_faces(st, v0 + twin_v0, f0 + twin_f0, id, touched, false);
+        reflect_new_faces(st, v0 + twin_v0, f0 + twin_f0, id, touched, seam != nullptr);
         rebuild_edges(rm);
     }
     RetopoStroke stroke;

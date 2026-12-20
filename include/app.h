@@ -94,6 +94,7 @@ bool app_quad_dyntopo_ask_collapse(App& a);
 void app_quad_dyntopo_pen_down(App& a);
 void app_quad_dyntopo_after_stroke(App& a);
 void app_quad_dyntopo_poll(App& a);   // writes back a pen-up its lay thread (web: the layout fiber) finished
+bool app_background_job_ready();      // a threaded job finished, waiting for a drawn frame to take it in
 void app_quad_dyntopo_after_smooth(App& a);   // a Smooth stroke: no re-lay, the cache just follows the positions
 // The active mesh's topology changed under an undo / redo of such an entry (or the pass
 // itself): mirror map, GPU buffers, residency, pick buffers.

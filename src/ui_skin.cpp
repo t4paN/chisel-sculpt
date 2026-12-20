@@ -6987,6 +6987,10 @@ void draw_partial_retopo_panel(InputState& input, int win_w, int win_h) {
     if (t >= 0.0f) input.partial_retopo_size = 1.0f + std::round(t * 18.0f) * 0.5f;
     if (wh != 0.0f)
         input.partial_retopo_size = std::max(1.0f, std::min(10.0f, input.partial_retopo_size + (wh > 0.0f ? 0.5f : -0.5f)));
+    ImGui::SameLine(0.0f, 6.0f);
+    if (chip("Symmetric", input.partial_retopo_sym, 26.0f, !busy)) input.partial_retopo_sym = !input.partial_retopo_sym;
+    if (ImGui::IsItemHovered())
+        ui_set_tip("Mirrored across the middle: a part across it is cut there, one half laid and twinned onto the other");
     if (chip("Make quads", true, 28.0f, !busy && input.partial_rect_ok)) input.partial_retopo_requested = true;
     ImGui::SameLine(0.0f, 6.0f);
     if (chip("Clear mask", false, 28.0f, !busy && input.partial_rect_ok)) input.mask_clear_requested = true;

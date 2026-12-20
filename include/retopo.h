@@ -734,7 +734,8 @@ const char* retopo_point_quad(RetopoState& st, bool mirror);
 // across x = 0 too. One undo step. nullptr = added.
 const char* retopo_add_island(RetopoState& st, const std::vector<Vec3>& v, const std::vector<Vec3>& n,
                               const std::vector<uint32_t>& face_off, const std::vector<uint32_t>& faces,
-                              const char* name, bool twin, uint32_t twin_v0, uint32_t twin_f0);
+                              const char* name, bool twin, uint32_t twin_v0, uint32_t twin_f0,
+                              const std::vector<char>* seam = nullptr, const std::vector<int32_t>* pair = nullptr);
 void retopo_grid_redo(RetopoState& st, const Mesh& m, int sides);
 void retopo_grid_close(RetopoState& st);
 void retopo_grid_cancel(RetopoState& st);

@@ -1276,6 +1276,7 @@ void app_files_frame(App& a) {
                 const float y1 = ys ? (float)std::atof(ys) : 1e30f;
                 if (!keep && !from_island) for (uint32_t v = 0; v < m.vertex_count(); v++) if (m.pos_y[v] > y0 && m.pos_y[v] < y1 && m.pos_x[v] > x0) m.mask[v] = 1.0f;
                 if (const char* q = std::getenv("CHISEL_AUTO_PARTIAL_SIZE")) input.partial_retopo_size = (float)std::atof(q);
+                if (std::getenv("CHISEL_AUTO_PARTIAL_SYM")) input.partial_retopo_sym = true;
                 if (std::getenv("CHISEL_AUTO_PARTIAL_PANEL")) {   // the mode open, the button not pressed
                     a.renderer.update_mask(m);
                     input.partial_retopo = true;

@@ -1228,6 +1228,7 @@ int main(int argc, char* argv[]) {
                 || brush_stroke.is_active() || brush_stroke.reconciling()
                 || brush_stroke.dab_readbacks_pending()
                 || (vmerge_job && !merge_wait)
+                || app_background_job_ready()   // partial retopo / dyntopo pen-up done while idle
                 || input.remesh_requested || input.remesh_in_progress
                 || input.voxel_merge_requested || (input.voxel_merge_in_progress && !merge_wait)
                 || input.drag_mode != InputState::DragMode::NONE
