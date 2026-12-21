@@ -606,6 +606,48 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
             screen_buffers_dirty = true;
         }
     }
+    // Ctrl+Tab / Ctrl+Shift+Tab: down / up the Meshes list (newest on top, so down is back
+    // through the scene's order), round the ends, hidden meshes skipped. Waits out a dyntopo
+    // job or dabs still being read back: both belong to the mesh being left.
+    if (input.mesh_cycle && !input.qdt_busy && !brush_stroke.dab_readbacks_pending()) {
+        const int step = input.mesh_cycle;
+        input.mesh_cycle = 0;
+        std::vector<uint32_t> ring;
+        int at = 0;
+        for (auto& up : scene.entities()) {
+            if (!up || !up->alive || up->preview) continue;
+            const bool is_active = up->id == scene.active_mesh_id();
+            if (!up->visible && !is_active) continue;
+            if (is_active) at = (int)ring.size();
+            ring.push_back(up->id);
+        }
+        const int n = (int)ring.size();
+        if (n < 2) {
+            std::snprintf(input.notification, sizeof(input.notification), "No other visible mesh");
+            input.notification_timer = 1.0f;
+        } else {
+            const uint32_t id = ring[(((at - step) % n) + n) % n];
+            // Inside a multi-selection the group survives, as with a click on the model;
+            // stepping out of it, and Object mode, is a plain click on the row.
+            const auto& sel = scene.selected_ids();
+            const bool keep = input.interaction_mode != InputState::InteractionMode::SELECT
+                           && std::find(sel.begin(), sel.end(), id) != sel.end();
+            if (keep ? scene.focus(id) : scene.select(id)) {
+                mesh = &scene.active_mesh();
+                multires = &scene.active_multires();
+                scene.refresh_mirror_map();
+                mesh->compute_bounding_sphere(mesh_center, mesh_radius);
+                brush_stroke.vertex_count = 0;
+                brush_stroke.phase = StrokePhase::NONE;
+                screen_buffers_dirty = true;
+                char nb[24];
+                const char* name = Scene::display_name(scene.active_entity(), nb, sizeof nb);
+                std::snprintf(input.notification, sizeof(input.notification), "%.60s", name);
+                input.notification_timer = 1.0f;
+                std::printf("[mesh] ctrl+tab to mesh %u (%s)\n", id, name);
+            }
+        }
+    }
     // UV mode's panel picked an island on another mesh it shows: that mesh becomes the
     // active one (its undo, its bake), the others stay in the view.
     if (input.uv_focus) {

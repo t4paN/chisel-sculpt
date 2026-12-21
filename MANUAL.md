@@ -577,6 +577,7 @@ as you like and never clip inside the model.
 | Shift + F | The full view: every visible mesh, centred and fitted, from the current angle |
 | F1 / F2 / F3 | Snap to front / side / top |
 | Tab | Toggle fullscreen |
+| Ctrl+Tab / Ctrl+Shift+Tab | Next / previous mesh down the Meshes list, hidden ones skipped (in a browser these switch tabs instead) |
 
 ### Smooth shading
 

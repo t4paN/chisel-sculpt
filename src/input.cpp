@@ -112,6 +112,8 @@ const KeyActionInfo kKeyActions[(int)KeyAction::COUNT] = {
     {"view_front",    "View",    "Front view",          nullptr, {GLFW_KEY_F1, 0}},
     {"view_side",     "View",    "Side view",           nullptr, {GLFW_KEY_F2, 0}},
     {"view_top",      "View",    "Top view",            nullptr, {GLFW_KEY_F3, 0}},
+    {"mesh_next",     "View",    "Next mesh",           "Down the Meshes list, hidden ones skipped", {GLFW_KEY_TAB, C}},
+    {"mesh_prev",     "View",    "Previous mesh",       "Up the Meshes list, hidden ones skipped", {GLFW_KEY_TAB, C | S}},
     {"fullscreen",    "View",    "Fullscreen",          nullptr, {GLFW_KEY_TAB, 0}},
     {"wireframe",     "View",    "Wireframe overlay",   nullptr, {GLFW_KEY_Y, 0}},
     {"fast_normals",  "View",    "Fast normals",        nullptr, {GLFW_KEY_N, 0}},
@@ -2284,6 +2286,14 @@ static void run_key_action(GLFWwindow* w, KeyAction a, bool repeat) {
         case KeyAction::VIEW_FRONT: in.snap_view_requested = InputState::SnapView::FRONT; break;
         case KeyAction::VIEW_SIDE:  in.snap_view_requested = InputState::SnapView::SIDE; break;
         case KeyAction::VIEW_TOP:   in.snap_view_requested = InputState::SnapView::TOP; break;
+        case KeyAction::MESH_NEXT:
+        case KeyAction::MESH_PREV:
+            // Never under a held button or slider: that gesture belongs to the active mesh.
+            if (insert_mode || in.mouse1_down || in.mouse2_down || in.mouse3_down
+                || in.slider_mode != InputState::SliderMode::NONE
+                || in.remesh_in_progress || in.voxel_merge_in_progress) break;
+            in.mesh_cycle += a == KeyAction::MESH_NEXT ? 1 : -1;
+            break;
         case KeyAction::FULLSCREEN: in.fullscreen_toggle_requested = true; break;
         // Insert mode keeps Y and N for its symmetrize prompt (key_y/n_pressed, set in
         // key_callback), so these two toggles stand down there.
@@ -2550,8 +2560,9 @@ static void key_callback(GLFWwindow* w, int key, int scancode, int action, int m
 
     // Fixed keys: the modifier gestures, Esc, the prompt answers and the debug keys.
     if (action == GLFW_PRESS) {
-        // Shift used for a shortcut isn't half a double tap: two quick Shift+F locked Smooth.
-        if (!modifier_key) g_last_shift_time = -1.0;
+        // A modifier used for a shortcut isn't half a double tap: two quick Shift+F locked
+        // Smooth, two quick Ctrl+Tab would lock Subtract.
+        if (!modifier_key) g_last_shift_time = g_last_ctrl_time = -1.0;
         switch (key) {
             case GLFW_KEY_LEFT_SHIFT:
             case GLFW_KEY_RIGHT_SHIFT:

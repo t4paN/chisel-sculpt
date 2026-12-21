@@ -12,6 +12,8 @@ Short, chronological log of notable changes. Newest on top.
 - The paint Layers window's title names the active mesh ("Layers - Neck"); a name too long for it is cut, whole in its tooltip.
 - Shift+F frames every visible mesh, centred and fitted, from the current angle. Ctrl+F steps back out by the same amount F steps in, as far as that full view. Both can be rebound.
 - Two quick Shift shortcuts no longer lock Smooth: a double tap of Shift counts only with no other key pressed in between.
+- Ctrl+Tab makes the next mesh down the Meshes list the active one, Ctrl+Shift+Tab the one above, hidden ones skipped, in every mode but Insert; a toast names it. Both can be rebound. Ctrl+Tab used to toggle fullscreen and open the UI library's own panel switcher, now off.
+- Two quick Ctrl shortcuts no longer lock Subtract, the same rule as Shift.
 
 ## 2026-12-20 — Retopo weld reach capped on screen; Object mode select toggles
 - Grab and Smooth weld a moved edge point to another edge only within 10 pixels on screen as well as 0.4 of its edge: zoomed in, the edge share alone reached across gaps left on purpose.

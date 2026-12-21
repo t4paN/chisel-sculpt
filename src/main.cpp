@@ -671,6 +671,9 @@ int main(int argc, char* argv[]) {
         // else (no config dir resolvable): leave ImGui's default ("imgui.ini" in the CWD).
     }
     ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+    // ImGui's own Ctrl+Tab panel switcher (on even without keyboard nav): ours cycles meshes.
+    ImGui::GetCurrentContext()->ConfigNavWindowingKeyNext = 0;
+    ImGui::GetCurrentContext()->ConfigNavWindowingKeyPrev = 0;
     ImGui::GetStyle().HoverDelayNormal = 0.0f;
     ImGui::GetStyle().HoverDelayShort  = 0.0f;
     ui_skin_load_fonts();

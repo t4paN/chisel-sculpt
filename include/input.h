@@ -129,7 +129,7 @@ enum class KeyAction : int {
     HOLD_SIZE, HOLD_STRENGTH, HOLD_HARDNESS, HOLD_SPACING, SIZE_DOWN, SIZE_UP, AUTOSMOOTH,
     LEVEL_UP, LEVEL_DOWN, PROJECT, REMESH, MERGE, DELETE_MESH,   // Mirror: the top bar's button only, no key
     MASK_INVERT, MASK_CLEAR,
-    FOCUS, FOCUS_OUT, FOCUS_ALL, VIEW_FRONT, VIEW_SIDE, VIEW_TOP, FULLSCREEN, WIREFRAME, FAST_NORMALS,
+    FOCUS, FOCUS_OUT, FOCUS_ALL, VIEW_FRONT, VIEW_SIDE, VIEW_TOP, MESH_NEXT, MESH_PREV, FULLSCREEN, WIREFRAME, FAST_NORMALS,
     UNDO, REDO, SAVE, SAVE_AS, OPEN, EXPORT,
     COUNT
 };
@@ -963,6 +963,7 @@ struct InputState {
     // take out of the selection), a trash confirmed, a rename or eye changed (mark the
     // scene edited), the list folded. app_idle acts on the requests at the next IDLE frame.
     uint32_t mesh_layer_pick = 0;
+    int      mesh_cycle = 0;   // Ctrl+Tab: steps down the Meshes list still to take (app_idle), negative = up
     bool     mesh_layer_pick_add = false;
     bool     mesh_layer_pick_range = false;  // Shift: every mesh from the active one to this row
     bool     mesh_dock_hovered = false;      // pointer over the dock: Ctrl+A means its meshes
