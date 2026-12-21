@@ -9,6 +9,7 @@ Short, chronological log of notable changes. Newest on top.
 - Two quick Ctrl or Shift clicks on a row no longer start a rename.
 - Pose brush: right-click anywhere with a hinge up opens a menu with Delete, which clears the hinge like the Delete key.
 - The Paint button's droplet is an outline in the full colour wheel. Its colours turn once round when Paint is entered or left, and stay still otherwise, so the app still goes idle.
+- The paint Layers window's title names the active mesh ("Layers - Neck"); a name too long for it is cut, whole in its tooltip.
 
 ## 2026-12-20 — Retopo weld reach capped on screen; Object mode select toggles
 - Grab and Smooth weld a moved edge point to another edge only within 10 pixels on screen as well as 0.4 of its edge: zoomed in, the edge share alone reached across gaps left on purpose.

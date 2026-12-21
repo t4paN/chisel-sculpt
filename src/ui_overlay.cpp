@@ -15,6 +15,7 @@
 #include "uv_unwrap.h"
 #include "web_bridge.h"
 #include "imgui.h"
+#include "imgui_internal.h"   // FindWindowSettingsByID
 #include <functional>
 #include <cstdio>
 #include <cstring>
@@ -2648,10 +2649,34 @@ void draw_paint_layers_panel(InputState& input, Scene& scene, int win_w, int /*w
     static bool rename_focus = false;
     static char rename_buf[64];
 
-    ImGui::SetNextWindowPos(ImVec2((float)win_w - 16.0f, 140.0f), ImGuiCond_FirstUseEver,
-                            ImVec2(1.0f, 0.0f));
-    if (!ImGui::Begin("Layers", nullptr,
-                      ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing)) {
+    // Its place was saved under the plain "Layers" before the title carried a name.
+    if (const ImGuiWindowSettings* old = ImGui::FindWindowSettingsByID(ImHashStr("Layers")))
+        ImGui::SetNextWindowPos(ImVec2(old->Pos.x, old->Pos.y), ImGuiCond_FirstUseEver);
+    else
+        ImGui::SetNextWindowPos(ImVec2((float)win_w - 16.0f, 140.0f), ImGuiCond_FirstUseEver,
+                                ImVec2(1.0f, 0.0f));
+    // The title says whose layers these are. "###" keeps it one window whatever the name.
+    // The window sizes to its rows, not its title, so a long name is cut to last frame's width.
+    static float title_room = 150.0f;
+    char fallback[24], title[160];
+    std::string who = Scene::display_name(*ent, fallback, sizeof fallback);
+    const std::string whole_name = who;
+    const float room = title_room - ImGui::CalcTextSize("Layers - ").x;
+    if (ImGui::CalcTextSize(who.c_str()).x > room) {
+        while (!who.empty() && ImGui::CalcTextSize((who + "...").c_str()).x > room) {
+            while (!who.empty() && ((unsigned char)who.back() & 0xC0) == 0x80) who.pop_back();   // whole UTF-8 letters
+            if (!who.empty()) who.pop_back();
+        }
+        who += "...";
+    }
+    for (size_t at; (at = who.find("##")) != std::string::npos; ) who.erase(at, 1);   // ImGui's own marker
+    std::snprintf(title, sizeof title, "Layers - %s###Layers", who.c_str());
+    const bool open = ImGui::Begin(title, nullptr,
+                                   ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing);
+    // The fold arrow and the paddings each side of the title.
+    title_room = ImGui::GetWindowWidth() - ImGui::GetFontSize() - 4.0f * ImGui::GetStyle().FramePadding.x;
+    if (who != whole_name && ImGui::IsItemHovered()) ui_set_tip("%s", whole_name.c_str());   // the title bar
+    if (!open) {
         ImGui::End();
         return;
     }
