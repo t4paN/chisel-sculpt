@@ -129,7 +129,7 @@ enum class KeyAction : int {
     HOLD_SIZE, HOLD_STRENGTH, HOLD_HARDNESS, HOLD_SPACING, SIZE_DOWN, SIZE_UP, AUTOSMOOTH,
     LEVEL_UP, LEVEL_DOWN, PROJECT, REMESH, MERGE, DELETE_MESH,   // Mirror: the top bar's button only, no key
     MASK_INVERT, MASK_CLEAR,
-    FOCUS, VIEW_FRONT, VIEW_SIDE, VIEW_TOP, FULLSCREEN, WIREFRAME, FAST_NORMALS,
+    FOCUS, FOCUS_OUT, FOCUS_ALL, VIEW_FRONT, VIEW_SIDE, VIEW_TOP, FULLSCREEN, WIREFRAME, FAST_NORMALS,
     UNDO, REDO, SAVE, SAVE_AS, OPEN, EXPORT,
     COUNT
 };
@@ -730,6 +730,8 @@ struct InputState {
 
     // Focus request
     bool focus_requested;   // F pressed, main loop handles reframe
+    bool focus_out = false; // with it: Ctrl+F, the same focus one step further out
+    bool focus_all = false; // with it: Shift+F, every visible mesh framed
 
     // Snap view requests (F1/F2/F3)
     enum class SnapView { NONE, FRONT, SIDE, TOP };

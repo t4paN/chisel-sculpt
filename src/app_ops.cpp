@@ -653,7 +653,7 @@ void app_ops_paint_clicks(App& app, int win_w, int win_h) {
 static const uint64_t kBiggestBufferBytesPerTri = 12ull;
 // Level switch, delete-top-level, focus and snap views: camera and multires ops that run
 // between the pen-down sampling and the stroke.
-void app_ops_levels_and_views(App& a) {
+void app_ops_levels_and_views(App& a, int win_w, int win_h) {
     auto& input = a.input;
     auto& scene = a.scene;
     auto& mesh = a.mesh;
@@ -961,16 +961,31 @@ void app_ops_levels_and_views(App& a) {
         }
     }
 
-    // Handle focus request (F key)
+    // Focus: F steps in, Ctrl+F steps back out by the same amount as far as the full view,
+    // Shift+F goes straight to it: every visible mesh, from this angle.
     if (input.focus_requested) {
         input.focus_requested = false;
-        mesh->compute_bounding_sphere(mesh_center, mesh_radius);
-        // Retopo (0) frames the piece being worked on (retopo_focus).
-        const bool framed = input.interaction_mode == InputState::InteractionMode::RETOPO
-                         && retopo_focus(a.scene.active_entity().retopo, camera, mesh_radius);
-        if (!framed) {
-            camera.set_target(brush_stroke.last_stroke_valid ? brush_stroke.last_stroke_pos : mesh_center);
-            camera.distance = std::max(camera.distance * 0.675f, mesh_radius * 0.05f);
+        Vec3 all_c;
+        float all_d = 0.0f;
+        bool all = false;
+        if (input.focus_all || input.focus_out) {
+            if (app_state == AppState::IDLE) scene.materialize_active_cpu();   // frame_all reads mesh.pos
+            all = scene.frame_all(camera, (float)win_w / (float)std::max(1, win_h), all_c, all_d);
+        }
+        const float out = camera.distance / 0.675f;
+        if (all && (input.focus_all || out >= all_d)) {
+            camera.set_target(all_c);
+            camera.distance = all_d;
+        } else if (!input.focus_all) {
+            mesh->compute_bounding_sphere(mesh_center, mesh_radius);
+            // Retopo (0) frames the piece being worked on (retopo_focus).
+            const bool framed = input.interaction_mode == InputState::InteractionMode::RETOPO
+                             && retopo_focus(scene.active_entity().retopo, camera, mesh_radius);
+            if (!framed) {
+                camera.set_target(brush_stroke.last_stroke_valid ? brush_stroke.last_stroke_pos : mesh_center);
+                if (!input.focus_out) camera.distance = std::max(camera.distance * 0.675f, mesh_radius * 0.05f);
+            }
+            if (input.focus_out) camera.distance = std::min(out, 200.0f);
         }
         screen_buffers_dirty = true;
     }

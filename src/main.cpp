@@ -1842,7 +1842,7 @@ int main(int argc, char* argv[]) {
 
         auto refresh_active_gpu_residency = [&]() { app_refresh_active_gpu_residency(app); };
 
-        app_ops_levels_and_views(app);   // app_ops.cpp: D / Shift-D, delete top level, F, F1-F3
+        app_ops_levels_and_views(app, win_w, win_h);   // app_ops.cpp: D / Shift-D, delete top level, F, F1-F3
 
         // ---- Density-view colour swap ----
         // While the paint brush targets the density field, the colour VBO shows

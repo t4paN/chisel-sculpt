@@ -2317,7 +2317,7 @@ void Renderer::draw_mesh(const Camera& cam, int w, int h, uint32_t index_count,
 
 void Renderer::upload_display(EntityGpu& g, const Mesh& mesh) {
     uint32_t vc = mesh.vertex_count();
-    g.bound_ok = false;   // the surface may have moved: the group hop re-measures it
+    g.bound_ok = g.box_ok = false;   // the surface may have moved: the group hop re-measures it
 
     std::vector<uint32_t> col_buf(vc);
     paint_composite(mesh.paint_layers, mesh.color, vc, col_buf.data());   // display only

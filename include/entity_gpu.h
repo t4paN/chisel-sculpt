@@ -41,4 +41,6 @@ struct EntityGpu {
     bool  bound_ok = false;
     float bound_c[3] = {0, 0, 0};
     float bound_r = 0.0f;
+    bool  box_ok = false;    // the same surface's bounding box (Scene::frame_all), cleared with it
+    Vec3  box_lo, box_hi;
 };

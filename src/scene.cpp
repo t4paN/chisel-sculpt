@@ -526,6 +526,48 @@ void Scene::render_pick(const Camera& cam, int w, int h) {
     renderer_.pick_end();
 }
 
+bool Scene::frame_all(const Camera& cam, float aspect, Vec3& center, float& distance) {
+    Vec3 lo(1e30f, 1e30f, 1e30f), hi(-1e30f, -1e30f, -1e30f);
+    auto grow = [](Vec3& l, Vec3& h, const Vec3& a, const Vec3& b) {
+        l = {std::min(l.x, a.x), std::min(l.y, a.y), std::min(l.z, a.z)};
+        h = {std::max(h.x, b.x), std::max(h.y, b.y), std::max(h.z, b.z)};
+    };
+    for (auto& up : entities_) {
+        if (!up || !up->alive || up->preview) continue;
+        const bool active = up->id == active_id_;
+        if (!up->visible && !active) continue;
+        EntityGpu& g = up->gpu;
+        if (active || !g.box_ok) {   // the active one changes with every stroke: never cached
+            Vec3 l(1e30f, 1e30f, 1e30f), h(-1e30f, -1e30f, -1e30f);
+            const Mesh& m = up->mesh;
+            for (uint32_t i = 0, vc = m.vertex_count(); i < vc; i++) {
+                const Vec3 p = m.get_pos(i);
+                if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z)) grow(l, h, p, p);
+            }
+            g.box_lo = l; g.box_hi = h;
+            g.box_ok = !active;
+        }
+        if (g.box_lo.x <= g.box_hi.x) grow(lo, hi, g.box_lo, g.box_hi);
+    }
+    if (lo.x > hi.x) return false;
+    center = (lo + hi) * 0.5f;
+
+    // Each corner of the box, seen along the camera's axes, asks for its own distance.
+    const Vec3 fwd = cam.get_view_direction();
+    const Vec3 right = fwd.cross(Vec3(0, 1, 0)).normalized();
+    const Vec3 upv = right.cross(fwd).normalized();
+    const float slope = cam.half_height() / cam.distance * 0.944f;   // a little air round it
+    distance = 0.05f;
+    for (int i = 0; i < 8; i++) {
+        const Vec3 c = Vec3(i & 1 ? hi.x : lo.x, i & 2 ? hi.y : lo.y, i & 4 ? hi.z : lo.z) - center;
+        const float half = std::max(std::fabs(c.dot(upv)), std::fabs(c.dot(right)) / std::max(aspect, 0.01f));
+        // Under perspective a nearer corner looks bigger; ortho has no such thing.
+        distance = std::max(distance, half / slope - (cam.perspective ? c.dot(fwd) : 0.0f));
+    }
+    distance = std::min(distance, 200.0f);   // Camera::zoom's limit
+    return true;
+}
+
 uint32_t Scene::group_hop_target(const Camera& cam, float mx, float my, int w, int h, bool& picked) {
     picked = false;
     int cx = (int)mx, cy = (int)my;

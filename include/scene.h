@@ -135,6 +135,10 @@ public:
     // renderer.read_id_region. Used by select and insert raycast.
     void render_pick(const Camera& cam, int w, int h);
 
+    // Where `cam`, keeping its angle, sees every visible mesh whole: the middle of their
+    // bounding box and the distance that fits it in the window. False with nothing to show.
+    bool frame_all(const Camera& cam, float aspect, Vec3& center, float& distance);
+
     // ---- Group hop ----
     // The selection is the group: in Sculpt, Paint, Retopo and UV a press on another
     // selected mesh makes it the active one (in Sculpt and Paint the press stops there; in

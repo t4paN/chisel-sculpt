@@ -455,7 +455,7 @@ things instead of drawing new strips.
 | Del | Dissolve the picked edges |
 | Double-click an edge | Pick its edge loop (Ctrl adds or drops one) |
 | Shift + Ctrl + click | Pick the shortest run of edges from the last edge picked |
-| F | Frame the piece being worked on |
+| F / Ctrl + F | Frame the piece being worked on / centre on it and step back out |
 | RMB on an island | Its Size / Rings / Density, or Merge for several edited islands |
 | Ctrl+Z / Ctrl+Shift+Z | Retopo's own undo; the sculpt's history is left alone |
 
@@ -573,7 +573,8 @@ as you like and never clip inside the model.
 | MMB | Pan |
 | Scroll | Zoom |
 | Ctrl + RMB drag / Alt + RMB drag | Zoom |
-| F | Focus on the active mesh |
+| F / Ctrl + F | Focus on the last stroke (or the active mesh), one step closer / one step further out, as far as the full view |
+| Shift + F | The full view: every visible mesh, centred and fitted, from the current angle |
 | F1 / F2 / F3 | Snap to front / side / top |
 | Tab | Toggle fullscreen |
 

@@ -1001,7 +1001,9 @@ void draw_help_popup(InputState& input, int win_w, int win_h) {
         std::snprintf(d, sizeof(d), "Invert  ~  %s: Clear", L(KeyAction::MASK_CLEAR));
         help_row(L(KeyAction::MASK_INVERT), d);
         help_head("VIEW");
-        help_row(L(KeyAction::FOCUS), "Focus");
+        std::snprintf(d, sizeof(d), "Focus in  (%s: out)", L(KeyAction::FOCUS_OUT));
+        help_row(L(KeyAction::FOCUS), d);
+        help_row(L(KeyAction::FOCUS_ALL), "View everything");
         std::snprintf(k, sizeof(k), "%s %s %s", L(KeyAction::VIEW_FRONT),
                       L(KeyAction::VIEW_SIDE), L(KeyAction::VIEW_TOP));
         help_row(k, "Front  Side  Top");

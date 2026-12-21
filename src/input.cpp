@@ -107,6 +107,8 @@ const KeyActionInfo kKeyActions[(int)KeyAction::COUNT] = {
     {"mask_invert",   "Mask",    "Invert mask",         nullptr, {GLFW_KEY_I, C}},
     {"mask_clear",    "Mask",    "Clear mask",          nullptr, {GLFW_KEY_A, C}},
     {"focus",         "View",    "Focus",               nullptr, {GLFW_KEY_F, 0}},
+    {"focus_out",     "View",    "Focus, zoom out",     nullptr, {GLFW_KEY_F, C}},
+    {"focus_all",     "View",    "View everything",     "Every visible mesh, from this angle", {GLFW_KEY_F, S}},
     {"view_front",    "View",    "Front view",          nullptr, {GLFW_KEY_F1, 0}},
     {"view_side",     "View",    "Side view",           nullptr, {GLFW_KEY_F2, 0}},
     {"view_top",      "View",    "Top view",            nullptr, {GLFW_KEY_F3, 0}},
@@ -2276,7 +2278,9 @@ static void run_key_action(GLFWwindow* w, KeyAction a, bool repeat) {
             else                      in.mask_clear_requested = true;
             break;
 
-        case KeyAction::FOCUS:      in.focus_requested = true; break;
+        case KeyAction::FOCUS:      in.focus_requested = true; in.focus_out = in.focus_all = false; break;
+        case KeyAction::FOCUS_OUT:  in.focus_requested = true; in.focus_out = true; in.focus_all = false; break;
+        case KeyAction::FOCUS_ALL:  in.focus_requested = true; in.focus_out = false; in.focus_all = true; break;
         case KeyAction::VIEW_FRONT: in.snap_view_requested = InputState::SnapView::FRONT; break;
         case KeyAction::VIEW_SIDE:  in.snap_view_requested = InputState::SnapView::SIDE; break;
         case KeyAction::VIEW_TOP:   in.snap_view_requested = InputState::SnapView::TOP; break;
@@ -2546,6 +2550,8 @@ static void key_callback(GLFWwindow* w, int key, int scancode, int action, int m
 
     // Fixed keys: the modifier gestures, Esc, the prompt answers and the debug keys.
     if (action == GLFW_PRESS) {
+        // Shift used for a shortcut isn't half a double tap: two quick Shift+F locked Smooth.
+        if (!modifier_key) g_last_shift_time = -1.0;
         switch (key) {
             case GLFW_KEY_LEFT_SHIFT:
             case GLFW_KEY_RIGHT_SHIFT:

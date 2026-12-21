@@ -102,7 +102,7 @@ void app_topology_changed(App& a);
 
 // app_ops.cpp: the frame's one-shot user operations, each called where it ran in main.
 void app_ops_paint_clicks(App& app, int win_w, int win_h);   // C colour picker, fill bucket
-void app_ops_levels_and_views(App& a);   // D / Shift-D, delete top level, F focus, F1-F3 views
+void app_ops_levels_and_views(App& a, int win_w, int win_h);   // D / Shift-D, delete top level, F focus, F1-F3 views
 void app_ops_remesh_and_merge(App& a);   // remesh run, SDF merge kick-off + per-frame step
 
 // app_files.cpp: open/import, the dev auto-import hooks, save, save-as, incremental

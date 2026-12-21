@@ -30,7 +30,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE void chisel_flush_settings() {
 // yes for anything while the Key bindings window is open (it is listening, and Ctrl+D
 // must reach it rather than bookmark the page), else yes only when a binding wants
 // exactly this key and these modifiers. Exact, not the subset rule key_callback uses,
-// so a plain F binding does not also swallow the browser's own Ctrl+F.
+// so a plain R binding does not also swallow the browser's own Ctrl+R.
 extern "C" EMSCRIPTEN_KEEPALIVE int chisel_key_wanted(int glfw_key, int ctrl, int shift, int alt) {
     if (!g_settings_input) return 0;
     const InputState& in = *g_settings_input;
