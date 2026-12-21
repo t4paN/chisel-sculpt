@@ -45,10 +45,11 @@ enum class Icon {
 void draw_icon(ImDrawList* dl, Icon icon, ImVec2 center, float size, ImU32 col,
                float stroke = 1.75f);
 
-// The Paint mode droplet's filling: a red / green / blue pie, one seam up to the tip.
-// Draw it first, with the same centre and size, then the ModePaint icon over it.
-void draw_droplet_rgb(ImDrawList* dl, ImVec2 center, float size, float alpha);
-void draw_pixel_droplet_rgb(ImDrawList* dl, ImVec2 center, float scale);
+// The Paint mode button's droplet, in place of the ModePaint icon: the outline alone, the
+// colour wheel running round it. `turn` is how far round it has gone (1 = once). `lit`: on
+// the active tile, so a dark edge keeps the hues nearest the tile's colour visible.
+void draw_droplet_swirl(ImDrawList* dl, ImVec2 center, float size, float turn, bool lit);
+void draw_pixel_droplet_swirl(ImDrawList* dl, ImVec2 center, float scale, float turn, bool lit);
 
 // The DOS skin's 16x16 one-bit version of the same icon, `scale` whole screen
 // pixels per icon pixel (2 = 32 px), snapped to the pixel grid.

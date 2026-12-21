@@ -355,40 +355,41 @@ void draw_icon(ImDrawList* dl, Icon icon, ImVec2 center, float size, ImU32 col, 
     }
 }
 
-void draw_droplet_rgb(ImDrawList* dl, ImVec2 center, float size, float alpha) {
+void draw_droplet_swirl(ImDrawList* dl, ImVec2 center, float size, float turn, bool lit) {
     const float k = size / 24.0f;
     const ImVec2 o(center.x - size * 0.5f, center.y - size * 0.5f);
-    auto at = [&](float x, float y) { return ImVec2(o.x + x * k, o.y + y * k); };
     // The ModePaint path: from the tip (12,3) a curve down to (18,14), a half circle of
-    // radius 6 round (12,14), and the curve mirrored. The pie sits on the circle's centre.
+    // radius 6 round (12,14), and the curve mirrored.
+    constexpr int N = 12, A = 20;
+    ImVec2 pts[2 * N + A];
+    int n = 0;
     auto side = [&](float t, float sx) {
         const float u = 1.0f - t;
         const float x = 3.0f * u * t * t * 6.0f + t * t * t * 6.0f;
         const float y = 3.0f * u * t * t * 6.5f + t * t * t * 11.0f;
-        dl->PathLineTo(at(12.0f + sx * x, 3.0f + y));
+        pts[n++] = ImVec2(o.x + (12.0f + sx * x) * k, o.y + (3.0f + y) * k);
     };
-    auto arc = [&](float d0, float d1) {
-        for (int i = 0; i <= 8; i++) {
-            const float a = (d0 + (d1 - d0) * i / 8.0f) * 3.14159265f / 180.0f;
-            dl->PathLineTo(at(12.0f + 6.0f * std::cos(a), 14.0f + 6.0f * std::sin(a)));
-        }
-    };
-    const int al = (int)(255.0f * std::min(1.0f, std::max(0.0f, alpha)) + 0.5f);
-    constexpr int N = 10;
-    // The whole drop in blue, red and green over it: three wedges edge to edge would let
-    // the background through their soft edges as dark seams.
     for (int i = 0; i < N; i++) side((float)i / N, 1.0f);
-    arc(0.0f, 180.0f);
+    for (int i = 0; i <= A; i++) {
+        const float a = 3.14159265f * i / A;
+        pts[n++] = ImVec2(o.x + (12.0f + 6.0f * std::cos(a)) * k, o.y + (14.0f + 6.0f * std::sin(a)) * k);
+    }
     for (int i = N - 1; i > 0; i--) side((float)i / N, -1.0f);
-    dl->PathFillConvex(IM_COL32(50, 110, 255, al));
-    dl->PathLineTo(at(12.0f, 14.0f));                       // green: tip, right side, 4 o'clock
-    for (int i = 0; i < N; i++) side((float)i / N, 1.0f);
-    arc(0.0f, 30.0f);
-    dl->PathFillConvex(IM_COL32(40, 200, 80, al));
-    dl->PathLineTo(at(12.0f, 14.0f));                       // red: 8 o'clock, left side, tip
-    arc(150.0f, 180.0f);
-    for (int i = N - 1; i >= 0; i--) side((float)i / N, -1.0f);
-    dl->PathFillConvex(IM_COL32(240, 50, 50, al));
+
+    const float thick = std::max(1.0f, 2.2f * k);   // a touch over the set's 1.75: colour needs width
+    if (lit) dl->AddPolyline(pts, n, IM_COL32(0, 0, 0, 150), ImDrawFlags_Closed, thick + 2.0f);
+    const int v0 = dl->VtxBuffer.Size;
+    dl->AddPolyline(pts, n, IM_COL32_WHITE, ImDrawFlags_Closed, thick);
+    // One stroke, then each vertex takes the hue of its angle round the drop: no seams.
+    const float cx = o.x + 12.0f * k, cy = o.y + 13.0f * k;
+    for (int v = v0; v < dl->VtxBuffer.Size; v++) {
+        ImDrawVert& q = dl->VtxBuffer[v];
+        float h = std::atan2(q.pos.y - cy, q.pos.x - cx) / 6.2831853f - turn;
+        h -= std::floor(h);
+        ImVec4 c(0, 0, 0, 1);
+        ImGui::ColorConvertHSVtoRGB(h, 0.85f, 1.0f, c.x, c.y, c.z);
+        q.col = (ImGui::ColorConvertFloat4ToU32(c) & ~IM_COL32_A_MASK) | (q.col & IM_COL32_A_MASK);
+    }
 }
 
 // ---- Pixel set (the DOS skin) ------------------------------------------------
@@ -477,21 +478,21 @@ void draw_pixel_icon(ImDrawList* dl, Icon icon, ImVec2 center, float scale, ImU3
     }
 }
 
-void draw_pixel_droplet_rgb(ImDrawList* dl, ImVec2 center, float scale) {
+void draw_pixel_droplet_swirl(ImDrawList* dl, ImVec2 center, float scale, float turn, bool lit) {
     const float s = std::max(1.0f, std::floor(scale + 0.5f));
     const float x0 = std::floor(center.x - 8.0f * s + 0.5f);
     const float y0 = std::floor(center.y - 8.0f * s + 0.5f);
+    // CGA's red, green, blue: the bright ones on black, the dark ones on the lit tile.
+    static const ImU32 kCol[2][3] = {
+        {IM_COL32(255, 85, 85, 255), IM_COL32(85, 255, 85, 255), IM_COL32(85, 85, 255, 255)},
+        {IM_COL32(170, 0, 0, 255), IM_COL32(0, 170, 0, 255), IM_COL32(0, 0, 170, 255)}};
     const unsigned short* rows = kPixel[(int)Icon::ModePaint];
-    for (int y = 0; y < 16; y++) {
-        int l = 0, r = 15;
-        while (l < 16 && !(rows[y] & (0x8000u >> l))) l++;
-        while (r >= 0 && !(rows[y] & (0x8000u >> r))) r--;
-        for (int x = l + 1; x < r; x++) {
-            if (rows[y] & (0x8000u >> x)) continue;           // the outline's own
-            const float dx = x - 7.5f, dy = y - 8.5f;
-            const ImU32 c = dy > std::fabs(dx) * 0.577f ? IM_COL32(85, 85, 255, 255)
-                          : dx < 0.0f ? IM_COL32(255, 85, 85, 255) : IM_COL32(85, 255, 85, 255);
-            dl->AddRectFilled(ImVec2(x0 + x * s, y0 + y * s), ImVec2(x0 + (x + 1) * s, y0 + (y + 1) * s), c);
+    for (int y = 0; y < 16; y++)
+        for (int x = 0; x < 16; x++) {
+            if (!(rows[y] & (0x8000u >> x))) continue;
+            float h = std::atan2(y - 7.5f, x - 7.5f) / 6.2831853f - turn;
+            h -= std::floor(h);
+            dl->AddRectFilled(ImVec2(x0 + x * s, y0 + y * s), ImVec2(x0 + (x + 1) * s, y0 + (y + 1) * s),
+                              kCol[lit][std::min(2, (int)(h * 3.0f))]);
         }
-    }
 }

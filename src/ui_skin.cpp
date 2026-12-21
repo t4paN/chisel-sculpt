@@ -553,7 +553,7 @@ struct BtnOpts {
     TipSide side = TipSide::Below;
     float icon_px = 20.0f;
     ImU32 icol = 0;             // the icon's colour instead of the skin's (0 = the skin's)
-    bool rgb_drop = false;      // the Paint mode button: its droplet filled red / green / blue
+    float swirl = -1.0f;        // the Paint mode button: how far its droplet's colours have turned
 };
 
 // Square icon button. Press squashes it to 0.92 with an inset shade and it springs
@@ -606,8 +606,8 @@ bool icon_button(const char* id, Icon icon, float size, const BtnOpts& o) {
         if (bg) dl->AddRectFilled(ImVec2(pos.x, pos.y), ImVec2(pos.x + size, pos.y + size), bg);
         if (!o.enabled) icol = cga::dark_gray;
         if (o.icol && !o.on) icol = o.icol;
-        if (o.rgb_drop) draw_pixel_droplet_rgb(dl, c, g_k > 1.0f ? 4.0f : 2.0f);
-        draw_pixel_icon(dl, icon, c, g_k > 1.0f ? 4.0f : 2.0f, icol);
+        if (o.swirl >= 0.0f) draw_pixel_droplet_swirl(dl, c, g_k > 1.0f ? 4.0f : 2.0f, o.swirl, o.on);
+        else                 draw_pixel_icon(dl, icon, c, g_k > 1.0f ? 4.0f : 2.0f, icol);
         if (o.corner) {
             // 8 px is the only crisp size that fits a corner (16 would cover the icon),
             // so legibility comes from weight: white, drawn twice 1 px apart.
@@ -651,8 +651,8 @@ bool icon_button(const char* id, Icon icon, float size, const BtnOpts& o) {
     }
     if (o.icol && !o.on) icol = o.icol;
     if (!o.enabled) icol = with_alpha(icol, 0.35f);
-    if (o.rgb_drop) draw_droplet_rgb(dl, ImVec2(c.x + wiggle, c.y), ipx * s * icon_k, o.enabled ? 1.0f : 0.35f);
-    draw_icon(dl, icon, ImVec2(c.x + wiggle, c.y), ipx * s * icon_k, icol);
+    if (o.swirl >= 0.0f) draw_droplet_swirl(dl, ImVec2(c.x + wiggle, c.y), ipx * s * icon_k, o.swirl, o.on);
+    else                 draw_icon(dl, icon, ImVec2(c.x + wiggle, c.y), ipx * s * icon_k, icol);
     if (o.corner) {
         ImVec2 ks = text_size(UiFont::MonoMedium, 11.0f * g_k, o.corner);
         text_at(dl, UiFont::MonoMedium, 11.0f * g_k, ImVec2(b.x - 4.0f * g_k - ks.x, b.y - 3.0f * g_k - ks.y),
@@ -1543,9 +1543,27 @@ void rail(InputState& input, int win_h, const AlphaLibrary* alpha_lib) {
     float alpha_edge = 0.0f;
     o.on = editing && input.paint_mode; o.tip = "Paint";
     o.key = input.key_label(KeyAction::MODE_PAINT); o.corner = corner(KeyAction::MODE_PAINT);
-    o.rgb_drop = true;
+    // Going into Paint or out of it turns its colours once round, slowing to a stop where
+    // they started; no other mode change moves them. On the clock, not per frame, so a
+    // heavy scene's slow frames don't stretch it.
+    static float swirl = 0.0f, swirl_from = 0.0f;
+    static double swirl_t0 = -10.0;
+    static bool was_paint = o.on;
+    if (was_paint != o.on) {
+        was_paint = o.on;
+        swirl_from = swirl;          // mid-turn: carry on from there
+        swirl_t0 = ImGui::GetTime();
+    }
+    {
+        const float t = std::min(1.0f, (float)((ImGui::GetTime() - swirl_t0) / 1.2)), u = 1.0f - t;
+        const float to = swirl_from > 0.5f ? 2.0f : 1.0f;
+        swirl = std::fmod(swirl_from + (to - swirl_from) * (1.0f - u * u * u), 1.0f);
+        if (t < 1.0f) input.wake_requested = true;   // just past the 1 s idle tail: finish the turn
+        else          swirl = 0.0f;
+    }
+    o.swirl = swirl;
     const bool paint_hit = icon_button("mPaint", Icon::ModePaint, kRailBtn, o);
-    o.rgb_drop = false;
+    o.swirl = -1.0f;
     if (paint_hit)
         input.enter_paint_mode();
     ImGui::SameLine();
