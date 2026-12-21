@@ -553,6 +553,7 @@ struct BtnOpts {
     TipSide side = TipSide::Below;
     float icon_px = 20.0f;
     ImU32 icol = 0;             // the icon's colour instead of the skin's (0 = the skin's)
+    bool rgb_drop = false;      // the Paint mode button: its droplet filled red / green / blue
 };
 
 // Square icon button. Press squashes it to 0.92 with an inset shade and it springs
@@ -605,6 +606,7 @@ bool icon_button(const char* id, Icon icon, float size, const BtnOpts& o) {
         if (bg) dl->AddRectFilled(ImVec2(pos.x, pos.y), ImVec2(pos.x + size, pos.y + size), bg);
         if (!o.enabled) icol = cga::dark_gray;
         if (o.icol && !o.on) icol = o.icol;
+        if (o.rgb_drop) draw_pixel_droplet_rgb(dl, c, g_k > 1.0f ? 4.0f : 2.0f);
         draw_pixel_icon(dl, icon, c, g_k > 1.0f ? 4.0f : 2.0f, icol);
         if (o.corner) {
             // 8 px is the only crisp size that fits a corner (16 would cover the icon),
@@ -649,6 +651,7 @@ bool icon_button(const char* id, Icon icon, float size, const BtnOpts& o) {
     }
     if (o.icol && !o.on) icol = o.icol;
     if (!o.enabled) icol = with_alpha(icol, 0.35f);
+    if (o.rgb_drop) draw_droplet_rgb(dl, ImVec2(c.x + wiggle, c.y), ipx * s * icon_k, o.enabled ? 1.0f : 0.35f);
     draw_icon(dl, icon, ImVec2(c.x + wiggle, c.y), ipx * s * icon_k, icol);
     if (o.corner) {
         ImVec2 ks = text_size(UiFont::MonoMedium, 11.0f * g_k, o.corner);
@@ -1540,7 +1543,10 @@ void rail(InputState& input, int win_h, const AlphaLibrary* alpha_lib) {
     float alpha_edge = 0.0f;
     o.on = editing && input.paint_mode; o.tip = "Paint";
     o.key = input.key_label(KeyAction::MODE_PAINT); o.corner = corner(KeyAction::MODE_PAINT);
-    if (icon_button("mPaint", Icon::ModePaint, kRailBtn, o))
+    o.rgb_drop = true;
+    const bool paint_hit = icon_button("mPaint", Icon::ModePaint, kRailBtn, o);
+    o.rgb_drop = false;
+    if (paint_hit)
         input.enter_paint_mode();
     ImGui::SameLine();
     o.on = input.retopo_tools_on(); o.tip = "Retopo";
@@ -5008,7 +5014,8 @@ static void dock_follow_right_edge(int& last_w, int win_w) {
 // Sculpt / Select modes' "Meshes" dock, the paint and polygon layer lists' sibling: one
 // row per mesh, newest on top (eye / name / trash), the one being worked on outlined.
 // Click makes a mesh the active one (showing it if it was hidden), Ctrl+click adds it to
-// the selection (the SDF merge takes those), double-click renames. A mesh carrying a
+// or takes it out of the selection (the SDF merge takes those), Shift+click selects from the
+// active one to it, double-click renames. The active one has a glowing dot for an eye. A mesh carrying a
 // retopo says "hi + lo": the low-poly lives with the sculpt it was made on. Deleting a
 // mesh can't be undone, so its trash takes two clicks. The title folds it away.
 void draw_mesh_layers_dock(InputState& input, MeshLayerRow* rows, int n, int win_w, int win_h) {
@@ -5027,6 +5034,7 @@ void draw_mesh_layers_dock(InputState& input, MeshLayerRow* rows, int n, int win
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(gap, gap));
     if (!ImGui::Begin("##MeshDock", nullptr, flags)) { end_panel(); return; }
     window_panel(14.0f);
+    input.mesh_dock_hovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows);
     static int mesh_dock_w = 0;
     dock_follow_right_edge(mesh_dock_w, win_w);
     {   // A shrinking app window must not strand it off screen.
@@ -5077,6 +5085,18 @@ void draw_mesh_layers_dock(InputState& input, MeshLayerRow* rows, int n, int win
     if (arm_id && ImGui::GetTime() - arm_t > 3.0) arm_id = 0;
     if (arm_id) input.wake_requested = true;   // frames keep coming so it disarms on time
 
+    // The active dot's glow: accent to black and back, only on frames drawn anyway. A drawn
+    // frame repaints the whole scene, so it never asks for one: when input stops it settles
+    // at full colour inside main's 1 s idle tail, before the app sleeps.
+    static float glow_amp = 0.0f, glow_t = 0.0f;
+    {
+        const float dt = ImGui::GetIO().DeltaTime;
+        if (input.idle_for < 0.25f) glow_amp = std::min(1.0f, glow_amp + std::min(dt, 0.05f) / 0.3f);
+        else                        glow_amp = std::max(0.0f, glow_amp - dt / 0.5f);
+        glow_t = glow_amp > 0.0f ? std::fmod(glow_t + std::min(dt, 0.05f), 2.0f) : 0.0f;   // 2 s round
+    }
+    const float glow = 1.0f - glow_amp * (0.5f - 0.5f * std::cos(glow_t * 3.14159265f));
+
     // The list scrolls once it would run past the status panel.
     const float list_h = std::max(row_h, std::min((float)n * (row_h + gap), bottom - ImGui::GetCursorScreenPos().y - 10.0f));
     ImGui::BeginChild("##meshList", ImVec2(w, list_h), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
@@ -5091,17 +5111,28 @@ void draw_mesh_layers_dock(InputState& input, MeshLayerRow* rows, int n, int win
         const float lx = ImGui::GetCursorPosX(), ly = ImGui::GetCursorPosY();
         ImGui::BeginGroup();
         ImGui::SetCursorPos(ImVec2(lx + kIn, ly + ioff));
-        // The eye. The active mesh's is off limits: you'd be sculpting blind.
+        // The eye. The active mesh has a dot instead: hiding it would be sculpting blind.
         o.on = false;
-        o.enabled = !r.active;
-        o.tip = r.active ? "The mesh you're working on always shows"
-                         : *r.visible ? "Hide it" : "Show it";
-        o.icol = *r.visible ? 0 : kMuted;
-        if (icon_button("vis", *r.visible ? Icon::ViewPaintShow : Icon::ViewPaintHide, bh, o)) {
-            *r.visible = !*r.visible;
-            input.mesh_layers_changed = true;
+        if (r.active) {
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            ImGui::InvisibleButton("vis", ImVec2(bh, bh));
+            if (ImGui::IsItemHovered())
+                tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Left,
+                        "The mesh you're working on always shows", nullptr);
+            ImVec4 c = ImGui::ColorConvertU32ToFloat4(kAccent);
+            c.x *= glow; c.y *= glow; c.z *= glow;
+            // Twice the eye's iris (radius 3 in the icon's 24-unit box).
+            dl->AddCircleFilled(ImVec2(p.x + bh * 0.5f, p.y + bh * 0.5f), 2.0f * 3.0f * o.icon_px / 24.0f,
+                                ImGui::ColorConvertFloat4ToU32(c));
+        } else {
+            o.tip = *r.visible ? "Hide it" : "Show it";
+            o.icol = *r.visible ? 0 : kMuted;
+            if (icon_button("vis", *r.visible ? Icon::ViewPaintShow : Icon::ViewPaintHide, bh, o)) {
+                *r.visible = !*r.visible;
+                input.mesh_layers_changed = true;
+            }
+            o.icol = 0;
         }
-        o.icol = 0; o.enabled = true;
         ImGui::SameLine(0.0f, 4.0f);
         ImGui::SetCursorPosY(ly);
         const float name_w = row_w - 2.0f * bh - 8.0f - 2.0f * kIn;
@@ -5146,8 +5177,9 @@ void draw_mesh_layers_dock(InputState& input, MeshLayerRow* rows, int n, int win
             text_at(dl, UiFont::Mono, 12.0f, ImVec2(p.x + 6.0f, name_y + ts.y + 5.0f), kMuted, foot);
             if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
                 input.mesh_layer_pick = r.id;
-                input.mesh_layer_pick_add = ImGui::GetIO().KeyCtrl;
-                if (!input.mesh_layer_pick_add && !*r.visible) {   // picking a hidden one shows it
+                input.mesh_layer_pick_range = ImGui::GetIO().KeyShift;
+                input.mesh_layer_pick_add = ImGui::GetIO().KeyCtrl && !input.mesh_layer_pick_range;
+                if (!input.mesh_layer_pick_add && !input.mesh_layer_pick_range && !*r.visible) {   // picking a hidden one shows it
                     *r.visible = true;
                     input.mesh_layers_changed = true;
                 }
@@ -5158,14 +5190,16 @@ void draw_mesh_layers_dock(InputState& input, MeshLayerRow* rows, int n, int win
                 std::snprintf(menu_name, sizeof menu_name, "%s", r.shown);
             }
             if (ImGui::IsItemHovered()) {
-                if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                // Not with Ctrl / Shift held: two quick selection clicks aren't a rename.
+                if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)
+                    && !ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyShift) {
                     rename_id = r.id;
                     rename_focus = true;
                     std::snprintf(rename_buf, sizeof(rename_buf), "%s", r.shown);
                 }
                 tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Left,
-                        "Click works on it, Ctrl+click adds it to the selection, double-click renames, "
-                        "right-click copies / pastes", nullptr);
+                        "Click works on it, Ctrl+click adds it or takes it out, Shift+click selects from the "
+                        "active one to here, Ctrl+A selects all or none, double-click renames, right-click copies / pastes", nullptr);
             }
         }
         ImGui::SameLine(0.0f, 4.0f);
@@ -5231,6 +5265,26 @@ void draw_mesh_layers_dock(InputState& input, MeshLayerRow* rows, int n, int win
     }
     ImGui::PopStyleVar(2);
     end_panel();
+}
+
+void draw_pose_menu(InputState& input) {
+    if (input.pose_menu_request) {
+        input.pose_menu_request = false;
+        ImGui::SetNextWindowPos(ImGui::GetIO().MousePos, ImGuiCond_Always);
+        ImGui::OpenPopup("##poseMenu");
+    }
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 8.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 6.0f));
+    if (ImGui::BeginPopup("##poseMenu", ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings)) {
+        window_panel(12.0f);
+        if (chip("Delete", false, 30.0f)) {
+            input.pose_delete_key = true;   // the Delete key's own path (main.cpp)
+            ImGui::CloseCurrentPopup();
+        }
+        if (!input.pose_brush_on() || ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleVar(2);
 }
 
 // The export button of retopo's and UV mode's docks: the one way out, one size.

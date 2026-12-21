@@ -2270,7 +2270,11 @@ static void run_key_action(GLFWwindow* w, KeyAction a, bool repeat) {
             break;
 
         case KeyAction::MASK_INVERT: in.mask_invert_requested = true; break;
-        case KeyAction::MASK_CLEAR:  in.mask_clear_requested = true; break;
+        case KeyAction::MASK_CLEAR:
+            // Same keys as Object mode's Select all: over the Meshes dock they mean that.
+            if (in.mesh_dock_hovered) in.select_all_requested = true;
+            else                      in.mask_clear_requested = true;
+            break;
 
         case KeyAction::FOCUS:      in.focus_requested = true; break;
         case KeyAction::VIEW_FRONT: in.snap_view_requested = InputState::SnapView::FRONT; break;

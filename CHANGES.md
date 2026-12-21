@@ -2,6 +2,13 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-21 — Meshes dock: dot, range select; switching meshes leaves no dab
+- Sculpt and Paint: a press on another selected mesh only makes it the active one. It used to go on as a stroke or fill, so every switch left a mark. The colour picker still picks on that press; Retopo and UV are unchanged.
+- The active mesh's row has a dot in the interface colour instead of a greyed-out eye. It pulses to black and back, only on frames drawn anyway, and settles at full colour before the app goes idle.
+- Shift+click on a row selects from the active mesh to it, hidden meshes left out. Ctrl+A with the pointer over the dock selects every mesh, or deselects; elsewhere in Sculpt it still clears the mask.
+- Two quick Ctrl or Shift clicks on a row no longer start a rename.
+- Pose brush: right-click anywhere with a hinge up opens a menu with Delete, which clears the hinge like the Delete key.
+
 ## 2026-12-20 — Retopo weld reach capped on screen; Object mode select toggles
 - Grab and Smooth weld a moved edge point to another edge only within 10 pixels on screen as well as 0.4 of its edge: zoomed in, the edge share alone reached across gaps left on purpose.
 - Object mode: Ctrl+A with every mesh already selected deselects them all; Ctrl+I inverts the selection.

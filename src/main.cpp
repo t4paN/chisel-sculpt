@@ -1262,6 +1262,7 @@ int main(int argc, char* argv[]) {
             idle_prev_pen = tablet.sample_count();
 
             if (active || busy || held) last_active_time = now;
+            input.idle_for = (float)(now - last_active_time);
             if (now - last_active_time > kIdleTail) {
                 // Settings still save on their debounce while nothing is drawn.
                 settings_tick(input, (float)(now - settings_last_time));
@@ -1576,8 +1577,9 @@ int main(int argc, char* argv[]) {
         }
 
         // Group hop: the selection is a group. In Sculpt/Paint and Retopo/UV a press on
-        // another selected mesh makes it the active one, then the press is latched again
-        // as a press on the model, so the stroke, fill or pick happens on it. Each mesh
+        // another selected mesh makes it the active one. In Sculpt/Paint that is all the press
+        // does: it used to go on as a stroke or fill, so every switch left a dab behind. The
+        // colour picker (changes nothing) and Retopo/UV latch it again and go on. Each mesh
         // keeps its own levels, paint layers, retopo and undo; only which one is bound
         // changes. Before camera_moving and every press consumer (fill, retopo, the
         // IDLE→SCULPTING transition), so a wrong latch never reaches anything.
@@ -1608,7 +1610,16 @@ int main(int argc, char* argv[]) {
                 brush_stroke.vertex_count = 0;
                 brush_stroke.phase = StrokePhase::NONE;
                 input.on_model = true;          // the pick found it under the cursor
-                input_latch_press(input);
+                if (input.interaction_mode == InputState::InteractionMode::EDIT
+                    && !(input.color_pick_active && input.current_brush == BrushType::PAINT)) {
+                    // Drop what the mouse callback latched off the old mesh (orbit, or a
+                    // stroke / fill when that one was behind). Dead until the button is up.
+                    input.drag_mode = InputState::DragMode::NONE;
+                    input.bucket_click = input.bucket_dragging = false;
+                    input.mouse1_just_pressed = false;
+                } else {
+                    input_latch_press(input);
+                }
                 char nb[24];
                 std::printf("[group] hop to mesh %u (%s), %u verts, L%d\n", hop,
                             Scene::display_name(scene.active_entity(), nb, sizeof nb),
@@ -2244,7 +2255,16 @@ int main(int argc, char* argv[]) {
             if (adrag.on && input.drag_mode != InputState::DragMode::POSE_MOVE)
                 adrag.on = false;
 
-            // Delete in the pose brush clears the hinge, never the mesh.
+            // Right-click anywhere on the canvas (not a drag, not the zoom): the hinge's menu.
+            // There is only ever one hinge, so nothing to aim at.
+            if (pose_on && hinge.set && app_state == AppState::IDLE && !line.on && !adrag.on
+                && input.drag_mode == InputState::DragMode::NONE
+                && input.mouse2_just_released && !imgui_wants_mouse && !dialog_open
+                && !input.zoom_modifier_held()
+                && std::hypot(mx - input.mouse2_press_x, my - input.mouse2_press_y) <= 4.0f)
+                input.pose_menu_request = true;
+
+            // Delete in the pose brush (the key, or the menu's) clears the hinge, never the mesh.
             if (app_state == AppState::IDLE && !line.on && input.pose_delete_key) {
                 input.pose_delete_key = false;
                 std::snprintf(input.notification, sizeof(input.notification),

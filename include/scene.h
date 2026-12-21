@@ -137,7 +137,8 @@ public:
 
     // ---- Group hop ----
     // The selection is the group: in Sculpt, Paint, Retopo and UV a press on another
-    // selected mesh makes it the active one, and the press goes on there. This answers
+    // selected mesh makes it the active one (in Sculpt and Paint the press stops there; in
+    // Retopo and UV it goes on, on the new mesh). This answers
     // "which one?": the id of a selected, shown, non-active mesh that is the nearest thing
     // under the cursor, else 0. Runs a pick pass only when the cursor is inside another
     // member's screen circle; `picked` says it did (the pick overwrote the screen FBO,

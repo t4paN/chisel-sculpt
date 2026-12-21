@@ -111,7 +111,8 @@ The Pose brush (K) bends a limb at one joint, no rig to build.
 - **Draw a new line** to pose another joint; it replaces the old handles.
 - **Mirror**: the other side bends to match (its handles show faintly).
 - **Shift** still smooths, handy for tidying a crease after a bend.
-  **Delete** clears the handles (never the mesh).
+  **Delete** clears the handles (never the mesh); so does **right-click**
+  anywhere, then Delete.
 
 The handles show only while Pose is in hand, and aren't saved with the project.
 Ctrl+Z on a bend puts the lever back too.
@@ -287,8 +288,11 @@ replaced, so turn it off for lopsided models. The dialog says which one you're a
 ### The Meshes panel
 
 Sculpt and Object modes list every mesh in the scene: an eye, a name and a trash can per
-row. Click a row to make that mesh the active one, Ctrl+click to add it to the selection,
-double-click to rename it; the trash takes two clicks. A hidden mesh isn't drawn and
+row. Click a row to make that mesh the active one (a dot in the interface colour replaces its
+eye), Ctrl+click to add it to the selection or take it out, Shift+click to select every mesh
+from the active one to that row, double-click to rename it. **Ctrl+A** with the pointer over
+the panel selects every mesh, or only the active one if all were selected (in Object mode,
+none). The trash takes two clicks. A hidden mesh isn't drawn and
 can't be picked. **Ctrl+Z** brings back a deleted mesh, with its sculpt, retopo and
 history, from any mode.
 

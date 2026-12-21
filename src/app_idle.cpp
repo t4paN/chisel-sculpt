@@ -538,7 +538,7 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
 
     // One-shot actions (IDLE only)
 
-    // Ctrl+A in Object mode: every visible mesh joins the selection; with all of them in already, none
+    // Ctrl+A in Object mode, or over the Meshes dock in Sculpt: every visible mesh joins the selection; with all of them in already, none
     // (the active mesh stays the working one, only unhighlighted). Ctrl+I: the visible meshes swap in and out.
     if (input.select_all_requested || input.select_invert_requested) {
         const bool invert = input.select_invert_requested;
@@ -556,6 +556,9 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
             if (want != was) scene.toggle_selected(up->id);
             n += want;
         }
+        // Sculpt: the mesh being worked on always belongs to the selection (the group).
+        if (none && input.interaction_mode == InputState::InteractionMode::EDIT)
+            scene.collapse_selection_to_active();
         screen_buffers_dirty = true;
         if (invert)    std::snprintf(input.notification, sizeof(input.notification), "Selection inverted: %u meshes", n);
         else if (none) std::snprintf(input.notification, sizeof(input.notification), "Deselected all");
@@ -564,12 +567,29 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
     }
 
     // Mesh layers dock: a row clicked. Ctrl toggles it in the selection (as Ctrl+click on
-    // the model does in Select mode); a plain click makes it the active mesh, the same
+    // the model does in Select mode); Shift selects the rows from the active mesh to this one
+    // (hidden ones stay out), the active mesh staying active; a plain click makes it the active mesh, the same
     // switch as a Select-mode click, and F then frames it.
     if (input.mesh_layer_pick) {
         const uint32_t id = input.mesh_layer_pick;
         input.mesh_layer_pick = 0;
-        if (input.mesh_layer_pick_add) {
+        if (input.mesh_layer_pick_range) {
+            input.mesh_layer_pick_range = false;
+            // The dock lists the scene's own order, so the range is one walk over it.
+            scene.collapse_selection_to_active();
+            const uint32_t from = scene.active_mesh_id();
+            uint32_t n = 1;
+            bool in = false;
+            for (auto& up : scene.entities()) {
+                if (!up || !up->alive || up->preview || id == from) continue;
+                const bool end = up->id == id || up->id == from;
+                if ((in || end) && up->id != from && up->visible) { scene.toggle_selected(up->id); n++; }
+                if (end) in = !in;
+            }
+            screen_buffers_dirty = true;
+            std::snprintf(input.notification, sizeof(input.notification), "Selection: %u meshes", n);
+            input.notification_timer = 1.5f;
+        } else if (input.mesh_layer_pick_add) {
             if (scene.toggle_selected(id)) {
                 screen_buffers_dirty = true;
                 std::snprintf(input.notification, sizeof(input.notification),

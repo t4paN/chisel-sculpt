@@ -355,6 +355,42 @@ void draw_icon(ImDrawList* dl, Icon icon, ImVec2 center, float size, ImU32 col, 
     }
 }
 
+void draw_droplet_rgb(ImDrawList* dl, ImVec2 center, float size, float alpha) {
+    const float k = size / 24.0f;
+    const ImVec2 o(center.x - size * 0.5f, center.y - size * 0.5f);
+    auto at = [&](float x, float y) { return ImVec2(o.x + x * k, o.y + y * k); };
+    // The ModePaint path: from the tip (12,3) a curve down to (18,14), a half circle of
+    // radius 6 round (12,14), and the curve mirrored. The pie sits on the circle's centre.
+    auto side = [&](float t, float sx) {
+        const float u = 1.0f - t;
+        const float x = 3.0f * u * t * t * 6.0f + t * t * t * 6.0f;
+        const float y = 3.0f * u * t * t * 6.5f + t * t * t * 11.0f;
+        dl->PathLineTo(at(12.0f + sx * x, 3.0f + y));
+    };
+    auto arc = [&](float d0, float d1) {
+        for (int i = 0; i <= 8; i++) {
+            const float a = (d0 + (d1 - d0) * i / 8.0f) * 3.14159265f / 180.0f;
+            dl->PathLineTo(at(12.0f + 6.0f * std::cos(a), 14.0f + 6.0f * std::sin(a)));
+        }
+    };
+    const int al = (int)(255.0f * std::min(1.0f, std::max(0.0f, alpha)) + 0.5f);
+    constexpr int N = 10;
+    // The whole drop in blue, red and green over it: three wedges edge to edge would let
+    // the background through their soft edges as dark seams.
+    for (int i = 0; i < N; i++) side((float)i / N, 1.0f);
+    arc(0.0f, 180.0f);
+    for (int i = N - 1; i > 0; i--) side((float)i / N, -1.0f);
+    dl->PathFillConvex(IM_COL32(50, 110, 255, al));
+    dl->PathLineTo(at(12.0f, 14.0f));                       // green: tip, right side, 4 o'clock
+    for (int i = 0; i < N; i++) side((float)i / N, 1.0f);
+    arc(0.0f, 30.0f);
+    dl->PathFillConvex(IM_COL32(40, 200, 80, al));
+    dl->PathLineTo(at(12.0f, 14.0f));                       // red: 8 o'clock, left side, tip
+    arc(150.0f, 180.0f);
+    for (int i = N - 1; i >= 0; i--) side((float)i / N, -1.0f);
+    dl->PathFillConvex(IM_COL32(240, 50, 50, al));
+}
+
 // ---- Pixel set (the DOS skin) ------------------------------------------------
 // The same icons as 16x16 one-bit art, from the handoff's cga-pixel/icons
 // (pixel_icons.json, converted to row masks: bit 15 = leftmost pixel). Mirror X,
@@ -437,6 +473,25 @@ void draw_pixel_icon(ImDrawList* dl, Icon icon, ImVec2 center, float scale, ImU3
             while (x < 16 && (bits & (0x8000u >> x))) x++;
             dl->AddRectFilled(ImVec2(x0 + start * s, y0 + y * s),
                               ImVec2(x0 + x * s, y0 + (y + 1) * s), col);
+        }
+    }
+}
+
+void draw_pixel_droplet_rgb(ImDrawList* dl, ImVec2 center, float scale) {
+    const float s = std::max(1.0f, std::floor(scale + 0.5f));
+    const float x0 = std::floor(center.x - 8.0f * s + 0.5f);
+    const float y0 = std::floor(center.y - 8.0f * s + 0.5f);
+    const unsigned short* rows = kPixel[(int)Icon::ModePaint];
+    for (int y = 0; y < 16; y++) {
+        int l = 0, r = 15;
+        while (l < 16 && !(rows[y] & (0x8000u >> l))) l++;
+        while (r >= 0 && !(rows[y] & (0x8000u >> r))) r--;
+        for (int x = l + 1; x < r; x++) {
+            if (rows[y] & (0x8000u >> x)) continue;           // the outline's own
+            const float dx = x - 7.5f, dy = y - 8.5f;
+            const ImU32 c = dy > std::fabs(dx) * 0.577f ? IM_COL32(85, 85, 255, 255)
+                          : dx < 0.0f ? IM_COL32(255, 85, 85, 255) : IM_COL32(85, 255, 85, 255);
+            dl->AddRectFilled(ImVec2(x0 + x * s, y0 + y * s), ImVec2(x0 + (x + 1) * s, y0 + (y + 1) * s), c);
         }
     }
 }

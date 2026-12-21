@@ -597,11 +597,13 @@ void app_render_frame(App& a, int win_w, int win_h, bool imgui_wants_mouse) {
     // Key bindings window (burger menu). Top level, so every skin shares it.
     draw_keybind_window(input, win_w, win_h);
     draw_brush_props_window(input, win_w, win_h);
+    draw_pose_menu(input);
     draw_paint_layers_panel(input, scene, win_w, win_h);
     // Mesh layers: Object mode, and Sculpt mode unless the paint layers hold that spot.
     {
         using IM = InputState::InteractionMode;
         const bool paint_dock = input.current_brush == BrushType::PAINT && !input.paint_target_density;
+        input.mesh_dock_hovered = false;   // the dock says so while it's up
         if (input.object_mode() || (input.interaction_mode == IM::EDIT && !paint_dock)) {
             static std::vector<MeshLayerRow> rows;      // reused: no allocation once grown
             static std::vector<std::array<char, 24>> fallback;

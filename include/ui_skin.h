@@ -129,6 +129,8 @@ struct MeshLayerRow {
     uint32_t     lo_faces = 0;       // its retopo's built faces: 0 = no low-poly yet
 };
 void draw_mesh_layers_dock(InputState& input, MeshLayerRow* rows, int n, int win_w, int win_h);
+// The pose hinge's right-click menu, at the pointer (input.pose_menu_request opens it).
+void draw_pose_menu(InputState& input);
 
 // UV mode's panel (key 9): the layout, Unwrap, Re-pack, the meshes, Bake. Drawn instead of
 // the retopo dock. One row per mesh, filled by the caller from the scene; the square shows

@@ -319,6 +319,7 @@ struct InputState {
     // instead of deleting the mesh.
     int     pose_hover           = -1;
     bool    pose_delete_key      = false;
+    bool    pose_menu_request    = false;   // right-click with a hinge up: its menu (ui_skin)
     bool pose_brush_on() const {
         return current_brush == BrushType::POSE && interaction_mode == InteractionMode::EDIT;
     }
@@ -961,6 +962,9 @@ struct InputState {
     // scene edited), the list folded. app_idle acts on the requests at the next IDLE frame.
     uint32_t mesh_layer_pick = 0;
     bool     mesh_layer_pick_add = false;
+    bool     mesh_layer_pick_range = false;  // Shift: every mesh from the active one to this row
+    bool     mesh_dock_hovered = false;      // pointer over the dock: Ctrl+A means its meshes
+    float    idle_for = 0.0f;                // seconds since anything happened (main's idle skip)
     uint32_t mesh_layer_delete = 0;
     uint32_t mesh_layer_rename = 0;          // this mesh takes mesh_layer_rename_to
     char     mesh_layer_rename_to[64] = {};
