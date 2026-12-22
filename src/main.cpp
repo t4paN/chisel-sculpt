@@ -832,6 +832,13 @@ int main(int argc, char* argv[]) {
     uint64_t pushes_at_stroke_start = 0;
     bool stroke_was_smooth = false;   // quad dyntopo skips Smooth strokes (Shift held at pen-down, or the Smooth brush)
     bool     pen_up_pending = false;   // the release frame laid its tail; finalize next
+    // A click on another selected mesh made while the last stroke is still being finished
+    // (its pen-up, or the dyntopo lay after it): held here, the hop runs once that is written back.
+    struct HopWait {
+        enum { NONE, PICK, SWITCH } step = NONE;   // PICK: which mesh is still to be read; SWITCH: known, waiting
+        uint32_t from = 0, to = 0;                 // the active mesh at the press; the one clicked
+        float    x = 0.0f, y = 0.0f;               // where the press was
+    } hop_wait;
 
     std::string default_browse_path = ".";
     {
@@ -1243,6 +1250,7 @@ int main(int argc, char* argv[]) {
                 || brush_stroke.dab_readbacks_pending()
                 || (vmerge_job && !merge_wait)
                 || app_background_job_ready()   // partial retopo / dyntopo pen-up done while idle
+                || (hop_wait.step != HopWait::NONE && !input.qdt_busy)   // a held click's mesh switch
                 || input.remesh_requested || input.remesh_in_progress
                 || input.voxel_merge_requested || (input.voxel_merge_in_progress && !merge_wait)
                 || input.drag_mode != InputState::DragMode::NONE
@@ -1587,7 +1595,10 @@ int main(int argc, char* argv[]) {
         // changes. Before camera_moving and every press consumer (fill, retopo, the
         // IDLE→SCULPTING transition), so a wrong latch never reaches anything.
         // Pose handles and the clip line belong to the active mesh: they don't hop.
-        if (input.mouse1_just_pressed && app_state == AppState::IDLE && !input.alt_held
+        // A press while the last stroke is still being finished waits (hop_wait): the mesh is
+        // picked as soon as the screen buffers are free, the switch follows the write-back. A drag
+        // meanwhile orbits and drops the wait, as does anything else that changes the mesh or mode.
+        const bool hop_press = input.mouse1_just_pressed && !input.alt_held
             && !input.touch_gesture
             && input.slider_mode == InputState::SliderMode::NONE
             && (input.interaction_mode == InputState::InteractionMode::EDIT
@@ -1595,15 +1606,73 @@ int main(int argc, char* argv[]) {
             && input.drag_mode != InputState::DragMode::POSE_MOVE
             && input.drag_mode != InputState::DragMode::CLIP_EDIT
             && !(input.drag_mode == InputState::DragMode::SCULPT && input.pose_brush_on())
-            && !input.qdt_busy && !brush_stroke.dab_readbacks_pending()
-            && scene.selected_ids().size() >= 2) {
+            && scene.selected_ids().size() >= 2;
+        const bool hop_can_pick = app_state == AppState::IDLE && !brush_stroke.dab_readbacks_pending();
+        if (input.mouse1_just_pressed) {
+            if (hop_wait.step != HopWait::NONE)
+                std::printf("[group] held click on mesh %u dropped: another press\n", hop_wait.to);
+            hop_wait = {};
+            // Sculpt/Paint only, and not the colour picker: elsewhere the press also does something
+            // where it lands, which can't be replayed later.
+            if (hop_press && (!hop_can_pick || input.qdt_busy)
+                && input.interaction_mode == InputState::InteractionMode::EDIT
+                && !(input.color_pick_active && input.current_brush == BrushType::PAINT)) {
+                hop_wait.step = HopWait::PICK;
+                hop_wait.from = scene.active_mesh_id();
+                hop_wait.x = (float)input.mouse_x;
+                hop_wait.y = (float)input.mouse_y;
+            }
+        } else if (hop_wait.step != HopWait::NONE) {
+            const auto& sel = scene.selected_ids();
+            const bool dragged = (input.mouse1_down || input.mouse1_just_released)
+                && std::hypot((float)input.mouse_x - hop_wait.x, (float)input.mouse_y - hop_wait.y) > 4.0f;
+            if (dragged || input.touch_gesture || scene.active_mesh_id() != hop_wait.from
+                || input.interaction_mode != InputState::InteractionMode::EDIT
+                || (hop_wait.to && std::find(sel.begin(), sel.end(), hop_wait.to) == sel.end())) {
+                std::printf("[group] held click on mesh %u dropped: %s (moved %.0f px)\n", hop_wait.to,
+                            dragged ? "dragged" : "the mesh, mode or selection changed",
+                            std::hypot((float)input.mouse_x - hop_wait.x, (float)input.mouse_y - hop_wait.y));
+                hop_wait = {};
+            }
+        }
+        const bool hop_held = hop_wait.step != HopWait::NONE;
+        if (hop_held && hop_wait.step == HopWait::PICK && hop_can_pick) {
             bool picked = false;
-            uint32_t hop = scene.group_hop_target(camera, (float)input.mouse_x, (float)input.mouse_y,
-                                                  win_w, win_h, picked);
+            hop_wait.to = scene.group_hop_target(camera, hop_wait.x, hop_wait.y, win_w, win_h, picked);
+            hop_wait.to = (uint32_t)recorder::value("hop", (double)hop_wait.to);   // see below
+            if (picked) screen_buffers_dirty = true;
+            if (hop_wait.to) {
+                hop_wait.step = HopWait::SWITCH;
+                // The press may have latched a stroke or fill on the old mesh behind the clicked
+                // one. Still held, it can only orbit.
+                input.bucket_click = input.bucket_dragging = false;
+                if (input.mouse1_down) input.drag_mode = InputState::DragMode::ORBIT;
+                if (input.qdt_busy) {   // a wait worth telling about
+                    char nb[24];
+                    const MeshEntity* te = scene.find_entity(hop_wait.to);
+                    std::snprintf(input.notification, sizeof(input.notification), "Dyntopo is finishing, then: %.40s",
+                                  te ? Scene::display_name(*te, nb, sizeof nb) : "the other mesh");
+                    input.notification_timer = 1.5f;
+                }
+                std::printf("[group] click on mesh %u held (dyntopo laying %d)\n", hop_wait.to, (int)input.qdt_busy);
+            } else {
+                std::printf("[group] press while busy: no other selected mesh under it\n");
+                hop_wait = {};
+            }
+        }
+        const bool hop_due = hop_wait.step == HopWait::SWITCH && hop_can_pick && !input.qdt_busy;
+        if (hop_due || (hop_press && !hop_held && hop_can_pick && !input.qdt_busy)) {
+            bool picked = false;
+            uint32_t hop = hop_wait.to;
             // The pick reads pixels back, and a press near the edge between two members can land
             // on either one from run to run: a replay takes the mesh the session hopped to (0 = it
             // didn't), so it never paints into the wrong mesh. Recordings without it pick again.
-            hop = (uint32_t)recorder::value("hop", (double)hop);
+            if (!hop_due) {
+                hop = scene.group_hop_target(camera, (float)input.mouse_x, (float)input.mouse_y,
+                                             win_w, win_h, picked);
+                hop = (uint32_t)recorder::value("hop", (double)hop);
+            }
+            hop_wait = {};
             if (picked) screen_buffers_dirty = true;   // the pick overwrote the shared screen FBO
             if (hop && scene.focus(hop)) {
                 mesh = &scene.active_mesh();
@@ -1624,7 +1693,7 @@ int main(int argc, char* argv[]) {
                     input_latch_press(input);
                 }
                 char nb[24];
-                std::printf("[group] hop to mesh %u (%s), %u verts, L%d\n", hop,
+                std::printf("[group] %shop to mesh %u (%s), %u verts, L%d\n", hop_due ? "held " : "", hop,
                             Scene::display_name(scene.active_entity(), nb, sizeof nb),
                             mesh->vertex_count(), multires->current_level);
                 std::fflush(stdout);

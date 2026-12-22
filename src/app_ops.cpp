@@ -4131,6 +4131,9 @@ void app_quad_dyntopo_after_stroke(App& a) {
         }
 #endif
         quad_dyntopo::after_stroke_lay(g_qdt, run->p, run->lay, run->st);
+        // CHISEL_QDT_SLOW=3: every lay takes 3 s longer, to test on a fast machine what a slow one does meanwhile.
+        if (const char* slow = std::getenv("CHISEL_QDT_SLOW"))
+            std::this_thread::sleep_for(std::chrono::duration<double>(std::max(0.0, std::atof(slow))));
 #ifdef CHISEL_LAYOUT_GPU_APP
         if (hold.on) { layout_gpu::app_end(); hold.on = false; }   // before done: the context is free again
 #endif

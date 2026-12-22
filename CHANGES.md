@@ -2,6 +2,9 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-22 — A click on another mesh during a dyntopo re-lay waits for it
+- Sculpt and Paint: a click on another selected mesh while dyntopo is still re-laying the last stroke is kept, and the switch follows once it's written back, with a message saying so. It used to be ignored, so the first click often did nothing on slower machines. A drag meanwhile orbits and drops it.
+
 ## 2026-12-22 — Session recordings keep SDF remesh results
 - A recording keeps each SDF remesh's result (up to 12M tris), and a replay loads it in place of its own. The remesh can't be computed twice the same, so replays used to come out a few thousand verts off there and every stroke after it landed elsewhere. Older recordings still recompute.
 
