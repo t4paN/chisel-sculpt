@@ -4658,7 +4658,7 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
     return true;
 }
 
-// Quad Patch Layout (experimental; patch_layout in the code): the finished merge surface re-laid as quads whose poles
+// Quad Patch Layout (patch_layout in the code): the finished merge surface re-laid as quads whose poles
 // sit only where a patch layout puts them. The layout is traced (patch_trace.cpp: a cross
 // field along the curvature, patch borders traced along it) with chisel-layout's
 // "--preset quick" settings; its poles were 3-7x fewer than Crests' on four test sculpts.
@@ -4667,7 +4667,7 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
 // the GPU (layout_gpu.cpp, in a context of the layout thread's own). The web runs the same
 // stages on the app's device, from a fiber run in slices (web_layout_* below). The row
 // counts run on the GPU only, so without one (native WebGPU backend) it's the plain merge.
-// fast (the dialog's Speed row): one size-fit pass, not two. The second only corrects the quad count, for
+// fast (the dialog's Quality row, Fast): one size-fit pass, not two. The second only corrects the quad count, for
 // about a third of the time on big merges, a few % more quads and no evener sizes; the user picks it.
 static bool patch_layout_remesh(Mesh& m, std::string& note, bool gpu, int rings, bool fast) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -4782,7 +4782,7 @@ static bool patch_layout_remesh(Mesh& m, std::string& note, bool gpu, int rings,
     // = chisel-layout --preset quick: 2 fills, squared row lengths, steep price on
     // unequal facing sides instead of 3/5 pole pairs, relax moves borders too.
     o.fit_sizes = fast ? 0 : 1; o.mis_w = 20; o.pair_price = 0; o.len_mode = 2; o.relax_all = true;
-    if (fast) std::printf("[patch-layout] Speed: Fast, one size-fit pass\n");
+    if (fast) std::printf("[patch-layout] Quality: Fast, one size-fit pass\n");
     o.relax = patch_layout::relax_rounds(o.quads);
     std::printf("[patch-layout] relax: %d rounds for %d quads\n", o.relax, o.quads);
     // The Rings row. A closed strip of 4-sided patches carries one row count all the way round,
@@ -7256,13 +7256,13 @@ const SdfChoice kPatternItems[] = {
     { "Graph paper",      "Triangle rows run along the world's X, Y and Z, like a grid laid over the model" },
     { "Flow",             "Lays a fresh triangle grid whose rows flow round the shape as one: far fewer poles and kinks. A little slower" },
     { "Quad flow",        "Like Flow, on a square grid: each square is two triangles sharing a diagonal" },
-    { "(Quads) Patch Layout - Experimental", "Quads laid patch by patch along the shape's curvature: few poles, only at the patch corners, mirrored when the model is. Takes a while on big models. Experimental, here be dragons: some models it can't lay yet, and then you get the plain merge" },
+    { "(Quads) Patch Layout", "Quads laid patch by patch along the shape's curvature: few poles, only at the patch corners, mirrored when the model is. Takes a while on big models (Quality: Fast trims that). A model it can't lay yet gets the plain merge" },
 };
 const SdfChoice kPolesItems[] = {
     { "Walk & cancel", "Needless poles wander until pairs meet and cancel out" },
 };
 const SdfRow kModeRow    = { "Mode",    kModeItems,    2, 0 };
-// The dialog offers two: Curvature Nudge (tris) and Patch Layout (quads, experimental). Plain,
+// The dialog offers two: Curvature Nudge (tris) and Patch Layout (quads). Plain,
 // 6-way and Graph paper measured no better than Curvature Nudge; Flow and Quad flow are parked
 // (special projects). All stay reachable with CHISEL_MERGE_PATTERN=1..5, and
 // kSpecialProjects (input.h) shows them again.

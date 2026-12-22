@@ -4265,17 +4265,33 @@ bool dlg_button(const char* id, const char* label, const char* key, bool primary
 }
 
 // Two-state option (extractor, adaptive): the skin's toggle look.
+// Inside BeginDisabled it fades like ImGui's own widgets: BeginDisabled only dims what is drawn
+// in the style's colours, and these paint their own, so a switched-off row (Rings, Quality, Levels
+// after) looked live, its pick still lit. Everything the button drew gets DisabledAlpha.
 bool dlg_toggle(const char* label, bool on) {
-    if (!g_y2k) return chip(label, on, dlg_row_h());
+    const bool dis = (GImGui->CurrentItemFlags & ImGuiItemFlags_Disabled) != 0;
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    ImVec2 ts = ysize(true, 11.0f, label);
-    ImVec2 size(ts.x + 22.0f, dlg_row_h());
-    ImVec2 a = ImGui::GetCursorScreenPos();
-    bool clicked = ImGui::InvisibleButton(label, size);
-    ImVec2 b(a.x + size.x, a.y + size.y);
-    gloss_tile(dl, a, b, 4.0f, on, ImGui::IsItemHovered(), ImGui::IsItemActive());
-    ytext(dl, true, 11.0f, ImVec2(a.x + 11.0f, a.y + (size.y - ts.y) * 0.5f),
-          on ? y2k::on_text : y2k::text, label, !on);
+    const int v0 = dl->VtxBuffer.Size;
+    bool clicked;
+    if (!g_y2k) clicked = chip(label, on, dlg_row_h(), !dis);
+    else {
+        ImVec2 ts = ysize(true, 11.0f, label);
+        ImVec2 size(ts.x + 22.0f, dlg_row_h());
+        ImVec2 a = ImGui::GetCursorScreenPos();
+        clicked = ImGui::InvisibleButton(label, size);
+        ImVec2 b(a.x + size.x, a.y + size.y);
+        gloss_tile(dl, a, b, 4.0f, on, ImGui::IsItemHovered(), ImGui::IsItemActive());
+        ytext(dl, true, 11.0f, ImVec2(a.x + 11.0f, a.y + (size.y - ts.y) * 0.5f),
+              on ? y2k::on_text : y2k::text, label, !on);
+    }
+    if (dis) {
+        const float k = ImGui::GetStyle().DisabledAlpha;
+        for (int i = v0; i < dl->VtxBuffer.Size; ++i) {
+            ImU32& c = dl->VtxBuffer[i].col;
+            const ImU32 al = (ImU32)((float)((c >> IM_COL32_A_SHIFT) & 0xFF) * k + 0.5f);
+            c = (c & ~IM_COL32_A_MASK) | (al << IM_COL32_A_SHIFT);
+        }
+    }
     return clicked;
 }
 
@@ -4822,6 +4838,16 @@ void draw_skin_dialogs(InputState& input, int win_w, int win_h, const DialogInfo
         ImGui::PopID();
         key_hint("K");
 
+        // Rings and Quality tune Patch Layout's quad pass only. Greyed out, a hover says why: ImGui skips
+        // hovers on disabled items unless asked (AllowWhenDisabled), as Levels after does below.
+        const bool pl_on = input.voxel_merge_pattern == (int)SdfPattern::PatchLayout;
+        auto pl_tip = [&](const char* tip) {
+            if (pl_on) { dlg_tip(tip); return; }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Below,
+                        "Only with the (Quads) Patch Layout pattern: pick it in Pattern above, or press G", nullptr);
+        };
+
         // Patch Layout only: may the row counts buy 3/5 pole pairs on lopsided rings of patches
         // (sdf.cpp patch_layout_remesh)? Fewer poles vs evener quads. Q cycles. Greyed on tris.
         {
@@ -4839,26 +4865,26 @@ void draw_skin_dialogs(InputState& input, int win_w, int win_h, const DialogInfo
                 if (i) ImGui::SameLine();
                 ImGui::PushID(i + 7300);
                 if (dlg_toggle(kNames[i], input.voxel_merge_quad_rings == i)) input.voxel_merge_quad_rings = i;
-                dlg_tip(kTips[i]);
+                pl_tip(kTips[i]);
                 ImGui::PopID();
             }
             if (!pl) ImGui::EndDisabled();
         }
         key_hint("Q");
 
-        // Patch Layout only: Fast lays one size-fit pass instead of two (sdf.cpp patch_layout_remesh).
+        // Patch Layout only: Quality High lays two size-fit passes, Fast one (sdf.cpp patch_layout_remesh).
         // The user's pick, never decided for them; remembered in the settings file. F flips.
         {
             const bool pl = input.voxel_merge_pattern == (int)SdfPattern::PatchLayout;
-            dlg_label("Speed", label_w, row_h);
+            dlg_label("Quality", label_w, row_h);
             ImGui::SameLine(0.0f, 0.0f);
             if (!pl) ImGui::BeginDisabled();
             ImGui::PushID(7400);
-            if (dlg_toggle("Full", !input.voxel_merge_quad_fast)) input.voxel_merge_quad_fast = false;
-            dlg_tip("Two passes: the second brings the quad count to what the resolution asks for");
+            if (dlg_toggle("High", !input.voxel_merge_quad_fast)) input.voxel_merge_quad_fast = false;
+            pl_tip("Trades speed for quality: a second pass brings the quad count up to what the resolution asks for");
             ImGui::SameLine();
             if (dlg_toggle("Fast", input.voxel_merge_quad_fast)) input.voxel_merge_quad_fast = true;
-            dlg_tip("One pass: about a third quicker on big meshes, a few percent fewer quads, sizes just as even");
+            pl_tip("Trades quality for speed: one pass, clearly quicker on big meshes, a few percent fewer quads, sizes just as even");
             ImGui::PopID();
             if (!pl) ImGui::EndDisabled();
         }

@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-22 — SDF dialog: Quality row, Fast by default; greyed-out rows look it; Patch Layout leaves Experimental
+- Patch Layout's Speed row is now Quality: High or Fast, each tip naming what it trades. Fast is the starting pick, since the pass it skips bought only a few percent more quads and no evener sizes. A saved pick is kept.
+- Switched-off rows in the dialog (Rings and Quality off Patch Layout, Levels after on it) fade like any disabled control. They used to look live, their pick still lit. Hovering a greyed Rings or Quality button says it needs (Quads) Patch Layout.
+- (Quads) Patch Layout drops its Experimental tag. The manual gains the Rings (Q) and Quality (F) keys.
+
 ## 2026-12-22 — SDF remesh: Fast option for Patch Layout; waits for a dyntopo re-lay
 - SDF dialog, Patch Layout: a Speed row (F) picks Full or Fast. Fast skips the second size-fit pass, which only brings the quad count up to what the resolution asks for: a big remesh takes clearly less time for slightly fewer quads, sizes as even. Full stays the default, and the pick is remembered.
 - An SDF remesh asked for while dyntopo is still re-laying the last stroke waits for it, as a remesh already did, with its progress window up meanwhile. The re-lay used to be thrown away.

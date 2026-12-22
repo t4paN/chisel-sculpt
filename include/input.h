@@ -844,7 +844,7 @@ struct InputState {
     int  voxel_merge_pattern  = 0;     // G cycles the Pattern row (SdfPattern, sdf.h)
     int  voxel_merge_poles    = 0;     // P cycles the Poles row (SdfPoles)
     int  voxel_merge_quad_rings = 0;   // Q cycles Patch Layout's Rings row: 0 fewest poles, 1 balanced, 2 even
-    bool voxel_merge_quad_fast = false;  // F flips Patch Layout's Speed row: Fast skips the second size-fit pass
+    bool voxel_merge_quad_fast = true;   // F flips Patch Layout's Quality row (High / Fast); Fast is the shipped pick (user, 2026-12-22): Fast skips the second size-fit pass
     bool voxel_merge_poles_on = true;  // O: the Poles toggle (off = no pole walk)
     int  voxel_merge_resolution;   // target cells along longest axis (see voxel_merge_step_resolution)
     int  voxel_merge_close_holes = 0;   // H in merge dialog: 0 Normal, 1 More, 2 Most (film models only)

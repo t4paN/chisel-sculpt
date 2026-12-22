@@ -368,7 +368,9 @@ printing.
 | Y | Faithful union of the selection |
 | M | Mirror-symmetric union — the result stays editable under X-mirror |
 | − | **Subtract**: union the selection, then carve away every *unselected* (tinted) mesh — booleans with your bystander objects as cutters |
-| G | **Pattern**: how the new surface is laid. (Tris) Curvature Nudge (default) lays triangles whose rows lean along the shape's bends; (Quads) Patch Layout - Experimental lays quads patch by patch, with few poles, mirrored when the model is. It can fail on some models (you then get the plain merge) and takes a while on big ones. Levels after is greyed out with it: the levels would be rebuilt as triangles and the quads lost |
+| G | **Pattern**: how the new surface is laid. (Tris) Curvature Nudge (default) lays triangles whose rows lean along the shape's bends; (Quads) Patch Layout lays quads patch by patch, with few poles, mirrored when the model is. It can fail on some models (you then get the plain merge) and takes a while on big ones. Levels after is greyed out with it: the levels would be rebuilt as triangles and the quads lost |
+| Q | **Rings** (Patch Layout only): Fewest poles, Balanced or Even. Fewest poles keeps one row count round each ring of patches; Even lets lopsided rings take a pole pair for evener quads |
+| F | **Quality** (Patch Layout only): High or Fast, trading speed for quality or quality for speed. Fast skips the second size-fit pass: clearly quicker on big models, slightly fewer quads, sizes just as even. Remembered |
 | [ / ] | Less / more **Detail**: the prompt shows the triangles to expect, and how long once you've run one merge. A skull marks the top step (desktop only): a very heavy mesh and a long wait |
 | H | **Close holes**: Normal, More or Most, for paper-thin models only (see below) |
 | N / Esc | Cancel |

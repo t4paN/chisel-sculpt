@@ -2411,7 +2411,7 @@ static void handle_modal_key(GLFWwindow* w, int key) {
         // extractor (Surface Nets / Marching Cubes), G / P / O the Pattern and Poles rows,
         // D flips the chained adaptive remesh,
         // H steps Close holes, K flips Keep detail, L steps the levels rebuilt after,
-        // Q / F Patch Layout's Rings and Speed rows,
+        // Q / F Patch Layout's Rings and Quality rows,
         // [ / ] nudge the resolution.
         case GLFW_KEY_M:
             if (!merge) break;
