@@ -57,6 +57,12 @@ void   strings(const char* name, std::vector<std::string>& v);
 // recording did, and on the poll that saw it finish waits for the job (replays run faster than real time, so the
 // job would otherwise land on a later frame, under different input).
 bool job_done(const char* name, const std::atomic<bool>& done);
+// A result the app can't compute twice the same (an SDF remesh: its GPU passes and the layout thread race, so a
+// replay's vertex count came out different and every stroke after it landed elsewhere). Call it once per result,
+// recording and replaying alike, whatever the caller then does. Recording: a path to write the result to (it goes
+// into the recording at Stop; not writing it is fine). Replay: the recorded copy, replayed = true; load it in place
+// of your own, and keep your own if it won't load. "" = neither (or an old recording without one).
+std::string result(const char* name, bool& replayed);
 
 // Once a frame, after the frame's work: the active mesh's counts, its level and the scene's edit count.
 // Recorded when they change; a replay checks it goes through the same changes in the same order.

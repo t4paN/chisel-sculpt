@@ -1,5 +1,6 @@
 #include "sdf.h"
 #include "recorder.h"
+#include "project_file.h"   // the session recorder keeps a merge's result as a one-mesh project
 #include "scene.h"
 #include "mesh_entity.h"
 #include "compute.h"
@@ -6406,6 +6407,32 @@ VoxelMergeStatus voxel_merge_tick(Scene& scene, ComputeState& cs,
                     paint_layer_pack(L);
                 }
                 welded.paint_layers = std::move(j.layers);
+            }
+
+            // The session recorder (recorder.h): this mesh can't be made twice the same - the GPU passes race and
+            // the layout runs on a thread - so a replay came out a few thousand verts off and every stroke after it
+            // landed on another surface. A recording keeps the result; a replay swaps it in for its own.
+            {
+                bool replayed = false;
+                const std::string rp = recorder::result("sdf", replayed);
+                if (!rp.empty()) {
+                    ProjectData pd;
+                    if (replayed) {
+                        if (load_project(rp.c_str(), pd) == LoadResult::OK && pd.entities.size() == 1) {
+                            welded = std::move(pd.entities[0].mesh);
+                            welded.build_adjacency();
+                            welded.recompute_normals();   // not in the file
+                        } else std::printf("[replay] %s won't load: keeping the merge as computed\n", rp.c_str());
+                    } else if (welded.tri_count() <= 12000000u) {   // past that the copy costs seconds and GBs: replay recomputes
+                        pd.entities.resize(1);
+                        EntityRecord& e = pd.entities[0];
+                        e.id = 1; pd.active_id = 1; pd.next_id = 2; pd.selected_ids = { 1 };
+                        e.mesh = std::move(welded);   // moved in and back out: no copy of a big mesh
+                        const SaveResult sr = save_project(rp.c_str(), pd);
+                        welded = std::move(e.mesh);
+                        if (sr != SaveResult::OK) std::printf("[recorder] could not keep the merge result: %s\n", result_string(sr));
+                    }
+                }
             }
 
             j.res.out_tris  = welded.tri_count();

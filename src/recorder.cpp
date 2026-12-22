@@ -81,6 +81,7 @@ std::vector<std::string> g_env;                      // NAME=VALUE, CHISEL_* onl
 std::string g_ini; bool g_have_ini = false;
 std::string g_cache;                                 // copies of opened files, until Stop
 std::vector<std::pair<std::string, std::string>> g_files;   // (path opened, copy's name)
+std::vector<std::string> g_results;                  // result() copies, by name in g_cache
 std::string g_folder;                                // the recording being made (set at Record)
 long g_mark_iv = -1;
 bool g_win_logged = false;
@@ -157,6 +158,8 @@ std::map<std::string, Queue> g_vq;
 std::map<std::string, SQueue> g_sq;
 std::vector<std::pair<std::string, std::string>> g_rfiles;   // (path opened, copy)
 size_t g_rfile_k = 0;
+struct RQueue { std::vector<std::string> v; size_t pos = 0; };
+std::map<std::string, RQueue> g_rres;               // result(): the recorded copies, in order, per name
 struct Z { long iv; long v, t; int l; long m; };
 std::vector<Z> g_z; size_t g_zi = 0; bool g_diverged = false; long g_rzv = -1, g_rzt = -1, g_rzm = -1; int g_rzl = -1;
 long g_end_iv = 0;
@@ -228,6 +231,11 @@ bool load(const std::string& dir) {
             const size_t tab = rest.find('\t');
             const std::string orig = unesc(rest.substr(0, tab)), copy = tab == std::string::npos ? "" : unesc(rest.substr(tab + 1));
             g_rfiles.push_back({ orig, copy.empty() || copy == "-" ? orig : dir + "/files/" + copy });
+        }
+        else if (k == "r") {   // r <name> <copy>: a result() kept by the session
+            std::string n, rest; s >> n; std::getline(s, rest);
+            if (!rest.empty() && rest[0] == ' ') rest.erase(0, 1);
+            g_rres[n].v.push_back(dir + "/files/" + unesc(rest));
         }
         else if (k == "z") { Z z{ iv, 0, 0, 0, 0 }; s >> z.v >> z.t >> z.l >> z.m; g_z.push_back(z); }
         else if (k == "W") { int fw, fh; s >> g_rw >> g_rh >> fw >> fh >> g_rmax; }
@@ -507,6 +515,11 @@ bool write_recording(const char* why) {
         fs::create_directories(to.parent_path(), ec);
         fs::copy_file(g_cache + "/" + pf.second, to, fs::copy_options::overwrite_existing, ec);
     }
+    for (const auto& r : g_results) {   // a result the caller chose not to write is simply missing: the replay recomputes it
+        const fs::path to = g_folder + "/files/" + r;
+        fs::create_directories(to.parent_path(), ec);
+        fs::copy_file(g_cache + "/" + r, to, fs::copy_options::overwrite_existing, ec);
+    }
     return true;
 }
 
@@ -699,6 +712,25 @@ bool job_done(const char* name, const std::atomic<bool>& done) {
     const bool d = done.load();
     if (cap()) L("v %s %d", name, d ? 1 : 0);
     return d;
+}
+
+std::string result(const char* name, bool& replayed) {
+    replayed = false;
+    if (!on_main()) return std::string();
+    if (g_replay) {
+        auto& q = g_rres[name];
+        if (q.pos >= q.v.size()) return std::string();
+        replayed = true;
+        std::printf("[replay] %s: the recorded result %s\n", name, q.v[q.pos].c_str());
+        return q.v[q.pos++];
+    }
+    if (!g_capture || g_cache.empty() || g_replay_proc) return std::string();
+    const std::string copy = "r/" + std::to_string(g_results.size()) + "-" + name + ".chisel";
+    std::error_code ec;
+    fs::create_directories(g_cache + "/r", ec);
+    g_results.push_back(copy);
+    L("r %s %s", name, esc(copy).c_str());
+    return g_cache + "/" + copy;
 }
 
 void frame_state(long verts, long tris, int level, long edits) {
@@ -923,6 +955,7 @@ bool file_seen(const std::string&) { return true; }
 double value(const char*, double v) { return v; }
 void strings(const char*, std::vector<std::string>&) {}
 bool job_done(const char*, const std::atomic<bool>& done) { return done.load(); }
+std::string result(const char*, bool& replayed) { replayed = false; return std::string(); }
 void frame_state(long, long, int, long) {}
 bool replay_just_finished(std::string&, bool&) { return false; }
 int  video_frames_due() { return 0; }

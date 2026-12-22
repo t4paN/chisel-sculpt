@@ -2,6 +2,9 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-22 — Session recordings keep SDF remesh results
+- A recording keeps each SDF remesh's result (up to 12M tris), and a replay loads it in place of its own. The remesh can't be computed twice the same, so replays used to come out a few thousand verts off there and every stroke after it landed elsewhere. Older recordings still recompute.
+
 ## 2026-12-21 — Meshes dock: dot, range select; switching meshes leaves no dab
 - Sculpt and Paint: a press on another selected mesh only makes it the active one. It used to go on as a stroke or fill, so every switch left a mark. The colour picker still picks on that press; Retopo and UV are unchanged.
 - The active mesh's row has a dot in the interface colour instead of a greyed-out eye. It pulses to black and back, only on frames drawn anyway, and settles at full colour before the app goes idle.
