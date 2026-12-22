@@ -4667,7 +4667,9 @@ bool flow_remesh(Mesh& m, const std::vector<float>& field, const SdfGrid& grid, 
 // the GPU (layout_gpu.cpp, in a context of the layout thread's own). The web runs the same
 // stages on the app's device, from a fiber run in slices (web_layout_* below). The row
 // counts run on the GPU only, so without one (native WebGPU backend) it's the plain merge.
-static bool patch_layout_remesh(Mesh& m, std::string& note, bool gpu, int rings) {
+// fast (the dialog's Speed row): one size-fit pass, not two. The second only corrects the quad count, for
+// about a third of the time on big merges, a few % more quads and no evener sizes; the user picks it.
+static bool patch_layout_remesh(Mesh& m, std::string& note, bool gpu, int rings, bool fast) {
     const auto t0 = std::chrono::steady_clock::now();
 #ifdef CHISEL_LAYOUT_GPU_APP
     struct Hold { bool on = false; ~Hold() { if (on) layout_gpu::app_end(); } } hold;
@@ -4779,7 +4781,8 @@ static bool patch_layout_remesh(Mesh& m, std::string& note, bool gpu, int rings)
     }
     // = chisel-layout --preset quick: 2 fills, squared row lengths, steep price on
     // unequal facing sides instead of 3/5 pole pairs, relax moves borders too.
-    o.fit_sizes = 1; o.mis_w = 20; o.pair_price = 0; o.len_mode = 2; o.relax_all = true;
+    o.fit_sizes = fast ? 0 : 1; o.mis_w = 20; o.pair_price = 0; o.len_mode = 2; o.relax_all = true;
+    if (fast) std::printf("[patch-layout] Speed: Fast, one size-fit pass\n");
     o.relax = patch_layout::relax_rounds(o.quads);
     std::printf("[patch-layout] relax: %d rounds for %d quads\n", o.relax, o.quads);
     // The Rings row. A closed strip of 4-sided patches carries one row count all the way round,
@@ -5306,6 +5309,7 @@ struct LayoutRun {
     Mesh m;
     std::function<void()> job;   // set: the fiber runs this instead (web_layout_run_job: masked remesh)
     int rings = 0;          // SdfPatternOpts::quad_rings
+    bool fast = false;      // SdfPatternOpts::quad_fast
     std::string note;
     bool ok = false;
     std::atomic<bool> done{false};
@@ -5374,7 +5378,7 @@ static void web_layout_entry(void*) {
     g_wl.slice_t0 = emscripten_get_now();
     LayoutRun* r = g_wl.run.get();
     if (r->job) r->job();
-    else r->ok = patch_layout_remesh(r->m, r->note, true, r->rings);
+    else r->ok = patch_layout_remesh(r->m, r->note, true, r->rings, r->fast);
     const double ran = emscripten_get_now() - g_wl.slice_t0;
     if (ran > g_wl.longest) g_wl.longest = ran;
     g_wl.inside = false;
@@ -7046,23 +7050,25 @@ VoxelMergeStatus voxel_merge_tick(Scene& scene, ComputeState& cs,
             auto run = std::make_shared<LayoutRun>();
             run->m = std::move(welded);        // on failure it comes back untouched = the plain merge
             run->rings = j.pat.quad_rings;
+            run->fast = j.pat.quad_fast;
             web_layout_start(run);             // no threads: a fiber, pumped by a timer between frames
             j.layout = run;
             j.phase = Phase::Layout;
             return done(VoxelMergeStatus::Working);
 #elif defined(__EMSCRIPTEN__)
             std::string note;                  // no GPU stages in this build: refuses at once
-            if (!patch_layout_remesh(welded, note, false, 0)) j.res.note = note;
+            if (!patch_layout_remesh(welded, note, false, 0, false)) j.res.note = note;
 #else
             auto run = std::make_shared<LayoutRun>();
             run->m = std::move(welded);        // on failure it comes back untouched = the plain merge
             run->rings = j.pat.quad_rings;
+            run->fast = j.pat.quad_fast;
             bool gpu = false;
 #ifdef CHISEL_LAYOUT_GPU_APP
             gpu = layout_gpu::app_context();   // here: the main thread makes windows
 #endif
             std::thread([run, gpu]() {
-                run->ok = patch_layout_remesh(run->m, run->note, gpu, run->rings);
+                run->ok = patch_layout_remesh(run->m, run->note, gpu, run->rings, run->fast);
                 run->done.store(true);
             }).detach();
             j.layout = run;

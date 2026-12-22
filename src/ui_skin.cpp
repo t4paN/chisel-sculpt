@@ -4846,6 +4846,24 @@ void draw_skin_dialogs(InputState& input, int win_w, int win_h, const DialogInfo
         }
         key_hint("Q");
 
+        // Patch Layout only: Fast lays one size-fit pass instead of two (sdf.cpp patch_layout_remesh).
+        // The user's pick, never decided for them; remembered in the settings file. F flips.
+        {
+            const bool pl = input.voxel_merge_pattern == (int)SdfPattern::PatchLayout;
+            dlg_label("Speed", label_w, row_h);
+            ImGui::SameLine(0.0f, 0.0f);
+            if (!pl) ImGui::BeginDisabled();
+            ImGui::PushID(7400);
+            if (dlg_toggle("Full", !input.voxel_merge_quad_fast)) input.voxel_merge_quad_fast = false;
+            dlg_tip("Two passes: the second brings the quad count to what the resolution asks for");
+            ImGui::SameLine();
+            if (dlg_toggle("Fast", input.voxel_merge_quad_fast)) input.voxel_merge_quad_fast = true;
+            dlg_tip("One pass: about a third quicker on big meshes, a few percent fewer quads, sizes just as even");
+            ImGui::PopID();
+            if (!pl) ImGui::EndDisabled();
+        }
+        key_hint("F");
+
         // Then rebuild subdiv levels under the result (Off, 1..5); L steps. Greyed out on
         // Patch Layout: Rebuild levels remeshes L0 as triangles, so the quads would be lost
         // (levels on the patches = levels-on-quads-handoff.md). The pick is kept for tris.

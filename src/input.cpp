@@ -2411,6 +2411,7 @@ static void handle_modal_key(GLFWwindow* w, int key) {
         // extractor (Surface Nets / Marching Cubes), G / P / O the Pattern and Poles rows,
         // D flips the chained adaptive remesh,
         // H steps Close holes, K flips Keep detail, L steps the levels rebuilt after,
+        // Q / F Patch Layout's Rings and Speed rows,
         // [ / ] nudge the resolution.
         case GLFW_KEY_M:
             if (!merge) break;
@@ -2447,6 +2448,7 @@ static void handle_modal_key(GLFWwindow* w, int key) {
         case GLFW_KEY_H: if (merge) in.voxel_merge_close_holes = (in.voxel_merge_close_holes + 1) % 3; break;
         case GLFW_KEY_K: if (merge) in.remesh_keep_detail = !in.remesh_keep_detail; break;
         case GLFW_KEY_Q: if (merge && in.voxel_merge_pattern == (int)SdfPattern::PatchLayout) in.voxel_merge_quad_rings = (in.voxel_merge_quad_rings + 1) % 3; break;
+        case GLFW_KEY_F: if (merge && in.voxel_merge_pattern == (int)SdfPattern::PatchLayout) in.voxel_merge_quad_fast = !in.voxel_merge_quad_fast; break;
         case GLFW_KEY_L: if (merge && in.voxel_merge_pattern != (int)SdfPattern::PatchLayout) in.voxel_merge_rebuild_levels = (in.voxel_merge_rebuild_levels + 1) % 6; break;
         case GLFW_KEY_LEFT_BRACKET:
             if (merge) in.voxel_merge_resolution = voxel_merge_step_resolution(in.voxel_merge_resolution, -1);

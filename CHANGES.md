@@ -2,6 +2,10 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-22 — SDF remesh: Fast option for Patch Layout; waits for a dyntopo re-lay
+- SDF dialog, Patch Layout: a Speed row (F) picks Full or Fast. Fast skips the second size-fit pass, which only brings the quad count up to what the resolution asks for: a big remesh takes clearly less time for slightly fewer quads, sizes as even. Full stays the default, and the pick is remembered.
+- An SDF remesh asked for while dyntopo is still re-laying the last stroke waits for it, as a remesh already did, with its progress window up meanwhile. The re-lay used to be thrown away.
+
 ## 2026-12-22 — A click on another mesh during a dyntopo re-lay waits for it
 - Sculpt and Paint: a click on another selected mesh while dyntopo is still re-laying the last stroke is kept, and the switch follows once it's written back, with a message saying so. It used to be ignored, so the first click often did nothing on slower machines. A drag meanwhile orbits and drops it.
 

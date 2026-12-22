@@ -3643,13 +3643,22 @@ void app_ops_remesh_and_merge(App& a) {
     // per-frame advance below tick it to completion. The merge spans frames so the
     // window stays responsive and the progress HUD animates (the winding-sign pass
     // alone is seconds at R>=128).
-    if (input.voxel_merge_requested) {
+    // A dyntopo pen-up still laying (its thread, or the web's fiber) holds the merge back, as it holds a remesh:
+    // the merge would replace the mesh the lay is for. The progress window goes up at once, so the wait reads as
+    // the merge starting, and its modal keeps a press from starting a stroke meanwhile.
+    if (input.voxel_merge_requested && input.qdt_busy && !vmerge_job) {
+        if (!input.voxel_merge_in_progress)
+            std::printf("[voxel-merge] waiting for the dyntopo lay to finish\n");
+        input.voxel_merge_in_progress = true;
+    } else if (input.voxel_merge_requested) {
         input.voxel_merge_requested = false;
         if (!compute.supported) {
+            input.voxel_merge_in_progress = false;   // it may have gone up while the merge waited
             std::snprintf(input.notification, sizeof(input.notification),
                           "SDF remesh needs GPU compute (unavailable)");
             input.notification_timer = 4.0f;
         } else if (!vmerge_job && !app_sdf_fits_web_heap(a)) {
+            input.voxel_merge_in_progress = false;
             // refused: the toast and log line are set inside
         } else if (!vmerge_job) {
             take_rescue("SDF remesh");
@@ -3666,7 +3675,8 @@ void app_ops_remesh_and_merge(App& a) {
                                            SdfPatternOpts{ input.voxel_merge_pattern, input.voxel_merge_poles,
                                                            input.voxel_merge_poles_on,
                                                            input.voxel_merge_rebuild_levels,
-                                                           input.voxel_merge_quad_rings });
+                                                           input.voxel_merge_quad_rings,
+                                                           input.voxel_merge_quad_fast });
             input.voxel_merge_in_progress = true;
         }
     }
