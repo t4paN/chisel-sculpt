@@ -120,6 +120,7 @@ void app_refresh_active_gpu_residency(App& a) {
     MeshEntity& ent = scene.active_entity();
     ent.multires_gpu.supported = compute.supported;
     ent.multires_gpu.dev       = &compute.gpu_dev;
+    ent.multires_gpu.lists     = &compute;
     // Residency dedupe: right after a GPU cascade replay, the target
     // level's disp/frames still sit in the replay's layer scratch —
     // upload_level copies them device-local instead of re-sending from
@@ -1401,11 +1402,10 @@ static void app_masked_remesh_poll(App& a) {
         if (nslid) std::printf("[masked-remesh] seam blend wrote %d old points\n", nslid);
     }
     const bool had_ref = ent.dyn_ref.fits(m);
-    quad_dyntopo::topo_patch_apply(m, p, true);
+    quad_dyntopo::topo_patch_apply(m, p, true, &ent.topo_edit);
     dyntopo_ref_area(ent, p, std::vector<uint32_t>(st.new_ids.begin(), st.new_ids.end()), had_ref);
     const int level = run->levels ? 0 : ent.multires.base_level;
-    ent.multires = MultiresStack{};
-    multires_stack_init_from_lock(ent.multires, m, level, false);
+    multires_stack_follow_edit(ent.multires, m, level, ent.topo_edit);
     if (run->levels) {
         // the stack went: no stroke in the history fits the new topology, Undo reaches the rescue copy
         ent.subdiv_level = 0;
@@ -1599,7 +1599,7 @@ static void app_tri_area_poll(App& a) {
     } else {
         std::shared_ptr<quad_dyntopo::TopoPatch> patch = tri_topo_patch(m, run->r);
         const bool had_ref = ent.dyn_ref.fits(m);
-        quad_dyntopo::topo_patch_apply(m, *patch, true);
+        quad_dyntopo::topo_patch_apply(m, *patch, true, &ent.topo_edit);
         {   // laid afresh = every vertex inside the area; its rim still belongs to the triangles outside too
             std::unordered_map<uint32_t, uint32_t> in;
             in.reserve(run->r.tris.size() / 4);
@@ -1609,8 +1609,7 @@ static void app_tri_area_poll(App& a) {
             dyntopo_ref_area(ent, *patch, std::move(laid), had_ref);
         }
         const int level = run->levels ? 0 : ent.multires.base_level;
-        ent.multires = MultiresStack{};
-        multires_stack_init_from_lock(ent.multires, m, level, false);
+        multires_stack_follow_edit(ent.multires, m, level, ent.topo_edit);
         if (run->levels) {   // no stroke in the history fits the new topology: Undo reaches the rescue copy
             ent.subdiv_level = 0;
             scene.active_undo().clear(&a.compute);
@@ -4276,10 +4275,13 @@ void app_topology_changed(App& a) {
     Mesh& m = scene.active_mesh();
     m.mirror_x_map.clear();
     a.compute.mirror_map_vertex_count = 0;      // the GPU's copy is for the old numbering
-    scene.sync();
+    // A local edit (Scene::sync_topology) goes to the GPU as just that; anything else is
+    // the whole mesh again.
+    const bool local = scene.sync_topology();
+    if (!local) scene.sync();
     a.mesh     = &scene.active_mesh();
     a.multires = &scene.active_multires();
-    app_refresh_active_gpu_residency(a);
+    if (!local) app_refresh_active_gpu_residency(a);
     a.screen_buffers_dirty = true;
     a.brush_stroke.vertex_count = 0;
     a.brush_stroke.phase = StrokePhase::NONE;
@@ -4809,12 +4811,13 @@ static void app_tri_dyntopo_after_stroke(App& a) {
     const quad_dyntopo::TopoPatch& tp = *patch;
     const double ms_patch = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
     const auto t2 = std::chrono::steady_clock::now();
-    quad_dyntopo::topo_patch_apply(m, tp, true);
+    quad_dyntopo::topo_patch_apply(m, tp, true, &ent.topo_edit);
+    const auto t3 = std::chrono::steady_clock::now();
     ent.dyn_ref.ref.insert(ent.dyn_ref.ref.end(), tp.add_ref.begin(), tp.add_ref.end());
     ent.dyn_ref.stamp(m);
     const int level = ent.multires.base_level;
-    ent.multires = MultiresStack{};
-    multires_stack_init_from_lock(ent.multires, m, level, false);
+    multires_stack_follow_edit(ent.multires, m, level, ent.topo_edit);
+    const auto t4 = std::chrono::steady_clock::now();
     UndoEntry e;
     e.kind          = UndoEntry::Kind::TOPO;
     e.topo          = patch;
@@ -4824,7 +4827,9 @@ static void app_tri_dyntopo_after_stroke(App& a) {
     scene.mark_edited();
     app_topology_changed(a);
     Mesh& m2 = scene.active_mesh();
-    std::printf("[tri-dyntopo]   %u v / %u t -> %u v / %u t | patch %.1f ms, write + refresh %.1f ms, undo %zu KB\n",
-                vc0, tc0, m2.vertex_count(), m2.tri_count(), ms_patch,
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t2).count(), tp.bytes() >> 10);
+    auto ms_of = [](auto from, auto to) { return std::chrono::duration<double, std::milli>(to - from).count(); };
+    const auto t5 = std::chrono::steady_clock::now();
+    std::printf("[tri-dyntopo]   %u v / %u t -> %u v / %u t | patch %.1f ms, write + refresh %.1f ms (mesh %.1f, base %.1f, gpu %.1f), undo %zu KB\n",
+                vc0, tc0, m2.vertex_count(), m2.tri_count(), ms_patch, ms_of(t2, t5), ms_of(t2, t3), ms_of(t3, t4),
+                ms_of(t4, t5), tp.bytes() >> 10);
 }

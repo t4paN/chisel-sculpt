@@ -74,6 +74,12 @@ public:
     // CPU meshes are authoritative — never mid-stroke.
     void sync();
 
+    // The same after a local topology edit (dyntopo, a masked Remesh, their undo), for the
+    // price of the edit: uses up the active entity's topo_edit and sends what it names into
+    // buffers with room to spare. False = nothing sent, the edit was no use here (or there
+    // was none): sync() and re-mirror the level, as after any topology change.
+    bool sync_topology();
+
     // Partial: caller wrote into entity->mesh local indices. Active entity →
     // patch the working buffer (offset 0). Inactive entity (object-move) →
     // re-upload its display VAO.
@@ -277,5 +283,10 @@ private:
     // its display VAO, then upload `id`'s mesh into the renderer working buffers
     // + screen mesh + compute SSBOs (adjacency/mirror/mesh-id) at offset 0.
     void              bind_active_(uint32_t id);
+    void              alias_working_buffers_(const Mesh& mesh);   // compute's names for the working buffers
+    void              refresh_stale_displays_();                 // inactive entities whose display copy is old
+    void              check_gpu_copy_();                         // CHISEL_TOPO_CHECK=1
     uint32_t          bound_active_id_ = 0;  // entity currently in the working set
+    // The mesh the working buffers hold, as sync_topology must find it to edit them.
+    uint32_t          bound_topo_ = 0, bound_vc_ = 0, bound_tc_ = 0;
 };

@@ -1,0 +1,26 @@
+// list_scatter.comp — GLSL 430 sibling of shaders/wgsl/list_scatter.wgsl.
+// The way back from list_gather: writes packed elements to their places in a
+// per-vertex (or per-triangle) buffer, full[ids[i]*stride + k] = packed[i*stride + k].
+// One upload and one dispatch however scattered the ids are. The ids must be distinct.
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 56) readonly  buffer IdsBuf    { uint ids[]; };
+layout(std430, binding = 57) readonly  buffer PackedBuf { uint packed_data[]; };
+layout(std430, binding = 58) writeonly buffer FullBuf   { uint full_data[]; };
+
+layout(std140, binding = 63) uniform Params {
+    uint count;    // ids in the list
+    uint stride;   // 32-bit words per element
+    uint base;     // first word read from packed_data
+    uint _pad;
+} P;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x   // linear id: gpu::dispatch_1d may fold
+           + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    if (i >= P.count) return;
+    uint v = ids[i];
+    for (uint k = 0u; k < P.stride; k++)
+        full_data[v * P.stride + k] = packed_data[P.base + i * P.stride + k];
+}

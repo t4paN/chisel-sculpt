@@ -308,8 +308,10 @@ void copy_buffer(ComputeBatch&, const Buffer& src, uint64_t src_off,
 }
 
 void submit(ComputeBatch&) {
-    // dispatches/copies already executed; ensure subsequent readback + vertex use see them.
-    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT | GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT);
+    // dispatches/copies already executed; ensure subsequent readback + vertex + index use
+    // see them (list_scatter writes triangles too).
+    glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT | GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT
+                    | GL_ELEMENT_ARRAY_BARRIER_BIT);
 }
 
 // GL executes every call immediately; there is no submit to save (see gpu.h).
@@ -397,6 +399,13 @@ void resize_buffer(Device&, Buffer& b, uint64_t new_size, Usage /*usage*/) {
     glBufferData(GL_SHADER_STORAGE_BUFFER, (GLsizeiptr)new_size, nullptr, GL_DYNAMIC_DRAW);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
     b.size = new_size;
+}
+
+void grow_buffer(Device& dev, Buffer& b, uint64_t new_size, uint64_t keep, Usage usage) {
+    Buffer grown = create_buffer(dev, nullptr, new_size, usage);
+    if (b.handle && keep) copy_buffer(dev, b, 0, grown, 0, keep);
+    release_buffer(b);
+    b = grown;
 }
 
 void barrier(Device&) {

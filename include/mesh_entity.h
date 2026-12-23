@@ -41,6 +41,9 @@ struct MeshEntity {
     MultiresStack multires;
 
     DyntopoRef    dyn_ref;
+    // A local topology edit already made to `mesh` and `multires`, not yet to the GPU's
+    // copy. Scene::sync_topology uses it up.
+    TopoEdit      topo_edit;
 
     // GPU residency mirror of the active editing level (Phase 1 of GPU-resident
     // undo). CPU `multires` stays authoritative; this is a read-side SSBO copy

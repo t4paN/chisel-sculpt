@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <vector>
 
+struct AdjacencySplice; // splice_adjacency makes the CPU table's edit to the GPU's
 struct Mesh;            // gpu_cascade_replay fills pos/norm SOA arrays
 struct MultiresStack;   // gpu_cascade_replay reads topo_cache/disp/frames
 struct PaintLayerStack; // upload_paint_layers builds the composite's layer table from it
@@ -69,6 +70,12 @@ enum ComputeBinding : GLuint {
     BIND_SMOOTH_OWNED      = 53, // uint2  per-vertex {bits(owned surface), dab tag}: smooth_owned -> smooth_apply
     BIND_FOLD_COUNT        = 54, // uint   fold guard: folded verts met, one counter per pass (atomic)
     BIND_DECAL_TEX         = 55, // uint   decal colours, premultiplied RGBA8, alpha_tex's size (paint only)
+    // Listed elements to and from the CPU, and the local adjacency edit (compute_lists.cpp).
+    BIND_LIST_IDS             = 56, // uint   which elements
+    BIND_LIST_PACKED          = 57, // uint   their values packed in list order (the splice: its edit words)
+    BIND_LIST_FULL            = 58, // uint   the per-vertex / per-triangle buffer they live in
+    BIND_ADJACENCY_OUT_OFFSET = 59, // uint   adjacency splice: new offsets
+    BIND_ADJACENCY_OUT_LIST   = 60, // uint   adjacency splice: new list
     // Per-dab dirty-list region (base word + id capacity) for the arena below. Shared
     // by every kernel that appends to the dirty list, so their own Params blocks stay
     // untouched. Written once per dab by set_dirty_region().
@@ -1091,6 +1098,40 @@ struct ComputeState {
     void dispatch_limb_relax(uint32_t vertex_count, int iterations, float lambda,
                              float tip_dx, float tip_dy, float tip_dz, float tip_bias,
                              const gpu::Buffer& pos_vbo, const gpu::Buffer& norm_vbo, const gpu::Buffer& index_ebo);
+
+    // ---- Listed elements only (compute_lists.cpp) ----------------------------------
+    // What a stroke or a local topology edit touched, moved without the rest of the
+    // mesh. One upload or one read per call, however scattered the ids are.
+    gpu::ComputePipeline list_gather_pipeline, list_scatter_pipeline, adjacency_splice_pipeline;
+    gpu::Buffer          list_ubo;               // 16-byte Params, all three kernels
+    gpu::Buffer          list_ids_ssbo;          // uint per listed element
+    gpu::Buffer          list_packed_ssbo;       // their values in list order / the splice's edit words
+    gpu::Buffer          adjacency_spare_offset; // the splice writes here, then swaps with the live pair
+    gpu::Buffer          adjacency_spare_list;
+    uint32_t             list_scatter_n = 0;
+    bool init_lists();
+    void release_lists();
+    bool has_lists() const { return adjacency_splice_pipeline.handle != 0; }
+    void list_upload_ids(const uint32_t* ids, uint32_t n);
+    void list_dispatch(gpu::ComputePipeline& pipe, const gpu::Buffer& full, uint32_t stride, uint32_t n,
+                       uint32_t base);
+    // Worth packing? Past a third of the buffer the ids cost as much as they save.
+    static bool list_is_sparse(uint64_t n, uint64_t vertex_count) { return n * 3 <= vertex_count; }
+    // Kick a read of src[id] (`stride` 32-bit words each) for n ids; the ticket lands
+    // n * stride words in list order. 0 = couldn't, read the buffer whole.
+    gpu::ReadTicket gather_async(const gpu::Buffer& src, uint32_t stride, const uint32_t* ids, uint32_t n);
+    // The blocking form, several buffers in one round trip: `out` gets all n elements of
+    // the first source, then of the second... False = nothing read.
+    struct GatherSource { const gpu::Buffer* buf; uint32_t stride; };
+    bool gather_read(const GatherSource* srcs, uint32_t src_count, const uint32_t* ids, uint32_t n,
+                     uint32_t* out);
+    // Write n listed elements: scatter_begin sets the ids (distinct), then one
+    // scatter_write per buffer. packed = nullptr sends the last values to another buffer.
+    void scatter_begin(const uint32_t* ids, uint32_t n);
+    void scatter_write(const gpu::Buffer& dst, uint32_t stride, const void* packed);
+    // Mesh::splice_adjacency's edit, made to the GPU's copy. False = not the table the
+    // edit was made from (or no kernel): upload the whole one.
+    bool splice_adjacency(const AdjacencySplice& s);
 
     // Compile the compute normals shader. Called once at init.
     bool init_compute_normals();

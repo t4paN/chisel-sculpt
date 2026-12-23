@@ -472,6 +472,125 @@ void Mesh::expand_dirty_to_affected(const std::vector<uint32_t>& dirty_verts,
     for (uint32_t v : affected_out) vert_flag[v] = false;
 }
 
+bool Mesh::splice_adjacency(const std::vector<uint32_t>& slots, const std::vector<uint32_t>& old_idx,
+                            uint32_t vc0, uint32_t tc0, AdjacencySplice& out) {
+    out = AdjacencySplice{};
+    const uint32_t vc1 = vertex_count(), tc1 = tri_count();
+    if (vert_tri_offset.size() != (size_t)vc0 + 1 || vert_tri_list.size() != (size_t)tc0 * 3
+        || old_idx.size() != slots.size() * 3 || slots.empty()
+        || !std::is_sorted(slots.begin(), slots.end())) return false;
+
+    // Who changed: every corner a rewritten slot had or has now, and every new vertex.
+    // Marks sized to the mesh, kept between calls and cleared by the ids they were set for:
+    // no sorting of what the slots already give in order.
+    static std::vector<uint32_t> row;      // vertex -> its place in `ids` + 1
+    static std::vector<uint8_t> rewritten; // triangle -> in `slots`
+    if (row.size() < std::max(vc0, vc1)) row.resize(std::max(vc0, vc1), 0u);
+    if (rewritten.size() < std::max(tc0, tc1)) rewritten.resize(std::max(tc0, tc1), 0);
+    std::vector<uint32_t> ids;
+    ids.reserve(slots.size() * 2);
+    auto change = [&](uint32_t v) { if (!row[v]) { row[v] = 1; ids.push_back(v); } };
+    for (size_t r = 0; r < slots.size(); r++)
+        for (int k = 0; k < 3; k++) {
+            if (slots[r] < tc0) change(old_idx[3 * r + k]);
+            if (slots[r] < tc1) change(indices[3 * (size_t)slots[r] + k]);
+        }
+    for (uint32_t v = vc0; v < vc1; v++) change(v);
+    std::sort(ids.begin(), ids.end());
+    size_t n = ids.size();
+    while (n && ids[n - 1] >= vc1) n--;   // vertices the edit drops
+    if (n == 0 || n > vc1 / 4) {
+        for (uint32_t v : ids) row[v] = 0;
+        return false;
+    }
+    for (uint32_t t : slots) rewritten[t] = 1;
+    // Its new triangles, one bucket per changed vertex. Slots come ascending, so each does.
+    for (size_t i = 0; i < n; i++) row[ids[i]] = (uint32_t)i + 1;
+    std::vector<uint32_t> first(n + 1, 0u), added;
+    for (uint32_t t : slots) if (t < tc1)
+        for (int k = 0; k < 3; k++) first[row[indices[3 * (size_t)t + k]]]++;
+    for (size_t i = 0; i < n; i++) first[i + 1] += first[i];
+    added.resize(first[n]);
+    {
+        std::vector<uint32_t> at(first.begin(), first.end() - 1);
+        for (uint32_t t : slots) if (t < tc1)
+            for (int k = 0; k < 3; k++) added[at[row[indices[3 * (size_t)t + k]] - 1]++] = t;
+    }
+
+    out.vc0 = vc0; out.vc1 = vc1; out.changed = (uint32_t)n;
+    std::vector<uint32_t>& e = out.edit;
+    e.resize(n * 5);
+    e.reserve(n * 5 + n * 7);
+    // The unchanged stretches between changed vertices: where in the list, and how far they
+    // slide (wraps: "less" is a big number, and adding it still lands right).
+    struct Stretch { uint32_t from, count, slide; };
+    std::vector<Stretch> runs;
+    runs.reserve(n + 1);
+    const uint32_t* off = vert_tri_offset.data();
+    const uint32_t old_total = off[vc0], old_end = off[std::min(vc0, vc1)];
+    uint32_t slide = 0, kept_from = 0;
+    for (size_t i = 0; i < n; i++) {
+        const uint32_t v = ids[i];
+        const uint32_t s0 = v < vc0 ? off[v] : old_total, e0 = v < vc0 ? off[v + 1] : old_total;
+        if (s0 > kept_from) runs.push_back({ kept_from, s0 - kept_from, slide });
+        kept_from = e0;
+        const uint32_t from = (uint32_t)e.size();
+        // Its old triangles that weren't rewritten and its new ones, both ascending: merged,
+        // they are in the order build_adjacency lists them.
+        uint32_t a = first[i];
+        const uint32_t a1 = first[i + 1];
+        for (uint32_t j = s0; j < e0; j++) {
+            const uint32_t t = vert_tri_list[j];
+            if (rewritten[t]) continue;
+            while (a < a1 && added[a] < t) e.push_back(added[a++]);
+            e.push_back(t);
+        }
+        while (a < a1) e.push_back(added[a++]);
+        const uint32_t count = (uint32_t)e.size() - from;
+        e[i * 5]     = v;
+        e[i * 5 + 1] = s0 + slide;
+        e[i * 5 + 2] = s0 + slide + count;
+        slide = s0 + slide + count - e0;
+        e[i * 5 + 3] = slide;
+        e[i * 5 + 4] = from;
+    }
+    if (old_end > kept_from) runs.push_back({ kept_from, old_end - kept_from, slide });
+    for (uint32_t v : ids) row[v] = 0;
+    for (uint32_t t : slots) rewritten[t] = 0;
+    const uint32_t total = old_end + slide;
+    if (total != tc1 * 3) { out = AdjacencySplice{}; return false; }   // a dropped vertex still had triangles
+    out.list1 = total;
+
+    // In place: a second table would be 28 bytes a vertex, and the web heap is tight. What
+    // slides down goes front to back, what slides up back to front, so each stretch lands
+    // only where the one before it has already left.
+    auto room = [](std::vector<uint32_t>& v, size_t need) {
+        if (v.capacity() < need) v.reserve(need + need / 8);
+        if (v.size() < need) v.resize(need);
+    };
+    room(vert_tri_list, total);
+    uint32_t* list = vert_tri_list.data();
+    auto move_run = [&](const Stretch& r) {
+        std::memmove(list + (uint32_t)(r.from + r.slide), list + r.from, (size_t)r.count * sizeof(uint32_t));
+    };
+    for (const Stretch& r : runs) if ((int32_t)r.slide < 0) move_run(r);
+    for (size_t i = runs.size(); i-- > 0;) if ((int32_t)runs[i].slide > 0) move_run(runs[i]);
+    room(vert_tri_offset, (size_t)vc1 + 1);
+    uint32_t* o = vert_tri_offset.data();
+    for (size_t i = 0; i < n; i++) {
+        const uint32_t* w = &e[i * 5];
+        std::copy(e.begin() + w[4], e.begin() + w[4] + (w[2] - w[1]), list + w[1]);
+        o[w[0]] = w[1];
+        const uint32_t next = i + 1 < n ? e[i * 5 + 5] : vc1, by = w[3];
+        if (by) for (uint32_t k = w[0] + 1; k < next; k++) o[k] += by;
+    }
+    o[vc1] = total;
+    vert_tri_offset.resize((size_t)vc1 + 1);
+    vert_tri_list.resize(total);
+    topo_version++;
+    return true;
+}
+
 void Mesh::recompute_normals_partial(const std::vector<uint32_t>& dirty_verts,
                                      std::vector<uint32_t>* affected_verts_out) {
     if (vert_tri_offset.empty()) {
@@ -506,6 +625,8 @@ void Mesh::recompute_normals_partial(const std::vector<uint32_t>& dirty_verts,
     for (uint32_t v : dirty_verts) {
         uint32_t start = vert_tri_offset[v];
         uint32_t end = vert_tri_offset[v + 1];
+        // No triangle left on it (a dyntopo collapse): zero, as the full pass leaves it.
+        if (start == end && !vert_flag[v]) { vert_flag[v] = true; affected_vert_list.push_back(v); }
         for (uint32_t j = start; j < end; j++) {
             uint32_t t = vert_tri_list[j];
             if (!tri_flag[t]) {

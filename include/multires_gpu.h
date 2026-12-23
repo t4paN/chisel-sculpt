@@ -6,6 +6,7 @@
 
 struct MultiresStack;
 struct Mesh;
+struct ComputeState;
 
 // GPU residency mirror for the *active editing level* of a MultiresStack.
 //
@@ -28,6 +29,9 @@ struct MultiresGPU {
     // `supported` first, so every allocating path has a live device. Points at the
     // ComputeState's gpu_dev; not owned here.
     gpu::Device* dev = nullptr;
+    // Its list kernels (compute_lists.cpp), for moving only the touched verts. Set with
+    // `dev`; null = whole spans.
+    ComputeState* lists = nullptr;
 
     // Absolute subdivision level currently mirrored (-1 = nothing uploaded yet).
     int   level = -1;
@@ -59,6 +63,10 @@ struct MultiresGPU {
     void upload_level(const MultiresStack& stack, int abs_level,
                       const gpu::Buffer* disp_src = nullptr,
                       const gpu::Buffer* frames_src = nullptr);
+
+    // Make the base layer hold `base_vertex_count` verts, the ones it has kept (a local
+    // topology edit added some; the caller writes those).
+    void grow_base(uint32_t base_vertex_count, uint32_t keep);
 
     // Partial re-upload of just the listed verts of the active layer, after a
     // pen-up disp writeback or an undo/redo storage edit. `verts` need not be

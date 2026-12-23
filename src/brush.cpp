@@ -3241,23 +3241,27 @@ bool BrushStroke::finalize(DabContext& ctx, Mesh& mesh, UndoStack& stack,
             }
         }
 
-        // Full working-range copies, one ticket per deferred buffer. One map beats
-        // the old per-run blocking reads; stage 2 indexes only the snap verts.
-        if (gpu_mask_deferred && !mask.snap_list.empty() && compute) {
-            fin_mask_tk = gpu::read_buffer_async(compute->gpu_dev, renderer.vbo_mask,
-                                                 0, (uint64_t)vertex_count * sizeof(float));
-            g_penup.read((uint64_t)vertex_count * sizeof(float));
-        }
-        if (gpu_color_deferred && !color.snap_list.empty() && compute) {
-            fin_color_tk = gpu::read_buffer_async(compute->gpu_dev, compute->color_ssbo,
-                                                  0, (uint64_t)vertex_count * sizeof(uint32_t));
-            g_penup.read((uint64_t)vertex_count * sizeof(uint32_t));
-        }
-        if (gpu_density_deferred && !density.snap_list.empty() && compute) {
-            fin_density_tk = gpu::read_buffer_async(compute->gpu_dev, renderer.vbo_density,
-                                                    0, (uint64_t)vertex_count * sizeof(float));
-            g_penup.read((uint64_t)vertex_count * sizeof(float));
-        }
+        // One ticket per deferred buffer: the touched verts packed on the GPU, or the
+        // whole buffer when the stroke covered much of the mesh. Never many small reads.
+        // The snap lists are final by now (every dab has landed), so stage 2 finds each
+        // value at its vert's place in the list.
+        auto kick_listed = [&](const gpu::Buffer& src, const std::vector<uint32_t>& ids, bool& packed) {
+            const uint32_t n = (uint32_t)ids.size();
+            gpu::ReadTicket tk = 0;
+            if (ComputeState::list_is_sparse(n, vertex_count))
+                tk = compute->gather_async(src, 1, ids.data(), n);
+            packed = tk != 0;
+            const uint64_t bytes = (uint64_t)(packed ? n : vertex_count) * sizeof(uint32_t);
+            if (!packed) tk = gpu::read_buffer_async(compute->gpu_dev, src, 0, bytes);
+            g_penup.read(bytes);
+            return tk;
+        };
+        if (gpu_mask_deferred && !mask.snap_list.empty() && compute)
+            fin_mask_tk = kick_listed(renderer.vbo_mask, mask.snap_list, fin_mask_packed);
+        if (gpu_color_deferred && !color.snap_list.empty() && compute)
+            fin_color_tk = kick_listed(compute->color_ssbo, color.snap_list, fin_color_packed);
+        if (gpu_density_deferred && !density.snap_list.empty() && compute)
+            fin_density_tk = kick_listed(renderer.vbo_density, density.snap_list, fin_density_packed);
         // Normals only when the positions come down too. On the flipped path the CPU
         // positions stay stale and materialize_cpu() recomputes the 1-ring normals from
         // them once they are pulled — so a copy read here was always overwritten
@@ -3425,15 +3429,26 @@ bool BrushStroke::finalize(DabContext& ctx, Mesh& mesh, UndoStack& stack,
             mgpu.upload_disp_partial(multires, stroke_level, snap_list);
     }
 
+    // Land a kick_listed ticket: `list[k]`'s value is at k when packed, at the vert's id
+    // when the whole buffer came down.
+    auto land_listed = [&](gpu::ReadTicket& tk, bool packed, const std::vector<uint32_t>& list,
+                           auto& buf, auto& out) {
+        const size_t n = packed ? list.size() : (size_t)vc;
+        buf.resize(n);
+        // A failed read zero-fills: keep the pre-stroke values rather than write zeros.
+        const bool ok = gpu::ticket_take(compute->gpu_dev, tk, buf.data(), (uint64_t)n * sizeof(buf[0]));
+        tk = 0;
+        if (!ok) { std::printf("[penup] a readback FAILED (%zu values)\n", n); return; }
+        for (size_t k = 0; k < list.size(); k++) {
+            const uint32_t v = list[k];
+            if (v < vc) out[v] = buf[packed ? k : v];
+        }
+    };
+
     if (gpu_mask_deferred && !mask.snap_list.empty()) {
         ScopedPen _p(PenUpProbe::P_MASK);
         if (mesh.mask.empty()) mesh.mask.assign(mesh.vertex_count(), 0.0f);
-        fin_mask_buf.resize(vc);
-        gpu::ticket_take(compute->gpu_dev, fin_mask_tk, fin_mask_buf.data(),
-                         (uint64_t)vc * sizeof(float));
-        fin_mask_tk = 0;
-        for (uint32_t v : mask.snap_list)
-            if (v < vc) mesh.mask[v] = fin_mask_buf[v];
+        land_listed(fin_mask_tk, fin_mask_packed, mask.snap_list, fin_mask_buf, mesh.mask);
         gpu_mask_deferred = false;
     }
 
@@ -3442,12 +3457,7 @@ bool BrushStroke::finalize(DabContext& ctx, Mesh& mesh, UndoStack& stack,
         if (mesh.color.empty()) mesh.color.assign(mesh.vertex_count(), 0xFFFFFFFFu);
         else if (mesh.color.size() < mesh.vertex_count())
             mesh.color.resize(mesh.vertex_count(), 0xFFFFFFFFu);
-        fin_color_buf.resize(vc);
-        gpu::ticket_take(compute->gpu_dev, fin_color_tk, fin_color_buf.data(),
-                         (uint64_t)vc * sizeof(uint32_t));
-        fin_color_tk = 0;
-        for (uint32_t v : color.snap_list)
-            if (v < vc) mesh.color[v] = fin_color_buf[v];
+        land_listed(fin_color_tk, fin_color_packed, color.snap_list, fin_color_buf, mesh.color);
         gpu_color_deferred = false;
     }
 
@@ -3456,12 +3466,7 @@ bool BrushStroke::finalize(DabContext& ctx, Mesh& mesh, UndoStack& stack,
         if (mesh.density.empty()) mesh.density.assign(mesh.vertex_count(), 0.5f);
         else if (mesh.density.size() < mesh.vertex_count())
             mesh.density.resize(mesh.vertex_count(), 0.5f);
-        fin_density_buf.resize(vc);
-        gpu::ticket_take(compute->gpu_dev, fin_density_tk, fin_density_buf.data(),
-                         (uint64_t)vc * sizeof(float));
-        fin_density_tk = 0;
-        for (uint32_t v : density.snap_list)
-            if (v < vc) mesh.density[v] = fin_density_buf[v];
+        land_listed(fin_density_tk, fin_density_packed, density.snap_list, fin_density_buf, mesh.density);
         gpu_density_deferred = false;
     }
 

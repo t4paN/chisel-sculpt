@@ -511,8 +511,10 @@ void ComputeState::dispatch_remesh_smooth(
     // buffers instead of 9 — see remesh_adj_csr_ssbo comment in compute.h. One-shot
     // GPU->GPU copy, not per-frame: remesh runs at drag-release, not mid-stroke.
     {
-        uint64_t off_bytes  = adjacency_offset_ssbo.size;
-        uint64_t list_bytes = adjacency_list_ssbo.size;
+        // By count, not `.size`: after a local edit the pair has room to spare
+        // (splice_adjacency), and the kernel looks for the list right behind the offsets.
+        uint64_t off_bytes  = ((uint64_t)vertex_count + 1) * sizeof(uint32_t);
+        uint64_t list_bytes = (uint64_t)tri_count * 3 * sizeof(uint32_t);
         gpu::release_buffer(remesh_adj_csr_ssbo);
         remesh_adj_csr_ssbo = gpu::create_buffer(gpu_dev, nullptr, off_bytes + list_bytes, gpu::Usage::Storage);
         gpu::copy_buffer(gpu_dev, adjacency_offset_ssbo, 0, remesh_adj_csr_ssbo, 0, off_bytes);

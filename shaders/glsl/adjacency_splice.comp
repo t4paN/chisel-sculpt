@@ -1,0 +1,56 @@
+// adjacency_splice.comp — GLSL 430 sibling of shaders/wgsl/adjacency_splice.wgsl.
+// After a local topology edit: makes the new packed vertex -> triangle table out of the
+// old one plus the lists that changed, so only those cross the bus. Every other list is
+// copied and slid along by however much the changed ones before it grew or shrank. The
+// result is word for word the table Mesh::build_adjacency makes (Mesh::splice_adjacency
+// is the CPU's twin of this), so the kernels that read it know nothing of the edit.
+//
+// edit[] = 5 words per changed vertex, ascending by id, then their new lists:
+//   [id, new start, new end, slide of what follows (two's complement), list's first word]
+// One thread per new vertex, plus one for the closing offset.
+#version 430
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 4)  readonly  buffer OldOffsetBuf { uint old_offset[]; };
+layout(std430, binding = 5)  readonly  buffer OldListBuf   { uint old_list[]; };
+layout(std430, binding = 57) readonly  buffer EditBuf      { uint edit[]; };
+layout(std430, binding = 59) writeonly buffer NewOffsetBuf { uint new_offset[]; };
+layout(std430, binding = 60) writeonly buffer NewListBuf   { uint new_list[]; };
+
+layout(std140, binding = 63) uniform Params {
+    uint changed;        // changed vertices in edit[]
+    uint vertex_count;   // vertices after the edit
+    uint list_count;     // list entries after the edit (the closing offset)
+    uint _pad;
+} P;
+
+void main() {
+    uint v = gl_GlobalInvocationID.x   // linear id: gpu::dispatch_1d may fold
+           + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    if (v > P.vertex_count) return;
+    if (v == P.vertex_count) { new_offset[v] = P.list_count; return; }
+    // Changed vertices with an id <= v.
+    uint lo = 0u;
+    uint hi = P.changed;
+    while (lo < hi) {
+        uint mid = (lo + hi) / 2u;
+        if (edit[mid * 5u] <= v) lo = mid + 1u; else hi = mid;
+    }
+    uint slide = 0u;
+    if (lo > 0u) {
+        uint e = (lo - 1u) * 5u;
+        if (edit[e] == v) {
+            uint first = edit[e + 1u];
+            uint n = edit[e + 2u] - first;
+            uint from_word = edit[e + 4u];
+            new_offset[v] = first;
+            for (uint j = 0u; j < n; j++) new_list[first + j] = edit[from_word + j];
+            return;
+        }
+        slide = edit[e + 3u];
+    }
+    uint a = old_offset[v];
+    uint b = old_offset[v + 1u];
+    new_offset[v] = a + slide;              // uint wraps, so a negative slide works too
+    for (uint j = a; j < b; j++) new_list[j + slide] = old_list[j];
+}

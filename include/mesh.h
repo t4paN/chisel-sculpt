@@ -57,6 +57,30 @@ struct ObjPart;
 // Flow and Quad flow (parked); only the CHISEL_FLOW_LINES dev hook supplies them now.
 struct FlowLine { std::vector<Vec3> pts, nrm; };
 
+// What a local topology edit did to the packed vertex -> triangle table, in the words
+// adjacency_splice.{comp,wgsl} reads: per changed vertex, ascending, [id, new start, new
+// end, slide of everything after it (two's complement), where its new list starts in
+// here], then those lists.
+struct AdjacencySplice {
+    uint32_t vc0 = 0, vc1 = 0;   // vertices before / after
+    uint32_t list1 = 0;          // list entries after
+    uint32_t changed = 0;        // vertices whose list changed
+    std::vector<uint32_t> edit;
+};
+
+// A local topology edit, for whoever keeps a copy of the mesh (the multires base, the GPU
+// buffers): enough to change the copy the same way instead of making it again. `ok` false
+// = no such record, copy the lot.
+struct TopoEdit {
+    bool ok = false;
+    uint32_t vc0 = 0, tc0 = 0, topo0 = 0;   // the mesh it was made on (topo0 = its topo_version)
+    uint32_t topo1 = 0;                     // topo_version it left: any other now = edited since, copy the lot
+    std::vector<uint32_t> slots;            // triangles rewritten or added, ascending
+    std::vector<uint32_t> verts;            // position or normal changed, new ones included
+    std::vector<uint32_t> attrs;            // colour / mask / density may have changed, new ones included
+    AdjacencySplice adj;
+};
+
 struct Mesh {
     std::vector<float> pos_x, pos_y, pos_z;   // vertex positions
     std::vector<float> norm_x, norm_y, norm_z; // vertex normals
@@ -164,6 +188,14 @@ struct Mesh {
     void expand_dirty_to_affected(const std::vector<uint32_t>& dirty_verts,
                                   std::vector<uint32_t>& affected_out);
     void build_adjacency();
+    // The same table after a local edit, for the price of the edit plus sliding the rest along.
+    // `indices` and the vertex count are already the new ones; `slots` = the triangles that
+    // changed (ascending; every slot past the shorter count is in it), `old_idx` = their 3
+    // corners before (rows of slots that didn't exist are ignored). The result is identical
+    // to build_adjacency's. False = not worth it, or the table wasn't the old mesh's: nothing
+    // written, build it.
+    bool splice_adjacency(const std::vector<uint32_t>& slots, const std::vector<uint32_t>& old_idx,
+                          uint32_t vc0, uint32_t tc0, AdjacencySplice& out);
     void compute_bounding_sphere(Vec3& center, float& radius) const;
     void build_mirror_x_map();
     // True while the mesh is still world-X symmetric to within a fraction of its

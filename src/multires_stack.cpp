@@ -410,6 +410,85 @@ void multires_stack_init_from_lock(MultiresStack& stack,
                 V, S, (V - S) / 2);
 }
 
+void multires_stack_follow_edit(MultiresStack& stack, const Mesh& mesh, int level, TopoEdit& edit) {
+    Mesh& b = stack.base;
+    // The base drops quad pairs that no longer meet (quads_clean_base), all of them maybe.
+    // One without any, under a mesh that notes some anywhere: which of them meet can't be
+    // told from the edit, so it is made again.
+    const bool base_quads = !b.quad_diag.empty();
+    bool quads_return = false;
+    if (!base_quads && mesh.quad_diag.size() == mesh.tri_count()) {
+        uint8_t noted = 0;
+        for (uint8_t k : mesh.quad_diag) noted |= (uint8_t)~k;
+        quads_return = noted != 0;
+    }
+    if (!edit.ok || edit.topo1 != mesh.topo_version || !stack.locked || !stack.disp.empty() || !stack.frames.empty()
+        || stack.base_level != level || stack.current_level != level
+        || b.vertex_count() != edit.vc0 || b.tri_count() != edit.tc0 || b.norm_x.size() != edit.vc0
+        || quads_return || (base_quads && b.quad_diag.size() != edit.tc0)
+        || (base_quads && mesh.quad_diag.size() != mesh.tri_count())
+        || !b.uv.empty() || !mesh.uv.empty() || b.texture != mesh.texture || b.normal_map != mesh.normal_map
+        || !b.map_pos.empty() || !mesh.map_pos.empty()) {
+        stack = MultiresStack{};
+        multires_stack_init_from_lock(stack, mesh, level, false);
+        edit.ok = false;
+        return;
+    }
+    const uint32_t vc = mesh.vertex_count(), tc = mesh.tri_count();
+    b.pos_x.resize(vc);  b.pos_y.resize(vc);  b.pos_z.resize(vc);
+    b.norm_x.resize(vc); b.norm_y.resize(vc); b.norm_z.resize(vc);
+    for (uint32_t v : edit.verts) {
+        b.pos_x[v] = mesh.pos_x[v];   b.pos_y[v] = mesh.pos_y[v];   b.pos_z[v] = mesh.pos_z[v];
+        b.norm_x[v] = mesh.norm_x[v]; b.norm_y[v] = mesh.norm_y[v]; b.norm_z[v] = mesh.norm_z[v];
+    }
+    b.indices.resize((size_t)tc * 3);
+    for (uint32_t t : edit.slots)
+        for (int k = 0; k < 3; k++) b.indices[(size_t)t * 3 + k] = mesh.indices[(size_t)t * 3 + k];
+    // No table: every reader of the base's builds it when it is missing (a loaded file has
+    // none either), so there is never an old one to read by mistake.
+    std::vector<uint32_t>().swap(b.vert_tri_offset);
+    std::vector<uint32_t>().swap(b.vert_tri_list);
+    if (base_quads) {
+        b.quad_diag.resize(tc);
+        for (uint32_t t : edit.slots) b.quad_diag[t] = 0xFF;
+        // Every triangle round a changed vertex: paired only while the one across its hidden
+        // edge says the same (Mesh::quad_mates' rule).
+        for (uint32_t i = 0; i < edit.adj.changed; i++) {
+            const uint32_t* w = &edit.adj.edit[(size_t)i * 5];
+            for (uint32_t j = 0; j < w[2] - w[1]; j++) {
+                const uint32_t t = edit.adj.edit[w[4] + j];
+                const uint8_t k = mesh.quad_diag[t];
+                bool paired = false;
+                if (k < 3) {
+                    const uint32_t from = mesh.indices[(size_t)t * 3 + k], to = mesh.indices[(size_t)t * 3 + (k + 1) % 3];
+                    for (uint32_t q = mesh.vert_tri_offset[from]; q < mesh.vert_tri_offset[from + 1] && !paired; q++) {
+                        const uint32_t u = mesh.vert_tri_list[q];
+                        const uint8_t l = mesh.quad_diag[u];
+                        paired = u != t && l < 3 && mesh.indices[(size_t)u * 3 + l] == to
+                              && mesh.indices[(size_t)u * 3 + (l + 1) % 3] == from;
+                    }
+                }
+                b.quad_diag[t] = paired ? k : 0xFF;
+            }
+        }
+    }
+    b.mirror_x_map.clear();
+    b.topo_version = mesh.topo_version;
+    b.invalidate_mirror_symmetry();
+    // The rest is what a fresh lock leaves.
+    stack.mirror.clear();
+    stack.midpoint_parents.clear();
+    stack.topo_cache.clear();
+    stack.base_mirror.clear();
+    stack.lock_stamp = 0;
+    stack.color = mesh.color;
+    if (!stack.color.empty()) stack.color.resize(vc, 0xFFFFFFFFu);
+    stack.mask = mesh.mask;
+    if (!stack.mask.empty()) stack.mask.resize(vc, 0.0f);
+    stack.density = mesh.density;
+    if (!stack.density.empty()) stack.density.resize(vc, 0.5f);
+}
+
 void compute_frames(const Mesh& m, std::vector<Frame>& out) {
     const uint32_t vc = m.vertex_count();
     out.resize(vc);

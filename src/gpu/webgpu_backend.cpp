@@ -640,6 +640,13 @@ void resize_buffer(Device& dev, Buffer& b, uint64_t new_size, Usage usage) {
     b.size   = new_size;
 }
 
+void grow_buffer(Device& dev, Buffer& b, uint64_t new_size, uint64_t keep, Usage usage) {
+    Buffer grown = create_buffer(dev, nullptr, new_size, usage);
+    if (b.handle && keep) copy_buffer(dev, b, 0, grown, 0, keep);
+    release_buffer(b);
+    b = grown;
+}
+
 void barrier(Device&) { /* no-op: submit ordering serialises dependent compute work */ }
 
 // ============================ Render-side seam ============================

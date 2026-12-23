@@ -1,4 +1,8 @@
 #include "scene.h"
+#include <chrono>
+#include <cstring>
+#include <cmath>
+#include <string>
 #include "renderer.h"
 #include "compute.h"
 #include "camera.h"
@@ -172,6 +176,27 @@ static void fit_paint_layers(MeshEntity& e) {
     else                   paint_layers_drop_stale(e.mesh.paint_layers, e.mesh.vertex_count());
 }
 
+void Scene::alias_working_buffers_(const Mesh& mesh) {
+    // Refresh the mask/color aliases: upload_mesh may have released+recreated
+    // vbo_mask/vbo_color (new handle on a vertex-count change — the WebGPU-correct
+    // path has no in-place resize), so the compute alias must be re-pointed here
+    // rather than cached once at startup (Step 3a).
+    compute_.mask_ssbo    = renderer_.vbo_mask;
+    if (compute_.has_color_composite() && compute_.has_dirty_args()) {
+        compute_.color_ssbo         = renderer_.ssbo_paint_layer;   // the brush paints the active layer
+        compute_.color_display_ssbo = renderer_.vbo_color;          // the composite is what's drawn
+    } else {
+        // No GPU composite: paint straight into the display buffer, as before layers.
+        // Exact while the stack is a single layer; with more, strokes show unblended
+        // until the next full refresh.
+        compute_.color_ssbo         = renderer_.vbo_color;
+        compute_.color_display_ssbo = gpu::Buffer();
+        if (mesh.paint_layers.layers.size() > 1)
+            std::printf("[paint-layers] no GPU composite: strokes on layered paint won't blend live\n");
+    }
+    compute_.density_ssbo = renderer_.vbo_density;
+}
+
 void Scene::bind_active_(uint32_t id) {
     // 1. Flush the outgoing active entity's working buffers into its own display
     //    VAO so its viewport/pick copy stays current. Its CPU mesh is already
@@ -208,24 +233,7 @@ void Scene::bind_active_(uint32_t id) {
     // Working VBOs hold the incoming entity at offset 0.
     fit_paint_layers(*in);
     renderer_.upload_mesh(in->mesh);
-    // Refresh the mask/color aliases: upload_mesh may have released+recreated
-    // vbo_mask/vbo_color (new handle on a vertex-count change — the WebGPU-correct
-    // path has no in-place resize), so the compute alias must be re-pointed here
-    // rather than cached once at startup (Step 3a).
-    compute_.mask_ssbo    = renderer_.vbo_mask;
-    if (compute_.has_color_composite() && compute_.has_dirty_args()) {
-        compute_.color_ssbo         = renderer_.ssbo_paint_layer;   // the brush paints the active layer
-        compute_.color_display_ssbo = renderer_.vbo_color;          // the composite is what's drawn
-    } else {
-        // No GPU composite: paint straight into the display buffer, as before layers.
-        // Exact while the stack is a single layer; with more, strokes show unblended
-        // until the next full refresh.
-        compute_.color_ssbo         = renderer_.vbo_color;
-        compute_.color_display_ssbo = gpu::Buffer();
-        if (in->mesh.paint_layers.layers.size() > 1)
-            std::printf("[paint-layers] no GPU composite: strokes on layered paint won't blend live\n");
-    }
-    compute_.density_ssbo = renderer_.vbo_density;
+    alias_working_buffers_(in->mesh);
     if (compute_.supported)
         compute_.upload_paint_layers(in->mesh.paint_layers, in->mesh.vertex_count());
     // Brush/pick FBO mesh.
@@ -252,6 +260,10 @@ void Scene::bind_active_(uint32_t id) {
     }
 
     bound_active_id_ = id;
+    bound_topo_ = in->mesh.topo_version;
+    bound_vc_   = in->mesh.vertex_count();
+    bound_tc_   = in->mesh.tri_count();
+    in->topo_edit = TopoEdit{};   // it is in there now
 }
 
 // ---- GPU sync ----
@@ -262,11 +274,161 @@ void Scene::sync() {
     // there is nothing to protect. Bind the active entity into the working set,
     // then refresh any inactive entity whose display VAO is stale or unbuilt.
     bind_active_(active_id_);
+    refresh_stale_displays_();
+}
+
+void Scene::refresh_stale_displays_() {
     for (auto& up : entities_) {
         if (!up || !up->alive || up->id == active_id_) continue;
         if (up->gpu.dirty || !up->gpu.vbo_pos.handle)
             { fit_paint_layers(*up); renderer_.upload_display(up->gpu, up->mesh); }
     }
+}
+
+bool Scene::sync_topology() {
+    MeshEntity* e = active_entity_();
+    if (!e) return false;
+    TopoEdit ed = std::move(e->topo_edit);
+    e->topo_edit = TopoEdit{};
+    Mesh& m = e->mesh;
+    MultiresGPU& mg = e->multires_gpu;
+    const uint32_t vc = m.vertex_count(), tc = m.tri_count();
+    // Only onto the very mesh the edit was made from, whole on the GPU and on the CPU, with
+    // nothing on it that a triangle edit doesn't carry.
+    if (!ed.ok || ed.topo1 != m.topo_version || bound_active_id_ != active_id_ || bound_topo_ != ed.topo0 || bound_vc_ != ed.vc0
+        || bound_tc_ != ed.tc0 || !compute_.has_lists() || !compute_.has_normals()
+        || mg.cpu_dirty || !mg.supported || mg.level != e->multires.base_level || !e->multires.disp.empty()
+        || mg.base_capacity < ed.vc0 || !m.paint_layers.empty() || m.has_uv() || m.texture || m.normal_map)
+        return false;
+    const auto t0 = std::chrono::steady_clock::now();
+
+    // Room first. Growing makes new buffers with the old contents, so the aliases move.
+    if (renderer_.grow_working(vc, tc, ed.vc0, ed.tc0)) alias_working_buffers_(m);
+    mg.grow_base(vc, ed.vc0);
+
+    static std::vector<uint32_t> words;
+    auto put = [&](uint32_t i, float f) { std::memcpy(&words[i], &f, sizeof f); };
+    const uint32_t nv = (uint32_t)ed.verts.size();
+    words.resize((size_t)nv * 3);
+    compute_.scatter_begin(ed.verts.data(), nv);
+    for (uint32_t i = 0; i < nv; i++) {
+        const uint32_t v = ed.verts[i];
+        put(i*3, m.pos_x[v]); put(i*3+1, m.pos_y[v]); put(i*3+2, m.pos_z[v]);
+    }
+    compute_.scatter_write(renderer_.vbo_pos, 3, words.data());
+    compute_.scatter_write(mg.base_ssbo, 3, nullptr);      // no levels: the base is the surface
+    for (uint32_t i = 0; i < nv; i++) {
+        const uint32_t v = ed.verts[i];
+        put(i*3, m.norm_x[v]); put(i*3+1, m.norm_y[v]); put(i*3+2, m.norm_z[v]);
+    }
+    compute_.scatter_write(renderer_.vbo_norm, 3, words.data());
+
+    const uint32_t na = (uint32_t)ed.attrs.size();
+    if (na) {
+        words.resize(na);
+        compute_.scatter_begin(ed.attrs.data(), na);
+        for (uint32_t i = 0; i < na; i++) put(i, ed.attrs[i] < m.mask.size() ? m.mask[ed.attrs[i]] : 0.0f);
+        compute_.scatter_write(renderer_.vbo_mask, 1, words.data());
+        for (uint32_t i = 0; i < na; i++) put(i, ed.attrs[i] < m.density.size() ? m.density[ed.attrs[i]] : 0.5f);
+        compute_.scatter_write(renderer_.vbo_density, 1, words.data());
+        // No layers here (checked above): the active one is Mesh::color, and it shows as it is.
+        for (uint32_t i = 0; i < na; i++) words[i] = ed.attrs[i] < m.color.size() ? m.color[ed.attrs[i]] : 0xFFFFFFFFu;
+        compute_.scatter_write(renderer_.ssbo_paint_layer, 1, words.data());
+        for (uint32_t i = 0; i < na; i++) words[i] = paint_composite_vertex(m.paint_layers, m.color, ed.attrs[i]);
+        compute_.scatter_write(renderer_.vbo_color, 1, words.data());
+        renderer_.color_writes++;
+    }
+
+    const uint32_t nt = (uint32_t)ed.slots.size();
+    words.resize((size_t)nt * 3);
+    for (uint32_t i = 0; i < nt; i++)
+        for (uint32_t k = 0; k < 3; k++) words[i*3+k] = m.indices[(size_t)ed.slots[i]*3+k];
+    compute_.scatter_begin(ed.slots.data(), nt);
+    compute_.scatter_write(renderer_.ebo, 3, words.data());
+
+    if (!compute_.splice_adjacency(ed.adj))
+        compute_.upload_adjacency(m.vert_tri_offset.data(), (uint32_t)m.vert_tri_offset.size(),
+                                  m.vert_tri_list.data(), (uint32_t)m.vert_tri_list.size());
+
+    // What bind_active_ does besides: the layer table's vertex count, the wireframe, the
+    // pick pass's count, the accumulation buffer.
+    compute_.upload_paint_layers(m.paint_layers, vc);
+    renderer_.invalidate_debug_mesh();
+    renderer_.upload_screen_mesh(m);
+    compute_.ensure_accum_buffer(vc);
+    bound_topo_ = m.topo_version; bound_vc_ = vc; bound_tc_ = tc;
+    refresh_stale_displays_();
+    std::printf("[topo-sync] sent %u verts, %u attributes, %u tris, %u lists (%.0f KB) in %.1f ms\n",
+                nv, na, nt, ed.adj.changed,
+                (nv * 28.0 + na * 20.0 + nt * 16.0 + ed.adj.edit.size() * 4.0) / 1024.0,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+#ifndef __EMSCRIPTEN__
+    static const bool check = std::getenv("CHISEL_TOPO_CHECK") != nullptr;
+    if (check) check_gpu_copy_();
+#endif
+    return true;
+}
+
+// CHISEL_TOPO_CHECK=1 (native, blocking): read every buffer a local edit touched back whole
+// and hold it against what a full upload of the CPU mesh would have put there, and the CPU
+// side against a rebuild. Bits must match, normals only to float noise: the vertices no edit
+// reached keep the ones the brush kernels computed.
+void Scene::check_gpu_copy_() {
+    MeshEntity* e = active_entity_();
+    if (!e) return;
+    Mesh& m = e->mesh;
+    const uint32_t vc = m.vertex_count(), tc = m.tri_count();
+    std::vector<uint32_t> got;
+    std::string bad;
+    auto differ = [&](const char* name, const gpu::Buffer& b, size_t words, auto want) {
+        got.assign(words, 0);
+        if (b.size < words * 4) { bad += std::string(" ") + name + "(too small)"; return; }
+        gpu::read_buffer(compute_.gpu_dev, b, 0, words * 4, got.data());
+        size_t n = 0, first = 0;
+        for (size_t i = 0; i < words; i++) if (got[i] != want(i)) { if (!n) first = i; n++; }
+        if (n) bad += std::string(" ") + name + "(" + std::to_string(n) + " words, first " + std::to_string(first) + ")";
+    };
+    auto bits = [](float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; };
+    auto pos = [&](size_t i) { const size_t v = i / 3; return bits(i % 3 == 0 ? m.pos_x[v] : i % 3 == 1 ? m.pos_y[v] : m.pos_z[v]); };
+    differ("positions", renderer_.vbo_pos, (size_t)vc * 3, pos);
+    differ("base", e->multires_gpu.base_ssbo, (size_t)vc * 3, pos);
+    differ("triangles", renderer_.ebo, (size_t)tc * 3, [&](size_t i) { return m.indices[i]; });
+    differ("mask", renderer_.vbo_mask, vc, [&](size_t i) { return bits(i < m.mask.size() ? m.mask[i] : 0.0f); });
+    differ("density", renderer_.vbo_density, vc, [&](size_t i) { return bits(i < m.density.size() ? m.density[i] : 0.5f); });
+    differ("colour", renderer_.ssbo_paint_layer, vc, [&](size_t i) { return i < m.color.size() ? m.color[i] : 0xFFFFFFFFu; });
+    differ("shown colour", renderer_.vbo_color, vc, [&](size_t i) { return paint_composite_vertex(m.paint_layers, m.color, (uint32_t)i); });
+    differ("adjacency offsets", compute_.adjacency_offset_ssbo, (size_t)vc + 1, [&](size_t i) { return m.vert_tri_offset[i]; });
+    differ("adjacency list", compute_.adjacency_list_ssbo, (size_t)tc * 3, [&](size_t i) { return m.vert_tri_list[i]; });
+    Mesh full = m;
+    full.build_adjacency();
+    full.recompute_normals();
+    if (full.vert_tri_offset != m.vert_tri_offset || full.vert_tri_list != m.vert_tri_list) bad += " CPU-adjacency";
+    double worst_cpu = 0.0, worst_gpu = 0.0;
+    std::vector<float> gn((size_t)vc * 3);
+    gpu::read_buffer(compute_.gpu_dev, renderer_.vbo_norm, 0, gn.size() * 4, gn.data());
+    for (uint32_t v = 0; v < vc; v++) {
+        const float f[3] = { full.norm_x[v], full.norm_y[v], full.norm_z[v] };
+        const float c[3] = { m.norm_x[v], m.norm_y[v], m.norm_z[v] };
+        for (int k = 0; k < 3; k++) {
+            worst_cpu = std::max(worst_cpu, (double)std::fabs(f[k] - c[k]));
+            worst_gpu = std::max(worst_gpu, (double)std::fabs(f[k] - gn[(size_t)v * 3 + k]));
+        }
+    }
+    MultiresStack fresh;
+    multires_stack_init_from_lock(fresh, m, e->multires.base_level, false);
+    const Mesh &b = e->multires.base, &w = fresh.base;
+    const bool no_pairs = w.quad_diag.empty()
+        && std::all_of(b.quad_diag.begin(), b.quad_diag.end(), [](uint8_t q) { return q == 0xFF; });
+    if (b.pos_x != w.pos_x || b.pos_y != w.pos_y || b.pos_z != w.pos_z) bad += " CPU-base-positions";
+    if (b.indices != w.indices) bad += " CPU-base-triangles";
+    if (b.quad_diag != w.quad_diag && !no_pairs) bad += " CPU-base-quads";
+    // The base's normals aren't checked: a pen-up refreshes only the mesh's, and whoever
+    // builds a level from the base computes them again first (a loaded file's are zero).
+    if (e->multires.color != fresh.color) bad += " CPU-base-colour";
+    if (e->multires.mask != fresh.mask) bad += " CPU-base-mask";
+    if (e->multires.density != fresh.density) bad += " CPU-base-density";
+    std::printf("[topo-check] %u v %u t: %s%s | normals off by at most %.2g (CPU), %.2g (GPU)\n", vc, tc,
+                bad.empty() ? "all buffers match a full upload" : "MISMATCH:", bad.c_str(), worst_cpu, worst_gpu);
 }
 
 void Scene::sync_partial_entity(uint32_t eid,

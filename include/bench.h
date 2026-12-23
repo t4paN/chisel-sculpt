@@ -41,9 +41,16 @@ void split_to(Split s);
 // from two builds or two settings compare like for like. Then it releases, lets the
 // stroke settle and closes the window (pair with CHISEL_PERF=1 for the report). The
 // pointer goes through the real input callbacks. Brushes: draw clay inflate crease
-// pinch smooth move. Keep the real mouse off the window while it runs.
+// pinch smooth move mask paint density. Keep the real mouse off the window while it runs.
+// Several steps, separated by ';', run one after another in one session, each stroke
+// starting where the last one ended; "undo", "redo", "mirror" (on/off), "up" and "down"
+// (subdivision level) and "remesh" are steps too:
+//   "draw:40:20:60;mask:40:20:60;undo;redo". CHISEL_AUTO_STROKE_HASH=1 prints what the
+// mesh is after every step (positions, triangles, colour, mask, density), so undo and
+// redo can be checked over a mixed session, and two builds against each other.
 void auto_stroke_tick(InputState& in, GLFWwindow* w);   // after glfwPollEvents
 bool auto_stroke_running();
+int  auto_stroke_steps_done(); // steps finished and settled so far
 bool auto_stroke_done();      // the stroke ran and settled; the window closes after this frame
 void shutdown();      // print the summary, close the CSV
 

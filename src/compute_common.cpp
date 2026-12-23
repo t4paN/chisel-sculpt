@@ -235,6 +235,7 @@ void ComputeState::cleanup() {
     gpu::release_buffer(norm_src_region_ubo);
     gpu::release_buffer(norm_list_region_ubo);
     gpu::release_buffer(norm_mark_ssbo);
+    release_lists();
     gpu::release_compute_pipeline(touched_fold_pipeline);
     gpu::release_buffer(touched_fold_ubo);
     gpu::release_buffer(touched_region_ubo);

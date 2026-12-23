@@ -1,9 +1,11 @@
 #include "multires_gpu.h"
 #include "multires_stack.h"
+#include "compute.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 // Coalesce an unsorted vert-ID list into contiguous runs, bridging gaps <= GAP.
 // Same rationale as brush.cpp's banded readback: mirror twins and remesh scatter
@@ -66,6 +68,13 @@ void MultiresGPU::ensure(uint32_t vertex_count, uint32_t base_vertex_count) {
                         (uint64_t)base_vertex_count * 3 * sizeof(float), gpu::Usage::Storage);
         base_capacity = base_vertex_count;
     }
+}
+
+void MultiresGPU::grow_base(uint32_t base_vertex_count, uint32_t keep) {
+    if (!supported || !dev || base_capacity >= base_vertex_count) return;
+    base_capacity = gpu::grown_rows(base_vertex_count, base_capacity, 3 * sizeof(float));
+    gpu::grow_buffer(*dev, base_ssbo, (uint64_t)base_capacity * 3 * sizeof(float),
+                     (uint64_t)keep * 3 * sizeof(float), gpu::Usage::Storage);
 }
 
 void MultiresGPU::upload_level(const MultiresStack& stack, int abs_level,
@@ -162,9 +171,9 @@ void MultiresGPU::snapshot_positions(const gpu::Buffer& pos_vbo, uint32_t vertex
     // ComputeState::snapshot_stroke_normals.
     if (snap_pos_capacity < vertex_count || !snap_pos_ssbo.handle) {
         gpu::release_buffer(snap_pos_ssbo);
+        snap_pos_capacity = gpu::grown_rows(vertex_count, snap_pos_capacity, 3 * sizeof(float));
         snap_pos_ssbo = gpu::create_buffer(*dev, nullptr,
-                            (uint64_t)vertex_count * 3 * sizeof(float), gpu::Usage::Storage);
-        snap_pos_capacity = vertex_count;
+                            (uint64_t)snap_pos_capacity * 3 * sizeof(float), gpu::Usage::Storage);
     }
 
     gpu::copy_buffer(*dev, pos_vbo, 0, snap_pos_ssbo, 0,
@@ -204,13 +213,13 @@ void MultiresGPU::ensure_stale(uint32_t vertex_count) {
         std::printf("[mgpu] TRIPWIRE: stale list regrown with ids pending — dropped\n");
     gpu::release_buffer(stale_mark_ssbo);
     gpu::release_buffer(stale_list_ssbo);
-    stale_mark_ssbo = gpu::create_buffer(*dev, nullptr, (uint64_t)vertex_count * sizeof(uint32_t),
+    stale_capacity = gpu::grown_rows(vertex_count, stale_capacity, sizeof(uint32_t));
+    stale_mark_ssbo = gpu::create_buffer(*dev, nullptr, (uint64_t)stale_capacity * sizeof(uint32_t),
                                          gpu::Usage::Storage);
-    stale_list_ssbo = gpu::create_buffer(*dev, nullptr, ((uint64_t)vertex_count + 2) * sizeof(uint32_t),
+    stale_list_ssbo = gpu::create_buffer(*dev, nullptr, ((uint64_t)stale_capacity + 2) * sizeof(uint32_t),
                                          gpu::Usage::Storage);
     gpu::clear_buffer(*dev, stale_mark_ssbo, 0);
     gpu::clear_buffer(*dev, stale_list_ssbo, 0);
-    stale_capacity = vertex_count;
     stale_stamp = 1;
     stale_vc = vertex_count;
     stale_pending = false;
@@ -223,9 +232,12 @@ void MultiresGPU::ensure_stale(uint32_t vertex_count) {
 static void pull_stale_list(MultiresGPU& m, uint32_t vertex_count) {
     if (!m.stale_pending || !m.stale_list_ssbo.handle) return;
     m.stale_pending = false;
-    uint32_t header[2] = { 0, 0 };
-    gpu::read_buffer(*m.dev, m.stale_list_ssbo, 0, sizeof(header), header);
-    uint32_t n = header[1];
+    // The header with the first ids behind it: a stroke's list fits, and every blocking
+    // read is a full round trip to the GPU, whatever its size.
+    static std::vector<uint32_t> head;
+    head.resize(std::min<size_t>((size_t)m.stale_capacity + 2, 2u + (1u << 16)));
+    gpu::read_buffer(*m.dev, m.stale_list_ssbo, 0, (uint64_t)head.size() * sizeof(uint32_t), head.data());
+    uint32_t n = head[1];
     if (n > m.stale_capacity) n = m.stale_capacity;
     if (m.stale_vc != vertex_count) {
         std::printf("[mgpu] TRIPWIRE: stale list holds %u ids for %u verts, mesh has %u — "
@@ -233,8 +245,11 @@ static void pull_stale_list(MultiresGPU& m, uint32_t vertex_count) {
         n = 0;
     }
     static std::vector<uint32_t> ids;
+    const uint32_t have = std::min(n, (uint32_t)head.size() - 2);
+    ids.assign(head.begin() + 2, head.begin() + 2 + have);
+    m.mark_cpu_dirty(ids);
     constexpr uint32_t kChunk = 1u << 20;
-    for (uint32_t off = 0; off < n; off += kChunk) {
+    for (uint32_t off = have; off < n; off += kChunk) {
         const uint32_t c = std::min(kChunk, n - off);
         ids.resize(c);
         gpu::read_buffer(*m.dev, m.stale_list_ssbo, (uint64_t)(2 + off) * sizeof(uint32_t),
@@ -285,23 +300,57 @@ void MultiresGPU::materialize_cpu(MultiresStack& stack, Mesh& mesh, const gpu::B
         runs.resize(w + 1);
     }
 
+    // Scattered ids can still drag most of the mesh along (a dyntopo stroke's new verts
+    // sit at the end of the buffers, its old ones anywhere): when the chunks are mostly
+    // bystanders, have the GPU pack the stale verts instead. Position and storage layer
+    // come down together, one round trip for both.
+    const bool at_base = level == stack.base_level;
+    const int  layer_k = level - stack.base_level - 1;
+    const bool has_layer = at_base || (layer_k >= 0 && layer_k < (int)stack.disp.size());
+    const uint32_t vcount = mesh.vertex_count();
+    uint64_t span = 0;
+    for (const Run& r : runs) span += r.count;
+    static std::vector<uint32_t> packed;
+    bool gathered = false;
+    if (lists && lists->has_lists() && vbo_pos.handle && has_layer && !dirty_verts.empty()
+        && ComputeState::list_is_sparse(n_dirty, span)
+        && *std::max_element(dirty_verts.begin(), dirty_verts.end())
+               < (at_base ? std::min(vcount, stack.base.vertex_count())
+                          : (uint32_t)std::min<size_t>(vcount, stack.disp[layer_k].size()))) {
+        packed.resize(n_dirty * 6);
+        const ComputeState::GatherSource srcs[2] = { { &vbo_pos, 3 }, { at_base ? &base_ssbo : &disp_ssbo, 3 } };
+        gathered = lists->gather_read(srcs, 2, dirty_verts.data(), (uint32_t)n_dirty, packed.data());
+    }
+    // Packed values are raw words: element i of source s, component c.
+    auto word = [&](int s, size_t i, int c) {
+        float f;
+        std::memcpy(&f, &packed[(s * n_dirty + i) * 3 + c], sizeof f);
+        return f;
+    };
+
     // Surface sync (2c-i): pull the working VBO positions back into mesh.pos for the
     // same runs — the GPU brush wrote the VBO in place and the pen-up readback no
     // longer copies it down (2c-iv), so the live surface readers need it here.
     // mesh.pos is SOA, the VBO is interleaved float3, so de-interleave per run.
     if (vbo_pos.handle) {
-        static std::vector<float> pos_scratch;
-        uint32_t vcount = mesh.vertex_count();
-        for (const Run& r : runs) {
-            if (r.first + r.count > vcount) continue;
-            pos_scratch.resize((size_t)r.count * 3);
-            gpu::read_buffer(*dev, vbo_pos, (uint64_t)r.first * 3 * sizeof(float),
-                             (uint64_t)r.count * 3 * sizeof(float), pos_scratch.data());
-            for (uint32_t i = 0; i < r.count; i++) {
-                uint32_t v = r.first + i;
-                mesh.pos_x[v] = pos_scratch[i*3+0];
-                mesh.pos_y[v] = pos_scratch[i*3+1];
-                mesh.pos_z[v] = pos_scratch[i*3+2];
+        if (gathered) {
+            for (size_t i = 0; i < n_dirty; i++) {
+                const uint32_t v = dirty_verts[i];
+                mesh.pos_x[v] = word(0, i, 0); mesh.pos_y[v] = word(0, i, 1); mesh.pos_z[v] = word(0, i, 2);
+            }
+        } else {
+            static std::vector<float> pos_scratch;
+            for (const Run& r : runs) {
+                if (r.first + r.count > vcount) continue;
+                pos_scratch.resize((size_t)r.count * 3);
+                gpu::read_buffer(*dev, vbo_pos, (uint64_t)r.first * 3 * sizeof(float),
+                                 (uint64_t)r.count * 3 * sizeof(float), pos_scratch.data());
+                for (uint32_t i = 0; i < r.count; i++) {
+                    uint32_t v = r.first + i;
+                    mesh.pos_x[v] = pos_scratch[i*3+0];
+                    mesh.pos_y[v] = pos_scratch[i*3+1];
+                    mesh.pos_z[v] = pos_scratch[i*3+2];
+                }
             }
         }
 
@@ -315,7 +364,16 @@ void MultiresGPU::materialize_cpu(MultiresStack& stack, Mesh& mesh, const gpu::B
         mesh.recompute_normals_partial(dirty_verts);
     }
 
-    if (level == stack.base_level) {
+    if (gathered && at_base) {
+        for (size_t i = 0; i < n_dirty; i++) {
+            const uint32_t v = dirty_verts[i];
+            stack.base.pos_x[v] = word(1, i, 0); stack.base.pos_y[v] = word(1, i, 1); stack.base.pos_z[v] = word(1, i, 2);
+        }
+    } else if (gathered) {
+        std::vector<Vec3>& disp = stack.disp[layer_k];
+        for (size_t i = 0; i < n_dirty; i++)
+            disp[dirty_verts[i]] = { word(1, i, 0), word(1, i, 1), word(1, i, 2) };
+    } else if (level == stack.base_level) {
         static std::vector<float> scratch;
         for (const Run& r : runs) {
             if (r.first + r.count > stack.base.vertex_count()) continue;
@@ -352,8 +410,8 @@ void MultiresGPU::materialize_cpu(MultiresStack& stack, Mesh& mesh, const gpu::B
     if (n_dirty >= 100000) {
         double ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t0).count();
-        std::printf("[mgpu] materialize: %zu verts in %zu runs, %.1f ms\n",
-                    n_dirty, runs.size(), ms);
+        std::printf("[mgpu] materialize: %zu verts %s %zu runs, %.1f ms\n",
+                    n_dirty, gathered ? "packed from" : "in", runs.size(), ms);
     }
 }
 

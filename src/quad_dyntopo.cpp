@@ -3795,9 +3795,15 @@ bool after_stroke_write(Cache& c, ::Mesh& m, uint32_t entity, const std::vector<
     return true;
 }
 
-void topo_patch_apply(::Mesh& m, const TopoPatch& p, bool forward) {
+void topo_patch_apply(::Mesh& m, const TopoPatch& p, bool forward, ::TopoEdit* edit) {
     const uint32_t vc = forward ? p.vc1 : p.vc0;
     const uint32_t tc = forward ? p.tc1 : p.tc0;
+    ::TopoEdit local_edit;
+    ::TopoEdit& ed = edit ? *edit : local_edit;
+    ed = ::TopoEdit{};
+    ed.vc0 = m.vertex_count(); ed.tc0 = m.tri_count(); ed.topo0 = m.topo_version;
+    // Normals as they are now must be the whole mesh's; an imported normal map's own are put back by the full pass only.
+    const bool local = m.norm_x.size() == ed.vc0 && m.map_pos.empty();
     const auto& idx = forward ? p.idx1 : p.idx0;
     const auto& qd = forward ? p.qd1 : p.qd0;
     m.indices.resize(3 * size_t(std::max(p.tc0, p.tc1)));
@@ -3815,9 +3821,11 @@ void topo_patch_apply(::Mesh& m, const TopoPatch& p, bool forward) {
         const uint32_t v = p.moved[k];
         m.pos_x[v] = mp[3 * k]; m.pos_y[v] = mp[3 * k + 1]; m.pos_z[v] = mp[3 * k + 2];
     }
-    if (!m.color.empty()) m.color.resize(vc);
-    if (!m.mask.empty()) m.mask.resize(vc);
-    if (!m.density.empty()) m.density.resize(vc);
+    // With what an unpainted vertex has: the patch notes no colour when it was made before
+    // the first paint stroke, and a redo can bring it onto a mesh that has the array now.
+    if (!m.color.empty()) m.color.resize(vc, 0xFFFFFFFFu);
+    if (!m.mask.empty()) m.mask.resize(vc, 0.0f);
+    if (!m.density.empty()) m.density.resize(vc, 0.5f);
     if (forward) {
         for (uint32_t v = p.vc0; v < p.vc1; ++v) {
             const size_t k = v - p.vc0;
@@ -3838,7 +3846,24 @@ void topo_patch_apply(::Mesh& m, const TopoPatch& p, bool forward) {
             if (k < rd.size() && v < m.density.size()) m.density[v] = rd[k];
         }
     }
-    finish_topology(m);
+    if (!local || !m.splice_adjacency(p.slots, forward ? p.idx0 : p.idx1, ed.vc0, ed.tc0, ed.adj)) {
+        finish_topology(m);
+        return;
+    }
+    m.norm_x.resize(vc); m.norm_y.resize(vc); m.norm_z.resize(vc);
+    m.mirror_x_map.clear();
+    std::vector<uint32_t> dn;
+    dn.reserve(ed.adj.changed + p.moved.size());
+    for (uint32_t i = 0; i < ed.adj.changed; ++i) dn.push_back(ed.adj.edit[5 * size_t(i)]);
+    for (uint32_t v : p.moved) if (v < vc) dn.push_back(v);   // twice in it does no harm
+    m.recompute_normals_partial(dn, &ed.verts);
+    m.invalidate_mirror_symmetry();
+    for (uint32_t sl : p.slots) if (sl < tc) ed.slots.push_back(sl);
+    for (uint32_t v : p.reused) if (v < std::min(vc, ed.vc0)) ed.attrs.push_back(v);
+    for (uint32_t v = ed.vc0; v < vc; ++v) ed.attrs.push_back(v);
+    std::sort(ed.attrs.begin(), ed.attrs.end()); ed.attrs.erase(std::unique(ed.attrs.begin(), ed.attrs.end()), ed.attrs.end());
+    ed.topo1 = m.topo_version;
+    ed.ok = true;
 }
 
 }  // namespace quad_dyntopo

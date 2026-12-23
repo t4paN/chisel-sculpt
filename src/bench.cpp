@@ -343,9 +343,13 @@ namespace {
 struct AutoStroke {
     enum { UNREAD, OFF, WAIT, STROKE, SETTLE, DONE } st = UNREAD;
     BrushType brush = BrushType::CREASE;
+    bool density = false;  // brush PAINT aimed at the density field
     float size = 20.0f, speed = 40.0f;
     int frames = 300, wait = 120, n = 0;
     double walked = 0.0;   // arc length so far, px
+    std::vector<std::string> steps;   // the spec, split at ';'
+    size_t step = 0;                  // the one running
+    char act = 0;                     // this step is no stroke: 'u'ndo 'r'edo 'm'irror '+' '-' (level) '/' (Remesh)
 };
 AutoStroke AS;
 
@@ -376,26 +380,52 @@ bool auto_stroke_running() { return AS.st == AutoStroke::WAIT || AS.st == AutoSt
 
 bool auto_stroke_done() { return AS.st == AutoStroke::DONE; }
 
+int auto_stroke_steps_done() { return AS.st == AutoStroke::DONE ? (int)AS.steps.size() : (int)AS.step; }
+
+// Load step AS.step. False = not a step anyone knows.
+static bool auto_step_load() {
+    const std::string& e = AS.steps[AS.step];
+    char name[16] = {};
+    std::sscanf(e.c_str(), "%15[a-z]", name);
+    AS.act = !std::strcmp(name, "undo") ? 'u' : !std::strcmp(name, "redo") ? 'r'
+           : !std::strcmp(name, "mirror") ? 'm' : !std::strcmp(name, "up") ? '+'
+           : !std::strcmp(name, "down") ? '-' : !std::strcmp(name, "remesh") ? '/' : 0;
+    AS.n = 0;
+    if (std::getenv("CHISEL_AUTO_STROKE_LINE")) AS.walked = 0.0;   // every step drags the same line
+    AS.density = !std::strcmp(name, "density");
+    int wait = AS.step ? 10 : AS.wait;
+    if (!AS.act) {
+        std::sscanf(e.c_str(), "%*[a-z]:%f:%f:%d:%d", &AS.size, &AS.speed, &AS.frames, &wait);
+        static const struct { const char* n; BrushType b; } kNames[] = {
+            {"draw", BrushType::DRAW},   {"clay", BrushType::CLAY},   {"inflate", BrushType::INFLATE},
+            {"crease", BrushType::CREASE}, {"pinch", BrushType::PINCH}, {"smooth", BrushType::SMOOTH},
+            {"move", BrushType::MOVE}, {"mask", BrushType::MASK}, {"paint", BrushType::PAINT},
+            {"density", BrushType::PAINT}};
+        bool found = false;
+        for (const auto& k : kNames) if (!std::strcmp(name, k.n)) { AS.brush = k.b; found = true; }
+        if (!found) { std::printf("[auto-stroke] unknown brush '%s'\n", name); return false; }
+        std::printf("[auto-stroke] %s, %.0f px, %.0f px/frame, %d frames after %d\n",
+                    name, AS.size, AS.speed, AS.frames, wait);
+    } else {
+        std::printf("[auto-stroke] %s\n", name);
+    }
+    AS.wait = wait;
+    return true;
+}
+
 void auto_stroke_tick(InputState& in, GLFWwindow* w) {
     if (AS.st == AutoStroke::UNREAD) {
         AS.st = AutoStroke::OFF;
         const char* e = std::getenv("CHISEL_AUTO_STROKE");
         if (!e || !*e) return;
-        char name[16] = {};
-        float size = AS.size, speed = AS.speed;
-        int frames = AS.frames, wait = AS.wait;
-        std::sscanf(e, "%15[a-z]:%f:%f:%d:%d", name, &size, &speed, &frames, &wait);
-        static const struct { const char* n; BrushType b; } kNames[] = {
-            {"draw", BrushType::DRAW},   {"clay", BrushType::CLAY},   {"inflate", BrushType::INFLATE},
-            {"crease", BrushType::CREASE}, {"pinch", BrushType::PINCH}, {"smooth", BrushType::SMOOTH},
-            {"move", BrushType::MOVE}};
-        bool found = false;
-        for (const auto& k : kNames) if (!std::strcmp(name, k.n)) { AS.brush = k.b; found = true; }
-        if (!found) { std::printf("[auto-stroke] unknown brush '%s'\n", name); return; }
-        AS.size = size; AS.speed = speed; AS.frames = frames; AS.wait = wait;
+        for (const char* c = e; *c;) {
+            const char* end = std::strchr(c, ';');
+            const size_t len = end ? size_t(end - c) : std::strlen(c);
+            if (len) AS.steps.emplace_back(c, len);
+            c += len + (end ? 1 : 0);
+        }
+        if (AS.steps.empty() || !auto_step_load()) return;
         AS.st = AutoStroke::WAIT;
-        std::printf("[auto-stroke] %s, %.0f px, %.0f px/frame, %d frames after %d\n",
-                    name, size, speed, frames, wait);
     }
     if (!auto_stroke_running()) return;
     in.wake_requested = true;   // the idle skip would otherwise park the loop between events
@@ -403,15 +433,26 @@ void auto_stroke_tick(InputState& in, GLFWwindow* w) {
     switch (AS.st) {
     case AutoStroke::WAIT:
         // Park the pointer on the start point first, so the press sees on_model.
-        auto_point(w, 0.0, x, y);
+        auto_point(w, AS.walked, x, y);
         input_inject_cursor(w, x, y);
         if (AS.wait == 20) {   // a beat before the press: scripts take their "before" shot here
             std::printf("[auto-stroke] armed\n");
             std::fflush(stdout);
         }
         if (--AS.wait > 0) break;
+        if (AS.act) {
+            if (AS.act == 'm') in.mirror_x = !in.mirror_x;
+            else if (AS.act == '/') in.remesh_confirmed = in.remesh_requested = true;
+            else if (AS.act == '+' || AS.act == '-') {
+                in.level_switch_delta = AS.act == '+' ? 1 : -1;
+                in.subdiv_confirmed = true;
+            } else (AS.act == 'u' ? in.undo_requested : in.redo_requested) = true;
+            AS.st = AutoStroke::SETTLE;
+            break;
+        }
         in.interaction_mode = InputState::InteractionMode::EDIT;
         in.switch_brush(AS.brush);
+        if (AS.brush == BrushType::PAINT) in.paint_target_density = AS.density;
         in.brush_size = AS.size;
         input_inject_left(w, true);
         std::printf("[auto-stroke] down at %.0f,%.0f (on model: %d)\n", x, y, (int)in.on_model);
@@ -434,7 +475,13 @@ void auto_stroke_tick(InputState& in, GLFWwindow* w) {
         break;
     }
     case AutoStroke::SETTLE:
-        if (++AS.n >= 60) {   // pen-up reconcile and readbacks land
+        if (AS.act == '/' && (in.remesh_requested || in.remesh_in_progress)) { AS.n = 0; break; }
+        if (++AS.n >= (AS.act ? 15 : 60)) {   // pen-up reconcile and readbacks land
+            if (AS.step + 1 < AS.steps.size()) {
+                ++AS.step;
+                AS.st = auto_step_load() ? AutoStroke::WAIT : AutoStroke::DONE;
+                break;
+            }
             AS.st = AutoStroke::DONE;
             // CHISEL_AUTO_STROKE_HOLD=1: stay open for an "after" screenshot; the
             // script closes the window itself.

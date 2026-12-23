@@ -292,7 +292,7 @@ bool UndoStack::apply(UndoEntry& e, MeshEntity& ent, Scene& scene, bool forward)
         bring_to_pose(e, scene);     // moved, turned or scaled in Object mode since: the patch goes along
         const quad_dyntopo::TopoPatch& p = *e.topo;
         const bool keep_ref = p.has_ref && ent.dyn_ref.fits(ent.mesh);
-        quad_dyntopo::topo_patch_apply(ent.mesh, p, forward);
+        quad_dyntopo::topo_patch_apply(ent.mesh, p, forward, &ent.topo_edit);
         if (keep_ref) {
             std::vector<float>& ref = ent.dyn_ref.ref;
             const std::vector<float>& old = forward ? p.ref1 : p.ref0;
@@ -305,8 +305,7 @@ bool UndoStack::apply(UndoEntry& e, MeshEntity& ent, Scene& scene, bool forward)
         }
         // No levels when the patch was made, none now: the base is the mesh.
         const int level = ent.multires.base_level;
-        ent.multires = MultiresStack{};
-        multires_stack_init_from_lock(ent.multires, ent.mesh, level, false);   // pairs: on demand
+        multires_stack_follow_edit(ent.multires, ent.mesh, level, ent.topo_edit);   // pairs: on demand
         topo_applied = true;
         return false;
     }

@@ -49,6 +49,7 @@ void ensure_vcount_ubo(ComputeState& cs) {
 
 void ComputeState::ensure_accum_buffer(uint32_t vertex_count) {
     if (accum_ssbo.handle && accum_vertex_count >= vertex_count) return;
+    vertex_count = gpu::grown_rows(vertex_count, accum_vertex_count, 4 * sizeof(uint32_t));
     uint64_t size = (uint64_t)vertex_count * 4 * sizeof(uint32_t);
     gpu::release_buffer(accum_ssbo);
     accum_ssbo = gpu::create_buffer(gpu_dev, nullptr, size, gpu::Usage::Storage);
@@ -106,10 +107,10 @@ void ComputeState::snapshot_stroke_normals(const gpu::Buffer& norm_vbo, uint32_t
     // Working buffer holds only the active entity at offset 0 — copy [0, vertex_count).
     if (stroke_norm_capacity < vertex_count || !stroke_norm_ssbo.handle) {
         gpu::release_buffer(stroke_norm_ssbo);
+        stroke_norm_capacity = gpu::grown_rows(vertex_count, stroke_norm_capacity, 3 * sizeof(float));
         stroke_norm_ssbo = gpu::create_buffer(gpu_dev, nullptr,
-                                              (uint64_t)vertex_count * 3 * sizeof(float),
+                                              (uint64_t)stroke_norm_capacity * 3 * sizeof(float),
                                               gpu::Usage::Storage);
-        stroke_norm_capacity = vertex_count;
     }
     uint64_t byte_size = (uint64_t)vertex_count * 3 * sizeof(float);
     gpu::copy_buffer(gpu_dev, norm_vbo, 0, stroke_norm_ssbo, 0, byte_size);

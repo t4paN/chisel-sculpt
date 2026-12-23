@@ -320,6 +320,20 @@ void copy_buffer(Device&, const Buffer& src, uint64_t src_off,
 // handle must be rebuilt by the caller; on GL the handle is preserved.
 void resize_buffer(Device&, Buffer& b, uint64_t new_size, Usage usage);
 
+// Rows to allocate for a grow-only buffer that has room for `have` and must hold `need`.
+// A first size, or a jump, is taken as asked; a small step up is a mesh being refined
+// stroke by stroke (dyntopo), so it gets an eighth more and the next strokes find room.
+inline uint32_t grown_rows(uint32_t need, uint32_t have, uint64_t bytes_per_row) {
+    if (have == 0 || need <= have || need - have > have / 4) return need;
+    const uint64_t most = device_limits().max_storage_binding_size / bytes_per_row - 16;   // 16: a list's header words
+    const uint64_t roomy = (uint64_t)need + need / 8 + 1024;
+    return (uint32_t)(roomy < most ? roomy : (need < most ? most : need));
+}
+
+// Grow `b` to `new_size` bytes, keeping its first `keep` bytes. The handle changes on both
+// backends: re-point whatever cached it.
+void grow_buffer(Device&, Buffer& b, uint64_t new_size, uint64_t keep, Usage usage);
+
 // Explicit memory barrier between two separately-submitted compute steps (the raw
 // glMemoryBarrier sites that sit outside a single begin_compute batch). On GL it
 // issues the storage+buffer-update barrier; on WebGPU it is a no-op (submit ordering

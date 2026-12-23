@@ -273,6 +273,7 @@ add_executable(chisel
     src/compute_move.cpp
     src/compute_limb.cpp
     src/compute_pose.cpp
+    src/compute_lists.cpp
     src/pose.cpp
     src/clip.cpp
     src/web_bridge.cpp

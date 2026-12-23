@@ -139,6 +139,11 @@ struct Renderer {
 
     void init();
     void upload_mesh(const Mesh& mesh);
+    // Room for a local topology edit (Scene::sync_topology): the working buffers hold at
+    // least vc vertices and tc triangles afterwards, the first keep_* of them as they were.
+    // From here on a buffer may be bigger than the mesh, so counts come from the mesh and
+    // never from `.size`. True = some handle changed, re-point the aliases.
+    bool grow_working(uint32_t vc, uint32_t tc, uint32_t keep_vc, uint32_t keep_tc);
 
     // One-shot GPU-side geometry source for the NEXT upload_mesh (residency
     // dedupe): set right before the scene sync that follows a GPU cascade

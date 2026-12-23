@@ -641,13 +641,13 @@ void ComputeState::expand_normals_from(const gpu::Buffer& list, uint32_t base, u
     if (norm_capacity < vertex_count || !norm_mark_ssbo.handle) {
         gpu::release_buffer(norm_mark_ssbo);
         gpu::release_buffer(norm_list_ssbo);
-        norm_mark_ssbo = gpu::create_buffer(gpu_dev, nullptr, (uint64_t)vertex_count * sizeof(uint32_t),
+        norm_capacity = gpu::grown_rows(vertex_count, norm_capacity, sizeof(uint32_t));
+        norm_mark_ssbo = gpu::create_buffer(gpu_dev, nullptr, (uint64_t)norm_capacity * sizeof(uint32_t),
                                             gpu::Usage::Storage);
-        norm_list_ssbo = gpu::create_buffer(gpu_dev, nullptr, ((uint64_t)vertex_count + 1) * sizeof(uint32_t),
+        norm_list_ssbo = gpu::create_buffer(gpu_dev, nullptr, ((uint64_t)norm_capacity + 1) * sizeof(uint32_t),
                                             gpu::Usage::Storage);
         gpu::clear_buffer(gpu_dev, norm_mark_ssbo, 0);
         gpu::clear_buffer(gpu_dev, norm_list_ssbo, 0);
-        norm_capacity = vertex_count;
         norm_stamp = 1;
         norm_expands = 0;
         norm_pinned = norm_pin_held = false;
@@ -863,14 +863,14 @@ void ComputeState::begin_touched_stroke(uint32_t vertex_count) {
     if (touched_capacity < vertex_count || !touched_mark_ssbo.handle) {
         gpu::release_buffer(touched_mark_ssbo);
         gpu::release_buffer(touched_list_ssbo);
+        touched_capacity = gpu::grown_rows(vertex_count, touched_capacity, sizeof(uint32_t));
         touched_mark_ssbo = gpu::create_buffer(gpu_dev, nullptr,
-                                               (uint64_t)vertex_count * sizeof(uint32_t),
+                                               (uint64_t)touched_capacity * sizeof(uint32_t),
                                                gpu::Usage::Storage);
         touched_list_ssbo = gpu::create_buffer(gpu_dev, nullptr,
-                                               ((uint64_t)vertex_count + 2) * sizeof(uint32_t),
+                                               ((uint64_t)touched_capacity + 2) * sizeof(uint32_t),
                                                gpu::Usage::Storage);
         gpu::clear_buffer(gpu_dev, touched_mark_ssbo, 0);
-        touched_capacity = vertex_count;
         touched_stamp = 0;   // advanced to 1 below
     }
     if (++touched_stamp == 0) {

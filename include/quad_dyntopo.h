@@ -255,6 +255,7 @@ bool load_pen_up(const char* path, Mesh& q, std::vector<int>& region, std::vecto
 #ifndef QDT_STANDALONE
 // ---- The app side: the sculpt mesh is triangles, paired into quads by quad_diag ----
 struct Mesh;
+struct TopoEdit;
 namespace quad_dyntopo {
 
 // One refine for undo: the topology before and after, the old vertices relax slid, and the new vertices.
@@ -291,7 +292,9 @@ struct TopoPatch {
              + (add_ref.size() + ref_ids.size() + ref0.size() + ref1.size()) * 4;
     }
 };
-void topo_patch_apply(::Mesh& m, const TopoPatch& p, bool forward);
+// Adjacency and normals are redone where the patch reaches, or everywhere when it reaches most of the mesh. `edit`
+// (optional) says which, for the copies of the mesh (edit->ok false = everywhere).
+void topo_patch_apply(::Mesh& m, const TopoPatch& p, bool forward, ::TopoEdit* edit = nullptr);
 
 // The quad view of the sculpt mesh, kept between strokes: each quad's ref (its size before any stroke) only
 // means something if it survives the strokes that stretch it. Rebuilt (refs = the shape now) whenever the mesh

@@ -1064,6 +1064,23 @@ void app_files_frame(App& a) {
             debug_console::pump();
             std::_Exit(0);
         }
+        // CHISEL_AUTO_STROKE_HASH=1: after each scripted step, one line saying what the mesh now is.
+        static int hashed_steps = 0;
+        if (bench::auto_stroke_steps_done() > hashed_steps && std::getenv("CHISEL_AUTO_STROKE_HASH")) {
+            hashed_steps = bench::auto_stroke_steps_done();
+            scene.materialize_active_cpu();
+            const Mesh& m = scene.active_entity().mesh;
+            auto fnv = [](const void* p, size_t n) {
+                uint64_t h = 1469598103934665603ull;
+                const unsigned char* c = static_cast<const unsigned char*>(p);
+                for (size_t i = 0; i < n; i++) h = (h ^ c[i]) * 1099511628211ull;
+                return (unsigned)(h ^ (h >> 32));
+            };
+            auto hv = [&](const auto& v) { return v.empty() ? 0u : fnv(v.data(), v.size() * sizeof(v[0])); };
+            std::printf("[auto-hash] step %d: %u v %u t | pos %08x %08x %08x | idx %08x | color %08x mask %08x density %08x\n",
+                        hashed_steps, m.vertex_count(), m.tri_count(), hv(m.pos_x), hv(m.pos_y), hv(m.pos_z),
+                        hv(m.indices), hv(m.color), hv(m.mask), hv(m.density));
+        }
         // CHISEL_AUTO_STROKE_DUMP=<path>: when the scripted stroke is done, write the top
         // level's positions (raw float32: all x, then y, then z), so two builds or two
         // settings can be checked for making the same sculpt, not just the same speed.

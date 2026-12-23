@@ -489,6 +489,7 @@ struct BrushStroke {
     bool                  fin_cpu_entry = false;
     std::vector<uint32_t> fin_cpu_ids;
     std::vector<float>    fin_cpu_pairs;   // 6 floats per id: old xyz, new xyz
+    bool fin_mask_packed = false, fin_color_packed = false, fin_density_packed = false;  // ticket holds the snap list's values, not the buffer
     std::vector<float>    fin_pos_buf, fin_mask_buf, fin_norm_buf, fin_density_buf;  // persistent
     std::vector<uint32_t> fin_color_buf;
     std::vector<float>    fin_gpu_diff_chk;   // CHISEL_DEBUG_MULTIRES stage-1 snapshot

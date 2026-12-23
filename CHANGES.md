@@ -2,6 +2,14 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-23 — Lifting the pen costs what the stroke touched, not what the mesh weighs
+- Dyntopo: after a stroke only the changed points and triangles are worked out again and sent to the graphics card, undo and redo included. The whole mesh used to be, so the hitch at pen-up grew with the mesh. The buffers keep some room to spare, so a run of strokes no longer makes new ones each time.
+- Mask, paint and density strokes read back only the points they touched. They used to read the whole layer.
+- Sculpted points scattered over the mesh are packed on the graphics card before they are read, instead of fetching everything between them.
+- An edit that reaches a large part of the mesh, and meshes with paint layers, a UV unwrap or a texture, still get the full update.
+- Undoing past the first paint or density stroke and redoing: the points dyntopo had added come back unpainted. They came back black, with density at its lowest.
+- Dev: `CHISEL_TOPO_CHECK=1` holds every buffer against a full upload after each local edit. `CHISEL_AUTO_STROKE` takes several steps (`draw:30:12:40;mask:30:12:20;undo;redo`, also `mirror`, `up`, `down`, `remesh`), and `CHISEL_AUTO_STROKE_HASH=1` prints what the mesh is after each.
+
 ## 2026-12-23 — Dyntopo keeps its density; faster SDF fill; retopo faces stay
 - Triangle dyntopo: the density a mesh started with is remembered per mesh, through undo, redo, switching meshes and a masked Remesh. It was measured again after each of those, on a mesh dyntopo had already refined, so every stroke over the same spot came out denser than the last.
 - It follows an Object mode scale too. A scaled-up mesh used to get far finer triangles under the brush, a scaled-down one coarser.

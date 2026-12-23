@@ -2015,6 +2015,25 @@ void Renderer::upload_mesh(const Mesh& mesh) {
     upload_textured(active_textured, mesh);
 }
 
+bool Renderer::grow_working(uint32_t vc, uint32_t tc, uint32_t keep_vc, uint32_t keep_tc) {
+    bool grew = false;
+    auto grow = [&](gpu::Buffer& b, uint32_t rows, uint32_t keep, uint64_t row_bytes, gpu::Usage usage) {
+        if (b.handle && b.size >= rows * row_bytes) return;
+        const uint64_t room = (uint64_t)gpu::grown_rows(rows, (uint32_t)(b.size / row_bytes), row_bytes) * row_bytes;
+        gpu::grow_buffer(gpu_dev, b, room, keep * row_bytes, usage);
+        grew = true;
+    };
+    const gpu::Usage vert = gpu::Usage::Vertex | gpu::Usage::Storage;
+    grow(vbo_pos,          vc, keep_vc, 12, vert);
+    grow(vbo_norm,         vc, keep_vc, 12, vert);
+    grow(vbo_mask,         vc, keep_vc, 4,  vert);
+    grow(vbo_color,        vc, keep_vc, 4,  vert);
+    grow(vbo_density,      vc, keep_vc, 4,  vert);
+    grow(ssbo_paint_layer, vc, keep_vc, 4,  gpu::Usage::Storage);
+    grow(ebo,              tc, keep_tc, 12, gpu::Usage::Index | gpu::Usage::Storage);
+    return grew;
+}
+
 void Renderer::update_mask(const Mesh& mesh) {
     uint32_t vc = mesh.vertex_count();
     std::vector<float> mask_buf(vc);

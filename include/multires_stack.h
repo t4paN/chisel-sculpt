@@ -106,6 +106,11 @@ void multires_stack_init_from_lock(MultiresStack& stack,
                                    int icosphere_level,
                                    bool with_mirror = true);
 
+// After a local topology edit of a mesh with no levels (its base IS the mesh): the base
+// follows the edit instead of being copied again. Anything else gets a fresh lock at
+// `level`, as before, and edit.ok goes false so the GPU's copy is made again too.
+void multires_stack_follow_edit(MultiresStack& stack, const Mesh& mesh, int level, TopoEdit& edit);
+
 void multires_stack_debug_print(const MultiresStack& stack);
 
 // Compute per-vertex local frames from the mesh surface.
