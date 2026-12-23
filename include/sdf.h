@@ -105,7 +105,8 @@ struct VoxelMergeResult {
     bool        wrapped = false;   // thin skin: the result is a shell round it, not its true surface
     std::string note;              // for the user: where the merge did less than asked (Flow stepping aside)
     // Manifold report (chunk 4): surfaced so a bad merge is visible before print.
-    uint32_t    boundary_edges = 0, nonmanifold_edges = 0, components = 0;
+    // flipped = edges whose two tris run the same way: one of them faces inward.
+    uint32_t    boundary_edges = 0, nonmanifold_edges = 0, flipped_edges = 0, components = 0;
 };
 
 // Merge the current selection (scene.selected_ids()) into one watertight mesh,

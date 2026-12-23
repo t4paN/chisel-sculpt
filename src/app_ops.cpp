@@ -3709,13 +3709,18 @@ void app_ops_remesh_and_merge(App& a) {
                 brush_stroke.vertex_count = 0;
                 brush_stroke.phase = StrokePhase::NONE;
                 app_state = AppState::IDLE;
-                bool watertight = (vm.boundary_edges == 0 && vm.nonmanifold_edges == 0);
+                bool watertight = (vm.boundary_edges == 0 && vm.nonmanifold_edges == 0 && vm.flipped_edges == 0);
                 std::snprintf(input.notification, sizeof(input.notification),
                               "SDF remesh %u -> %u v / %u t (R=%u, %.0f ms) | %s: %u comp, %u bnd, %u nonmf",
                               vm.in_entities, vm.out_verts, vm.out_tris,
                               vm.R, vm.elapsed_ms,
                               watertight ? "watertight" : "NOT watertight",
                               vm.components, vm.boundary_edges, vm.nonmanifold_edges);
+                if (vm.flipped_edges) {
+                    const size_t at = std::strlen(input.notification);
+                    std::snprintf(input.notification + at, sizeof(input.notification) - at,
+                                  ", %u flipped", vm.flipped_edges);
+                }
                 if (vm.wrapped) {
                     const size_t at = std::strlen(input.notification);
                     std::snprintf(input.notification + at, sizeof(input.notification) - at,

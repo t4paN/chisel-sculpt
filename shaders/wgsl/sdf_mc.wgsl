@@ -2,7 +2,7 @@
 // SDF voxel-merge Marching Cubes extractor (default). Two passes driven by
 // u_count_only: pass 1 tallies tris (reserve once), pass 2 emits the 18-floats/tri
 // soup guarded by u_cap. Shared edges canonicalized by global corner coords for a
-// bit-identical shared vertex; output winding oriented to the field gradient.
+// bit-identical shared vertex; output winding is the case table's, turned outward.
 //
 //   24 field (read)  25 mc_out (read_write)  26 mc_cnt (atomic)  27 tritable (read)  63 params
 
@@ -100,14 +100,13 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>,
     }
 
     for (var i = 0; i < 15 && tri[row+i] != -1; i = i + 3) {
-        let e0 = tri[row+i]; let e1 = tri[row+i+1]; let e2 = tri[row+i+2];
-        var p0 = vpos[e0]; var p1 = vpos[e1]; var p2 = vpos[e2];
-        var n0 = vnrm[e0]; var n1 = vnrm[e1]; var n2 = vnrm[e2];
-        // Orient so face winding matches the field gradient (outward).
-        if (dot(cross(p1 - p0, p2 - p0), n0 + n1 + n2) < 0.0) {
-            let tp = p1; p1 = p2; p2 = tp;
-            let tn = n1; n1 = n2; n2 = tn;
-        }
+        // The table winds every case the same way round, inward, and matches across cell faces, so
+        // taking its corners in the order 0 2 1 makes one outward surface. Turning each tri by the
+        // field gradient instead left some flipped against their neighbours where it is ambiguous
+        // (a tip thinner than a voxel), and the edge flips after it spread that.
+        let e0 = tri[row+i]; let e1 = tri[row+i+2]; let e2 = tri[row+i+1];
+        let p0 = vpos[e0]; let p1 = vpos[e1]; let p2 = vpos[e2];
+        let n0 = vnrm[e0]; let n1 = vnrm[e1]; let n2 = vnrm[e2];
         let slot = atomicAdd(&cnt[0], 1u);
         if (slot >= P.u_cap) { continue; }   // overflow guard (exact in practice)
         let b0 = slot * 18u;

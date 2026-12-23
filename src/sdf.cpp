@@ -453,11 +453,12 @@ void hash_weld(const std::vector<float>& soup,  // 18 floats per tri (pos+nrm x3
 
 // ---- Manifold / watertight report ------------------------------------------
 // Surfaced after merge so a bad result is visible before printing. A clean
-// watertight result has 0 boundary edges, 0 non-manifold edges, 1 component.
+// watertight result has 0 boundary edges, 0 non-manifold edges, 1 component, and no
+// flipped edge (its two tris running the same way along it: they face apart).
 void manifold_report(const Mesh& m, uint32_t& boundary,
-                     uint32_t& nonmanifold, uint32_t& components)
+                     uint32_t& nonmanifold, uint32_t& flipped, uint32_t& components)
 {
-    boundary = nonmanifold = components = 0;
+    boundary = nonmanifold = flipped = components = 0;
     uint32_t nt = m.tri_count(), nv = m.vertex_count();
     if (nt == 0 || nv == 0) return;
 
@@ -465,8 +466,10 @@ void manifold_report(const Mesh& m, uint32_t& boundary,
         if (a > b) std::swap(a, b);
         return ((uint64_t)a << 32) | (uint64_t)b;
     };
-    std::unordered_map<uint64_t, uint32_t> edge_count;
+    struct Uses { uint32_t n = 0; int32_t dir = 0; };   // dir: +1 per low->high run, -1 per high->low
+    std::unordered_map<uint64_t, Uses> edge_count;
     edge_count.reserve(nt * 3);
+    auto use = [&](uint32_t a, uint32_t b) { Uses& u = edge_count[ekey(a, b)]; u.n++; u.dir += a < b ? 1 : -1; };
 
     // Union-find over vertices (path-halving + union by size omitted for brevity).
     std::vector<uint32_t> parent(nv);
@@ -479,14 +482,13 @@ void manifold_report(const Mesh& m, uint32_t& boundary,
 
     for (uint32_t t = 0; t < nt; t++) {
         uint32_t i0 = m.indices[t*3+0], i1 = m.indices[t*3+1], i2 = m.indices[t*3+2];
-        edge_count[ekey(i0, i1)]++;
-        edge_count[ekey(i1, i2)]++;
-        edge_count[ekey(i2, i0)]++;
+        use(i0, i1); use(i1, i2); use(i2, i0);
         unite(i0, i1); unite(i1, i2);
     }
     for (auto& kv : edge_count) {
-        if (kv.second == 1)      boundary++;
-        else if (kv.second > 2)  nonmanifold++;
+        if (kv.second.n == 1)        boundary++;
+        else if (kv.second.n > 2)    nonmanifold++;
+        else if (kv.second.dir != 0) flipped++;
     }
 
     std::unordered_set<uint32_t> roots;
@@ -494,6 +496,69 @@ void manifold_report(const Mesh& m, uint32_t& boundary,
     for (uint32_t i : m.indices) used[i] = 1;
     for (uint32_t v = 0; v < nv; v++) if (used[v]) roots.insert(find(v));
     components = (uint32_t)roots.size();
+}
+
+// ---- Dust -----------------------------------------------------------------
+// A tip thinner than a voxel comes out of the grid as loose beads of a few tris, and the
+// relax shrinks each to a point or a flat sliver, some past flat and inside out: nothing to
+// see or sculpt, but the next tool finds a broken piece there. Drops every separate piece
+// under a voxel across with no body left (a thousandth of a voxel's volume); a small bead
+// that kept its shape stays. Returns how many. The whole mesh is never dropped.
+uint32_t drop_dust(Mesh& m, float voxel)
+{
+    const uint32_t nv = m.vertex_count(), nt = m.tri_count();
+    if (nv == 0 || nt == 0) return 0;
+    std::vector<uint32_t> parent(nv);
+    for (uint32_t v = 0; v < nv; v++) parent[v] = v;
+    auto find = [&](uint32_t x) {
+        while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x]; }
+        return x;
+    };
+    for (uint32_t t = 0; t < nt; t++) {
+        parent[find(m.indices[t*3])]   = find(m.indices[t*3+1]);
+        parent[find(m.indices[t*3+1])] = find(m.indices[t*3+2]);
+    }
+    struct Box { Vec3 lo = Vec3(1e30f, 1e30f, 1e30f), hi = Vec3(-1e30f, -1e30f, -1e30f); double vol = 0.0; };
+    std::unordered_map<uint32_t, Box> pieces;
+    for (uint32_t v = 0; v < nv; v++) {
+        Box& b = pieces[find(v)];
+        b.lo = Vec3(std::min(b.lo.x, m.pos_x[v]), std::min(b.lo.y, m.pos_y[v]), std::min(b.lo.z, m.pos_z[v]));
+        b.hi = Vec3(std::max(b.hi.x, m.pos_x[v]), std::max(b.hi.y, m.pos_y[v]), std::max(b.hi.z, m.pos_z[v]));
+    }
+    auto small = [&](const Box& b) { return (b.hi - b.lo).length() < voxel; };
+    if (pieces.size() < 2) return 0;
+    for (uint32_t t = 0; t < nt; t++) {
+        Box& b = pieces[find(m.indices[t*3])];
+        if (!small(b)) continue;
+        const Vec3 p = m.get_pos(m.indices[t*3]) - b.lo;   // from its own corner: a float keeps the digits
+        b.vol += (double)p.dot((m.get_pos(m.indices[t*3+1]) - b.lo).cross(m.get_pos(m.indices[t*3+2]) - b.lo)) / 6.0;
+    }
+    std::unordered_set<uint32_t> dust;
+    for (const auto& kv : pieces)
+        if (small(kv.second) && kv.second.vol < 0.001 * (double)voxel * voxel * voxel) dust.insert(kv.first);
+    if (dust.empty() || dust.size() == pieces.size()) return 0;
+
+    std::vector<uint32_t> to(nv, UINT32_MAX);
+    uint32_t n = 0;
+    for (uint32_t v = 0; v < nv; v++) {
+        if (dust.count(find(v))) continue;
+        to[v] = n;
+        m.pos_x[n] = m.pos_x[v]; m.pos_y[n] = m.pos_y[v]; m.pos_z[n] = m.pos_z[v];
+        m.norm_x[n] = m.norm_x[v]; m.norm_y[n] = m.norm_y[v]; m.norm_z[n] = m.norm_z[v];
+        n++;
+    }
+    for (auto* a : { &m.pos_x, &m.pos_y, &m.pos_z, &m.norm_x, &m.norm_y, &m.norm_z }) a->resize(n);
+    const bool quads = m.quad_diag.size() == nt;
+    uint32_t k = 0;
+    for (uint32_t t = 0; t < nt; t++) {
+        if (to[m.indices[t*3]] == UINT32_MAX) continue;
+        for (int c = 0; c < 3; c++) m.indices[k*3+c] = to[m.indices[t*3+c]];
+        if (quads) m.quad_diag[k] = m.quad_diag[t];
+        k++;
+    }
+    m.indices.resize((size_t)k * 3);
+    if (quads) m.quad_diag.resize(k);
+    return (uint32_t)dust.size();
 }
 
 // ---- Off-band sign flood fill --------------------------------------------
@@ -6443,7 +6508,7 @@ VoxelMergeStatus voxel_merge_tick(Scene& scene, ComputeState& cs,
             j.res.out_verts = welded.vertex_count();
 
             // ---- Manifold report (surfaced so a bad merge is visible before print) ----
-            manifold_report(welded, j.res.boundary_edges, j.res.nonmanifold_edges, j.res.components);
+            manifold_report(welded, j.res.boundary_edges, j.res.nonmanifold_edges, j.res.flipped_edges, j.res.components);
 
             // ---- H-D: gate the splice on the report (MC mirror path only). A reflected
             //      MC merge MUST be watertight by construction; any boundary/non-manifold
@@ -6785,10 +6850,10 @@ VoxelMergeStatus voxel_merge_tick(Scene& scene, ComputeState& cs,
 
 #ifdef CHISEL_DEBUG
         {
-            uint32_t b=0, nm=0, comp=0;
-            manifold_report(welded, b, nm, comp);
-            std::printf("[sdf][dbg] raw MC weld: %u tris, %u verts | boundary_edges=%u nonmanifold=%u components=%u\n",
-                        welded.tri_count(), welded.vertex_count(), b, nm, comp);
+            uint32_t b=0, nm=0, fl=0, comp=0;
+            manifold_report(welded, b, nm, fl, comp);
+            std::printf("[sdf][dbg] raw MC weld: %u tris, %u verts | boundary_edges=%u nonmanifold=%u flipped=%u components=%u\n",
+                        welded.tri_count(), welded.vertex_count(), b, nm, fl, comp);
         }
 #endif
 
@@ -7043,6 +7108,8 @@ VoxelMergeStatus voxel_merge_tick(Scene& scene, ComputeState& cs,
             }
         }
 
+        if (const uint32_t dust = drop_dust(welded, grid.voxel))
+            std::printf("[sdf] dropped %u loose speck(s) with no body left\n", dust);
         std::printf("[sdf-flow] relax + poles: %.0f ms\n",
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pole_t0).count());
         if (j.pat.pattern == (int)SdfPattern::PatchLayout) {

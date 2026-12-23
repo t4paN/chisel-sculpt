@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-23 — SDF remesh: no more flipped faces on thin tips
+- Tips thinner than a voxel (spikes, pulled horns) came out with some faces inside out, and a masked remesh then refused the mesh. Each triangle was turned by the field's slope, which has no clear direction there. All faces now follow one winding, so neighbours always agree.
+- Loose specks such a tip leaves behind, with no body left to see or sculpt, are dropped.
+- The message counts flipped edges, and a result with any no longer calls itself watertight.
+
 ## 2026-12-23 — Pose brush: shows what will move; an ear no longer takes the skull along
 - With a hinge up, the skin is coloured by how much of the swing it takes: red follows the lever all the way, through orange and yellow to blue, and plain skin stays. The swing uses exactly the weights shown. Hold Shift for the plain model.
 - Where the hinge can't part the limb from the body by itself (an ear, a fin, an arm against the side), the hold now spreads over the skin from the drawn line, never past the hinge. It used to open out as a cone past the lever, so pulling an ear took a disc of the head with it.
