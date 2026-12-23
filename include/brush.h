@@ -403,9 +403,12 @@ struct BrushStroke {
     // Pose: the lever follows the cursor 1:1 in the plane through it and everything
     // past the anchor swings with it (hinge.lever moves live, so it draws where the
     // hand is). Move's capture-once spine: the affected set is fixed at pen-down.
-    // hardness = how soft the bend is across the anchor.
+    // hardness = how soft the bend is across the anchor, strength = the falloff inside
+    // the hinge's grip (pose_bind). ready = the weights on show
+    // (main.cpp's preview), taken as they are; null binds here.
     void apply_pose_gpu(DabContext& ctx, float cursor_dx, float cursor_dy,
-                        float hardness, PoseHinge& hinge);
+                        float hardness, float strength, PoseHinge& hinge,
+                        const PoseBinding* ready);
 
     // Clip curve: the stroke's one and only dab. Works out on the CPU where every
     // vertex on the shaded side lands (clip_bind; main.cpp materialised mesh.pos for

@@ -314,8 +314,10 @@ void Scene::paint_layers_changed(uint32_t eid, bool pixels) {
         const uint32_t vc = e->mesh.vertex_count();
         const bool table = compute_.supported
                         && compute_.upload_paint_layers(e->mesh.paint_layers, vc);
-        if (!pixels && table && compute_.color_display_ssbo.handle)
+        if (!pixels && table && compute_.color_display_ssbo.handle) {
             compute_.dispatch_color_composite_all(vc);
+            renderer_.color_writes++;
+        }
         else
             renderer_.update_color(e->mesh);
 #ifndef __EMSCRIPTEN__

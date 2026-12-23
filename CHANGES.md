@@ -2,6 +2,13 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-23 — Pose brush: shows what will move; an ear no longer takes the skull along
+- With a hinge up, the skin is coloured by how much of the swing it takes: red follows the lever all the way, through orange and yellow to blue, and plain skin stays. The swing uses exactly the weights shown. Hold Shift for the plain model.
+- Where the hinge can't part the limb from the body by itself (an ear, a fin, an arm against the side), the hold now spreads over the skin from the drawn line, never past the hinge. It used to open out as a cone past the lever, so pulling an ear took a disc of the head with it.
+- Size is how far that hold reaches, Strength how much of it holds fully before it fades. Neither did anything for such a limb before. One that stands clear still comes along whole at any setting.
+- Spacing, which Pose never used, is Show weights there (same key): how strongly the colours show, down to none. It is saved under its own name, so an old spacing doesn't hide them.
+- The handles sit no deeper than half the line's length. An ear drawn from the side used to get its joint in the middle of the head.
+
 ## 2026-12-22 — SDF dialog: Quality row, Fast by default; greyed-out rows look it; Patch Layout leaves Experimental
 - Patch Layout's Speed row is now Quality: High or Fast, each tip naming what it trades. Fast is the starting pick, since the pass it skips bought only a few percent more quads and no evener sizes. A saved pick is kept.
 - Switched-off rows in the dialog (Rings and Quality off Patch Layout, Levels after on it) fade like any disabled control. They used to look live, their pick still lit. Hovering a greyed Rings or Quality button says it needs (Quads) Patch Layout.

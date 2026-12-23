@@ -2,7 +2,6 @@
 #include "camera.h"
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
 
 void PoseHinge::on_undo(uint64_t seq) {
     for (const PoseMove& m : moves)
@@ -96,6 +95,15 @@ bool pose_volume_center(const Mesh& mesh, const Camera& cam, float sx, float sy,
     center = o + d * tm;
     radius = 0.5f * (t_far - t_near) * d.length();
     return true;
+}
+
+void pose_cap_depth(const Camera& cam, float sx, float sy, int w, int h, float cap,
+                    Vec3& center, float& radius) {
+    if (radius <= cap) return;
+    Vec3 o, d;
+    pose_screen_ray(cam, sx, sy, w, h, o, d);
+    center = center - d.normalized() * (radius - cap);
+    radius = cap;
 }
 
 float pose_px_per_world(const Camera& cam, Vec3 p, int h) {
@@ -199,13 +207,165 @@ void build_conn(const Mesh& mesh, PoseConn& c) {
 }
 }  // namespace
 
+// The skin hugging the drawn line, where the neighbour walk below starts: both faces of a
+// thin limb, all round a round one. That is everything about as near as the nearest skin
+// at that point of the line (or within the girth at the anchor, so a hollow the line dips
+// into doesn't pinch it). A stretch of line out in the open air has no skin of its own.
+// Only the piece the lever is on counts (from[v] == 1).
+static void skin_along_line(const Mesh& mesh, Vec3 a, Vec3 u, float len, float girth,
+                            const std::vector<uint8_t>& from, std::vector<uint32_t>& out) {
+    const uint32_t vc = mesh.vertex_count();
+    constexpr int kBins = 16;
+    float near_d[kBins];
+    std::fill(near_d, near_d + kBins, 1e30f);
+    auto off_line = [&](uint32_t v, float& at) {
+        const Vec3 q = Vec3(mesh.pos_x[v], mesh.pos_y[v], mesh.pos_z[v]) - a;
+        const float along = std::max(0.0f, std::min(len, q.dot(u)));
+        at = along / len * (float)(kBins - 1);
+        return (q - u * along).length();
+    };
+    for (uint32_t v = 0; v < vc; v++) {
+        if (from[v] != 1) continue;
+        float at;
+        const float d = off_line(v, at);
+        float& b = near_d[(int)(at + 0.5f)];
+        b = std::min(b, d);
+    }
+    for (float& b : near_d) b = b > 1.5f * girth ? 0.0f : std::max(1.35f * b, girth);
+    out.clear();
+    for (uint32_t v = 0; v < vc; v++) {
+        if (from[v] != 1) continue;
+        float at;
+        const float d = off_line(v, at);
+        const int b = std::min(kBins - 2, (int)at);
+        if (d <= near_d[b] + (near_d[b + 1] - near_d[b]) * (at - (float)b)) out.push_back(v);
+    }
+}
+
+// The neighbour walk: how far each vertex is from `starts`, measured over the surface, out
+// to `grip`. Skin that is near through the air (the skull beside an ear) is a long way
+// round on foot, so a thin limb keeps to itself. It never crosses the hinge (past[v] == 0).
+// Fast marching rather than edge lengths: edges zigzag, and the ripples in that
+// distance would show in the bend.
+static void surface_walk(const Mesh& mesh, const PoseConn& conn, const std::vector<uint32_t>& starts,
+                         float grip, const std::vector<uint8_t>& past, std::vector<float>& dist) {
+    const float* px = mesh.pos_x.data();
+    const float* py = mesh.pos_y.data();
+    const float* pz = mesh.pos_z.data();
+    const uint32_t* ix = mesh.indices.data();
+    auto pos = [&](uint32_t v) { return Vec3(px[v], py[v], pz[v]); };
+
+    static std::vector<std::pair<float, uint32_t>> heap;   // nearest first
+    heap.clear();
+    dist.assign(mesh.vertex_count(), 1e30f);
+    auto later = [](const std::pair<float, uint32_t>& x, const std::pair<float, uint32_t>& y) {
+        return x.first > y.first;
+    };
+    auto reach = [&](uint32_t v, float d) {
+        if (!past[v] || d >= dist[v] || d > grip) return;
+        dist[v] = d;
+        heap.push_back({d, v});
+        std::push_heap(heap.begin(), heap.end(), later);
+    };
+    for (uint32_t v : starts) reach(v, 0.0f);
+
+    // Across a triangle: the front reaches c from the edge v-w, both already timed, as a
+    // straight line over the flat triangle (Kimmel & Sethian); else along an edge.
+    auto across = [&](uint32_t v, uint32_t w, uint32_t c) {
+        if (dist[w] >= 1e29f || !past[c]) return;
+        uint32_t A = v, B = w;
+        if (dist[A] > dist[B]) std::swap(A, B);
+        const Vec3 ca = pos(A) - pos(c), cb = pos(B) - pos(c);
+        const float lb = ca.length(), la = cb.length();
+        if (lb < 1e-12f || la < 1e-12f) return;
+        const float du = dist[B] - dist[A];
+        const float cs = std::max(-1.0f, std::min(1.0f, ca.dot(cb) / (la * lb)));
+        const float qa = la * la + lb * lb - 2.0f * la * lb * cs;
+        const float qb = 2.0f * lb * du * (la * cs - lb);
+        const float qc = lb * lb * (du * du - la * la * (1.0f - cs * cs));
+        const float disc = qb * qb - 4.0f * qa * qc;
+        if (qa <= 1e-20f || disc < 0.0f) return;
+        const float t = (-qb + std::sqrt(disc)) / (2.0f * qa);
+        if (t <= du || t <= 0.0f) return;
+        const float x = lb * (t - du) / t;
+        const float hi = cs > 1e-6f ? la / cs : 1e30f;
+        if (x > la * cs && x < hi) reach(c, dist[A] + t);
+    };
+    while (!heap.empty()) {
+        std::pop_heap(heap.begin(), heap.end(), later);
+        const auto [d, v] = heap.back();
+        heap.pop_back();
+        if (d > dist[v]) continue;
+        for (uint32_t x = conn.weld[v]; x != v; x = conn.weld[x]) reach(x, d);
+        for (uint32_t k = conn.off[v]; k < conn.off[v + 1]; k++) {
+            const uint32_t* c = ix + conn.list[k] * 3;
+            const int i = c[0] == v ? 0 : c[1] == v ? 1 : 2;
+            const uint32_t w1 = c[(i + 1) % 3], w2 = c[(i + 2) % 3];
+            reach(w1, d + (pos(w1) - pos(v)).length());
+            reach(w2, d + (pos(w2) - pos(v)).length());
+            across(v, w1, w2);
+            across(v, w2, w1);
+        }
+    }
+}
+
+// Skin that can only get back to the hinge through better held skin is held as well as the
+// weakest stretch of that way: the far face of a finger, the hand past the end of the
+// line. What reaches the hinge on its own (the skull behind an ear) is the body, and stays.
+// It is lake filling on a height map: the water comes in at the hinge, lowest way first.
+static void fill_dips(const Mesh& mesh, const PoseConn& conn, const std::vector<uint8_t>& past,
+                      std::vector<float>& hold) {
+    const uint32_t* ix = mesh.indices.data();
+    const uint32_t nt = (uint32_t)mesh.indices.size() / 3;
+    static std::vector<std::pair<float, uint32_t>> heap;   // lowest first
+    static std::vector<uint32_t> level;                    // reached at the height in hand
+    static std::vector<uint8_t> wet;
+    heap.clear();
+    level.clear();
+    wet.assign(mesh.vertex_count(), 0);
+    auto higher = [](const std::pair<float, uint32_t>& x, const std::pair<float, uint32_t>& y) {
+        return x.first > y.first;
+    };
+    auto reach = [&](uint32_t v, float h) {
+        if (wet[v] || !past[v]) return;
+        wet[v] = 1;
+        if (hold[v] > h) {
+            heap.push_back({hold[v], v});
+            std::push_heap(heap.begin(), heap.end(), higher);
+        } else {
+            hold[v] = h;
+            level.push_back(v);
+        }
+    };
+    for (uint32_t t = 0; t < nt; t++) {
+        const uint32_t* c = ix + t * 3;
+        if (past[c[0]] && past[c[1]] && past[c[2]]) continue;
+        for (int i = 0; i < 3; i++) reach(c[i], 0.0f);
+    }
+    while (!level.empty() || !heap.empty()) {
+        uint32_t v;
+        if (!level.empty()) {
+            v = level.back();
+            level.pop_back();
+        } else {
+            std::pop_heap(heap.begin(), heap.end(), higher);
+            v = heap.back().second;
+            heap.pop_back();
+        }
+        const float h = hold[v];
+        for (uint32_t x = conn.weld[v]; x != v; x = conn.weld[x]) reach(x, h);
+        for (uint32_t k = conn.off[v]; k < conn.off[v + 1]; k++)
+            for (int i = 0; i < 3; i++) reach(ix[conn.list[k] * 3 + i], h);
+    }
+}
+
 // One side of the binding: t[v] = how far through the bend v is (0 stays, 1 rides
 // the lever rigidly), for every v the swing reaches (has[v] = 1). Returns how many,
-// and whether the limb had to be kept to its own tube (`tube`).
+// and whether the grip had to hold it (`walked`): the cut alone doesn't part the limb.
 static uint32_t bind_side(const Mesh& mesh, const PoseConn& conn, Vec3 a, Vec3 l,
-                          float r, float hardness, std::vector<float>& t,
-                          std::vector<uint8_t>& has, bool& tube) {
-    tube = false;
+                          float r, float grip, float hardness, float strength, std::vector<float>& t,
+                          std::vector<uint8_t>& has, bool& walked) {
+    walked = false;
     const uint32_t vc = mesh.vertex_count();
     Vec3 axis = l - a;
     const float len = axis.length();
@@ -296,12 +456,10 @@ static uint32_t bind_side(const Mesh& mesh, const PoseConn& conn, Vec3 a, Vec3 l
     // Behind the cut, a vertex also has to lie within the limb's girth round the line
     // to bend: the chest beside a shoulder stays put while the arm turns. Past the cut
     // the girth opens out as a cone, so a hand flaring past a wrist rides along whole.
-    // In a tube (below) the cone only opens past the lever, at the limb's far end.
     const float girth_in = 1.1f * r, girth_out = 1.75f * r;
-    float cone_start = 0.0f;
     auto held = [&](Vec3 q, float d) {
         const float rad = (q - u * q.dot(u)).length();
-        const float open = 2.0f * std::max(d - cone_start, 0.0f);
+        const float open = 2.0f * std::max(d, 0.0f);
         return 1.0f - smooth01((rad - girth_in - open) / (girth_out - girth_in));
     };
     auto allowed = [&](uint32_t v) {
@@ -309,8 +467,8 @@ static uint32_t bind_side(const Mesh& mesh, const PoseConn& conn, Vec3 a, Vec3 l
         const float d = q.dot(n);
         if (d <= -band) return false;
         // Past the girth the weight is zero: stop there, so the flood can't run on
-        // round the body. Behind the cut always; past it only in a tube.
-        if ((d < 0.0f || tube) && held(q, d) <= 0.0f) return false;
+        // round the body behind the cut.
+        if (d < 0.0f && held(q, d) <= 0.0f) return false;
         return true;
     };
 
@@ -320,9 +478,10 @@ static uint32_t bind_side(const Mesh& mesh, const PoseConn& conn, Vec3 a, Vec3 l
 
     // Connected only through the limb's own ring. If what the flood reached also
     // meets the cut well away from the anchor, it isn't just the limb: an arm hanging
-    // down the body, cut square at the shoulder, has the whole torso past the cut,
-    // joined to it at the armpit. Then the limb keeps to its own tube up to the
-    // lever, and only opens out past it (the user draws to the limb's far end).
+    // down the body has the whole torso past the cut, joined at the armpit, and an ear
+    // has the skull. No shape says where such a limb ends, so the user does: the grip
+    // (Size) is how far over the skin from the drawn line it holds.
+    static std::vector<float> hold;
     {
         uint32_t wide = 0;
         for (uint32_t v = 0; v < vc && wide < 8; v++) {
@@ -342,18 +501,30 @@ static uint32_t bind_side(const Mesh& mesh, const PoseConn& conn, Vec3 a, Vec3 l
             }
         }
         if (wide >= 8) {
-            tube = true;
-            cone_start = std::max(0.0f, (l - a).dot(n) - r);
-            flood(seed, allowed);
+            walked = true;
+            // Behind the cut the grip is the only limit: the girth above stops dead at the
+            // cut, and a hold ending on that edge would tear.
+            static std::vector<uint8_t> past;
+            past.resize(vc);
+            for (uint32_t v = 0; v < vc; v++) past[v] = (pos(v) - a).dot(n) > -band;
+            static std::vector<uint32_t> starts;
+            skin_along_line(mesh, a, u, len, r, seen, starts);
+            surface_walk(mesh, conn, starts, grip, past, hold);
+            // Strength is how much of the grip holds fully; the rest eases off to nothing.
+            // A quarter is always left to ease over: a full hold right up to the edge
+            // drops to nothing inside one triangle, and tears.
+            const float full = 0.75f * strength * grip;
+            for (float& x : hold) x = 1.0f - smooth01((x - full) / (grip - full));
+            fill_dips(mesh, conn, past, hold);
         }
     }
 
     uint32_t count = 0;
     for (uint32_t v = 0; v < vc; v++) {
-        if (seen[v] != 1) continue;
+        if (walked ? hold[v] <= 0.0f : seen[v] != 1) continue;
         const Vec3 q = pos(v) - a;
         const float d = q.dot(n);
-        const float w = smooth01((d + band) / (2.0f * band)) * held(q, d);
+        const float w = smooth01((d + band) / (2.0f * band)) * (walked ? hold[v] : held(q, d));
         if (w < 1e-4f) continue;
         t[v] = w;
         has[v] = 1;
@@ -376,9 +547,36 @@ static void lanes_of(float t, float* w) {
     if (k > 0) w[k - 1] = 1.0f - f;
 }
 
-void pose_bind(const Mesh& mesh, const PoseHinge& hinge, float hardness, bool mirror,
+float pose_weight(const float* w) {
+    float t = 0.0f;
+    for (int k = 0; k < 4; k++) t += 0.25f * (float)(k + 1) * (w[k] + w[4 + k]);
+    return t;
+}
+
+uint32_t pose_weight_color(float t, uint32_t base, float show) {
+    static const float stop[5][4] = {   // weight, r, g, b
+        {0.00f,  30.0f,  70.0f, 245.0f}, {0.30f,  20.0f, 180.0f, 190.0f},
+        {0.55f, 245.0f, 225.0f,  30.0f}, {0.78f, 255.0f, 140.0f,  20.0f},
+        {1.00f, 235.0f,  25.0f,  20.0f}};
+    if (t <= 0.0f) return base;
+    t = std::min(t, 1.0f);
+    int k = 0;
+    while (k < 3 && t > stop[k + 1][0]) k++;
+    const float f = (t - stop[k][0]) / (stop[k + 1][0] - stop[k][0]);
+    const float over = show * std::min(1.0f, t / 0.06f);   // the faint end sinks into the skin
+    uint32_t px = 0xFF000000u;
+    for (int c = 0; c < 3; c++) {
+        const float heat = stop[k][c + 1] + (stop[k + 1][c + 1] - stop[k][c + 1]) * f;
+        const float skin = (float)((base >> (8 * c)) & 0xFFu);
+        px |= (uint32_t)(skin + (heat - skin) * over + 0.5f) << (8 * c);
+    }
+    return px;
+}
+
+void pose_bind(const Mesh& mesh, const PoseHinge& hinge, float hardness, float strength, bool mirror,
                PoseBinding& out) {
     out.ids.clear(); out.init.clear(); out.w.clear();
+    out.walked = false;
     const uint32_t vc = mesh.vertex_count();
     if (!hinge.set || vc == 0) return;
 
@@ -388,10 +586,11 @@ void pose_bind(const Mesh& mesh, const PoseHinge& hinge, float hardness, bool mi
     build_conn(mesh, conn);
     own.assign(vc, 0.0f);
     has_own.assign(vc, 0);
-    bool tube = false, tube_m = false;
-    const uint32_t n_own = bind_side(mesh, conn, hinge.anchor, hinge.lever, hinge.radius,
-                                     hardness, own, has_own, tube);
-    uint32_t n_mir = 0;
+    bool walked = false, walked_m = false;
+    const float grip = std::max(hinge.grip, 1e-6f);
+    strength = std::max(0.0f, std::min(1.0f, strength));
+    bind_side(mesh, conn, hinge.anchor, hinge.lever, hinge.radius, grip, hardness, strength,
+              own, has_own, walked);
 
     // Mirror: the hinge reflected in x = 0 binds the other side the same way, and
     // pose_apply carries those vertices through the reflected swing. Every pair then
@@ -404,7 +603,7 @@ void pose_bind(const Mesh& mesh, const PoseHinge& hinge, float hardness, bool mi
         const Vec3 fl(-hinge.lever.x, hinge.lever.y, hinge.lever.z);
         mir.assign(vc, 0.0f);
         has_mir.assign(vc, 0);
-        n_mir = bind_side(mesh, conn, fa, fl, hinge.radius, hardness, mir, has_mir, tube_m);
+        bind_side(mesh, conn, fa, fl, hinge.radius, grip, hardness, strength, mir, has_mir, walked_m);
     }
 
     for (uint32_t v = 0; v < vc; v++) {
@@ -420,9 +619,5 @@ void pose_bind(const Mesh& mesh, const PoseHinge& hinge, float hardness, bool mi
         out.init.push_back(mesh.pos_z[v]);
         out.w.insert(out.w.end(), w, w + 8);
     }
-    std::printf("[pose] bind: %u of %u verts move (%s%s), mirror %u%s | %s table, %u seam verts joined\n",
-                n_own, vc, tube ? "kept to the limb's tube" : "whole limb past the cut",
-                n_own == 0 ? ", NOTHING: lever off the limb?" : "",
-                n_mir, mirror ? (tube_m ? " (tube)" : "") : " (off)",
-                conn.own_off.empty() ? "mesh's own" : "rebuilt", conn.welded);
+    out.walked = walked || walked_m;
 }

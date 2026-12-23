@@ -193,6 +193,7 @@ void append_brush_feel(std::string& s, const InputState& in) {
                       (double)in.per_brush[i].spacing);
         s += buf;
     }
+    append_kv(s, "pose_show_weights", in.per_brush[(int)BrushType::POSE].spacing);
 }
 
 std::string serialize(const InputState& in) {
@@ -330,13 +331,17 @@ void apply_brush(const std::string& v, BrushSettings& b, BrushType which) {
     // above 0.15 (see max_spacing_for). A blob written before this clamp existed can
     // carry clay a spacing from another brush, which is exactly how the lattice
     // shipped; clamping on the way in retires that blob instead of reloading it.
-    b.spacing  = clampf(sp, 0.05f, max_spacing_for(which));
+    // Pose's slot shows its weight colours and has its own key (pose_show_weights): files
+    // from before that hold a dab spacing here, which would open them all but hidden.
+    if (which != BrushType::POSE) b.spacing = clampf(sp, 0.05f, max_spacing_for(which));
 }
 
 void apply_feel_key(BrushFeel& p, const std::string& key, const std::string& val) {
     // Low end is the slider's 0.10, NOT 0: max_effect is the ceiling of a ramp whose
     // floor is PRESSURE_STR_FLOOR (0.05), and a ceiling below the floor would invert it.
     if      (key == "max_effect") p.max_effect = clampf(std::strtof(val.c_str(), nullptr), 0.10f, 1.0f);
+    else if (key == "pose_show_weights")
+        p.per_brush[(int)BrushType::POSE].spacing = clampf(std::strtof(val.c_str(), nullptr), 0.0f, 1.0f);
     else if (key.compare(0, 6, "brush.") == 0) {
         std::string name = key.substr(6);
         for (int i = 0; i < (int)BrushType::COUNT; i++)

@@ -314,6 +314,7 @@ InputState::InputState()
     // default 0.25 the between-dab angle steps are big enough that dabs read as
     // separate stamps; 0.10 stamps the in-between angles.
     per_brush[(int)BrushType::CLAY].spacing = 0.10f;
+    per_brush[(int)BrushType::POSE].spacing = 1.0f;   // its weight colours, shown in full
     // Stipple lays separate stamps, not a bead: spaced a radius apart so a drag
     // speckles instead of ploughing a trench. Strength is per stamp (the dab loop
     // doesn't density-compensate it), so a little under Draw's default.
@@ -716,7 +717,7 @@ static void apply_slider_delta(float dx) {
                 float delta = g_input->slider_accum * 0.001f;
                 // Ceiling is per-brush: clay's raking square needs overlapping dabs
                 // and breaks up into a stamp lattice above 0.15 (see max_spacing_for).
-                float min_delta = 0.05f - g_input->slider_start_value;
+                float min_delta = min_spacing_for(g_input->slider_slot) - g_input->slider_start_value;
                 float max_delta = max_spacing_for(g_input->slider_slot)
                                 - g_input->slider_start_value;
                 delta = std::max(min_delta, std::min(max_delta, delta));

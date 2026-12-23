@@ -88,6 +88,11 @@ inline float max_spacing_for(BrushType b) {
     return b == BrushType::CLAY ? 0.15f : 1.0f;
 }
 
+// Pose lays no dabs, so its spacing slot is something else: how strongly its weight
+// colours cover the mesh, down to none. Every slider names the slot through this.
+inline float min_spacing_for(BrushType b) { return b == BrushType::POSE ? 0.0f : 0.05f; }
+inline const char* spacing_name(BrushType b) { return b == BrushType::POSE ? "Show weights" : "Spacing"; }
+
 // Which device is driving input right now (main.cpp's arbiter: pen packets or the pen
 // entering proximity -> TABLET, cursor motion with the pen out of range -> MOUSE).
 // It decides ONLY where a stroke's pressure comes from (and the few pen-vs-pointer

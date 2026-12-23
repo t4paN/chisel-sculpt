@@ -23,6 +23,7 @@ struct PoseHinge {
     bool  set = false;
     Vec3  anchor, lever;
     float radius = 0.0f;   // the limb's half-thickness at the anchor: scales the bend
+    float grip = 0.0f;     // how far over the skin from the line the hold reaches (Size)
     std::vector<PoseMove> moves;
 
     void clear() { set = false; moves.clear(); }
@@ -47,6 +48,12 @@ void pose_screen_ray(const Camera& cam, float sx, float sy, int w, int h,
 bool pose_volume_center(const Mesh& mesh, const Camera& cam, float sx, float sy,
                         int w, int h, Vec3& center, float& radius);
 
+// Pulls a handle back toward the skin the ray entered, so it sits no deeper than `cap`.
+// Seen from the side, an ear's far wall is the far side of the head: the middle of
+// that is no joint of the ear's.
+void pose_cap_depth(const Camera& cam, float sx, float sy, int w, int h, float cap,
+                    Vec3& center, float& radius);
+
 // Screen pixels per world unit at the depth of `p` (the foreshortening term).
 float pose_px_per_world(const Camera& cam, Vec3 p, int h);
 
@@ -57,6 +64,7 @@ float pose_px_per_world(const Camera& cam, Vec3 p, int h);
 // blended linearly shrinks the joint on a big swing). The second four are the same
 // for the mirrored hinge (zero with mirror off).
 struct PoseBinding {
+    bool walked = false;          // the grip decided what is held, not the cut alone
     std::vector<uint32_t> ids;
     std::vector<float>    init;   // 3 per id
     std::vector<float>    w;      // 8 per id
@@ -72,8 +80,19 @@ struct PoseBinding {
 // weight ramps from 0 to 1 across the cut, over a band hardness sets. With mirror,
 // the hinge reflected in x = 0 binds the other side (unless the hinge sits on the
 // centre line, where it has no twin). mesh.pos must be current (materialize first).
-void pose_bind(const Mesh& mesh, const PoseHinge& hinge, float hardness, bool mirror,
+// Where the cut alone doesn't part the limb from the body (an ear, an arm held against
+// the side) the hold is walked out over the skin from the drawn line instead, as far as
+// the hinge's grip; strength is how much of the grip holds fully before it eases off.
+void pose_bind(const Mesh& mesh, const PoseHinge& hinge, float hardness, float strength, bool mirror,
                PoseBinding& out);
+
+// One vertex's 8 lane weights as a single 0..1: how much of the swing it takes.
+float pose_weight(const float* w8);
+
+// That weight as the colour it is shown in (packed RGBA8, over `base`): red rides the
+// lever, through orange and yellow to blue, which barely moves. Zero leaves the base;
+// show (0..1) is how strongly the colours cover it.
+uint32_t pose_weight_color(float t, uint32_t base, float show);
 
 // True when mirror has a twin to move: a hinge on the centre line is its own.
 bool pose_mirror_twin(const PoseHinge& hinge);

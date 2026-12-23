@@ -2314,7 +2314,7 @@ void meter_widget(const char* id, InputState& in, int which, float w, float k = 
     if (held) set_feel(in, which, (ImGui::GetIO().MousePos.x - p.x) / w);
 
     static const char* keys[7]   = {"S", "W", "A", "O", "A", "W", ""};
-    static const char* labels[7] = {"Size", "Strength", "Hardness", "Spacing", "Rings", "Density", "Dynamic topology"};
+    const char* labels[7] = {"Size", "Strength", "Hardness", spacing_name(in.live_brush_slot()), "Rings", "Density", "Dynamic topology"};
     const float vals[7] = {in.brush_size / 500.0f, in.brush_strength,
                            in.brush_hardness, in.brush_spacing,
                            (float)(in.retopo_rings - 1) / 7.0f, (in.retopo_density - 0.1f) / 1.9f,
@@ -2818,7 +2818,7 @@ void slider_hud(const InputState& input) {
             name = "Hardness"; std::snprintf(val, sizeof val, "%.0f%%", input.brush_hardness * 100.0f);
             pct = input.brush_hardness; break;
         case InputState::SliderMode::SPACING:
-            name = "Spacing"; std::snprintf(val, sizeof val, "%.0f%%", input.brush_spacing * 100.0f);
+            name = spacing_name(input.slider_slot); std::snprintf(val, sizeof val, "%.0f%%", input.brush_spacing * 100.0f);
             pct = input.brush_spacing; break;
         case InputState::SliderMode::RINGS:
             name = "Rings"; std::snprintf(val, sizeof val, "%d", input.retopo_rings);
@@ -2952,7 +2952,7 @@ void set_feel(InputState& in, int which, float t) {
                 in.brush_size_of[(int)in.size_slot()] = in.brush_size; break;
         case 1: in.brush_strength = std::max(0.01f, t); in.per_brush[(int)slot].strength = in.brush_strength; break;
         case 2: in.brush_hardness = std::max(0.01f, t); in.per_brush[(int)slot].hardness = in.brush_hardness; break;
-        case 3: in.brush_spacing = std::max(0.05f, std::min(t, max_spacing_for(slot)));
+        case 3: in.brush_spacing = std::max(min_spacing_for(slot), std::min(t, max_spacing_for(slot)));
                 in.per_brush[(int)slot].spacing = in.brush_spacing; break;
         case 4: in.retopo_rings = 1 + (int)std::lround(t * 7.0f); break;
         case 5: in.retopo_density = 0.1f + std::round(t * 19.0f) / 10.0f; break;
@@ -3057,7 +3057,7 @@ void y2k_top(InputState& in, int W, const SkinStats& st) {
     S sl[4] = {{"Size", in.key_label(KeyAction::HOLD_SIZE), in.brush_size / 500.0f, ""},
                {"Strength", in.key_label(KeyAction::HOLD_STRENGTH), in.brush_strength, ""},
                {"Hardness", in.key_label(KeyAction::HOLD_HARDNESS), in.brush_hardness, ""},
-               {"Spacing", in.key_label(KeyAction::HOLD_SPACING), in.brush_spacing, ""}};
+               {spacing_name(in.live_brush_slot()), in.key_label(KeyAction::HOLD_SPACING), in.brush_spacing, ""}};
     std::snprintf(sl[0].val, sizeof sl[0].val, "%.0f", in.brush_size);
     std::snprintf(sl[1].val, sizeof sl[1].val, "%.0f", in.brush_strength * 100.0f);
     std::snprintf(sl[2].val, sizeof sl[2].val, "%.0f", in.brush_hardness * 100.0f);

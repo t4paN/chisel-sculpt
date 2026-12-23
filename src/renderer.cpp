@@ -1960,6 +1960,7 @@ void Renderer::upload_mesh(const Mesh& mesh) {
     std::vector<uint32_t> col_buf(vc), layer_buf(vc);
     for (uint32_t i = 0; i < vc; i++) layer_buf[i] = paint_layer_px(mesh, i);
     paint_composite(mesh.paint_layers, mesh.color, vc, col_buf.data());
+    color_writes++;
 
     // pos/norm/ebo + mask/color: owned seam buffers. pos/norm carry Vertex|Storage,
     // ebo Index|Storage, mask/color Vertex|Storage (vertex attribute + brush-written
@@ -2187,6 +2188,7 @@ void Renderer::update_density_verts(const Mesh& mesh, const std::vector<uint32_t
 // Packed RGBA8 color, mirror of the mask uploaders. Missing entries default to
 // white (0xFFFFFFFF) so an unpainted vertex renders byte-identical to today.
 void Renderer::update_color(const Mesh& mesh) {
+    color_writes++;
     uint32_t vc = mesh.vertex_count();
     std::vector<uint32_t> buf(vc);
     for (uint32_t i = 0; i < vc; i++) buf[i] = paint_layer_px(mesh, i);
@@ -2195,8 +2197,20 @@ void Renderer::update_color(const Mesh& mesh) {
     gpu::write_buffer(gpu_dev, vbo_color, 0, buf.data(), (uint64_t)vc * sizeof(uint32_t));
 }
 
+void Renderer::update_color_pose(const Mesh& mesh, const PoseBinding& bind, bool show_paint, float show) {
+    const uint32_t vc = mesh.vertex_count();
+    std::vector<uint32_t> buf(vc, 0xFFFFFFFFu);
+    if (show_paint) paint_composite(mesh.paint_layers, mesh.color, vc, buf.data());
+    for (size_t i = 0; i < bind.ids.size(); i++) {
+        const uint32_t v = bind.ids[i];
+        if (v < vc) buf[v] = pose_weight_color(pose_weight(&bind.w[i * 8]), buf[v], show);
+    }
+    gpu::write_buffer(gpu_dev, vbo_color, 0, buf.data(), (uint64_t)vc * sizeof(uint32_t));
+}
+
 void Renderer::update_color_partial(const Mesh& mesh, const std::vector<uint32_t>& dirty_verts) {
     if (dirty_verts.empty()) return;
+    color_writes++;
 
     uint32_t min_idx = dirty_verts[0], max_idx = dirty_verts[0];
     for (uint32_t v : dirty_verts) {
@@ -2217,6 +2231,7 @@ void Renderer::update_color_partial(const Mesh& mesh, const std::vector<uint32_t
 
 void Renderer::update_color_verts(const Mesh& mesh, const std::vector<uint32_t>& verts) {
     if (verts.empty()) return;
+    color_writes++;
 
     static std::vector<uint32_t> sorted;
     sorted = verts;

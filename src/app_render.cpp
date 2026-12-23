@@ -230,11 +230,16 @@ void app_render_frame(App& a, int win_w, int win_h, bool imgui_wants_mouse) {
             for (uint32_t id : sel) if (id == up->id) { selected = true; break; }
             if (in_bake(up->id)) continue;
             const float tex_mix = up->mesh.paint_layers.texture_mix();
-            if (up->id == active_id)
+            if (up->id == active_id) {
+                // The pose brush's weights are drawn as colours: shown even with paint
+                // hidden (this mesh only), and over any texture.
+                const float paint_was = renderer.paint_visible;
+                if (renderer.pose_colors > 0.0f) renderer.paint_visible = 1.0f;
                 renderer.draw_mesh(camera, win_w, win_h,
                                    (uint32_t)scene.active_mesh().indices.size(),
-                                   selected, tex_mix);
-            else
+                                   selected, tex_mix * (1.0f - renderer.pose_colors));
+                renderer.paint_visible = paint_was;
+            } else
                 renderer.draw_display(camera, up->gpu, win_w, win_h, selected, tex_mix);
         }
     }

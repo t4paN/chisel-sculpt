@@ -272,7 +272,7 @@ void draw_toolbar(TextOverlay& text, const InputState& input,
                   CGA(light_gray), 1.0f);
     ty += line_h;
 
-    std::snprintf(buf, sizeof(buf), "Spacing: %.0f%%",
+    std::snprintf(buf, sizeof(buf), "%s: %.0f%%", spacing_name(input.live_brush_slot()),
                  input.brush_spacing * 100.0f);
     text.draw_text(buf, tx, ty, scale, win_w, win_h,
                   CGA(light_gray), 1.0f);
@@ -366,7 +366,7 @@ void draw_slider(TextOverlay& text, const InputState& input, int win_w, int win_
             value = input.brush_hardness * 100.0f;
             break;
         case InputState::SliderMode::SPACING:
-            sname = "Spacing";
+            sname = spacing_name(input.slider_slot);
             value = input.brush_spacing * 100.0f;
             break;
         case InputState::SliderMode::RINGS:

@@ -818,6 +818,34 @@ int main(int argc, char* argv[]) {
     // True while the viewport shows colormap(density) instead of albedo (paint
     // brush with the density target). Tracks the enter/exit edge for the restore.
     bool density_view_active = false;
+    // The pose brush's weights as shown on the mesh, and what they were made from.
+    struct PosePreview {
+        bool valid = false;
+        uint32_t id = 0, vcount = 0;
+        uint64_t mark = 0;
+        Vec3 anchor, lever;
+        float radius = 0, grip = 0, hardness = 0, strength = 0;
+        bool mirror = false;
+        PoseBinding bind;
+        float ms = 0.0f;              // what the last bind took
+        uint32_t color_writes = 0;    // Renderer::color_writes when the colours went up
+        bool paint = true, logged = true;   // paint / shown: what the colours were laid over, how strongly
+        float shown = 0.0f;
+        PosePreview() = default;
+        PosePreview(bool ok, uint32_t i, uint32_t vc, uint64_t m, Vec3 a, Vec3 l, float r, float g, float h, float st, bool mir)
+            : valid(ok), id(i), vcount(vc), mark(m), anchor(a), lever(l), radius(r), grip(g), hardness(h), strength(st), mirror(mir) {}
+        bool same(const PosePreview& o) const {
+            auto eq = [](Vec3 p, Vec3 q) { return p.x == q.x && p.y == q.y && p.z == q.z; };
+            return valid && o.valid && id == o.id && vcount == o.vcount && mark == o.mark && eq(anchor, o.anchor)
+                && eq(lever, o.lever) && radius == o.radius && grip == o.grip && hardness == o.hardness
+                && strength == o.strength && mirror == o.mirror;
+        }
+        void take(const PosePreview& o) {
+            valid = true; id = o.id; vcount = o.vcount; mark = o.mark; anchor = o.anchor; lever = o.lever;
+            radius = o.radius; grip = o.grip; hardness = o.hardness; strength = o.strength; mirror = o.mirror;
+        }
+    };
+    PosePreview pose_preview;
     // Undo history is per-model: each MeshEntity owns its UndoStack. Undo/redo
     // always act on the active entity via scene.active_undo(), resolved fresh at
     // each use so a mid-frame selection change targets the right stack.
@@ -2231,7 +2259,8 @@ int main(int argc, char* argv[]) {
         {
             PoseHinge& hinge = scene.active_entity().pose;
             // Drawing a line: the hinge it replaces, back if the press never dragged.
-            struct PoseLine { bool on = false; float px = 0, py = 0, lx = -1, ly = -1; PoseHinge prev; };
+            // c/r = the anchor as deep as the volume goes, before the line's length caps it.
+            struct PoseLine { bool on = false; float px = 0, py = 0, lx = -1, ly = -1; Vec3 c; float r = 0; PoseHinge prev; };
             static PoseLine line;
             // Dragging the anchor: where the cursor sat on it, so the handle keeps its
             // offset under the hand instead of jumping to it.
@@ -2264,6 +2293,8 @@ int main(int argc, char* argv[]) {
                     hinge.set = true;
                     hinge.anchor = hinge.lever = c;
                     hinge.radius = r;
+                    hinge.grip = input.brush_size / pose_px_per_world(camera, c, win_h);
+                    line.c = c; line.r = r;
                     line.on = true;
                     line.px = mx; line.py = my;
                     line.lx = line.ly = -1.0f;
@@ -2277,9 +2308,18 @@ int main(int argc, char* argv[]) {
             if (line.on && input.drag_mode == InputState::DragMode::POSE_EDIT
                 && (mx != line.lx || my != line.ly)) {
                 line.lx = mx; line.ly = my;
+                // A joint isn't fatter than the limb is long: past half the line's length,
+                // what the ray measured is the body behind (an ear seen from the side has
+                // the whole head there), so neither handle goes deeper than that.
+                const float cap = 0.5f * std::hypot(mx - line.px, my - line.py)
+                                / pose_px_per_world(camera, line.c, win_h);
+                hinge.anchor = line.c;
+                hinge.radius = line.r;
+                pose_cap_depth(camera, line.px, line.py, win_w, win_h, cap, hinge.anchor, hinge.radius);
                 Vec3 c;
                 float r;
                 if (pose_volume_center(*mesh, camera, mx, my, win_w, win_h, c, r)) {
+                    pose_cap_depth(camera, mx, my, win_w, win_h, cap, c, r);
                     hinge.lever = c;
                 } else {
                     Vec3 o, d;
@@ -2316,6 +2356,11 @@ int main(int argc, char* argv[]) {
                 Vec3 c;
                 float r;
                 if (pose_volume_center(*mesh, camera, tx, ty, win_w, win_h, c, r)) {
+                    float lx, ly;
+                    camera.world_to_screen(hinge.lever, win_w, win_h, lx, ly);
+                    pose_cap_depth(camera, tx, ty, win_w, win_h,
+                                   0.5f * std::hypot(lx - tx, ly - ty) / pose_px_per_world(camera, c, win_h),
+                                   c, r);
                     hinge.anchor = c;
                     if (r > 0.0f) hinge.radius = r;
                 } else {
@@ -2344,6 +2389,62 @@ int main(int argc, char* argv[]) {
                 input.notification_timer = 1.5f;
                 hinge.clear();
                 input.pose_hover = -1;
+            }
+
+            // Size is the grip. By ratio, not re-measured: the hold is on the model, so a
+            // zoom since the line was drawn must not make the next nudge of Size jump.
+            static float grip_px = 0.0f;
+            if (hinge.set && !line.on && grip_px > 0.0f && input.brush_size != grip_px)
+                hinge.grip *= input.brush_size / grip_px;
+            grip_px = input.brush_size;
+
+            // The weights, shown on the skin while the hinge is up: red rides the lever, blue
+            // barely moves, bare skin stays. The swing takes these very weights. Held Shift
+            // or Show weights at zero shows the plain model. Bound when something they
+            // depend on changes, never in a stroke; a mesh too big to keep up with the hand
+            // waits for the release.
+            // (Show weights is Pose's use of the spacing slot: a hinge lays no dabs.)
+            const BrushSettings& feel = input.per_brush[(int)BrushType::POSE];
+            const float weights = std::max(0.0f, std::min(1.0f, feel.spacing));
+            const bool show = pose_on && hinge.set && !input.is_smooth_active() && weights > 0.0f;
+            if (app_state == AppState::IDLE) {
+                PosePreview& pv = pose_preview;
+                const float hard = feel.hardness;
+                const PosePreview now_{true, scene.active_mesh_id(), mesh->vertex_count(), scene.edit_mark(),
+                                       hinge.anchor, hinge.lever, hinge.radius, hinge.grip, hard, feel.strength,
+                                       mirror_effective()};
+                const bool dragging = line.on || adrag.on || input.slider_mode != InputState::SliderMode::NONE;
+                const bool stale = show && !pv.same(now_);
+                if (stale && !(dragging && pv.ms > 30.0f)) {
+                    const double t0 = glfwGetTime();
+                    scene.materialize_active_cpu();   // pose_bind reads mesh.pos
+                    pv.take(now_);
+                    pose_bind(*mesh, hinge, hard, pv.strength, pv.mirror, pv.bind);
+                    pv.color_writes = renderer.color_writes - 1;   // new weights: repaint
+                    pv.ms = (float)((glfwGetTime() - t0) * 1000.0);
+                    pv.logged = false;
+                }
+                if (show && pv.valid && !dragging && !pv.logged) {
+                    pv.logged = true;
+                    std::printf("[pose] hold: %zu of %u verts (%s), mirror %d | girth %.4f, grip %.4f, line %.4f, "
+                                "hardness %.2f, strength %.2f | %.0f ms\n", pv.bind.ids.size(), pv.vcount,
+                                pv.bind.walked ? "walked out to the grip" : "whole limb past the cut",
+                                (int)pv.mirror, hinge.radius, hinge.grip,
+                                (hinge.lever - hinge.anchor).length(), hard, pv.strength, pv.ms);
+                }
+                const bool paint = input.paint_visible;
+                if (show && pv.valid && pv.id == scene.active_mesh_id() && pv.vcount == mesh->vertex_count()) {
+                    if (pv.color_writes != renderer.color_writes || pv.paint != paint || pv.shown != weights
+                        || renderer.pose_colors <= 0.0f) {
+                        renderer.update_color_pose(*mesh, pv.bind, paint, weights);
+                        renderer.pose_colors = pv.shown = weights;
+                        pv.color_writes = renderer.color_writes;
+                        pv.paint = paint;
+                    }
+                } else if (renderer.pose_colors > 0.0f) {
+                    renderer.pose_colors = 0.0f;
+                    renderer.update_color(*mesh);
+                }
             }
         }
 
@@ -3005,8 +3106,14 @@ int main(int argc, char* argv[]) {
                     } else if (is_limb) {
                         brush_stroke.apply_limb_gpu(ctx, dx, dy, eff_strength, eff_hardness);
                     } else if (is_pose) {
-                        brush_stroke.apply_pose_gpu(ctx, dx, dy, eff_hardness,
-                                                    scene.active_entity().pose);
+                        // The weights on show, when they are this hinge's. Its own hardness,
+                        // not the speed-scaled one: a hinge has no landing to soften.
+                        const PoseHinge& ph = scene.active_entity().pose;
+                        const PosePreview want{true, scene.active_mesh_id(), mesh->vertex_count(), scene.edit_mark(),
+                                               ph.anchor, ph.lever, ph.radius, ph.grip, eff.hardness, eff.strength,
+                                               ctx.mirror_x};
+                        brush_stroke.apply_pose_gpu(ctx, dx, dy, eff.hardness, eff.strength, scene.active_entity().pose,
+                                                    pose_preview.same(want) ? &pose_preview.bind : nullptr);
                     } else if (input.current_brush == BrushType::CREASE) {
                         brush_stroke.apply_crease(ctx, dab_x, dab_y, eff_strength, eff_hardness,
                                                   input.is_subtract_active());

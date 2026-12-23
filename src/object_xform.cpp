@@ -25,6 +25,9 @@ void land_pose_step(MeshEntity& e, const PoseStep& s) {
     auto carry = [&](Vec3& p) { pose_map_points(s, &p.x, &p.y, &p.z, 1); };
     carry(h.anchor);
     carry(h.lever);
+    const float f = pose_detail_factor(s);   // a scale resizes the limb and the hold on it
+    h.radius *= f;
+    h.grip *= f;
     for (PoseMove& m : h.moves) { carry(m.from); carry(m.to); }
 }
 }

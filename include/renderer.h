@@ -2,6 +2,7 @@
 #include <glad/glad.h>
 #include <vector>
 #include "mesh.h"
+#include "pose.h"
 #include "camera.h"
 #include "entity_gpu.h"
 #include "gpu/gpu.h"
@@ -162,6 +163,12 @@ struct Renderer {
     void update_density(const Mesh& mesh);
     void update_density_verts(const Mesh& mesh, const std::vector<uint32_t>& verts);
     void update_color(const Mesh& mesh);
+    // The pose brush's weights over the mesh (pose_weight_color), into the drawn colours
+    // only: the paint itself is untouched and update_color puts it back. show_paint off =
+    // plain skin underneath.
+    void update_color_pose(const Mesh& mesh, const PoseBinding& bind, bool show_paint, float show);
+    float    pose_colors = 0.0f;       // how strongly they show; above 0, drawn even with paint hidden
+    uint32_t color_writes = 0;         // ticks whenever vbo_color is refilled from the paint
     void update_color_partial(const Mesh& mesh, const std::vector<uint32_t>& dirty_verts);
 
     // Partial update: sync dirty vertex positions+normals from CPU mesh to VBOs

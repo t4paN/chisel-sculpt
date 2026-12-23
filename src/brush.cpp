@@ -2264,7 +2264,8 @@ static void pose_rotation(Vec3 n, float angle, float c0[3], float c1[3], float c
 }
 
 void BrushStroke::apply_pose_gpu(DabContext& ctx, float cursor_dx, float cursor_dy,
-                                 float hardness, PoseHinge& hinge) {
+                                 float hardness, float strength, PoseHinge& hinge,
+                                 const PoseBinding* ready) {
     dirty_verts.clear();
 
     if (!is_active() || !ctx.compute.has_pose() || !hinge.set) return;
@@ -2294,7 +2295,8 @@ void BrushStroke::apply_pose_gpu(DabContext& ctx, float cursor_dx, float cursor_
         // Who moves and how much, on the CPU (main.cpp materialised mesh.pos for it at
         // pen-down). It goes up once; the CPU already holds the affected list, so
         // there is no capture readback.
-        pose_bind(ctx.mesh, hinge, hardness, ctx.mirror_x, pose.bind);
+        if (ready) pose.bind = *ready;
+        else       pose_bind(ctx.mesh, hinge, hardness, strength, ctx.mirror_x, pose.bind);
         P.affected_count = (uint32_t)pose.bind.ids.size();
         ctx.compute.upload_pose_binding(pose.bind.ids.data(), pose.bind.init.data(),
                                         pose.bind.w.data(), P.affected_count);

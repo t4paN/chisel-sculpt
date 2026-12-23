@@ -103,6 +103,17 @@ The Pose brush (K) bends a limb at one joint, no rig to build.
   wrist). The line leaves two handles in the middle of the limb: the **anchor**
   (ring) where you started, the **lever** (dot) where you let go. The faint circle
   round the anchor is the limb's thickness there.
+- **The colours show what will move**, before you pull: **red** rides the lever all the
+  way, through orange and yellow to **blue**, which barely moves. Plain skin stays put.
+  Hold Shift to see the model without them.
+- **Size** is the grip, for a part the hinge can't separate by itself: an ear on a
+  head, a fin, an arm held against the body. It is how far over the skin from your line
+  the hold reaches, so if the colours miss part of the limb, turn Size up; if they spill
+  onto the body, turn it down. A limb that stands clear comes along whole at any Size.
+- **Strength** is the falloff inside that grip: high stays red most of the way out, low
+  starts fading right from the line. Like Size, it only matters where the limb doesn't
+  stand clear.
+- **Show weights** (in Spacing's place, same key) fades the colours, down to none.
 - **Drag the lever**: everything past the anchor swings round it, like a hinge, and
   keeps its length. The bend follows the joint even when the limb is already bent.
 - **Hardness** sets how soft the bend is across the anchor: high is a crisp hinge,
@@ -167,7 +178,7 @@ No sliders to find, no panels to open: hold the key, drag, watch the cursor ring
 | S | Brush size |
 | W | Brush strength |
 | A | Brush hardness (falloff) |
-| O | Brush spacing (dab distance along the stroke) |
+| O | Brush spacing (dab distance along the stroke); Pose: Show weights |
 
 On the web build these drags use pointer lock — your browser will show its standard
 "cursor hidden" notice; that's expected.
