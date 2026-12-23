@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-23 — Dyntopo: clean surface beside a mask, no dead points
+- A pull beside a mask gets new triangles all the way down to the mask's edge. Every triangle with a masked corner used to be left alone, so the row across the edge took the whole stretch as long slivers.
+- Masked points still don't move, and triangles masked on every corner stay exactly as they are. The surface that grows out beside a full mask is unmasked, so the next stroke can move it.
+- Points dyntopo drops are used again for the next new ones, in a masked Remesh too. They used to stay in the mesh, in memory and in the file until a full remesh. A mesh that already has some uses them up as it is sculpted. Undo puts back what each one held.
+
 ## 2026-12-23 — Lifting the pen costs what the stroke touched, not what the mesh weighs
 - Dyntopo: after a stroke only the changed points and triangles are worked out again and sent to the graphics card, undo and redo included. The whole mesh used to be, so the hitch at pen-up grew with the mesh. The buffers keep some room to spare, so a run of strokes no longer makes new ones each time.
 - Mask, paint and density strokes read back only the points they touched. They used to read the whole layer.

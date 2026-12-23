@@ -273,8 +273,8 @@ struct TopoPatch {
     std::vector<float>    add_pos;             // xyz of vertices vc0..vc1
     std::vector<uint32_t> add_color;           // empty if the mesh has no colour
     std::vector<float>    add_mask, add_density;
-    // old vertex ids a tube regrid laid new vertices on: their colour / mask / density before and after (positions
-    // are in moved). Each list is empty when the mesh has no such channel.
+    // old vertex ids new vertices were laid on (a tube regrid; tri dyntopo, on ids no triangle used): their colour /
+    // mask / density before and after (positions are in moved). Each list is empty when the mesh has no such channel.
     std::vector<uint32_t> reused, recolor0, recolor1;
     std::vector<float>    remask0, remask1, reden0, reden1;
     // Tri dyntopo's edge lengths (MeshEntity::dyn_ref) across this patch, so undo and redo put them back instead of

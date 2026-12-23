@@ -124,6 +124,7 @@ struct Local {
     std::vector<uint32_t> gid;          // global id, UINT32_MAX = new
     std::vector<float> ref;
     std::vector<uint8_t> pin, alive, dirty;
+    std::vector<uint8_t> full;          // masked all the way: an edge between two of these is the masked surface's own
     std::vector<uint8_t> seam;          // on x = 0 of a mirrored half (Params::half): its triangles count twice
     std::vector<int> home;              // the sculpted-surface triangle it was last on (RefSurface)
     std::vector<int> ext;               // triangles round it outside the cut-out (valence there)
@@ -170,7 +171,8 @@ struct Local {
     }
     int add_vert(V3 p, float r) {
         P.push_back(p); gid.push_back(UINT32_MAX); ref.push_back(r);
-        pin.push_back(0); alive.push_back(1); dirty.push_back(1); seam.push_back(0); ext.push_back(0); home.push_back(0); vt.emplace_back();
+        pin.push_back(0); full.push_back(0); alive.push_back(1); dirty.push_back(1);
+        seam.push_back(0); ext.push_back(0); home.push_back(0); vt.emplace_back();
         return nv() - 1;
     }
     // neighbour vertices (each once)
@@ -195,6 +197,7 @@ static int split_pass(Local& L, const Params& p, int budget) {
             int a = L.T[3 * t + k], b = L.T[3 * t + (k + 1) % 3];
             const bool on_seam = L.seam[a] && L.seam[b];   // the half's own border: one triangle, met once
             if (a > b && !on_seam) continue;   // an inside edge shows up once each way: keep one
+            if (L.full[a] && L.full[b]) continue;
             float lim = p.split_hi * target(L, p, a, b);
             V3 d = sub(L.P[a], L.P[b]); float l2 = dot(d, d);
             if (l2 > lim * lim) es.push_back({l2, a, b});
@@ -354,6 +357,7 @@ static int flip_pass(Local& L) {
             if (L.dir(t1, a, b) < 0 || L.dir(t2, b, a) < 0) continue;
             int c = L.other(t1, a, b), d = L.other(t2, a, b);
             if (c == d) continue;
+            if ((L.full[a] && L.full[b]) || (L.full[c] && L.full[d])) continue;
             int va = L.valence(a), vb = L.valence(b), vc = L.valence(c), vd = L.valence(d);
             const int sa = L.seam[a] ? 2 : 1, sb = L.seam[b] ? 2 : 1, sc = L.seam[c] ? 2 : 1, sd = L.seam[d] ? 2 : 1;
             if (va - sa < 3 || vb - sb < 3) continue;
@@ -499,8 +503,13 @@ bool remesh_region(const MeshView& m, const std::vector<float>& ref, const std::
     st = Stats{};
     if (touched.empty() || m.tc == 0) return false;
     auto masked = [&](uint32_t v) { return m.mask && m.mask[v] >= 0.5f; };
+    auto full = [&](uint32_t v) { return m.mask && m.mask[v] >= kFullMask; };
+    // A stroke leaves out what is masked all through; an area (`only`) is whole unmasked triangles to begin with.
+    auto left_out = [&](const uint32_t* c) {
+        return p.only ? masked(c[0]) || masked(c[1]) || masked(c[2]) : full(c[0]) && full(c[1]) && full(c[2]);
+    };
 
-    // the stroke's triangles: any with a touched vertex, none with a masked one
+    // the stroke's triangles: any with a touched vertex, but for the masked ones
     std::vector<uint32_t> tris;
     {
         std::vector<uint8_t> seen;   // per triangle, only grown as far as needed
@@ -512,7 +521,7 @@ bool remesh_region(const MeshView& m, const std::vector<float>& ref, const std::
                 uint32_t t = m.vt_list[k];
                 if (!seen_map.emplace(t, 1).second) continue;
                 const uint32_t* i = &m.idx[3 * size_t(t)];
-                if (masked(i[0]) || masked(i[1]) || masked(i[2])) continue;
+                if (left_out(i)) continue;
                 if (p.only && !(*p.only)[t]) continue;
                 tris.push_back(t);
             }
@@ -538,7 +547,7 @@ bool remesh_region(const MeshView& m, const std::vector<float>& ref, const std::
                     const uint32_t t = m.vt_list[j];
                     const uint32_t* d = &m.idx[3 * size_t(t)];
                     if (d[0] != b && d[1] != b && d[2] != b) continue;
-                    if (masked(d[0]) || masked(d[1]) || masked(d[2])) continue;
+                    if (left_out(d)) continue;
                     if (p.only && !(*p.only)[t]) continue;
                     if (in.emplace(t, 1).second) tris.push_back(t);
                 }
@@ -560,7 +569,7 @@ bool remesh_region(const MeshView& m, const std::vector<float>& ref, const std::
             auto it = lid.find(g);
             if (it == lid.end()) {
                 int v = L.add_vert({m.x[g], m.y[g], m.z[g]}, g < ref.size() && ref[g] > 0 ? ref[g] : 0.0f);
-                L.gid[v] = g; L.dirty[v] = 0;
+                L.gid[v] = g; L.dirty[v] = 0; L.full[v] = full(g);
                 it = lid.emplace(g, v).first;
                 if (L.ref[v] > 0) { ref_sum += L.ref[v]; ++ref_n; }
             }
@@ -665,6 +674,26 @@ bool remesh_region(const MeshView& m, const std::vector<float>& ref, const std::
     st.verts_gone = int(out.gone.size());
     st.ms = ms_since(t0);
     return true;
+}
+
+void take_spare(const MeshView& m, Result& r, std::vector<uint32_t>& spare) {
+    const size_t na = r.add_pos.size() / 3;
+    r.add_id.resize(na);
+    size_t own = 0;
+    uint32_t end = m.vc;
+    for (size_t i = 0; i < na; ++i) {
+        uint32_t id = UINT32_MAX;
+        if (own < r.gone.size()) id = r.gone[own++];
+        while (id == UINT32_MAX && !spare.empty()) {
+            const uint32_t v = spare.back();
+            spare.pop_back();
+            if (v < m.vc && m.vt_off[v] == m.vt_off[v + 1]) id = v;
+        }
+        r.add_id[i] = id != UINT32_MAX ? id : end++;
+    }
+    for (uint32_t& v : r.tris) if (v >= m.vc) v = r.add_id[v - m.vc];
+    spare.insert(spare.end(), r.gone.begin() + std::ptrdiff_t(own), r.gone.end());
+    r.gone.erase(r.gone.begin(), r.gone.begin() + std::ptrdiff_t(own));
 }
 
 bool remesh_area(const MeshView& m, const std::vector<uint8_t>& area, const std::vector<float>& size, float detail,

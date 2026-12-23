@@ -300,6 +300,7 @@ bool UndoStack::apply(UndoEntry& e, MeshEntity& ent, Scene& scene, bool forward)
             for (size_t i = 0; i < p.ref_ids.size(); i++) ref[p.ref_ids[i]] = old[i];
             if (forward) ref.insert(ref.end(), p.add_ref.begin(), p.add_ref.end());
             ent.dyn_ref.stamp(ent.mesh);
+            ent.dyn_ref.forget_spare();
         } else {
             ent.dyn_ref.clear();     // the next dyntopo stroke measures
         }

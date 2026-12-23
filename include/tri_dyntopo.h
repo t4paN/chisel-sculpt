@@ -42,13 +42,18 @@ struct Stats {
     bool capped = false;
 };
 
+constexpr float kFullMask = 0.99f;   // from here up a stroke can't move a vertex
+
 // Read-only view of the whole mesh (the app's SOA arrays, or a harness's).
 struct MeshView {
     const float* x = nullptr; const float* y = nullptr; const float* z = nullptr;
     uint32_t vc = 0;
     const uint32_t* idx = nullptr; uint32_t tc = 0;
     const uint32_t* vt_off = nullptr; const uint32_t* vt_list = nullptr;   // vertex -> triangles (CSR)
-    const float* mask = nullptr;   // optional, 0..1 per vertex: 0.5 and up is never touched
+    // Optional, 0..1 per vertex. 0.5 and up is never moved or removed, and what is masked all through (kFullMask on
+    // every corner) stays as it is. The row across the mask's edge is the stroke's to split: its free side moved and
+    // its held side didn't, so all of a pull's stretch ends up in it.
+    const float* mask = nullptr;
 };
 
 // What to write: triangle slots taken out and the triangles that replace them (global ids; ids from vc0 on are
@@ -64,7 +69,13 @@ struct Result {
     std::vector<uint32_t> moved;           // old ids
     std::vector<float>    moved_pos;       // xyz each
     std::vector<uint32_t> gone;            // old ids with no triangle left
+    std::vector<uint32_t> add_id;          // per new vertex: the id it takes (take_spare); empty = vc0, vc0+1, ...
 };
+
+// Put the new vertices on ids nothing uses: the ones this result empties first (they are right there), then `spare`
+// (ids of m with no triangle), the rest on the end as before. Without it every collapse leaves a dead vertex in the mesh
+// for good. `spare` comes back as what is still unused, this result's own included.
+void take_spare(const MeshView& m, Result& r, std::vector<uint32_t>& spare);
 
 // `ref`: per vertex of m (may be longer). `touched`: what the stroke moved. False = nothing to change.
 bool remesh_region(const MeshView& m, const std::vector<float>& ref, const std::vector<uint32_t>& touched,

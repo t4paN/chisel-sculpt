@@ -14,11 +14,22 @@
 struct DyntopoRef {
     std::vector<float> ref;   // one per vertex; empty = never measured
     uint32_t tc = 0, topo = 0;
+    // Vertices no triangle uses, for the next new ones to take. Goes with the same stamp; not known (an undo, a load) =
+    // looked for once more at the next stroke.
+    std::vector<uint32_t> spare;
+    bool spare_known = false;
     bool fits(const Mesh& m) const {
         return !ref.empty() && ref.size() == m.vertex_count() && tc == m.tri_count() && topo == m.topo_version;
     }
     void stamp(const Mesh& m) { tc = m.tri_count(); topo = m.topo_version; }
-    void clear() { ref.clear(); tc = topo = 0; }
+    void clear() { ref.clear(); tc = topo = 0; forget_spare(); }
+    void forget_spare() { spare.clear(); spare_known = false; }
+    void find_spare(const Mesh& m) {   // needs the adjacency
+        spare.clear();
+        for (uint32_t v = m.vertex_count(); v-- > 0;)   // lowest id last: taken first
+            if (m.vert_tri_offset[v] == m.vert_tri_offset[v + 1]) spare.push_back(v);
+        spare_known = true;
+    }
 };
 
 // A self-contained mesh entity: owns its Mesh data and MultiresStack
