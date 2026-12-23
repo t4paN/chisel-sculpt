@@ -3536,6 +3536,30 @@ float thin_skin_share(const std::vector<float>& pos, const std::vector<uint32_t>
     return sampled > 0.0 ? (float)(thin / sampled) : 0.0f;
 }
 
+bool mirror_shape_matches(const Mesh& m, float& worst) {
+    worst = 0.0f;
+    const uint32_t vc = m.vertex_count(), tc = m.tri_count();
+    if (vc == 0 || tc == 0) return false;
+    const float edge = compute_mean_edge_length(m);
+    if (!(edge > 0.0f)) return false;
+    RefSurface ref;
+    ref.build(m, std::vector<uint8_t>(tc, 1), edge);
+    // Two sides sculpted alike but triangulated apart sit a fraction of an edge from each other, a little more over
+    // creases. So: nothing a whole edge off, and next to nothing half an edge off.
+    const uint32_t stride = std::max(1u, vc / 400000u);
+    uint32_t n = 0, half_off = 0;
+    for (uint32_t v = 0; v < vc; v += stride) {
+        if (m.vert_tri_offset.size() > v + 1 && m.vert_tri_offset[v] == m.vert_tri_offset[v + 1]) continue;   // no triangle uses it
+        const Vec3 p = m.get_pos(v);
+        Vec3 q; float d = 0.0f;
+        n++;
+        if (!ref.closest(Vec3(-p.x, p.y, p.z), Vec3(0, 0, 0), q, d)) { worst = 1.0f; return false; }
+        worst = std::max(worst, d / edge);
+        if (d > 0.5f * edge) half_off++;
+    }
+    return (double)half_off <= 0.001 * n;
+}
+
 // Which soup vertex each vertex of m should take its paint from. Nearest VERTEX
 // alone gets joins wrong: a coarse input's vertices sit far apart, so a point on
 // its surface near the crease is often closer to a dense neighbour's vertex across
@@ -4023,7 +4047,8 @@ bool RemeshJob::setup() {
     // Decide selection strategy: mask-driven or auto-detect.
     // tri_selected mirrors remesh_trisel_ssbo on GPU; we only readback when CPU
     // consumers (split/collapse/flip, counts) need it.
-    using_mask = !mesh.mask.empty();
+    // A cleared mask keeps its (all-zero) array: that's no mask, or it would select the whole mesh.
+    using_mask = std::any_of(mesh.mask.begin(), mesh.mask.end(), [](float x) { return x >= 0.5f; });
 
     // Selection mask, binarized once at entry and maintained across topology ops
     // (split appends with an AND rule, compact_mesh remaps). Selection is driven

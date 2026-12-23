@@ -4652,35 +4652,14 @@ void draw_skin_dialogs(InputState& input, int win_w, int win_h, const DialogInfo
     }
 
     // ---- Remesh: confirm ----
-    if (info.remesh_masked && begin_dialog("##dlgRemesh", input.remesh_confirm_pending, win_w, win_h)) {
-        dlg_title("Re-lay the unmasked part as quads?");
-        dlg_text(UiFont::Sans, 13.0f, kMuted, "Masked parts stay exactly as they are.");
-#if defined(CHISEL_LAYOUT_GPU_APP) || defined(CHISEL_LAYOUT_GPU_WEB)   // the traced lay needs the layout's GPU stages (app_ops.cpp local_run)
-        dlg_text(UiFont::Sans, 13.0f, kMuted, "Test version: each unmasked area traced like Quad Patch Layout, meeting the mask edge.");
-        if (input.mirror_x)
-            dlg_text(UiFont::Sans, 13.0f, kMuted, "Mirror is on: an area with an unmasked twin is laid once and copied across.");
-        dlg_text(UiFont::Sans, 13.0f, kMuted, "Wipes the subdivision stack.");
-#else
-        dlg_text(UiFont::Sans, 13.0f, kMuted, "Test version: one patch per unmasked area, with a loop along the mask edge.");
-        dlg_text(UiFont::Sans, 13.0f, kMuted, "Rings and areas with holes are skipped for now. Wipes the subdivision stack.");
-#endif
-        ImGui::Dummy(ImVec2(0.0f, 2.0f));
-        if (dlg_button("##rmY", "Re-lay", "Y", true)) press_dialog_key(GLFW_KEY_Y);
-        dlg_tip("Lay new quads on the unmasked part");
-        ImGui::SameLine();
-        if (dlg_button("##rmN", "Cancel", "N", false)) press_dialog_key(GLFW_KEY_N);
-        dlg_tip("Close, change nothing");
-        end_dialog();
-    } else if (begin_dialog("##dlgRemesh", input.remesh_confirm_pending, win_w, win_h)) {
-        dlg_title("Remesh stretched regions?");
-        dlg_text(UiFont::Sans, 13.0f, kMuted, "Evens out stretched triangles. Wipes the subdivision stack.");
-        dlg_text(UiFont::Sans, 13.0f, kMuted, input.mirror_x
-                 ? "Mirror is on: the -X side becomes a copy of the +X side."
-                 : "Mirror is off: both sides stay as they are.");
+    // (only when the key has something to ask first: app_ops.cpp, app_remesh_whole)
+    if (begin_dialog("##dlgRemesh", input.remesh_confirm_pending, win_w, win_h)) {
+        dlg_title(input.remesh_ask[0]);
+        dlg_text(UiFont::Sans, 13.0f, kMuted, input.remesh_ask[1]);
         dlg_rescue_line(info.levels_to_bake);
         ImGui::Dummy(ImVec2(0.0f, 2.0f));
         if (dlg_button("##rmY", "Remesh", "Y", true)) press_dialog_key(GLFW_KEY_Y);
-        dlg_tip("Rebuild stretched areas into even triangles");
+        dlg_tip("Go ahead");
         ImGui::SameLine();
         if (dlg_button("##rmN", "Cancel", "N", false)) press_dialog_key(GLFW_KEY_N);
         dlg_tip("Close, change nothing");
@@ -4964,7 +4943,7 @@ void draw_skin_dialogs(InputState& input, int win_w, int win_h, const DialogInfo
     // ---- SDF merge: running (spans frames, so the bar really moves) ----
     if (begin_dialog("##dlgMergeRun", input.voxel_merge_in_progress, win_w, win_h)) {
         char line[48];
-        std::snprintf(line, sizeof line, "SDF-remeshing...  %d%%", (int)(info.merge_progress * 100.0f + 0.5f));
+        std::snprintf(line, sizeof line, "%s  %d%%", input.voxel_merge_from_key ? "Remeshing..." : "SDF-remeshing...", (int)(info.merge_progress * 100.0f + 0.5f));
         dlg_title(line);
         dlg_bar(dlg_min_w(), info.merge_progress);
         end_dialog();

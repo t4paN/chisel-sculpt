@@ -2,6 +2,16 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-23 — Remesh (/): at once, tris or quads as the mesh is; quad layouts without swirls
+- `/` has no dialog any more: a triangle mesh gets fresh triangles, a quad mesh fresh quads, at the density it had. Ctrl+Z reverts it. It asks first only when something would be lost (lower levels, a UV unwrap, openings) or the wait would be long.
+- With a mask, only the unmasked part is remeshed, triangle meshes included; they used to get quads there. It keeps its own density, with stretched faces counted by their width, so a coarse body masked at a dense neck stays coarse.
+- Tiny leftovers of mask inside that part (specks, slivers between strokes) are remeshed too, and the message says how many. Bigger islands stay.
+- Without a mask it is the SDF remesh with nothing to set, on the active mesh alone. Open, paper-thin and density-painted triangle meshes are remeshed on their own surface instead, so openings stay open and the density paint is followed.
+- Mirror copies only when the two sides match. If they differ, both are kept; `/` used to copy one side over the other.
+- Masked quads: areas with small islands, odd corners or uneven mask edges now get a full layout. One patch that didn't fit used to throw the whole layout out for a much coarser fill. When nothing fits, the mesh is left alone and the message says so.
+- Masked quads: the blend across the mask edge no longer leaves quads folded over each other where a careful pass can avoid it.
+- Quad Patch Layout, masked and whole (J too): the relax goes on until the quads settle, with a time limit for slow graphics cards. A fixed number of rounds stopped too early on wide flat areas and left the rows swirling round the poles.
+
 ## 2026-12-23 — SDF remesh: no more flipped faces on thin tips
 - Tips thinner than a voxel (spikes, pulled horns) came out with some faces inside out, and a masked remesh then refused the mesh. Each triangle was turned by the field's slope, which has no clear direction there. All faces now follow one winding, so neighbours always agree.
 - Loose specks such a tip leaves behind, with no body left to see or sculpt, are dropped.

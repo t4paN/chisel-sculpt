@@ -1183,8 +1183,62 @@ void app_files_frame(App& a) {
                 for (uint32_t v = 0; v < mesh->vertex_count(); v++)
                     if (mesh->pos_y[v] > y0) mesh->mask[v] = 1.0f;
             }
+            // CHISEL_AUTO_MASK=<file>: one mask value per point instead (as chisel-layout's --mask reads them)
+            if (const char* mf = std::getenv("CHISEL_AUTO_MASK")) {
+                mesh->mask.assign(mesh->vertex_count(), 0.0f);
+                FILE* f = std::fopen(mf, "r");
+                uint32_t n = 0; float x;
+                while (f && n < mesh->vertex_count() && std::fscanf(f, "%f", &x) == 1) mesh->mask[n++] = x;
+                if (f) std::fclose(f);
+                std::printf("[auto-remesh] mask from %s: %u of %u points\n", mf, n, mesh->vertex_count());
+            }
             input.remesh_requested = true;
             auto_remesh_frames = 0;
+        }
+        // CHISEL_AUTO_REMESH=2: says Yes to the question it asks (some meshes), 5 s after it comes up.
+        static double yes_at = 0.0;
+        if (input.remesh_confirm_pending && std::getenv("CHISEL_AUTO_REMESH") && std::atoi(std::getenv("CHISEL_AUTO_REMESH")) == 2) {
+            input.wake_requested = true;
+            if (yes_at == 0.0) yes_at = glfwGetTime() + 5.0;
+            else if (glfwGetTime() > yes_at) { input.remesh_confirm_pending = false; input.remesh_confirmed = input.remesh_requested = true; yes_at = 0.0; }
+        }
+        // CHISEL_AUTO_REMESH_UNDO=1 (without CHISEL_AUTO_QUIT): then Undo and Redo once each, the points and triangles
+        // compared to before and after; exits.
+        static int ru_step = std::getenv("CHISEL_AUTO_REMESH_UNDO") ? 1 : 0, ru_wait = 0;
+        static std::vector<float> ru_v[2]; static std::vector<uint32_t> ru_f[2];
+        auto ru_take = [&](std::vector<float>& v, std::vector<uint32_t>& f) {
+            scene.materialize_active_cpu();
+            const Mesh& m = scene.active_mesh();
+            v.clear(); f.assign(m.indices.begin(), m.indices.end());
+            for (uint32_t i = 0; i < m.vertex_count(); i++) { v.push_back(m.pos_x[i]); v.push_back(m.pos_y[i]); v.push_back(m.pos_z[i]); }
+        };
+        const bool ru_idle = app_state == AppState::IDLE && !input.remesh_confirm_pending && !input.remesh_requested && !input.remesh_in_progress &&
+                             !input.voxel_merge_in_progress && !vmerge_job;
+        if (ru_step) {
+            input.wake_requested = true;
+            if (ru_step == 1 && input.remesh_requested) { ru_take(ru_v[0], ru_f[0]); ru_step = 2; ru_wait = 0; }
+            else if (ru_step > 1 && ru_idle && ++ru_wait > 20) {
+                if (ru_step == 5) std::_Exit(0);   // some frames after the last line, so it is written out
+                std::vector<float> v; std::vector<uint32_t> f;
+                ru_take(v, f);
+                if (ru_step == 2) {
+                    const Mesh& m = scene.active_mesh();
+                    int red[2] = {0, 0};   // points painted red, per side: did one-sided paint stay on its side
+                    for (uint32_t i = 0; i < m.vertex_count() && i < m.color.size(); i++)
+                        if ((m.color[i] & 0xFF) > 200 && ((m.color[i] >> 8) & 0xFF) < 60) red[m.pos_x[i] > 0.0f]++;
+                    std::printf("[auto-remesh] result: %u points / %u triangles, UVs %s, red points %d at -x and %d at +x\n", m.vertex_count(),
+                                m.tri_count(), m.has_uv() ? "yes" : "no", red[0], red[1]);
+                    ru_v[1] = v; ru_f[1] = f; input.undo_requested = true;
+                }
+                else {
+                    const int w = ru_step == 3 ? 0 : 1;
+                    std::printf("[auto-remesh] after %s: %zu points / %zu triangles, points %s, triangles %s\n", w ? "redo" : "undo", v.size() / 3,
+                                f.size() / 3, v == ru_v[w] ? "identical" : "DIFFER", f == ru_f[w] ? "identical" : "DIFFER");
+                    if (!w) input.redo_requested = true;
+                }
+                ru_wait = 0;
+                ++ru_step;
+            }
         }
     }
 

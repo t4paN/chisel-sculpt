@@ -4849,7 +4849,8 @@ static bool patch_layout_remesh(Mesh& m, std::string& note, bool gpu, int rings,
     o.fit_sizes = fast ? 0 : 1; o.mis_w = 20; o.pair_price = 0; o.len_mode = 2; o.relax_all = true;
     if (fast) std::printf("[patch-layout] Quality: Fast, one size-fit pass\n");
     o.relax = patch_layout::relax_rounds(o.quads);
-    std::printf("[patch-layout] relax: %d rounds for %d quads\n", o.relax, o.quads);
+    o.relax_more = 40000;   // as the masked remesh (LocalOptions::relax_more)
+    std::printf("[patch-layout] relax: %d rounds for %d quads, then until settled\n", o.relax, o.quads);
     // The Rings row. A closed strip of 4-sided patches carries one row count all the way round,
     // so where the wanted rows vary round it (a temple band, a neck) its quads stretch and shear;
     // only a 3/5 pole pair lets the count change along the ring. Balanced and Even let the row
@@ -6037,6 +6038,15 @@ void carry_textures(Mesh& m, const std::vector<float>& pos, const std::vector<ui
 static const int kMergeSteps[] = { 64, 90, 128, 180, 256, 320, 384, 512, 640, 768 };
 static double g_merge_ms_per_corner = 0.0;   // this session's last merge, for the prompt's estimate
 
+bool voxel_merge_would_wrap(const std::vector<float>& pos, const std::vector<uint32_t>& idx, float ext,
+                            float* thin_share, float* open_ratio) {
+    float open = 0.0f;
+    const float thin = thin_skin_share(pos, idx, 0.005f * ext, open);
+    if (thin_share) *thin_share = thin;
+    if (open_ratio) *open_ratio = open;
+    return thin >= 0.25f || open >= 2.0f;
+}
+
 VoxelMergeJob* voxel_merge_begin(Scene& scene, ComputeState& cs,
                                  int resolution, bool mirror, bool surface_nets,
                                  bool subtract, bool keep_detail, int close_holes,
@@ -6206,9 +6216,8 @@ VoxelMergeJob* voxel_merge_begin(Scene& scene, ComputeState& cs,
     // tyres) 38%, solid AI models and sculpts 0-12%. A subtract keeps the sign pass:
     // its cutters only exist as a backwards winding.
     if (!subtract) {
-        float open_ratio = 0.0f;
-        const float thin = thin_skin_share(gpos, gidx, 0.005f * ext, open_ratio);
-        job->wrap = thin >= 0.25f || open_ratio >= 2.0f;
+        float open_ratio = 0.0f, thin = 0.0f;
+        job->wrap = voxel_merge_would_wrap(gpos, gidx, ext, &thin, &open_ratio);
         // Just over the one voxel the flood needs to seal. Tied to the voxel and not to a
         // world width, as anything narrower than 2t stays bridged: more resolution has
         // to mean more shape. Close holes widens it for a model full of them, and stops
@@ -7124,7 +7133,10 @@ VoxelMergeStatus voxel_merge_tick(Scene& scene, ComputeState& cs,
             return done(VoxelMergeStatus::Working);
 #elif defined(__EMSCRIPTEN__)
             std::string note;                  // no GPU stages in this build: refuses at once
-            if (!patch_layout_remesh(welded, note, false, 0, false)) j.res.note = note;
+            if (!patch_layout_remesh(welded, note, false, 0, false)) {
+                if (j.pat.quads_or_nothing) return fail(note);
+                j.res.note = note;
+            }
 #else
             auto run = std::make_shared<LayoutRun>();
             run->m = std::move(welded);        // on failure it comes back untouched = the plain merge
@@ -7150,6 +7162,7 @@ VoxelMergeStatus voxel_merge_tick(Scene& scene, ComputeState& cs,
         // the patch layout's thread (the web: its fiber's pump): wait for it a frame at a time, the window stays live
         if (!j.layout || !recorder::job_done("sdf_layout", j.layout->done)) return done(VoxelMergeStatus::Working);
         std::shared_ptr<LayoutRun> run = std::move(j.layout);
+        if (!run->ok && j.pat.quads_or_nothing) return fail(run->note.empty() ? "the quad layout failed" : run->note);
         if (!run->note.empty()) j.res.note = run->note;   // failure, or what the layout dropped
         Mesh welded = std::move(run->m);
         return finish_tail(welded);
@@ -7256,6 +7269,12 @@ uint64_t voxel_merge_estimate_tris(double area, float extent, int resolution) {
     if (!(extent > 0.0f)) return 0;
     const double voxel = extent / (double)(resolution - 2 * GRID_PAD);
     return (uint64_t)(2.8 * area / (voxel * voxel));   // measured 2.5-3.05 tris per voxel face on real models
+}
+
+int voxel_merge_resolution_for(double area, float extent, double tris) {
+    if (!(extent > 0.0f) || !(area > 0.0) || !(tris > 0.0)) return 64;
+    const double cells = extent * std::sqrt(tris / (2.8 * area));   // voxel_merge_estimate_tris, solved for the voxel
+    return (int)std::lround(std::min(cells, 1e6)) + 2 * GRID_PAD;
 }
 
 float voxel_merge_estimate_seconds(int resolution) {

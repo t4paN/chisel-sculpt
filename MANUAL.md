@@ -285,14 +285,27 @@ size to get the most out of it.
 
 ## Remeshing
 
-**/** starts an isotropic remesh of the active mesh (confirm with **Y**). It
-rebuilds triangles toward uniform edge length, respects the mask (masked areas keep
-their topology), and carries vertex paint across. Use it when sculpting has stretched
-triangles thin — the Limb brush and heavy Move strokes are the usual suspects.
+**/** remeshes the active mesh, at once. It looks at what the mesh is made of and gives the
+same back: a triangle mesh gets fresh even triangles, a quad mesh fresh quads (Quad Patch
+Layout). The density stays what it was, the shape and vertex paint are carried across, and
+**Ctrl+Z** reverts it. Use it when sculpting has stretched the mesh thin: the Limb brush and
+heavy Move strokes are the usual suspects. **remesh detail** in the settings menu asks for
+more or fewer.
 
-It follows **Mirror X**. With Mirror on, the result is symmetric: the -X side is replaced
-by a copy of the +X side. With Mirror off, the whole surface is remeshed and nothing is
-replaced, so turn it off for lopsided models. The dialog says which one you're about to get.
+- **With a mask**, only the unmasked part is remeshed. Masked areas stay exactly as they are
+  and the new mesh meets their edge. Only tiny leftovers, a speck or a sliver missed between
+  two strokes, are remeshed along with what's round them; the message says how many.
+- **Whole mesh**: this is the SDF remesh (**J**) with nothing to set, on the active mesh
+  alone, so parts that pass through each other fuse. An open or paper-thin triangle mesh, or
+  one with density paint, is remeshed on its own surface instead: openings stay open and the
+  density paint is followed. An open quad mesh has to be closed first, and it asks.
+- **Mirror X**: with Mirror on and two matching sides, the result is symmetric. If the sides
+  differ, both are kept as they are. To copy +X over -X on purpose, use **J** and pick
+  Mirror merge.
+
+It asks first only when Undo couldn't bring everything back, or when it would cost density or
+a long wait: from a lower subdivision level, on a mesh with a UV unwrap, on very dense meshes,
+or on big scenes in the browser. Remeshing drops the subdivision levels.
 
 ## Multiple objects
 
@@ -409,7 +422,7 @@ The Mask brush (M) paints protection: masked vertices ignore sculpting *and* pai
 | Ctrl + I | Invert mask (undoable) |
 | Ctrl + A | Clear mask |
 
-Masks also steer remeshing (masked topology is preserved) and survive save/load.
+Masks also steer remeshing (**/** leaves masked areas alone) and survive save/load.
 
 ## Painting (Paint mode, 4)
 

@@ -67,6 +67,11 @@ uint32_t snap_mesh_to_soup(Mesh& m, const std::vector<float>& pos,
 float thin_skin_share(const std::vector<float>& pos, const std::vector<uint32_t>& idx,
                       float reach, float& open_ratio);
 
+// Is the shape its own reflection in x = 0, however its triangles fall? Each side's points, reflected, must land on
+// the surface; `worst` = the furthest one off, in edge lengths (1 = further than that). A remesh that copies +X over
+// -X asks first: on a lopsided model that would throw a side away.
+bool mirror_shape_matches(const Mesh& m, float& worst);
+
 // Textured meshes: give dst (positions final) per-corner UVs from the nearest
 // source surface (src_pos xyz per vertex, src_idx 3 per tri, src_uv 6 per tri).
 // Each dst tri reads all three corners off ONE source UV island, so a tri that

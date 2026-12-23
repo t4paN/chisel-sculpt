@@ -113,19 +113,28 @@ void draw_drop_confirm(TextOverlay& text, const char* path, bool appendable, int
                   cx - 360.0f, cy + 20.0f, scale, win_w, win_h, CGA(yellow), 1.0f);
 }
 
-void draw_remesh_confirm(TextOverlay& text, int levels_to_bake, bool mirror, int win_w, int win_h) {
+void draw_remesh_confirm(TextOverlay& text, const InputState& input, int levels_to_bake, int win_w, int win_h) {
     text.draw_panel(0, 0, (float)win_w, (float)win_h,
                    win_w, win_h, 0.0f, 0.0f, 0.0f, 0.5f);
 
     float msg_scale = 3.0f;
-    float msg_x = (float)win_w * 0.5f - 260.0f;
-    float msg_y = (float)win_h * 0.5f - 20.0f;
-    text.draw_text("Remesh stretched regions? Wipes stack. (Y/N)", msg_x, msg_y, msg_scale,
-                  win_w, win_h, CGA(yellow), 1.0f);
-    text.draw_text(mirror ? "Mirror on: the -X side becomes a copy of the +X side."
-                          : "Mirror off: both sides stay as they are.",
-                   msg_x, msg_y + 34.0f, msg_scale, win_w, win_h, CGA(light_cyan), 1.0f);
-    draw_rescue_line(text, levels_to_bake, msg_x, msg_y + 68.0f, msg_scale, win_w, win_h);
+    float msg_x = std::max(20.0f, (float)win_w * 0.5f - 440.0f);
+    float msg_y = (float)win_h * 0.5f - 40.0f;
+    char title[180];
+    std::snprintf(title, sizeof(title), "%s (Y/N)", input.remesh_ask[0]);
+    text.draw_text(title, msg_x, msg_y, msg_scale, win_w, win_h, CGA(yellow), 1.0f);
+    // the reason is a whole sentence: broken at a space every 36 letters or so (24 px each at this size)
+    float y = msg_y + 34.0f;
+    for (const char* p = input.remesh_ask[1]; *p; y += 34.0f) {
+        size_t n = std::strlen(p);
+        if (n > 36) { n = 36; while (n > 0 && p[n] != ' ') n--; if (n == 0) n = 36; }
+        char line[40];
+        std::snprintf(line, sizeof(line), "%.*s", (int)n, p);
+        text.draw_text(line, msg_x, y, msg_scale, win_w, win_h, CGA(light_cyan), 1.0f);
+        p += n;
+        while (*p == ' ') p++;
+    }
+    draw_rescue_line(text, levels_to_bake, msg_x, y, msg_scale, win_w, win_h);
 }
 
 void draw_remesh_progress(TextOverlay& text, int win_w, int win_h, float progress) {
@@ -1800,12 +1809,11 @@ void draw_settings_menu_items(InputState& input, MultiresInfo mres, bool sync_ta
             ImGui::SliderFloat("##remeshDetail", &input.remesh_detail, 0.25f, 4.0f,
                                "remesh detail x%.2f", ImGuiSliderFlags_Logarithmic);
             if (ImGui::IsItemHovered())
-                ui_skin_menu_tip("How many triangles a remesh aims for, compared with\n"
-                                 "the mesh as it is now. x1 keeps the current average\n"
-                                 "and only fixes stretched areas; x2 doubles the count,\n"
-                                 "x0.5 halves it.\n\n"
-                                 "Anything other than x1 reworks the WHOLE mesh, so it\n"
-                                 "takes longer. Ctrl+click to type an exact value.");
+                ui_skin_menu_tip("How many triangles or quads Remesh (%s) aims for,\n"
+                                 "compared with the mesh as it is now: x1 keeps the\n"
+                                 "density, x2 doubles the count, x0.5 halves it.\n"
+                                 "With a mask, the same for the unmasked part.\n\n"
+                                 "Ctrl+click to type an exact value.", live_key_label(KeyAction::REMESH));
             ImGui::Checkbox("Masked remesh blends the seam", &input.masked_remesh_blend);
             if (ImGui::IsItemHovered())
                 ui_skin_menu_tip("On: after a masked remesh, the first few rows of masked\n"

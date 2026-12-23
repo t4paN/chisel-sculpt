@@ -2256,7 +2256,8 @@ static void run_key_action(GLFWwindow* w, KeyAction a, bool repeat) {
         case KeyAction::LEVEL_DOWN: if (in.mesh_locked) in.level_switch_delta = -1; break;
         case KeyAction::PROJECT:    if (in.mesh_locked) in.project_requested = true; break;
         case KeyAction::REMESH:
-            if (in.mesh_locked && !in.remesh_in_progress) in.remesh_confirm_pending = true;
+            // Runs at once; app_ops.cpp raises the prompt when there's something to lose (app_remesh_whole)
+            if (!repeat && in.mesh_locked && !in.remesh_in_progress && !in.voxel_merge_in_progress) in.remesh_requested = true;
             break;
         case KeyAction::MERGE:
             // Voxel merge (join selection for print). Same gating as remesh.
@@ -2379,6 +2380,7 @@ static void handle_modal_key(GLFWwindow* w, int key) {
                 in.reset_settings_requested = true;
             } else if (in.remesh_confirm_pending) {
                 in.remesh_confirm_pending = false;
+                in.remesh_confirmed = true;
                 in.remesh_requested = true;
             } else if (in.quit_requested && in.quit_to_new) {   // Discard, start new
                 in.quit_requested = false;

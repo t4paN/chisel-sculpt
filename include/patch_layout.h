@@ -78,6 +78,7 @@ struct RelaxProblem {
     std::vector<int> quads, nb_off, nb, vq_off, vq, twin;
     std::vector<unsigned char> free_;
     int rounds = 0;
+    int more = 0;            // up to this many rounds past `rounds`, until the points settle
     double area_w = 0, step = 0.6;
 };
 // X (3 a point), pf / pb (each point's face, its 3 weights): the start in, the relaxed points out; false = no
@@ -97,6 +98,7 @@ struct Options {
     bool   self_sym_pairs = true;  // regions crossing the mirror line may take pairs
     int    fit_sizes    = 4;       // size-fit rounds after the first fill
     int    relax        = 300;
+    int    relax_more   = 0;       // GPU relax only: up to this many rounds past `relax`, until the points settle
     double area_w       = 1.0;     // 0 = plain smoothing, 1 = pull towards bigger neighbour cells
     bool   sym          = true;    // keep the layout mirrored when the sculpt is
     double midline_span = 4.0;     // a wire of mirror-line patches whose rungs want counts this far apart gets poles on the line; 0 = off
@@ -262,6 +264,12 @@ struct LocalBorder {
     bool        ok = false;          // every piece a disc or an annulus (or more loops) with no handle, B even
     std::string why;                 // when not ok
 };
+// Small leftovers of mask pulled into R (the one place where masked faces are re-laid): specks, slivers and spikes
+// thinner than 4 quads, 40 triangles at most and 2% of the masked ones, with more than half their outline on R. A gap
+// left between brush dabs, not something masked on purpose; the message counts them. mate: a triangle's other quad
+// half, -1 = none. Returns how many, their triangles in tris.
+int absorb_mask_bits(const std::vector<double>& V, const std::vector<int32_t>& F, const std::vector<int32_t>& mate,
+                     std::vector<char>& in_r, int& tris);
 // in_r: per triangle, 1 = R. Gives split quads and the faces at pinches back to K (R only shrinks there: what was
 // masked stays kept) and fixes odd borders by moving one lone triangle across (all of it changes in_r: that is the
 // selection, before anything is laid), then finds the loops and pieces.
@@ -290,7 +298,8 @@ bool local_audit(const LocalMesh& before, const std::vector<char>& in_r, const L
 // After a lay: the laid points, B's and `rings` rings of kept points past B relaxed `rounds` times, each kept ring
 // moving less, every round back onto before's surface. Topology untouched; kept points DO move (call it after
 // local_audit). Returns how many points it moved.
-int local_seam_relax(const LocalMesh& before, const std::vector<char>& in_r, LocalMesh& after, int rounds, int rings);
+// no_folds: when it leaves quads folded onto each other, also tried with every such move taken back; the fewer folds win.
+int local_seam_relax(const LocalMesh& before, const std::vector<char>& in_r, LocalMesh& after, int rounds, int rings, bool no_folds = false);
 
 // C1 (patch_layout.cpp): each piece of R that is a disc laid as ONE patch: a support loop (a ring of quads along
 // B, one per B edge; a corner quad where B turns sharply out, an extra one where it turns sharply in), then one
@@ -302,11 +311,18 @@ int local_seam_relax(const LocalMesh& before, const std::vector<char>& in_r, Loc
 struct LocalOptions {
     bool   support = true;     // the support loop; false = the grid meets B directly (corners on B)
     int    relax   = -1;       // relax rounds; < 0 = relax_rounds(quads)
+    // The traced lay's GPU relax: up to this many rounds past those, until the points settle. A round evens the grid
+    // out over one quad, so what's enough depends on how far the patches reach: a wide flat back needed 15x
+    // relax_rounds, and stopped there its rows stood as swirls round the poles (2026-12-23).
+    int    relax_more = 0;
     double area_w  = 1.0;      // as Options::area_w
     double sharp   = 45.0;     // B turning this many degrees or more (either way) at a vertex = a corner for the loop
     // C3 size: the region gets about (its area / B's mean edge squared) x detail quads; when its border alone gives
     // fewer, rings and racetracks (closed rows, 3/5 pole pairs where they turn) add the rest inside. 0 = off.
     double detail  = 1.0;
+    // The masked remesh: detail counts from the region's own density, not B's edge (a coarse body laid at the size of the
+    // dense neck it's masked at came out 10x too fine and crumpled). Off = quad dyntopo, whose regions are fresh pulls.
+    bool   own_density = false;
     // Sized relax: a lay coarser than B (detail < 1) meets B at B's spacing, and the relax's area pull evens every
     // quad to one size, so the change squeezed into the rows by B (0.75 x 1 cells there, 2026-12-08). With
     // sized > 0 each quad's pull is weighed against a target area: B's cell at B, the lay's cell `sized` rings in,

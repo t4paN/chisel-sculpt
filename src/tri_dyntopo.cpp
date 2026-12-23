@@ -104,6 +104,7 @@ struct Local {
     std::vector<uint32_t> gid;          // global id, UINT32_MAX = new
     std::vector<float> ref;
     std::vector<uint8_t> pin, alive, dirty;
+    std::vector<uint8_t> seam;          // on x = 0 of a mirrored half (Params::half): its triangles count twice
     std::vector<int> home;              // the sculpted-surface triangle it was last on (RefSurface)
     std::vector<int> ext;               // triangles round it outside the cut-out (valence there)
     std::vector<std::vector<int>> vt;   // per vertex: its live triangles
@@ -112,7 +113,7 @@ struct Local {
 
     int nv() const { return int(P.size()); }
     int nt() const { return int(T.size() / 3); }
-    int valence(int v) const { return int(vt[v].size()) + ext[v]; }
+    int valence(int v) const { return int(vt[v].size()) * (seam[v] ? 2 : 1) + ext[v]; }
     bool has(int t, int v) const { return T[3 * t] == v || T[3 * t + 1] == v || T[3 * t + 2] == v; }
     // the (up to two) live triangles on edge a-b; returns how many (3 = non-manifold, leave alone)
     int edge_tris(int a, int b, int out[2]) const {
@@ -145,7 +146,7 @@ struct Local {
     }
     int add_vert(V3 p, float r) {
         P.push_back(p); gid.push_back(UINT32_MAX); ref.push_back(r);
-        pin.push_back(0); alive.push_back(1); dirty.push_back(1); ext.push_back(0); home.push_back(0); vt.emplace_back();
+        pin.push_back(0); alive.push_back(1); dirty.push_back(1); seam.push_back(0); ext.push_back(0); home.push_back(0); vt.emplace_back();
         return nv() - 1;
     }
     // neighbour vertices (each once)
@@ -168,7 +169,8 @@ static int split_pass(Local& L, const Params& p, int budget) {
         if (!L.talive[t]) continue;
         for (int k = 0; k < 3; ++k) {
             int a = L.T[3 * t + k], b = L.T[3 * t + (k + 1) % 3];
-            if (a > b) continue;   // an inside edge shows up once each way: keep one
+            const bool on_seam = L.seam[a] && L.seam[b];   // the half's own border: one triangle, met once
+            if (a > b && !on_seam) continue;   // an inside edge shows up once each way: keep one
             float lim = p.split_hi * target(L, p, a, b);
             V3 d = sub(L.P[a], L.P[b]); float l2 = dot(d, d);
             if (l2 > lim * lim) es.push_back({l2, a, b});
@@ -179,11 +181,14 @@ static int split_pass(Local& L, const Params& p, int budget) {
     for (const E& e : es) {
         if (n >= budget) break;
         int tt[2];
-        if (L.edge_tris(e.a, e.b, tt) != 2) continue;   // the rim (one side is outside) or gone
-        int t0 = tt[0], t1 = tt[1];
+        const int nt2 = L.edge_tris(e.a, e.b, tt);
+        const bool on_seam = L.seam[e.a] && L.seam[e.b];
+        if (nt2 != (on_seam ? 1 : 2)) continue;   // the rim (one side is outside) or gone
         int m = L.add_vert(mul(add(L.P[e.a], L.P[e.b]), 0.5f), 0.5f * (L.ref[e.a] + L.ref[e.b]));
         L.home[m] = L.home[e.a];
-        for (int t : {t0, t1}) {
+        if (on_seam) { L.seam[m] = 1; L.P[m].x = 0; }
+        for (int ti = 0; ti < nt2; ++ti) {
+            const int t = tt[ti];
             int c = L.other(t, e.a, e.b);
             // t keeps a, its b becomes m; the new triangle is t with a -> m. Order (winding) is kept both times.
             int nb[3], na[3];
@@ -222,11 +227,11 @@ static int collapse_pass(Local& L, const Params& p, int& refused) {
         if (!L.talive[t]) continue;
         for (int k = 0; k < 3; ++k) {
             int a = L.T[3 * t + k], b = L.T[3 * t + (k + 1) % 3];
-            if (a > b) continue;
+            if (a > b && !(L.seam[a] && L.seam[b])) continue;
             if (L.pin[a] && L.pin[b]) continue;
             // ...and well under half the split bar: halving an edge must never leave pieces this collapses again
             // (at fine detail it did: a split, its two halves collapsed, split again, every round)
-            float lim = std::min(p.collapse_lo * 0.5f * (L.ref[a] + L.ref[b]), 0.55f * target(L, p, a, b));
+            float lim = std::min(p.collapse_lo * 0.5f * (L.ref[a] + L.ref[b]), p.collapse_cap * target(L, p, a, b));
             V3 d = sub(L.P[a], L.P[b]); float l2 = dot(d, d);
             if (l2 < lim * lim) es.push_back({l2, a, b});
         }
@@ -239,25 +244,37 @@ static int collapse_pass(Local& L, const Params& p, int& refused) {
         if (!L.alive[a] || !L.alive[b]) continue;
         if (L.pin[a]) std::swap(a, b);
         if (L.pin[a]) continue;
+        const bool on_seam = L.seam[a] && L.seam[b];
+        if (L.seam[a] && !on_seam) {   // the seam vertex stays, on its line
+            if (L.pin[b]) continue;
+            std::swap(a, b);
+        }
         int tt[2];
-        if (L.edge_tris(a, b, tt) != 2) continue;
+        const int nt2 = L.edge_tris(a, b, tt);
+        if (nt2 != (on_seam ? 1 : 2)) continue;
+        if (on_seam) tt[1] = tt[0];
         int c = L.other(tt[0], a, b), d = L.other(tt[1], a, b);
-        if (c == d) continue;
-        // link condition: a and b share exactly the two opposite vertices
+        if (c == d && !on_seam) continue;
+        // link condition: a and b share exactly the two opposite vertices (one, along the seam)
         L.ring(a, ra); L.ring(b, rb);
         int common = 0;
-        for (int u : ra) if (std::find(rb.begin(), rb.end(), u) != rb.end()) ++common;
-        if (common != 2) { ++refused; continue; }
+        bool chord = false;
+        for (int u : ra) {
+            if (std::find(rb.begin(), rb.end(), u) != rb.end()) ++common;
+            else if (u != b && L.seam[u] && L.seam[b] && !on_seam) chord = true;   // two seam vertices joined through the inside: its mirror image would be the same edge
+        }
+        if (common != (on_seam ? 1 : 2) || chord) { ++refused; continue; }
         if (L.valence(c) <= 3 || L.valence(d) <= 3) { ++refused; continue; }
-        if (int(ra.size()) + int(rb.size()) - 4 < 3) { ++refused; continue; }
-        V3 to = L.pin[b] ? L.P[b] : mul(add(L.P[a], L.P[b]), 0.5f);
+        if (on_seam ? int(L.vt[a].size()) + int(L.vt[b].size()) - 2 < 2
+                    : int(ra.size()) + int(rb.size()) - 4 < 3) { ++refused; continue; }
+        V3 to = L.pin[b] || (L.seam[b] && !on_seam) ? L.P[b] : mul(add(L.P[a], L.P[b]), 0.5f);
         // no folds, and no new edge past the split bar (or the next round splits it again)
         bool ok = true;
         for (int t : L.vt[a]) {
             if (t == tt[0] || t == tt[1]) continue;
             if (!tri_ok_after(L, t, a, to, 0.3f)) { ok = false; break; }
         }
-        if (ok && !L.pin[b]) for (int t : L.vt[b]) {
+        if (ok && !L.pin[b] && !(L.seam[b] && !on_seam)) for (int t : L.vt[b]) {
             if (t == tt[0] || t == tt[1]) continue;
             if (!tri_ok_after(L, t, b, to, 0.3f)) { ok = false; break; }
         }
@@ -269,7 +286,8 @@ static int collapse_pass(Local& L, const Params& p, int& refused) {
         }
         if (!ok) { ++refused; continue; }
         // do it
-        for (int t : tt) {
+        for (int ti = 0; ti < nt2; ++ti) {
+            const int t = tt[ti];
             L.talive[t] = 0;
             for (int k = 0; k < 3; ++k) L.unlink(L.T[3 * t + k], t);
         }
@@ -308,10 +326,12 @@ static int flip_pass(Local& L) {
             int c = L.other(t1, a, b), d = L.other(t2, a, b);
             if (c == d) continue;
             int va = L.valence(a), vb = L.valence(b), vc = L.valence(c), vd = L.valence(d);
-            if (va <= 3 || vb <= 3) continue;
+            const int sa = L.seam[a] ? 2 : 1, sb = L.seam[b] ? 2 : 1, sc = L.seam[c] ? 2 : 1, sd = L.seam[d] ? 2 : 1;
+            if (va - sa < 3 || vb - sb < 3) continue;
+            if (L.seam[c] && L.seam[d]) continue;   // a chord between two seam vertices (collapse_pass)
             auto dev = [](int v) { return std::abs(v - 6); };
             int before = dev(va) + dev(vb) + dev(vc) + dev(vd);
-            int after = dev(va - 1) + dev(vb - 1) + dev(vc + 1) + dev(vd + 1);
+            int after = dev(va - sa) + dev(vb - sb) + dev(vc + sc) + dev(vd + sd);
             if (after >= before) continue;
             // c-d must not be an edge already
             L.ring(c, rc);
@@ -342,7 +362,7 @@ static void relax(Local& L, const RefSurface& R, const Params& p, int iters, dou
     std::vector<int> rr;
     std::vector<V3> np(L.P.size());
     std::vector<int> todo;
-    for (int v = 0; v < L.nv(); ++v) if (L.alive[v] && !L.pin[v] && L.dirty[v]) todo.push_back(v);
+    for (int v = 0; v < L.nv(); ++v) if (L.alive[v] && !L.pin[v] && (L.dirty[v] || p.even_all)) todo.push_back(v);
     // and one ring round them, so the change fades out instead of stopping at a line
     {
         std::vector<uint8_t> in(L.nv(), 0);
@@ -369,10 +389,13 @@ static void relax(Local& L, const RefSurface& R, const Params& p, int iters, dou
             }
             if (wsum <= 0) { np[v] = L.P[v]; continue; }
             c = mul(c, 1.0f / wsum);
+            if (L.seam[v]) { c.x = 0; n.x = 0; }   // the whole fan is this half and its reflection
             float nl = len(n);
             V3 d = sub(c, L.P[v]);
             if (nl > 0) { n = mul(n, 1.0f / nl); d = sub(d, mul(n, dot(d, n))); }
             np[v] = add(L.P[v], mul(d, 0.5f));
+            // an inside vertex of a half stays clear of the seam, or it would sit on its own reflection
+            if (p.half && !L.seam[v] && np[v].x < 0.1f * L.ref[v]) np[v] = L.P[v];
         }
         for (int v : todo) L.P[v] = np[v];
         if (p.project && it == iters - 1) {
@@ -382,6 +405,8 @@ static void relax(Local& L, const RefSurface& R, const Params& p, int iters, dou
                 int home = L.home[v];
                 R.walk(L.P[v], home, q, w);
                 L.dirty[v] = 0;
+                if (L.seam[v]) q.x = 0;
+                else if (p.half && q.x < 0.1f * L.ref[v]) continue;
                 // Snapping onto a faceted surface can pile neighbours onto one corner or crease line of it: only
                 // take the snap if no triangle round v flips or collapses to a sliver
                 bool ok = true;
@@ -443,6 +468,7 @@ bool remesh_region(const MeshView& m, const std::vector<float>& ref, const std::
                 if (!seen_map.emplace(t, 1).second) continue;
                 const uint32_t* i = &m.idx[3 * size_t(t)];
                 if (masked(i[0]) || masked(i[1]) || masked(i[2])) continue;
+                if (p.only && !(*p.only)[t]) continue;
                 tris.push_back(t);
             }
         }
@@ -468,6 +494,7 @@ bool remesh_region(const MeshView& m, const std::vector<float>& ref, const std::
                     const uint32_t* d = &m.idx[3 * size_t(t)];
                     if (d[0] != b && d[1] != b && d[2] != b) continue;
                     if (masked(d[0]) || masked(d[1]) || masked(d[2])) continue;
+                    if (p.only && !(*p.only)[t]) continue;
                     if (in.emplace(t, 1).second) tris.push_back(t);
                 }
             }
@@ -505,12 +532,20 @@ bool remesh_region(const MeshView& m, const std::vector<float>& ref, const std::
     for (int v = 0; v < L.nv(); ++v) {
         uint32_t g = L.gid[v];
         int all = int(m.vt_off[g + 1] - m.vt_off[g]);
-        L.ext[v] = all - int(L.vt[v].size());
+        if (p.half && L.P[v].x == 0) L.seam[v] = 1;
+        L.ext[v] = all - int(L.vt[v].size()) * (L.seam[v] ? 2 : 1);
         if (L.ext[v] > 0 || masked(g)) { L.pin[v] = 1; ++st.pinned; }
     }
     st.region_tris = int(tris.size()); st.region_verts = L.nv();
     const int nv0 = L.nv();
     R.build();
+    // an open mesh's own border: nothing lies across it to hold it, and sliding would draw it inward
+    for (int t = 0; t < L.nt(); ++t)
+        for (int k = 0; k < 3; ++k) {
+            const int a = L.T[3 * t + k], b = L.T[3 * t + (k + 1) % 3];
+            if (R.nbr[3 * size_t(t) + k] >= 0 || (L.seam[a] && L.seam[b])) continue;
+            for (int v : {a, b}) if (!L.pin[v]) { L.pin[v] = 1; ++st.pinned; }
+        }
     st.ms_cut = ms_since(t0);
 
     auto t1 = Clock::now();
@@ -527,7 +562,10 @@ bool remesh_region(const MeshView& m, const std::vector<float>& ref, const std::
         int f = flip_pass(L);
         st.splits += s; st.collapses += c; st.flips += f;
         relax(L, R, p, p.relax_iters, st.ms_project);
+        if (p.progress) p.progress->store(float(r + 1) / float(p.rounds));
         if (!s && !c && !f && r > 0) break;
+        // a whole area never quite settles: past a few hundred changes in a hundred thousand it only trades places
+        if (p.even_all && r >= 4 && s + c + f < std::max(8, st.region_tris / 500)) break;
         if (st.capped) break;
     }
     if (!st.splits && !st.collapses) { st.ms_remesh = ms_since(t1); st.ms = ms_since(t0); return false; }
@@ -569,6 +607,194 @@ bool remesh_region(const MeshView& m, const std::vector<float>& ref, const std::
     st.verts_added = int(out.add_pos.size() / 3);
     st.verts_gone = int(out.gone.size());
     st.ms = ms_since(t0);
+    return true;
+}
+
+bool remesh_area(const MeshView& m, const std::vector<uint8_t>& area, const std::vector<float>& size, float detail,
+                 bool mirror, std::atomic<float>* progress, Result& out, AreaStats& as) {
+    out = Result{};
+    as = AreaStats{};
+    auto edge = [&](uint32_t a, uint32_t b) {
+        const float dx = m.x[a] - m.x[b], dy = m.y[a] - m.y[b], dz = m.z[a] - m.z[b];
+        return std::sqrt(dx * dx + dy * dy + dz * dz);
+    };
+    // ---- pieces: connected areas, each with its own edge length ----
+    std::vector<uint32_t> par(m.vc);
+    for (uint32_t v = 0; v < m.vc; ++v) par[v] = v;
+    auto find = [&](uint32_t v) { while (par[v] != v) { par[v] = par[par[v]]; v = par[v]; } return v; };
+    std::vector<uint8_t> in_v(m.vc, 0);
+    std::vector<uint32_t> tris;
+    for (uint32_t t = 0; t < m.tc; ++t) {
+        if (!area[t]) continue;
+        tris.push_back(t);
+        const uint32_t* c = &m.idx[3 * size_t(t)];
+        for (int k = 0; k < 3; ++k) {
+            in_v[c[k]] = 1;
+            const uint32_t a = find(c[k]), b = find(c[(k + 1) % 3]);
+            if (a != b) par[b] = a;
+        }
+    }
+    if (tris.empty()) return false;
+    std::vector<int32_t> piece(m.vc, -1);
+    struct Piece { double rim = 0, area = 0, tris = 0; int nrim = 0; std::vector<float> own; float L = 0; };
+    std::vector<Piece> ps;
+    std::vector<uint8_t> rim_v(m.vc, 0);
+    for (uint32_t t : tris) {
+        const uint32_t* c = &m.idx[3 * size_t(t)];
+        const uint32_t r = find(c[0]);
+        if (piece[r] < 0) { piece[r] = int32_t(ps.size()); ps.emplace_back(); }
+        Piece& p = ps[size_t(piece[r])];
+        // How many even triangles this one asks for: itself, or when it's clearly stretched, as many as its width gives
+        // (a pull keeps the size across it)
+        const float e0 = edge(c[0], c[1]), e1 = edge(c[1], c[2]), e2 = edge(c[2], c[0]);
+        const double hs = 0.5 * (double(e0) + e1 + e2);
+        const double ar = std::sqrt(std::max(0.0, hs * (hs - e0) * (hs - e1) * (hs - e2)));
+        const double wd = 2.0 * ar / std::max(1e-20, double(std::max(e0, std::max(e1, e2)))) / 0.8660254;   // as an edge length
+        p.area += ar;
+        p.tris += wd > 0 && ar > 4.0 * 0.4330127 * wd * wd ? ar / (0.4330127 * wd * wd) : 1.0;
+        for (int k = 0; k < 3; ++k) {
+            const uint32_t a = c[k], b = c[(k + 1) % 3];
+            const float l = edge(a, b);
+            p.own.push_back(l);
+            for (uint32_t j = m.vt_off[a]; j < m.vt_off[a + 1]; ++j) {   // the triangle across, if it stays
+                const uint32_t u = m.vt_list[j];
+                if (area[u]) continue;
+                const uint32_t* d = &m.idx[3 * size_t(u)];
+                if (d[0] == b || d[1] == b || d[2] == b) { p.rim += l; ++p.nrim; rim_v[a] = rim_v[b] = 1; break; }
+            }
+        }
+    }
+    as.pieces = int(ps.size());
+    const float fine = 1.0f / std::sqrt(std::max(0.01f, detail));
+    as.edge_min = 1e30f;
+    for (Piece& p : ps) {
+        std::nth_element(p.own.begin(), p.own.begin() + p.own.size() / 2, p.own.end());
+        p.L = p.own[p.own.size() / 2];
+        // Finer than that where the area is stretched, but no finer than the mask edge: its own density otherwise (a
+        // coarse body masked at a dense neck stays coarse and only grades into it).
+        if (p.nrim) p.L = std::min(p.L, std::max(float(p.rim / p.nrim), float(std::sqrt(p.area / (0.4330127 * std::max(1.0, p.tris))))));
+        p.L *= fine;
+        as.edge_min = std::min(as.edge_min, p.L); as.edge_max = std::max(as.edge_max, p.L);
+        std::vector<float>().swap(p.own);
+    }
+    // ---- each vertex's edge length: its piece's, the rim's own along the rim, no neighbour over 1.3x another ----
+    std::vector<float> ref(m.vc, 0.0f), own;
+    measure_ref(m, own);
+    for (uint32_t v = 0; v < m.vc; ++v) {
+        if (!in_v[v]) continue;
+        ref[v] = rim_v[v] ? own[v] : ps[size_t(piece[find(v)])].L * (v < size.size() ? size[v] : 1.0f);
+        if (!(ref[v] > 0)) ref[v] = ps[size_t(piece[find(v)])].L;
+    }
+    for (int sweep = 0; sweep < 64; ++sweep) {
+        bool changed = false;
+        for (uint32_t t : tris) for (int k = 0; k < 3; ++k) {
+            float& a = ref[m.idx[3 * size_t(t) + k]]; float& b = ref[m.idx[3 * size_t(t) + (k + 1) % 3]];
+            if (a > 1.3f * b)      { a = 1.3f * b; changed = true; }
+            else if (b > 1.3f * a) { b = 1.3f * a; changed = true; }
+        }
+        if (!changed) break;
+    }
+    // ---- twins: every vertex's reflection, then every triangle's ----
+    std::vector<uint32_t> twin_v, twin_t;
+    std::vector<float> sx;   // x with the seam exactly on 0
+    std::vector<uint8_t> half;
+    if (mirror) {
+        const float cell = as.edge_min, tol = 0.1f * as.edge_min;   // a tenth of an edge: below what the mesh can show
+        auto key = [&](float x, float y, float z, int dx, int dy, int dz) {
+            const int64_t X = int64_t(std::floor(x / cell)) + dx, Y = int64_t(std::floor(y / cell)) + dy, Z = int64_t(std::floor(z / cell)) + dz;
+            return uint64_t(X * 73856093) ^ uint64_t(Y * 19349663) ^ uint64_t(Z * 83492791);
+        };
+        std::vector<std::pair<uint64_t, uint32_t>> grid;
+        for (uint32_t v = 0; v < m.vc; ++v) if (in_v[v]) grid.push_back({key(m.x[v], m.y[v], m.z[v], 0, 0, 0), v});
+        std::sort(grid.begin(), grid.end());
+        twin_v.assign(m.vc, UINT32_MAX);
+        bool ok = true;
+        for (uint32_t v = 0; v < m.vc && ok; ++v) {
+            if (!in_v[v]) continue;
+            if (std::fabs(m.x[v]) <= 1e-3f * cell) { twin_v[v] = v; continue; }
+            float best = tol * tol;
+            for (int n = 0; n < 27; ++n) {
+                const uint64_t h = key(-m.x[v], m.y[v], m.z[v], n % 3 - 1, (n / 3) % 3 - 1, n / 9 - 1);
+                for (auto it = std::lower_bound(grid.begin(), grid.end(), std::make_pair(h, 0u)); it != grid.end() && it->first == h; ++it) {
+                    const uint32_t u = it->second;
+                    const float dx = m.x[u] + m.x[v], dy = m.y[u] - m.y[v], dz = m.z[u] - m.z[v];
+                    const float d2 = dx * dx + dy * dy + dz * dz;
+                    if (d2 <= best && u != v) { best = d2; twin_v[v] = u; }
+                }
+            }
+            ok = twin_v[v] != UINT32_MAX;
+        }
+        for (uint32_t v = 0; v < m.vc && ok; ++v) if (in_v[v] && twin_v[twin_v[v]] != v) ok = false;
+        if (ok) {
+            twin_t.assign(m.tc, UINT32_MAX); half.assign(m.tc, 0);
+            for (uint32_t t : tris) {
+                const uint32_t* c = &m.idx[3 * size_t(t)];
+                const uint32_t w[3] = {twin_v[c[0]], twin_v[c[1]], twin_v[c[2]]};
+                int side = 0;
+                for (int k = 0; k < 3; ++k) if (w[k] != c[k]) {
+                    const int s = m.x[c[k]] > 0 ? 1 : -1;
+                    if (side && s != side) ok = false;   // it crosses the plane: no clean half
+                    side = s;
+                }
+                for (uint32_t j = m.vt_off[w[0]]; j < m.vt_off[w[0] + 1]; ++j) {
+                    const uint32_t u = m.vt_list[j];
+                    const uint32_t* d = &m.idx[3 * size_t(u)];
+                    int hit = 0;
+                    for (int k = 0; k < 3; ++k) hit += d[k] == w[0] || d[k] == w[1] || d[k] == w[2];
+                    if (hit == 3 && area[u] && u != t) { twin_t[t] = u; break; }
+                }
+                if (!side || twin_t[t] == UINT32_MAX) ok = false;
+                if (!ok) break;
+                half[t] = side > 0;
+            }
+        }
+        as.mirrored = ok;
+        if (ok) {
+            sx.assign(m.x, m.x + m.vc);
+            for (uint32_t v = 0; v < m.vc; ++v) if (in_v[v] && twin_v[v] == v) sx[v] = 0;
+        }
+    }
+    // ---- remesh ----
+    Params p;
+    p.rounds = 12; p.relax_iters = 3; p.max_new = 8000000;
+    p.collapse_lo = 1.0f; p.collapse_cap = 0.8f; p.even_all = true;
+    p.progress = progress;
+    MeshView mv = m;
+    p.only = as.mirrored ? &half : &area;
+    if (as.mirrored) { p.half = true; mv.x = sx.data(); }
+    std::vector<uint32_t> touched;
+    for (uint32_t v = 0; v < m.vc; ++v) if (in_v[v]) touched.push_back(v);
+    if (!remesh_region(mv, ref, touched, p, out, as.st)) return false;
+    if (!as.mirrored) return true;
+    // ---- the other half: every new vertex, moved vertex and triangle reflected ----
+    {
+        const size_t na = out.add_pos.size() / 3, nm = out.moved.size(), ng = out.gone.size(), nt = out.tris.size() / 3, ns = out.removed_slots.size();
+        for (size_t i = 0; i < ns; ++i) out.removed_slots.push_back(twin_t[out.removed_slots[i]]);
+        std::sort(out.removed_slots.begin(), out.removed_slots.end());
+        std::vector<uint32_t> tw(na);
+        uint32_t next = m.vc + uint32_t(na);
+        for (size_t i = 0; i < na; ++i) {
+            if (out.add_pos[3 * i] == 0) { tw[i] = m.vc + uint32_t(i); continue; }   // on the seam: its own twin
+            tw[i] = next++;
+            out.add_pos.insert(out.add_pos.end(), {-out.add_pos[3 * i], out.add_pos[3 * i + 1], out.add_pos[3 * i + 2]});
+            for (int k = 0; k < 3; ++k) { out.add_src.push_back(twin_v[out.add_src[3 * i + k]]); out.add_bary.push_back(float(out.add_bary[3 * i + k])); }
+            out.add_ref.push_back(float(out.add_ref[i]));
+        }
+        for (size_t i = 0; i < nm; ++i) {
+            const uint32_t v = out.moved[i], w = twin_v[v];
+            if (w == v) continue;
+            out.moved.push_back(w);
+            out.moved_pos.insert(out.moved_pos.end(), {-out.moved_pos[3 * i], out.moved_pos[3 * i + 1], out.moved_pos[3 * i + 2]});
+        }
+        for (size_t i = 0; i < ng; ++i) if (twin_v[out.gone[i]] != out.gone[i]) out.gone.push_back(twin_v[out.gone[i]]);
+        auto refl = [&](uint32_t v) { return v < m.vc ? twin_v[v] : tw[v - m.vc]; };
+        for (size_t t = 0; t < nt; ++t) {   // the winding turns with the reflection
+            const uint32_t a = refl(out.tris[3 * t]), b = refl(out.tris[3 * t + 1]), c = refl(out.tris[3 * t + 2]);
+            out.tris.insert(out.tris.end(), {a, c, b});
+        }
+        as.st.tris_out = int(out.tris.size() / 3); as.st.verts_added = int(out.add_pos.size() / 3); as.st.verts_gone = int(out.gone.size());
+        as.st.region_tris *= 2;
+    }
     return true;
 }
 

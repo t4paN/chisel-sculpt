@@ -682,7 +682,7 @@ bool local_border(const LocalMesh& m, std::vector<char>& in_r, LocalBorder& b) {
             const auto& C = b.comps[c];
             char w[200] = "";
             if (C.border_edges & 1) std::snprintf(w, sizeof w, "piece %d: odd border (%d edges)", c, C.border_edges);
-            else if (C.genus > 0) std::snprintf(w, sizeof w, "piece %d has %d handle(s): not in v1", c, C.genus);
+            else if (C.genus > 0) std::snprintf(w, sizeof w, "the unmasked area goes all the way round a hole or handle: mask across it first");
             else if (C.loops == 0) std::snprintf(w, sizeof w, "piece %d is the whole surface (no border)", c);
             if (w[0]) { b.why = w; break; }
         }
@@ -1036,4 +1036,87 @@ bool local_lay_mirrored(const LocalMesh& m, const std::vector<char>& in_r, const
     return true;
 }
 
+// ---- Small leftovers of mask ---------------------------------------------------------------------------------
+int absorb_mask_bits(const std::vector<double>& V, const std::vector<int32_t>& F, const std::vector<int32_t>& mate,
+                     std::vector<char>& in_r, int& tris) {
+    tris = 0;
+    const int nt = int(F.size() / 3), nv = int(V.size() / 3);
+    std::vector<char> touch(size_t(nv), 0);   // 1 = on R, 2 = on K
+    int nk = 0;
+    for (int t = 0; t < nt; ++t) {
+        nk += !in_r[size_t(t)];
+        for (int k = 0; k < 3; ++k) touch[size_t(F[size_t(3 * t + k)])] |= in_r[size_t(t)] ? 1 : 2;
+    }
+    if (!nk || nk == nt) return 0;
+    std::vector<int> off(size_t(nv) + 1, 0), list(F.size());
+    for (int32_t v : F) ++off[size_t(v) + 1];
+    for (int v = 0; v < nv; ++v) off[size_t(v) + 1] += off[size_t(v)];
+    {
+        std::vector<int> at(off.begin(), off.end() - 1);
+        for (size_t i = 0; i < F.size(); ++i) list[size_t(at[size_t(F[i])]++)] = int(i / 3);
+    }
+    // n rings of whole faces over the masked side from the points in seen (= 1)
+    auto grow = [&](std::vector<char>& seen, std::vector<int> fr, int n) {
+        for (int r = 0; r < n; ++r) {
+            std::vector<int> nx;
+            for (int v : fr)
+                for (int i = off[size_t(v)]; i < off[size_t(v) + 1]; ++i) {
+                    if (in_r[size_t(list[size_t(i)])]) continue;
+                    for (int t : {list[size_t(i)], int(mate[size_t(list[size_t(i)])])}) {
+                        if (t < 0) continue;
+                        for (int k = 0; k < 3; ++k) {
+                            const int u = F[size_t(3 * t + k)];
+                            if (!seen[size_t(u)]) { seen[size_t(u)] = 1; nx.push_back(u); }
+                        }
+                    }
+                }
+            fr.swap(nx);
+        }
+    };
+    // Two rings in from the mask edge, then three back out: what isn't reached again is too thin to have an inside.
+    // One ring more out than in, or every step of a zigzag edge would count as thin.
+    std::vector<char> rim(size_t(nv), 0), solid(size_t(nv), 0);
+    std::vector<int> fr;
+    for (int v = 0; v < nv; ++v) if (touch[size_t(v)] == 3) { rim[size_t(v)] = 1; fr.push_back(v); }
+    grow(rim, fr, 1);
+    fr.clear();
+    for (int v = 0; v < nv; ++v) if ((touch[size_t(v)] & 2) && !rim[size_t(v)]) { solid[size_t(v)] = 1; fr.push_back(v); }
+    grow(solid, fr, 3);
+    auto reached = [&](int t) {
+        for (int k = 0; k < 3; ++k) if (!solid[size_t(F[size_t(3 * t + k)])]) return false;
+        return true;
+    };
+    std::vector<char> thin(size_t(nt), 0);
+    for (int t = 0; t < nt; ++t)
+        if (!in_r[size_t(t)]) thin[size_t(t)] = !(reached(t) && (mate[size_t(t)] < 0 || reached(mate[size_t(t)])));
+    std::vector<int> pull;
+    int bits = 0;
+    for (int t0 = 0; t0 < nt; ++t0) {
+        if (!thin[size_t(t0)]) continue;
+        std::vector<int> bit{t0};
+        thin[size_t(t0)] = 0;
+        std::unordered_set<int> mine{t0};
+        double on_r = 0, on_k = 0;
+        for (size_t h = 0; h < bit.size(); ++h)
+            for (int k = 0; k < 3; ++k) {
+                const int a = F[size_t(3 * bit[h] + k)], b = F[size_t(3 * bit[h] + (k + 1) % 3)];
+                int nb = -1;
+                for (int i = off[size_t(a)]; i < off[size_t(a) + 1] && nb < 0; ++i) {
+                    const int t = list[size_t(i)];
+                    if (t != bit[h] && (F[size_t(3 * t)] == b || F[size_t(3 * t + 1)] == b || F[size_t(3 * t + 2)] == b)) nb = t;
+                }
+                if (nb < 0 || mine.count(nb)) continue;   // the mesh's own border is nobody's coast
+                if (thin[size_t(nb)]) { thin[size_t(nb)] = 0; mine.insert(nb); bit.push_back(nb); continue; }
+                double l2 = 0;
+                for (int j = 0; j < 3; ++j) { const double d = V[size_t(3 * a + j)] - V[size_t(3 * b + j)]; l2 += d * d; }
+                (in_r[size_t(nb)] ? on_r : on_k) += std::sqrt(l2);
+            }
+        if (bit.size() > 40 || double(bit.size()) > 0.02 * nk || on_r <= on_k) continue;
+        pull.insert(pull.end(), bit.begin(), bit.end());
+        ++bits;
+    }
+    for (int t : pull) in_r[size_t(t)] = 1;
+    tris = int(pull.size());
+    return bits;
+}
 }  // namespace patch_layout

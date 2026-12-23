@@ -1896,12 +1896,48 @@ bool relax(const patch_layout::RelaxProblem& R, std::vector<double>& X, std::vec
     bool ok = k.handle != 0;
     if (!ok) std::printf("   [relax] GPU: fill_relax didn't compile\n");
     const auto t_up = Clock::now();
-    int cur = 0;                                       // the buffer holding the points now
+    int cur = 0, ran = 0;                              // the buffer holding the points now; rounds done
     const int per = std::max(1, int(env_d("CHISEL_RELAX_BATCH", 8)));
     const uint32_t gq = (uint32_t(nq) + 63u) / 64u, gx = (uint32_t(nx) + 63u) / 64u;
-    for (int it = 0; ok && it < R.rounds;) {
+    // R.more: past R.rounds, looked at every `chunk` rounds: settled = 19 of 20 points moved less than kSettled
+    // quads in the last one (the slow drift goes on for 100 000s of rounds, the shapes stop gaining at about that).
+    // The clock is only there for slow cards.
+    const double kSettled = env_d("CHISEL_RELAX_SETTLED", 1.0), kMaxSecs = env_d("CHISEL_RELAX_SECS", 6.0);
+    const int chunk = 1000;
+    int end = R.rounds;
+    double moved = -1;
+    std::vector<uint32_t> last;
+    std::vector<float> dist;
+    for (int it = 0; ok; ) {
+        if (it >= end) {
+            const int left = R.rounds + R.more - it;
+            if (left <= 0) break;
+            std::vector<uint32_t> now(pts.size());
+            gpu::read_buffer(g_dev, Bp[cur], 0, pbytes, now.data());
+            auto at = [](const std::vector<uint32_t>& p, size_t i, float* x) { std::memcpy(x, &p[8 * i], 12); };
+            auto gap = [&](const float* a, const float* b) { return std::sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2])); };
+            if (!last.empty()) {
+                double edge = 0;
+                for (size_t q = 0; q < nq; ++q) { float a[3], b[3]; at(now, size_t(R.quads[4 * q]), a); at(now, size_t(R.quads[4 * q + 1]), b); edge += gap(a, b); }
+                edge /= double(nq);
+                dist.clear();
+                for (size_t i = 0; i < nx; ++i) if (R.free_[i]) { float a[3], b[3]; at(now, i, a); at(last, i, b); dist.push_back(gap(a, b)); }
+                if (dist.empty()) break;
+                std::nth_element(dist.begin(), dist.begin() + long(dist.size() * 19 / 20), dist.end());
+                moved = edge > 0 ? dist[dist.size() * 19 / 20] / edge : 0;
+                if (std::getenv("CHISEL_RELAX_TRACE")) {
+                    std::vector<float> d2 = dist; std::nth_element(d2.begin(), d2.begin() + long(d2.size() / 2), d2.end());
+                    std::printf("   [relax] %d rounds: moved median %.4f, p95 %.4f, max %.3f of an edge\n", it, d2[d2.size() / 2] / edge, moved,
+                                *std::max_element(dist.begin(), dist.end()) / edge);
+                }
+                if (!(moved >= kSettled)) break;
+            }
+            if (std::chrono::duration<double>(Clock::now() - t_up).count() > kMaxSecs) break;
+            last.swap(now);
+            end = it + std::min(chunk, left);
+        }
         gpu::ComputeBatch cb = gpu::begin_compute(g_dev);
-        for (int r = 0; r < per && it < R.rounds; ++r, ++it) {
+        for (int r = 0; r < per && it < end; ++r, ++it, ++ran) {
             gpu::dispatch_1d(cb, k, bg[0][cur], gq);
             gpu::dispatch_1d(cb, k, bg[1][cur], gx); cur = 1 - cur;
             if (twins) { gpu::dispatch_1d(cb, k, bg[2][cur], gx); cur = 1 - cur; }
@@ -1931,8 +1967,8 @@ bool relax(const patch_layout::RelaxProblem& R, std::vector<double>& X, std::vec
         fo[i] = int(f);
     }
     X.swap(Xo); pb.swap(bo); pf.swap(fo);
-    std::printf("   [relax] GPU: %d rounds, %zu points, %zu quads%s: upload %.2f s, rounds %.2f s\n", R.rounds, nx, nq,
-                twins ? ", twins" : "", std::chrono::duration<double>(t_up - t0).count(), std::chrono::duration<double>(t_run - t_up).count());
+    std::printf("   [relax] GPU: %d rounds, %zu points, %zu quads%s%s: upload %.2f s, rounds %.2f s\n", ran, nx, nq,
+                twins ? ", twins" : "", !R.more ? "" : moved >= 0 && moved < kSettled ? ", settled" : ", stopped at the limit", std::chrono::duration<double>(t_up - t0).count(), std::chrono::duration<double>(t_run - t_up).count());
     return true;
 }
 

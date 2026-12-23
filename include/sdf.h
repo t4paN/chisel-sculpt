@@ -90,6 +90,7 @@ struct SdfPatternOpts {
     int  levels_after = 0;  // the dialog's "Levels after": Flow lays its grid so its coarse form is L0
     int  quad_rings = 0;    // Patch Layout's "Rings" row: 0 fewest poles, 1 balanced, 2 even (sdf.cpp)
     bool quad_fast  = false; // Patch Layout's "Quality" row: Fast = one size-fit pass instead of two (High)
+    bool quads_or_nothing = false; // a layout that fails fails the merge, instead of keeping its triangles (the Remesh key)
 };
 
 // After a Flow merge with "Levels after": the coarse grid to install as L0 (xyz per
@@ -188,6 +189,12 @@ void voxel_merge_measure_selection(const Scene& scene, double& area, float& exte
 // of the scene: call it once, when the prompt opens and when the merge starts.
 void voxel_merge_cutters(const Scene& scene, std::vector<uint32_t>& out);
 uint64_t voxel_merge_estimate_tris(double area, float extent, int resolution);
+// The other way round: the grid that makes about `tris` triangles, any size (not one of the prompt's steps, not
+// held to the cap).
+int voxel_merge_resolution_for(double area, float extent, double tris);
+// Open or paper-thin (ext = the longest side): a merge doesn't trust such a surface's inside and wraps it in a shell.
+bool voxel_merge_would_wrap(const std::vector<float>& pos, const std::vector<uint32_t>& idx, float ext,
+                            float* thin_share = nullptr, float* open_ratio = nullptr);
 float voxel_merge_estimate_seconds(int resolution);          // from this session's last merge; 0 = none yet
 
 void voxel_merge_destroy(VoxelMergeJob* job);

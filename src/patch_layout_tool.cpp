@@ -148,6 +148,8 @@ static int run_local(int argc, char** argv) {
         else if (!std::strcmp(k, "--relax")) lo.relax = std::atoi(v);
         else if (!std::strcmp(k, "--sharp")) lo.sharp = std::atof(v);
         else if (!std::strcmp(k, "--detail")) lo.detail = std::atof(v);
+        else if (!std::strcmp(k, "--more")) lo.relax_more = std::atoi(v);
+        else if (!std::strcmp(k, "--own")) lo.own_density = std::atoi(v) != 0;   // as the masked remesh sizes its quads
         else if (!std::strcmp(k, "--trace")) lo.trace = std::atoi(v) != 0;
         else if (!std::strcmp(k, "--mirror")) mirror = std::atoi(v) != 0;
         else if (!std::strcmp(k, "--rect")) rect = std::atoi(v);
@@ -196,6 +198,14 @@ static int run_local(int argc, char** argv) {
             for (int t = face_tri[fc]; t < face_tri[fc + 1]; ++t) in_r[t] = 1;
             ++nr;
         }
+        std::vector<int32_t> mate(nt, -1);
+        for (int fc = 0; fc < nfaces; ++fc)
+            if (face_tri[fc + 1] - face_tri[fc] == 2) { mate[face_tri[fc]] = face_tri[fc] + 1; mate[face_tri[fc] + 1] = face_tri[fc]; }
+        int bt = 0;
+        const int bits = std::getenv("CHISEL_LOCAL_KEEP_BITS") ? 0 : patch_layout::absorb_mask_bits(m.V, m.F, mate, in_r, bt);
+        if (bits) std::printf("[local] %d small bit(s) of mask pulled in (%d triangles)\n", bits, bt);
+        nr = 0;
+        for (int fc = 0; fc < nfaces; ++fc) nr += in_r[face_tri[fc]];
     }
     if (rect >= 0) {
         std::string note;
@@ -242,7 +252,7 @@ static int run_local(int argc, char** argv) {
     const bool clean = patch_layout::local_audit(m, in_r, res, line);
     std::printf("%s\n", line.c_str());
     if (const char* e = std::getenv("CHISEL_MASKED_BLEND_RINGS"); e && clean) {   // the masked remesh's seam blend
-        const int n = patch_layout::local_seam_relax(m, in_r, res, 10, std::atoi(e));
+        const int n = patch_layout::local_seam_relax(m, in_r, res, 10, std::atoi(e), !std::getenv("CHISEL_BLEND_FOLDS"));
         std::printf("[seam-blend] %d points relaxed, %s kept rings\n", n, e);
     }
     if (audit_test && b.ok && !b.loops.empty()) {
@@ -309,6 +319,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(k, "--pair-price")) o.pair_price = std::atof(v);
         else if (!std::strcmp(k, "--midline-span")) o.midline_span = std::atof(v);
         else if (!std::strcmp(k, "--relax")) { o.relax = std::atoi(v); relax_set = true; }
+        else if (!std::strcmp(k, "--more")) o.relax_more = std::atoi(v);
         else if (!std::strcmp(k, "--fit-sizes")) o.fit_sizes = std::atoi(v);
         else if (!std::strcmp(k, "--quad-corners")) o.quad_corners = std::atoi(v) != 0;
         else if (!std::strcmp(k, "--corners")) o.corners_file = v;

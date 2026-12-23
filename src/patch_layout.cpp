@@ -961,6 +961,7 @@ struct Layout {
     std::vector<int> warm_cnt;                     // quantize: the last answer's counts, a start for the next
     CountSolver count_solver = nullptr;            // quantize: the row counts (layout_gpu.cpp, the GPU)
     RelaxSolver relax_solver = nullptr;            // fill: the relax rounds there first (layout_gpu.cpp)
+    int relax_more = 0;                            // ...and up to this many more until settled
     double mis_w_fill = 0.3;                       // price per cell of a facing-sides miss (pairs)
     static constexpr double kPairLastResort = 50.0;    // price of a 3/5 pair when nothing else fits
     // Row counts from count_solver (the GPU swarm), checked here against every rule before they're used; a miss
@@ -974,7 +975,7 @@ struct Layout {
     // twice (border stays even): a belt of 4-sided patches ties its two border loops' totals (every row across
     // touches both), so loops of different lengths need one.
     bool fix_pin_totals(const Quant& q, std::vector<int>& cnt, const std::vector<double>& tgt, const std::vector<double>& w,
-                        const std::vector<char>* pair_ok = nullptr, double pair_price = 0) {
+                        const std::vector<char>* pair_ok = nullptr, double pair_price = 0, bool ngons = false) {
         const int na = int(arcs.size()), nl = int(pin_loops.size());
         auto loop_of = [&](int a) { return pinned(arcs[size_t(a)]) ? pin_lid[size_t(arcs[size_t(a)].path[0])] : -1; };
         std::vector<long> need(size_t(nl), 0);
@@ -983,6 +984,31 @@ struct Layout {
         // (region, arc) -> side
         std::map<std::pair<int, int>, int> side_of;
         for (int r : q.order) for (size_t i = 0; i < q.sides[size_t(r)].size(); ++i) for (const auto& e : q.sides[size_t(r)][i]) side_of[{r, e.first}] = int(i);
+        // ngons: a strip may cross a 3- or 5-sided patch as well, in by one side and out by the second one along (one
+        // spoke longer or shorter), as long as its spokes stay in the rules with the cells d added
+        auto spokes_ok = [&](const std::map<int, int>& d) {
+            if (!ngons) return true;
+            std::set<int> rs;
+            for (const auto& kv : d) for (int r : arcs[size_t(kv.first)].regs) if (r >= 0 && r < int(q.sides.size())) rs.insert(r);
+            for (int r : rs) {
+                const auto& sd = q.sides[size_t(r)];
+                const int n = int(sd.size());
+                if (n != 3 && n != 5) continue;
+                std::vector<long> Sd(size_t(n), 0); long T = 0;
+                for (int i = 0; i < n; ++i) {
+                    for (const auto& e : sd[size_t(i)]) { const auto it = d.find(e.first); Sd[size_t(i)] += cnt[size_t(e.first)] + (it == d.end() ? 0 : it->second); }
+                    T += Sd[size_t(i)];
+                }
+                if (T & 1) return false;
+                long lo = 1L << 30, hi = 0;
+                for (int i = 0; i < n; ++i) {
+                    const long sp = n == 3 ? T / 2 - Sd[size_t(i)] : T / 2 - Sd[size_t((i + 2) % 5)] - Sd[size_t((i + 3) % 5)];
+                    lo = std::min(lo, sp); hi = std::max(hi, sp);
+                }
+                if (lo < 1 || double(hi) > spoke_ratio * double(lo)) return false;
+            }
+            return true;
+        };
         int moves = 0;
         for (int guard = 0; guard < 4 * na + 16; ++guard) {
             int li0 = -1;
@@ -1005,7 +1031,8 @@ struct Layout {
                 while (!qu.empty()) {
                     const auto st = qu.front(); qu.pop_front();
                     const int a = st.first, r = st.second;
-                    if ((int)q.sides[size_t(r)].size() != 4) continue;          // a strip runs through 4-sided patches only
+                    const int ns = int(q.sides[size_t(r)].size());
+                    if (ns != 4 && !(ngons && (ns == 3 || ns == 5))) continue;
                     auto it = side_of.find({r, a});
                     if (it == side_of.end()) continue;
                     if (pair_ok && size_t(r) < pair_ok->size() && (*pair_ok)[size_t(r)] && std::labs(need[size_t(li0)]) >= 2) {
@@ -1019,13 +1046,15 @@ struct Layout {
                             if (nc < 1) { ok = false; break; }
                             c += w[size_t(kv.first)] * (std::fabs(nc - tgt[size_t(kv.first)]) - std::fabs(cnt[size_t(kv.first)] - tgt[size_t(kv.first)]));
                         }
-                        if (ok && c < best) { best = c; best_path = path; best_mult = 2; }
+                        if (ok && c < best && spokes_ok(d)) { best = c; best_path = path; best_mult = 2; }
                     }
-                    for (const auto& e : q.sides[size_t(r)][size_t((it->second + 2) % 4)]) {
+                    for (int way = 0; way < (ns == 4 ? 1 : 2); ++way)
+                    for (const auto& e : q.sides[size_t(r)][size_t((it->second + (way ? ns - 2 : 2)) % ns)]) {
                         const int b = e.first;
                         const int lb = loop_of(b);
                         if (lb >= 0) {                                          // reached the border: a strip
-                            if (lb == li0 ? odd : need[size_t(lb)] * sg <= 0) continue;
+                            // two loops off by odd amounts the opposite way: the strip leaves both even, mended after
+                            if (lb == li0 ? odd : need[size_t(lb)] * sg <= 0 && !(ngons && odd && (need[size_t(lb)] & 1))) continue;
                             std::vector<int> path{b};
                             for (std::pair<int, int> x = st; x.first >= 0; x = par[x]) path.push_back(x.first);
                             double c = 0; bool ok = true;
@@ -1035,7 +1064,7 @@ struct Layout {
                                 if (nc < 1) { ok = false; break; }
                                 c += w[size_t(kv.first)] * (std::fabs(nc - tgt[size_t(kv.first)]) - std::fabs(cnt[size_t(kv.first)] - tgt[size_t(kv.first)]));
                             }
-                            if (ok && c < best) { best = c; best_path = path; best_mult = 1; }
+                            if (ok && c < best && spokes_ok(d)) { best = c; best_path = path; best_mult = 1; }
                             continue;
                         }
                         const int rn = arcs[size_t(b)].regs[0] == r ? arcs[size_t(b)].regs[1] : arcs[size_t(b)].regs[0];
@@ -1133,14 +1162,21 @@ struct Layout {
             std::printf("   [counts] GPU swarm gave no answer: next rung\n");
             return false;
         }
-        // every rule
+        // every rule; when the pinned border's totals can't be mended through 4-sided patches alone, once more with
+        // strips through 3- and 5-sided ones as well
         int bad = 0, b_low = 0, b_twin = 0, b_quad = 0, b_odd = 0, b_spoke = 0;
-        for (int a = 0; a < na; ++a) b_low += cnt[size_t(a)] < 1;
-        if (!pin_e.empty() && !fix_pin_totals(q, cnt, tgt, P.w, pair_price >= 0 && !P.pair_ok.empty() ? &P.pair_ok : nullptr, pair_price)) b_low += 1;
-        if (!P.atw.empty()) for (int a = 0; a < na; ++a) b_twin += P.atw[size_t(a)] >= 0 && cnt[size_t(a)] != cnt[size_t(P.atw[size_t(a)])];
-        bad = b_low + b_twin;
         std::map<int, std::vector<int>> spokes;
         std::vector<int> pairs; double pair_cost = 0;
+        const std::vector<int> solved = cnt;
+        for (int pass = 0; pass < 2; ++pass) {
+        if (pass) {
+            cnt = solved; spokes.clear(); pairs.clear(); pair_cost = 0;
+            b_low = b_twin = b_quad = b_odd = b_spoke = 0;
+        }
+        for (int a = 0; a < na; ++a) b_low += cnt[size_t(a)] < 1;
+        if (!pin_e.empty() && !fix_pin_totals(q, cnt, tgt, P.w, pair_price >= 0 && !P.pair_ok.empty() ? &P.pair_ok : nullptr, pair_price, pass == 1)) b_low += 1;
+        if (!P.atw.empty()) for (int a = 0; a < na; ++a) b_twin += P.atw[size_t(a)] >= 0 && cnt[size_t(a)] != cnt[size_t(P.atw[size_t(a)])];
+        bad = b_low + b_twin;
         for (int r : q.order) {
             const auto& sides = q.sides[size_t(r)];
             const int n = int(sides.size());
@@ -1165,6 +1201,9 @@ struct Layout {
             if (lo < 1 || double(hi) > spoke_ratio * double(lo)) { ++bad; ++b_spoke; continue; }
             // spokes[i] sits between sides i-1 and i+1 (side_i = s_{i-1} + s_{i+1})
             spokes[r] = sp;
+        }
+        if (!bad || pin_e.empty()) break;
+        if (!pass) std::printf("   [pin] once more, with strips through 3- and 5-sided patches\n");
         }
         if (bad) {
             std::printf("   [counts] GPU swarm's answer breaks %d rules (arcs < 1 %d, twins %d, quads %d, odd %d, spokes %d): next rung\n",
@@ -2230,7 +2269,31 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
             }
         };
         std::set<int> mis(L.mismatched.begin(), L.mismatched.end());
-        std::map<int, std::pair<std::vector<std::array<int, 4>>, std::set<int>>> done;
+        struct DonePatch { std::vector<std::array<int, 4>> q; std::set<int> in; std::vector<std::vector<int>> B; };
+        std::map<int, DonePatch> done;
+        // Border points of a filled patch -> its mirror twin's, the two outlines walked in step (one runs the other way
+        // round), the turn that lies closest. By nearest point, two could land on one where the halves aren't exact
+        // mirrors (a pinned mask edge): a quad with a doubled corner, and the whole layout refused.
+        // False = the sides don't have the same counts: nothing to copy.
+        auto pair_outline = [&](const std::vector<std::vector<int>>& A, const std::vector<std::vector<int>>& B, std::map<int, int>& to) {
+            double best = kInf;
+            for (int s = 0; s < 4; ++s) {
+                std::map<int, int> t; std::set<int> hit; double cost = 0; bool ok = true;
+                for (int k = 0; k < 4 && ok; ++k) {
+                    const auto& a = A[size_t(k)]; const auto& b = B[size_t((s - k + 4) % 4)];
+                    if (a.size() != b.size()) { ok = false; break; }
+                    for (size_t i = 0; i < a.size() && ok; ++i) {
+                        const int v = a[i], w = b[b.size() - 1 - i];
+                        const auto ins = t.insert({v, w});
+                        if (!ins.second) { ok = ins.first->second == w; continue; }
+                        ok = hit.insert(w).second;
+                        cost += norm(mirror(verts[size_t(v)]) - verts[size_t(w)]);
+                    }
+                }
+                if (ok && cost < best) { best = cost; to = std::move(t); }
+            }
+            return best < kInf;
+        };
         std::vector<int> rt; if (!mis.empty()) rt = L.region_twins();
         L.split_poles.clear();
         bool retry = false;
@@ -2255,25 +2318,22 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
                 }
             if (n == 4 && mis.count(r)) {
                 int tw = rt.empty() ? -1 : rt[size_t(r)];
-                if (tw >= 0 && done.count(tw) && !S.tw.empty()) {
+                std::map<int, int> m_;
+                if (tw >= 0 && done.count(tw) && !S.tw.empty() && pair_outline(done[tw].B, B, m_)) {
                     // mirror twin already filled: copy it point for point, reflected
-                    const auto& gq = done[tw].first; const auto& gin = done[tw].second;
-                    std::set<int> bls; for (const auto& b : B) bls.insert(b.begin(), b.end());
-                    std::vector<int> bl(bls.begin(), bls.end()); std::vector<V3> bp;
-                    for (int v : bl) bp.push_back(verts[size_t(v)]);
-                    KdTree bt; bt.build(bp.data(), int(bp.size()));
+                    const auto& gq = done[tw].q; const auto& gin = done[tw].in;
                     std::set<int> gs; for (const auto& qq : gq) gs.insert(qq.begin(), qq.end());
-                    std::map<int, int> m_;
                     for (int g : gs) {
                         if (gin.count(g)) {
                             SP ms; m_[g] = S.mirror_sp(sp[size_t(g)], ms) ? newsp(ms) : newv(mirror(verts[size_t(g)]));
                             inner.push_back(m_[g]);
                         }
-                        else m_[g] = bl[size_t(bt.nearest(mirror(verts[size_t(g)])))];
                     }
                     for (const auto& qq : gq) { quads.push_back({m_[qq[3]], m_[qq[2]], m_[qq[1]], m_[qq[0]]}); qpatch.push_back(r); }
                     L.split_poles.push_back(r); continue;
                 }
+                if (tw >= 0 && tw != r && done.count(tw) && !S.tw.empty())
+                    std::printf("   patch %d: its sides don't match its mirror twin %d's, filled on its own\n", r, tw);
                 chords::N4 cmap{0, 1, 2, 3}; bool has_sym = false;
                 if (tw == r && !S.tw.empty()) {
                     // patch is its own mirror image: which side lands on which (by each side's middle point)
@@ -2316,7 +2376,7 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
                 std::vector<std::array<int, 4>> gq;
                 for (const auto& qq : cf.Q) gq.push_back({loc[size_t(qq[0])], loc[size_t(qq[1])], loc[size_t(qq[2])], loc[size_t(qq[3])]});
                 for (const auto& qq : gq) { quads.push_back(qq); qpatch.push_back(r); }
-                done[r] = {gq, gin}; L.split_poles.push_back(r);
+                done[r] = {gq, gin, B}; L.split_poles.push_back(r);
                 continue;
             }
             if (n == 4) { grid(B[0], B[1], rev(B[2]), rev(B[3]), r, ch); continue; }
@@ -2392,8 +2452,8 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
             for (size_t qi = 0; qi < quads.size(); ++qi) for (int v : quads[qi]) vq[size_t(v)].push_back(int(qi));
             yield_point();
             // the GPU first (the same rounds in floats, layout_gpu.cpp); every point needs its spot for it
-            bool gpu_done = false;
-            if (L.relax_solver && tp.empty() && std::all_of(sp.begin(), sp.end(), [](const SP& p) { return p.f >= 0; })) {
+            auto on_gpu = [&](const std::vector<int>& movers, int rounds, int more) {
+                if (!L.relax_solver || !std::all_of(sp.begin(), sp.end(), [](const SP& p) { return p.f >= 0; })) return false;
                 RelaxProblem R;
                 R.V.resize(3 * S.V.size()); R.fn.resize(3 * S.F.size());
                 R.F.resize(3 * S.F.size()); R.fadj.resize(3 * S.F.size());
@@ -2414,8 +2474,8 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
                 yield_point();
                 R.twin = twv;
                 R.free_.assign(nx, 0);
-                for (int v : free_) R.free_[size_t(v)] = 1;
-                R.rounds = relax; R.area_w = area_w; R.step = 0.6;
+                for (int v : movers) R.free_[size_t(v)] = 1;
+                R.rounds = rounds; R.more = more; R.area_w = area_w; R.step = 0.6;
                 std::vector<double> Xf(3 * nx), pb(3 * nx); std::vector<int> pf(nx);
                 for (size_t i = 0; i < nx; ++i) {
                     Xf[3 * i] = X[i].x; Xf[3 * i + 1] = X[i].y; Xf[3 * i + 2] = X[i].z;
@@ -2427,9 +2487,12 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
                         X[i] = {Xf[3 * i], Xf[3 * i + 1], Xf[3 * i + 2]};
                         sp[i].f = pf[i]; for (int k = 0; k < 3; ++k) sp[i].b[k] = pb[3 * i + size_t(k)];
                     }
-                    gpu_done = true;
-                } else if (verbose) std::printf("   [fill] GPU relax gave up: the CPU relaxes\n");
-            }
+                    return true;
+                }
+                if (verbose) std::printf("   [fill] GPU relax gave up: the CPU relaxes\n");
+                return false;
+            };
+            const bool gpu_done = tp.empty() && on_gpu(free_, relax, L.relax_more);
             std::vector<double> A(quads.size()); std::vector<V3> cq(quads.size()), Xn(free_.size());
             std::vector<SP> spn(free_.size());
             std::vector<int> tpi(tp.empty() ? 0 : nx, -1);   // point -> its slot in tp
@@ -2483,6 +2546,13 @@ bool fill(Layout& L, double h, int relax, bool sym, double area_w, double pair_p
                         }
                     });
                 }
+            }
+            if (!tp.empty() && L.relax_more > 0) {   // the tip pull is the CPU's alone: the tips hold still, the rest settles
+                std::vector<char> tip(nx, 0);
+                for (size_t i = 0; i < tp.pts.size(); ++i) if (tp.w[i] > 0) tip[size_t(tp.pts[i])] = 1;
+                std::vector<int> rest;
+                for (int v : free_) if (!tip[size_t(v)]) rest.push_back(v);
+                if (!rest.empty()) on_gpu(rest, 8, L.relax_more);
             }
             if (verbose) std::printf("   [fill] relax %d rounds %.1f s%s\n", relax,
                                      std::chrono::duration<double>(std::chrono::steady_clock::now() - tr0).count(), gpu_done ? " (GPU)" : "");
@@ -3850,7 +3920,7 @@ bool build(const Graph& g, const Options& o, Result& out) {
     Layout C(S);
     yield_point();
     C.self_sym_pairs = o.self_sym_pairs; C.spoke_ratio = o.spoke_ratio; C.mis_w_fill = o.mis_w; C.len_mode = o.len_mode;
-    C.count_solver = o.count_solver; C.relax_solver = o.relax_solver;
+    C.count_solver = o.count_solver; C.relax_solver = o.relax_solver; C.relax_more = o.relax_more;
     const bool open = !o.pin_loops.empty();
     if (open) {
         C.pin_v.assign(S.V.size(), 0); C.pin_lid.assign(S.V.size(), -1); C.pin_idx.assign(S.V.size(), -1);
@@ -3881,6 +3951,21 @@ bool build(const Graph& g, const Options& o, Result& out) {
     };
     C.refresh(); graph_line();
     yield_point();
+    // A patch right round a small island of mask has a hole, and one such patch stops the whole layout: cut from the
+    // hole to its outline. The cuts' ends get their corners by angle, like the pinned border's.
+    std::set<int> cut_nodes;
+    if (open) {
+        bool holed = false;
+        for (const auto& l : C.loops) holed = holed || l.size() > 1;
+        if (holed) {
+            const std::set<int> before(C.nodes.begin(), C.nodes.end());
+            GraphBuilder gb(S);
+            const int nc = gb.cut_holes(C);
+            for (int v : C.nodes) if (!before.count(v)) cut_nodes.insert(v);
+            std::printf("[holes] %d cut(s) from islands of mask inside a patch\n", nc); graph_line();
+        }
+        yield_point();
+    }
     const bool use_list = !o.corners_file.empty() || !o.corners.empty();   // corners listed as (vert, face)
     {
         int en = C.enough_nodes();
@@ -3910,7 +3995,7 @@ bool build(const Graph& g, const Options& o, Result& out) {
         }
         for (const auto& vf : o.corners) listed.insert({vf.first, C.reg[size_t(vf.second)]});
         for (auto& sc : C.sec) {
-            if (open && C.pin_v[size_t(sc.node)]) {   // a node on a pinned border: a quad per 90 degrees it has
+            if (open && (C.pin_v[size_t(sc.node)] || cut_nodes.count(sc.node))) {   // a node on a pinned border: a quad per 90 degrees it has
                 sc.k = std::max(1, std::min(3, int(std::lround(sc.ang / 90.0))));
                 continue;
             }
@@ -3922,6 +4007,26 @@ bool build(const Graph& g, const Options& o, Result& out) {
             }
             sc.k = qs.size() == 1 ? 1 : 2;
             inward += qs.size() >= 3;
+        }
+        // One patch without 3-5 corners stops the whole layout (a sliver along a jagged mask edge had two): its sharpest
+        // bends become corners, or its flattest corners stop being ones. Costs a pole there at most.
+        if (open) {
+            int fixed = 0;
+            for (int r : C.loop_order) {
+                const auto& ll = C.loops[size_t(r)];
+                if (ll.size() != 1) continue;
+                for (int nk = C.corners_of(r); nk < 3 || nk > 5; nk += nk < 3 ? 1 : -1) {
+                    int pick = -1;
+                    for (int i : ll[0]) {
+                        const auto& sc = C.sec[size_t(i)];
+                        if ((sc.k == 1) != (nk > 5)) continue;
+                        if (pick < 0 || (nk > 5 ? sc.ang > C.sec[size_t(pick)].ang : sc.ang < C.sec[size_t(pick)].ang)) pick = i;
+                    }
+                    if (pick < 0) break;
+                    C.sec[size_t(pick)].k = nk > 5 ? 2 : 1; ++fixed;
+                }
+            }
+            if (fixed) std::printf("[quad corners] %d corner(s) moved so every patch has 3 to 5\n", fixed);
         }
         std::vector<double> ra = C.region_area(), per(size_t(C.nreg), 0.0);
         for (const auto& a : C.arcs) { per[size_t(a.regs[0])] += a.len; per[size_t(a.regs[1])] += a.len; }
@@ -4534,7 +4639,7 @@ static bool local_trace_piece(const LocalMesh& m, const Surf& S, const std::vect
     bo.pair_price = 5; bo.mis_w = 1;
     if (const char* e = std::getenv("CHISEL_LOCAL_RINGS")) { if (std::atoi(e) == 0) { bo.pair_price = 0; bo.mis_w = 20; } }
     bo.relax = o.relax >= 0 ? o.relax : relax_rounds(bo.quads);
-    bo.count_solver = o.count_solver; bo.relax_solver = o.relax_solver;
+    bo.count_solver = o.count_solver; bo.relax_solver = o.relax_solver; bo.relax_more = o.relax_more;
     bo.corners = corners; bo.pin_loops = LL;
     for (int v : tips) { auto it = loc.find(v); if (it != loc.end()) bo.hold_verts.push_back(it->second); }
     Result r;
@@ -4650,6 +4755,33 @@ static bool local_trace_piece(const LocalMesh& m, const Surf& S, const std::vect
     std::set<int> pp(r.qpatch.begin(), r.qpatch.end());
     patches = int(pp.size());
     return true;
+}
+
+// The quads a piece holds now, as a share of what B's edge length would lay over it. A clearly stretched face counts at
+// its short side (a pull keeps the size across it), though never finer than B when B is the finer one. Within 1.4x
+// either way it's taken as the same, 1.
+static double own_density_ratio(const LocalMesh& m, const Surf& S, const std::vector<int>& mate, const std::vector<int>& tris,
+                                const LocalBorder& b, int c) {
+    double area = 0, own = 0, now = 0, blen = 0; int bn = 0;
+    auto at = [&](int t, int k) { return S.V[size_t(m.F[size_t(3 * t + k % 3)])]; };
+    for (int t : tris) {
+        const double a = 0.5 * norm(cross(at(t, 1) - at(t, 0), at(t, 2) - at(t, 0)));
+        area += a; own += 0.5;
+        // short side: a quad's half has two of its sides, the longest edge of a lone triangle stands for its diagonal
+        double e[3]; for (int k = 0; k < 3; ++k) e[k] = norm(at(t, k + 1) - at(t, k));
+        int dk = int(std::max_element(e, e + 3) - e);
+        if (mate[size_t(t)] >= 0 && m.quad_diag.size() > size_t(t) && m.quad_diag[size_t(t)] < 3) dk = m.quad_diag[size_t(t)];
+        const double s0 = std::min(e[(dk + 1) % 3], e[(dk + 2) % 3]), s1 = std::max(e[(dk + 1) % 3], e[(dk + 2) % 3]);
+        now += s0 > 0 && s1 > 2.0 * s0 ? std::max(0.5, a / (s0 * s0)) : 0.5;
+    }
+    for (const auto& L : b.loops) if (L.comp == c) { blen += L.length; bn += int(L.v.size()); }
+    if (!bn || area <= 0 || blen <= 0) return 1.0;
+    const double hb = blen / bn, rim = area / (hb * hb);
+    const double r = std::min(4.0, std::max(own, std::min(now, rim)) / rim);
+    if (r > 1.0 / 1.4 && r < 1.4) return 1.0;
+    std::printf("[local-lay] piece %d: %.0f quads now, %.0f counting stretched ones, %.0f at the mask edge's size: laid at %.2fx that\n",
+                c, own, now, rim, r);
+    return r;
 }
 
 // ---- Local Patch Layout, C1: one patch per disc piece of R (local-patch-layout-spec.md) ----------------------
@@ -4783,9 +4915,12 @@ static bool local_lay_once(const LocalMesh& m, const std::vector<char>& in_r, co
 
     double tip_def = o.tip_deficit;
     if (const char* e = std::getenv("CHISEL_LOCAL_TIP")) tip_def = std::atof(e);
+    const LocalOptions& opt = o;
     for (int c = 0; c < npc; ++c) {
         const auto& C = b.comps[size_t(c)];
         char why[200];
+        LocalOptions o = opt;
+        if (opt.own_density) o.detail = (opt.detail > 0 ? opt.detail : 1.0) * own_density_ratio(m, S, mate, pfaces[size_t(c)], b, c);
         // tips the relax would drain (LocalOptions::tip_deficit), sized by the piece's border edge
         std::vector<int> tips;
         if (tip_def > 0) {
@@ -5839,7 +5974,8 @@ bool local_lay(const LocalMesh& m, const std::vector<char>& in_r, const LocalBor
 // and `rings` rings of kept points past B are relaxed together, each kept ring moving less, every round back onto
 // `before`'s surface. The new topology still stops at B; only points slide, so the first rows either side of the
 // seam even out instead of bunching (a masked re-lay's new grid met the kept rows squeezed, 2026-12-14).
-int local_seam_relax(const LocalMesh& before, const std::vector<char>& in_r, LocalMesh& after, int rounds, int rings) {
+static int seam_relax(const LocalMesh& before, const std::vector<char>& in_r, LocalMesh& after, int rounds, int rings, bool no_folds, int& left) {
+    left = 0;
     const size_t ntb = before.F.size() / 3, nta = after.F.size() / 3, nv = after.V.size() / 3;
     if (rounds <= 0 || in_r.size() != ntb || nta == 0) return 0;
     auto tkey = [](const int32_t* f) {
@@ -5890,7 +6026,36 @@ int local_seam_relax(const LocalMesh& before, const std::vector<char>& in_r, Loc
     Surf S; S.init(g);
     std::vector<V3> nx(mv.size());
     auto P = [&](int v) { return V3{after.V[3 * size_t(v)], after.V[3 * size_t(v) + 1], after.V[3 * size_t(v) + 2]}; };
+    // The fold check: the triangle pairs across every edge near a moving point. In a crease the nearest surface can be
+    // the opposite wall, and long thin quads cross over each other on their way to the middle.
+    std::vector<std::array<int, 2>> pairs; std::vector<char> folded; std::vector<V3> was;
+    auto tri_n = [&](int t) {
+        const V3 a = P(after.F[3 * size_t(t)]), b = P(after.F[3 * size_t(t) + 1]), c = P(after.F[3 * size_t(t) + 2]);
+        return cross(b - a, c - a);
+    };
+    auto is_fold = [&](const std::array<int, 2>& p) { return dot(tri_n(p[0]), tri_n(p[1])) < 0; };
+    {
+        std::unordered_map<uint64_t, int> open;
+        for (size_t t = 0; t < nta; ++t) {
+            bool near = false;
+            for (int k = 0; k < 3; ++k) near = near || w[size_t(after.F[3 * t + size_t(k)])] > 0;
+            if (!near) for (int k = 0; k < 3 && !near; ++k) for (int f : vfs[size_t(after.F[3 * t + size_t(k)])])
+                for (int u : faces[size_t(f)]) near = near || w[size_t(u)] > 0;
+            if (!near) continue;
+            for (int k = 0; k < 3; ++k) {
+                const int a = after.F[3 * t + size_t(k)], b = after.F[3 * t + size_t((k + 1) % 3)];
+                const uint64_t key = (uint64_t(uint32_t(std::min(a, b))) << 32) | uint32_t(std::max(a, b));
+                const auto it = open.find(key);
+                if (it == open.end()) open.emplace(key, int(t));
+                else pairs.push_back({it->second, int(t)});
+            }
+        }
+        folded.resize(pairs.size());
+        for (size_t i = 0; i < pairs.size(); ++i) folded[i] = is_fold(pairs[i]);
+        was.resize(nv);
+    }
     for (int round = 0; round < rounds; ++round) {
+        if (no_folds) for (int v : mv) was[size_t(v)] = P(v);
         for (size_t i = 0; i < mv.size(); ++i) {
             const int v = mv[i];
             V3 c{}; int nc = 0;
@@ -5910,7 +6075,44 @@ int local_seam_relax(const LocalMesh& before, const std::vector<char>& in_r, Loc
             const int v = mv[i];
             after.V[3 * size_t(v)] = y.x; after.V[3 * size_t(v) + 1] = y.y; after.V[3 * size_t(v) + 2] = y.z;
         }
+        if (!no_folds) continue;
+        auto back = [&](int v) {
+            const V3 o = was[size_t(v)];
+            after.V[3 * size_t(v)] = o.x; after.V[3 * size_t(v) + 1] = o.y; after.V[3 * size_t(v) + 2] = o.z;
+        };
+        bool made = true;
+        for (int pass = 0; pass < 12 && made; ++pass) {   // taking one back can fold the next one over
+            made = false;
+            for (size_t i = 0; i < pairs.size(); ++i) {
+                if (folded[i] || !is_fold(pairs[i])) continue;
+                made = true;
+                for (int t : pairs[i]) for (int k = 0; k < 3; ++k) {
+                    const int v = after.F[3 * size_t(t) + size_t(k)];
+                    if (w[size_t(v)] > 0) back(v);
+                }
+            }
+        }
+        if (made) { for (int v : mv) back(v); break; }
+        for (size_t i = 0; i < pairs.size(); ++i) folded[i] = is_fold(pairs[i]);
     }
+    for (const auto& p : pairs) left += is_fold(p);
     return int(mv.size());
+}
+
+int local_seam_relax(const LocalMesh& before, const std::vector<char>& in_r, LocalMesh& after, int rounds, int rings, bool no_folds) {
+    int left = 0;
+    if (!no_folds) return seam_relax(before, in_r, after, rounds, rings, false, left);
+    // Free first: quads crossing for a round or two is how it irons out most folds of the lay (taking every crossing
+    // back left 10-140 of them on lays that come out with none). Only when folds are left, the careful one as well.
+    const std::vector<double> v0 = after.V;
+    const int n = seam_relax(before, in_r, after, rounds, rings, false, left);
+    if (left == 0) return n;
+    std::vector<double> v1 = v0;
+    v1.swap(after.V);
+    int left2 = 0;
+    seam_relax(before, in_r, after, rounds, rings, true, left2);
+    std::printf("[seam-blend] folds left: %d blended freely, %d with crossings taken back: %s\n", left, left2, left2 < left ? "the second" : "the first");
+    if (left2 >= left) after.V.swap(v1);
+    return n;
 }
 } // namespace patch_layout

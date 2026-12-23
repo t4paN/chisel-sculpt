@@ -11,6 +11,7 @@
 // point it reaches and stops at); size > 1 only refines what stretched well past that.
 // An edge collapses only once it was squeezed: shorter than collapse_lo x its ref AND than 0.8 x the target. A
 // stroke never coarsens what it didn't squeeze.
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
@@ -24,6 +25,13 @@ struct Params {
     int   relax_iters = 2;       // tangential slides per round
     int   max_new     = 400000;  // never add more vertices than this in one go
     bool  project     = true;    // snap moved vertices back onto the sculpted surface (keeps detail)
+    float collapse_cap = 0.55f;  // ...and never one longer than this x the target
+    bool  even_all    = false;   // slide every vertex each round, not only those round a change (a whole area re-laid)
+    const std::vector<uint8_t>* only = nullptr;   // per triangle of m: 0 = leave alone (null = all may go)
+    // The cut-out is the +x half of a mirrored area: vertices on x = 0 slide and split along that line instead of
+    // being pinned like the rest of the rim, so its reflection closes the area without a frozen seam.
+    bool  half        = false;
+    std::atomic<float>* progress = nullptr;       // 0..1, for a panel
 };
 
 struct Stats {
@@ -61,6 +69,15 @@ struct Result {
 // `ref`: per vertex of m (may be longer). `touched`: what the stroke moved. False = nothing to change.
 bool remesh_region(const MeshView& m, const std::vector<float>& ref, const std::vector<uint32_t>& touched,
                    const Params& p, Result& out, Stats& st);
+
+// A whole area remeshed evenly (the Remesh key on a masked triangle mesh): `area` marks its triangles, everything
+// else stays as it is. Each connected piece keeps its own density, with stretched triangles counted by their width (no
+// finer than the mesh round it unless it already was); `detail` multiplies the triangle count, and `size` (per vertex, may be empty) the edge
+// length on top. mirror: an area that is its own reflection in x = 0, triangle for triangle, is remeshed on +x and
+// copied across, so the two sides stay twins; any other area is remeshed as it stands and nothing is copied.
+struct AreaStats { int pieces = 0; bool mirrored = false; float edge_min = 0, edge_max = 0; Stats st; };
+bool remesh_area(const MeshView& m, const std::vector<uint8_t>& area, const std::vector<float>& size, float detail,
+                 bool mirror, std::atomic<float>* progress, Result& out, AreaStats& as);
 
 // Mean length of each vertex's edges (0 for a vertex with none).
 void measure_ref(const MeshView& m, std::vector<float>& ref);

@@ -831,7 +831,10 @@ struct InputState {
     bool remesh_requested;
     bool remesh_in_progress;
     float remesh_progress = 0.0f;   // 0..1 while a remesh job runs
-    bool remesh_confirm_pending;
+    bool remesh_confirm_pending;    // only when the key has something to ask first (remesh_ask says what)
+    bool remesh_confirmed = false;  // the prompt's Yes, riding on remesh_requested
+    char remesh_ask[2][160] = {{0}, {0}};
+    bool voxel_merge_from_key = false;   // the running merge is the Remesh key's, not the dialog's
     // Rebuild levels (Settings menu): a dense mesh with no levels gets a stack under it.
     // Remesh down to a coarse base, subdivide back up, shrinkwrap each level onto the
     // original. Rides remesh_in_progress for its guards and progress panel.
