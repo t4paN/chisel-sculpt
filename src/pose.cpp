@@ -450,9 +450,13 @@ static uint32_t bind_side(const Mesh& mesh, const PoseConn& conn, Vec3 a, Vec3 l
         n = m;
     }
 
-    // The bend straddles the cut: from -band (still) to +band (all the way).
-    // Hardness 1 is a crisp hinge, 0 spreads the bend two girths each way.
+    // The bend straddles the cut: from -band (still) to +front (all the way).
+    // Hardness 1 is a crisp hinge, 0 spreads the bend two girths each way. Below half, the far side also
+    // stretches toward the lever and reaches it at 0: two girths are over by the knee of a
+    // long leg, and all below it swung as one stiff piece however soft the bend was set.
     const float band = r * (0.05f + 1.95f * (1.0f - hardness));
+    const float soft = std::max(0.0f, 1.0f - 2.0f * hardness);
+    const float front = band + std::max(0.0f, len * u.dot(n) - band) * soft;
     // Behind the cut, a vertex also has to lie within the limb's girth round the line
     // to bend: the chest beside a shoulder stays put while the arm turns. Past the cut
     // the girth opens out as a cone, so a hand flaring past a wrist rides along whole.
@@ -524,7 +528,7 @@ static uint32_t bind_side(const Mesh& mesh, const PoseConn& conn, Vec3 a, Vec3 l
         if (walked ? hold[v] <= 0.0f : seen[v] != 1) continue;
         const Vec3 q = pos(v) - a;
         const float d = q.dot(n);
-        const float w = smooth01((d + band) / (2.0f * band)) * (walked ? hold[v] : held(q, d));
+        const float w = smooth01((d + band) / (band + front)) * (walked ? hold[v] : held(q, d));
         if (w < 1e-4f) continue;
         t[v] = w;
         has[v] = 1;
@@ -612,8 +616,13 @@ void pose_bind(const Mesh& mesh, const PoseHinge& hinge, float hardness, float s
         float w[8];
         lanes_of(a ? own[v] : 0.0f, w);
         lanes_of(b ? mir[v] : 0.0f, w + 4);
-        // Where both reach (the two hinges' limbs touch), they share the vertex.
-        if (a && b) for (float& x : w) x *= 0.5f;
+        // Where both reach (the two hinges' limbs touch), they share the vertex by how much
+        // each holds it. Half each cut a full hold to half wherever the twin's faint edge
+        // began: a step in the weights, and a tear on a big swing.
+        if (a && b) {
+            const float k = own[v] / (own[v] + mir[v]);
+            for (int i = 0; i < 4; i++) { w[i] *= k; w[4 + i] *= 1.0f - k; }
+        }
         out.ids.push_back(v);
         out.init.push_back(mesh.pos_x[v]); out.init.push_back(mesh.pos_y[v]);
         out.init.push_back(mesh.pos_z[v]);

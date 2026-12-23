@@ -116,8 +116,9 @@ The Pose brush (K) bends a limb at one joint, no rig to build.
 - **Show weights** (in Spacing's place, same key) fades the colours, down to none.
 - **Drag the lever**: everything past the anchor swings round it, like a hinge, and
   keeps its length. The bend follows the joint even when the limb is already bent.
-- **Hardness** sets how soft the bend is across the anchor: high is a crisp hinge,
-  low spreads it out over about two limb-thicknesses each side.
+- **Hardness** sets how soft the bend is: high is a crisp hinge at the anchor, half
+  spreads it over about a limb-thickness each side, and toward 0 it stretches all the way
+  out to the lever, so a long leg or a tail curves instead of folding.
 - **Drag the anchor**: moves it alone, the mesh stays put.
 - **Draw a new line** to pose another joint; it replaces the old handles.
 - **Mirror**: the other side bends to match (its handles show faintly).

@@ -2,6 +2,10 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-23 — Pose brush: a soft bend reaches out to the lever
+- Below half Hardness the bend spreads along the limb, at 0 all the way to the lever, so a long leg or a tail curves. It used to stop a little past the joint, which left a leg solid red from the knee down.
+- With mirror on, the skin where both hinges reach (between two legs) is shared by how much each holds. It used to be halved along a line, which tore on a big swing.
+
 ## 2026-12-23 — Remesh (/): at once, tris or quads as the mesh is; quad layouts without swirls
 - `/` has no dialog any more: a triangle mesh gets fresh triangles, a quad mesh fresh quads, at the density it had. Ctrl+Z reverts it. It asks first only when something would be lost (lower levels, a UV unwrap, openings) or the wait would be long.
 - With a mask, only the unmasked part is remeshed, triangle meshes included; they used to get quads there. It keeps its own density, with stretched faces counted by their width, so a coarse body masked at a dense neck stays coarse.

@@ -77,7 +77,8 @@ struct PoseBinding {
 // the anchor), so a bent elbow doesn't slice its upper arm lengthwise. Behind the cut
 // the weight also fades past the limb's girth, so the chest beside a shoulder stays;
 // past it the girth opens out, so a hand flaring off a wrist comes along whole. The
-// weight ramps from 0 to 1 across the cut, over a band hardness sets. With mirror,
+// weight ramps from 0 to 1 across the cut, over a band hardness sets (at its softest, all
+// the way out to the lever). With mirror,
 // the hinge reflected in x = 0 binds the other side (unless the hinge sits on the
 // centre line, where it has no twin). mesh.pos must be current (materialize first).
 // Where the cut alone doesn't part the limb from the body (an ear, an arm held against
