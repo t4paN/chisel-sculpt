@@ -360,6 +360,7 @@ struct ComputeState {
     // instead of per-brush symmetry in every producer kernel.
     gpu::ComputePipeline mirror_project_pipeline;
     gpu::Buffer          mirror_project_ubo;  // 16-byte {vcount, list_mode, list_count}
+    gpu::Buffer          mirror_list_region_ubo;   // DirtyRegionGPU for lists outside the dab arena
 
     // Crease + pinch brushes — ported onto the gpu:: seam (Seam Step 2b). Both are
     // accum-only kernels (deposit into the shared accum buffer); the apply side

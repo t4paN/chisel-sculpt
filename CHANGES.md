@@ -2,6 +2,9 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-24 — Exact mirror: no crash when a grab comes first
+- WebGPU: with the exact-pairs mirror on, Move, Limb or Pose as the first stroke of a session closed the app. They read a buffer that only the other brushes made.
+
 ## 2026-12-24 — Inflate fattens thin limbs all round
 - How much the form curves under the brush now decides which way Inflate pushes: broad forms swell as one and keep their detail, thin limbs swell along their own surface, with a blend in between. A limb thinner than the brush used to come out flat on the sides with a ridge on top.
 - Wrinkles don't count as curvature, so a wrinkled broad surface inflates as before.

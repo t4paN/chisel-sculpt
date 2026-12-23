@@ -343,6 +343,7 @@ void ComputeState::cleanup() {
     accum_vertex_count = 0;
     adjacency_vertex_count = 0;
     gpu::release_buffer(dirty_region_ubo);
+    gpu::release_buffer(mirror_list_region_ubo);
     dirty_verts_capacity = 0;
     smooth_dirty_capacity = 0;
     dirty_arena_words = 0;
@@ -560,6 +561,11 @@ bool ComputeState::init_mirror_project() {
     }
     mirror_project_ubo = gpu::create_buffer(gpu_dev, nullptr, sizeof(MirrorProjectParamsGPU),
                                             gpu::Usage::Uniform);
+    // Region for lists that are their own buffer (the grab brushes' capture): the header at
+    // 0, no arena. dirty_region_ubo is the last arena dab's, and doesn't exist at all when
+    // a grab is the session's first stroke.
+    const DirtyRegionGPU whole = { 0, 0xFFFFFFFFu, 0, 0 };
+    mirror_list_region_ubo = gpu::create_buffer(gpu_dev, &whole, sizeof(whole), gpu::Usage::Uniform);
     std::printf("[compute] mirror_project pipeline compiled (gpu:: seam)\n");
     return true;
 }
@@ -580,7 +586,9 @@ static void dispatch_mirror_project_impl(ComputeState& cs, const gpu::Buffer& po
         { BIND_DIRTY_VERTS, &list_buf,              list_buf.size },
         { BIND_MIRROR_MAP,  &cs.mirror_map_ssbo,    (uint64_t)cs.mirror_map_vertex_count * sizeof(uint32_t) },
         { BIND_MASK,        &cs.mask_ssbo,          (uint64_t)vertex_count * sizeof(float) },
-        { BIND_DIRTY_REGION, &cs.dirty_region_ubo,  sizeof(DirtyRegionGPU) },
+        { BIND_DIRTY_REGION, &list_buf == &cs.smooth_dirty_ssbo ? &cs.dirty_region_ubo
+                                                                : &cs.mirror_list_region_ubo,
+                             sizeof(DirtyRegionGPU) },
         { BIND_PARAMS,      &cs.mirror_project_ubo, sizeof(MirrorProjectParamsGPU) },
     };
     gpu::BindGroup grp = gpu::create_bind_group(cs.gpu_dev, cs.mirror_project_pipeline, bg, 6);
