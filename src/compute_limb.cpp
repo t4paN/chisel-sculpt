@@ -12,33 +12,33 @@
 // here. Two passes run per dab, kernel logic in the canonical shaders/{glsl,wgsl}/
 // limb_*.* (embedded at build time):
 //
-//   1. limb_drag   — INCREMENTAL grab: positions[v] += this-dab world delta * w.
-//                    (Move's apply is absolute, init+total*w; that would reset
-//                    positions every dab and wipe the relax. Incremental drag
-//                    lets the redistribution accumulate.)
-//   2. limb_relax  — tangential (normal-stripped) Laplacian over the captured
-//                    set, run as a ping-pong between the live position VBO and a
-//                    GL-owned scratch snapshot. Evens vertex spacing along the
-//                    stretching shaft without deflating the form.
+//   1. limb_drag   — INCREMENTAL grab around the moving tip, which turns to face the pull:
+//                    positions[v] += (this-dab delta + turn) * w. (Move's apply is
+//                    absolute, init+total*w; that would reset positions every dab
+//                    and wipe the relax.)
+//   2. limb_relax  — mostly tangential Laplacian over the captured set, run as a
+//                    ping-pong between the live position VBO and a GL-owned scratch
+//                    snapshot. Evens the points along the stretching shaft.
 //
 // The move/affected/weights buffers and the limb scratch SSBO stay GL-owned
 // (wrapped in views at dispatch); the scratch snapshot/copy-back stay raw GL.
 // ---------------------------------------------------------------------------
 
 namespace {
-// 16-byte std140 block, byte-identical to limb_drag.{comp,wgsl}'s Params.
+// 48-byte std140 block, byte-identical to limb_drag.{comp,wgsl}'s Params.
 struct LimbDragParamsGPU {
-    float delta[3];  float _pad0;
+    float delta[3];  float radius;
+    float tip[3];    float turn_cos;
+    float turn[3];   float _pad0;
 };
-static_assert(sizeof(LimbDragParamsGPU) == 16, "limb drag Params UBO must be 16 bytes");
+static_assert(sizeof(LimbDragParamsGPU) == 48, "limb drag Params UBO must be 48 bytes");
 
-// 32-byte std140 block, byte-identical to limb_relax.{comp,wgsl}'s Params.
+// 16-byte std140 block, byte-identical to limb_relax.{comp,wgsl}'s Params.
 struct LimbRelaxParamsGPU {
     uint32_t vertex_count;  float lambda;
-    float    tip_bias;      float _pad0;     // 16
-    float    tip_dir[3];    float _pad1;     // 16
+    float    round_off;     float _pad0;
 };
-static_assert(sizeof(LimbRelaxParamsGPU) == 32, "limb relax Params UBO must be 32 bytes");
+static_assert(sizeof(LimbRelaxParamsGPU) == 16, "limb relax Params UBO must be 16 bytes");
 }
 
 // ---------------------------------------------------------------------------
@@ -99,6 +99,9 @@ void ComputeState::dispatch_limb_drag(const LimbDragParams& p, const gpu::Buffer
 
     LimbDragParamsGPU u = {};
     u.delta[0] = p.dx; u.delta[1] = p.dy; u.delta[2] = p.dz;
+    u.radius = p.radius;
+    for (int k = 0; k < 3; ++k) { u.tip[k] = p.tip[k]; u.turn[k] = p.turn[k]; }
+    u.turn_cos = p.turn_cos;
     gpu::write_buffer(gpu_dev, limb_drag_ubo, 0, &u, sizeof(u));
 
     const gpu::BindBufferEntry bg[] = {
@@ -117,7 +120,7 @@ void ComputeState::dispatch_limb_drag(const LimbDragParams& p, const gpu::Buffer
 }
 
 void ComputeState::dispatch_limb_relax(uint32_t vertex_count, int iterations, float lambda,
-                                       float tip_dx, float tip_dy, float tip_dz, float tip_bias,
+                                       float round_off,
                                        const gpu::Buffer& pos_vbo, const gpu::Buffer& norm_vbo,
                                        const gpu::Buffer& index_ebo) {
     if (!has_limb() || !mask_ssbo.handle || iterations <= 0) return;
@@ -130,8 +133,7 @@ void ComputeState::dispatch_limb_relax(uint32_t vertex_count, int iterations, fl
     LimbRelaxParamsGPU u = {};
     u.vertex_count = vertex_count;
     u.lambda = lambda;
-    u.tip_bias = tip_bias;
-    u.tip_dir[0] = tip_dx; u.tip_dir[1] = tip_dy; u.tip_dir[2] = tip_dz;
+    u.round_off = round_off;
     gpu::write_buffer(gpu_dev, limb_relax_ubo, 0, &u, sizeof(u));
 
     // Constant inputs across iterations — bound whole (the kernel indexes within range).

@@ -69,6 +69,9 @@ struct MoveState {
     std::vector<bool>     affected_flag;
     std::vector<float>    init_x, init_y, init_z;
     float total_dx, total_dy, total_dz;
+    Vec3  limb_dir;       // limb: the pull's direction, smoothed over a little travel
+    Vec3  limb_facing;    // limb: which way the tip faces; starts as the surface normal
+    float limb_path;      // limb: how far the hand has pulled so far, in brush radii
     bool  captured;
 
     // In-flight async readback of the GPU capture's affected list. The apply

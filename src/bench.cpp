@@ -399,7 +399,7 @@ static bool auto_step_load() {
         static const struct { const char* n; BrushType b; } kNames[] = {
             {"draw", BrushType::DRAW},   {"clay", BrushType::CLAY},   {"inflate", BrushType::INFLATE},
             {"crease", BrushType::CREASE}, {"pinch", BrushType::PINCH}, {"smooth", BrushType::SMOOTH},
-            {"move", BrushType::MOVE}, {"mask", BrushType::MASK}, {"paint", BrushType::PAINT},
+            {"move", BrushType::MOVE}, {"limb", BrushType::LIMB}, {"mask", BrushType::MASK}, {"paint", BrushType::PAINT},
             {"density", BrushType::PAINT}};
         bool found = false;
         for (const auto& k : kNames) if (!std::strcmp(name, k.n)) { AS.brush = k.b; found = true; }

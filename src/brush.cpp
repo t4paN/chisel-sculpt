@@ -267,7 +267,7 @@ BrushRegion compute_brush_region(float dab_x, float dab_y,
 
 MoveState::MoveState()
     : total_dx(0.0f), total_dy(0.0f), total_dz(0.0f)
-    , captured(false)
+    , limb_path(0.0f), captured(false)
     , capture_tk(0), capture_words(0), capture_booked(false)
 {}
 
@@ -279,6 +279,7 @@ void MoveState::reset(uint32_t vert_count) {
     init_y.clear();
     init_z.clear();
     total_dx = total_dy = total_dz = 0.0f;
+    limb_path = 0.0f;
     captured = false;
     capture_tk = 0;          // owner (BrushStroke::end/finalize) drops in-flight tickets
     capture_words = 0;
@@ -2178,14 +2179,20 @@ void BrushStroke::apply_move_gpu(DabContext& ctx, float cursor_dx, float cursor_
 
 void BrushStroke::apply_limb_gpu(DabContext& ctx, float cursor_dx, float cursor_dy,
                                   float strength, float hardness) {
-    // Tangential redistribution per dab. Fixed for now; cheap (a few sweeps over
-    // the captured set). lambda = per-iter step, iters = sweeps.
-    const float LIMB_RELAX_LAMBDA = 0.5f;
-    const int   LIMB_RELAX_ITERS  = 6;
-    // Tip bias: up-weights tipward neighbours in the relax centroid so the vertex
-    // distribution drifts toward the leading end → a denser cap ("top-heavy" limb).
-    // 0 = old symmetric relax. Tuning knob; "slightly more tris at the tip".
-    const float LIMB_TIP_BIAS     = 0.5f;
+    // Shaft relax, per brush radius of travel rather than per frame: a still pen does no
+    // work and a limb comes out the same at any frame rate.
+    const float LIMB_RELAX_PER_RADIUS = 20.0f;
+    const int   LIMB_RELAX_MAX_SWEEPS = 6;
+    // How much of the off-surface part the relax may use. It rounds off what a tight bend
+    // creases, but also skin detail, so it only comes in once the pull is a real limb
+    // (1 to 3 radii); a short nudge keeps its pores.
+    const float LIMB_ROUND_OFF        = 0.6f;
+    // Travel (in brush radii) over which the pull's direction is smoothed, so a shaky hand
+    // doesn't wag the tip. The tip turns at most one radian per radius of travel: a limb
+    // can't bend tighter than it is thick without folding into itself.
+    const float LIMB_DIR_LAG          = 0.5f;
+    const float LIMB_MAX_STEP         = 0.25f;
+    const int   LIMB_MAX_STEPS        = 8;
 
     dirty_verts.clear();
     if (!is_active()) return;
@@ -2218,6 +2225,9 @@ void BrushStroke::apply_limb_gpu(DabContext& ctx, float cursor_dx, float cursor_
         move.capture_words = 0;
         move.capture_tk = ctx.compute.kick_move_affected_read(move.capture_words);
 
+        move.limb_dir = Vec3(0.0f, 0.0f, 0.0f);
+        move.limb_facing = Vec3(cyl_axis_x, cyl_axis_y, cyl_axis_z);
+        move.limb_path = 0.0f;
         move.captured = true;
     }
 
@@ -2244,27 +2254,55 @@ void BrushStroke::apply_limb_gpu(DabContext& ctx, float cursor_dx, float cursor_
     float wdx = cursor_dx * scale * strength;
     float wdy = -cursor_dy * scale * strength;
 
-    LimbDragParams dp;
-    dp.dx = right.x * wdx + up.x * wdy;
-    dp.dy = right.y * wdx + up.y * wdy;
-    dp.dz = right.z * wdx + up.z * wdy;
-    dp.mirror_x = ctx.mirror_x;
-    dp.vertex_count = ctx.vertex_count;
-    ctx.compute.dispatch_limb_drag(dp, ctx.renderer.vbo_pos);
+    const Vec3  dab = right * wdx + up * wdy;
+    const float travel = dab.length() / std::max(anchor_world_radius, 1e-9f);   // in brush radii
 
-    // Accumulate the world drag → stable tip direction (the leading end the limb has
-    // been pulled toward). total_d* is reset by move.reset() at pen-down (begin()).
-    move.total_dx += dp.dx;
-    move.total_dy += dp.dy;
-    move.total_dz += dp.dz;
-    float tlen = std::sqrt(move.total_dx*move.total_dx + move.total_dy*move.total_dy +
-                           move.total_dz*move.total_dz);
-    float tx = 0.0f, ty = 0.0f, tz = 0.0f;
-    if (tlen > 1e-8f) { tx = move.total_dx/tlen; ty = move.total_dy/tlen; tz = move.total_dz/tlen; }
+    // A fast flick covers several radii in one frame; the grab is only true for short
+    // steps (what is near the tip, how far it turned), so split it. Cheap: listed verts only.
+    const int  steps = std::clamp((int)std::ceil(travel / LIMB_MAX_STEP), 1, LIMB_MAX_STEPS);
+    const Vec3 step = dab * (1.0f / (float)steps);
+    const float step_travel = travel / (float)steps;
+    for (int i = 0; i < steps && travel > 1e-6f; ++i) {
+        LimbDragParams dp;
+        dp.dx = step.x; dp.dy = step.y; dp.dz = step.z;
+        dp.mirror_x = ctx.mirror_x;
+        dp.vertex_count = ctx.vertex_count;
+        dp.radius = anchor_world_radius;
+        dp.tip[0] = anchor_pos.x + move.total_dx;
+        dp.tip[1] = anchor_pos.y + move.total_dy;
+        dp.tip[2] = anchor_pos.z + move.total_dz;
+        dp.turn[0] = dp.turn[1] = dp.turn[2] = 0.0f;
+        dp.turn_cos = 1.0f;
 
-    ctx.compute.dispatch_limb_relax(ctx.vertex_count, LIMB_RELAX_ITERS, LIMB_RELAX_LAMBDA,
-                                    tx, ty, tz, LIMB_TIP_BIAS,
-                                    ctx.renderer.vbo_pos, ctx.renderer.vbo_norm, ctx.renderer.ebo);
+        const Vec3 d = step.normalized();
+        const bool first = move.limb_dir.length() < 1e-6f;
+        move.limb_dir = first ? d : move.limb_dir + (d - move.limb_dir) * (1.0f - std::exp(-step_travel / LIMB_DIR_LAG));
+        const Vec3  want = move.limb_dir.normalized();
+        const Vec3  axis = move.limb_facing.cross(want);
+        const float sn = axis.length();
+        if (sn > 1e-6f) {   // dead ahead or dead back: no axis to turn about
+            const float ang = std::min(std::atan2(sn, move.limb_facing.dot(want)), step_travel);
+            const Vec3  t = axis * (std::sin(ang) / sn);
+            dp.turn[0] = t.x; dp.turn[1] = t.y; dp.turn[2] = t.z;
+            dp.turn_cos = std::cos(ang);
+            const Vec3 c = t.cross(move.limb_facing);
+            move.limb_facing = (move.limb_facing + c + t.cross(c) * (1.0f / (1.0f + dp.turn_cos))).normalized();
+        }
+        ctx.compute.dispatch_limb_drag(dp, ctx.renderer.vbo_pos);
+        move.total_dx += step.x;   // reset by move.reset() at pen-down (begin())
+        move.total_dy += step.y;
+        move.total_dz += step.z;
+    }
+
+    move.limb_path += travel;
+    const float r = std::clamp((move.limb_path - 1.0f) * 0.5f, 0.0f, 1.0f);
+    const float round_off = LIMB_ROUND_OFF * r * r * (3.0f - 2.0f * r);
+    const float relax = LIMB_RELAX_PER_RADIUS * travel;
+    const int   sweeps = std::clamp((int)std::ceil(relax / 0.5f), 2, LIMB_RELAX_MAX_SWEEPS);
+    const float lambda = std::min(0.5f, relax / (float)sweeps);
+    if (lambda > 1e-4f)
+        ctx.compute.dispatch_limb_relax(ctx.vertex_count, sweeps, lambda, round_off,
+                                        ctx.renderer.vbo_pos, ctx.renderer.vbo_norm, ctx.renderer.ebo);
 
     // Symmetry sink for limb (drag + relax both move verts; same affected list).
     if (ctx.mirror_pairs)

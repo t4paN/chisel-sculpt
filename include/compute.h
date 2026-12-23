@@ -239,6 +239,10 @@ struct MoveApplyParams {
 // absolute init+total, so the per-dab tangential relax persists and accumulates.
 struct LimbDragParams {
     float dx, dy, dz;       // this dab's world-space drag increment
+    float radius;           // world brush radius
+    float tip[3];           // where the grabbed point is before this dab
+    float turn[3];          // the tip's turn this dab: axis * sin(angle)
+    float turn_cos;
     bool mirror_x;
     uint32_t vertex_count;
 };
@@ -440,8 +444,8 @@ struct ComputeState {
     // (wrapped in a view at dispatch; the copy snapshot/copy-back stay raw GL).
     gpu::ComputePipeline limb_drag_pipeline;   // per-dab: pos += (delta*w.x + mirror_delta*w.y)*(1-mask)
     gpu::ComputePipeline limb_relax_pipeline;  // tangential (normal-stripped) Laplacian over the captured set
-    gpu::Buffer          limb_drag_ubo;        // 16-byte {delta} block
-    gpu::Buffer          limb_relax_ubo;       // 32-byte {vertex_count,lambda,tip_bias,tip_dir} block
+    gpu::Buffer          limb_drag_ubo;        // 48-byte {delta,radius,tip,turn} block
+    gpu::Buffer          limb_relax_ubo;       // 16-byte {vertex_count,lambda,round_off} block
     gpu::Buffer limb_pos_scratch_ssbo;    // 3 floats per vertex: read-side snapshot for relax ping-pong (seam-owned, Step 2 cont)
     uint32_t limb_scratch_capacity;
 
@@ -1097,7 +1101,7 @@ struct ComputeState {
     // Tangential redistribution: N Laplacian iterations over the captured set,
     // normal component stripped so it evens spacing without deflating the form.
     void dispatch_limb_relax(uint32_t vertex_count, int iterations, float lambda,
-                             float tip_dx, float tip_dy, float tip_dz, float tip_bias,
+                             float round_off,
                              const gpu::Buffer& pos_vbo, const gpu::Buffer& norm_vbo, const gpu::Buffer& index_ebo);
 
     // ---- Listed elements only (compute_lists.cpp) ----------------------------------

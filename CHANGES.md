@@ -2,6 +2,13 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-24 — Limb: round limbs that follow the hand
+- The tip turns to face the pull, so a limb stays round when it is pulled sideways or through a curve. It used to slide without turning, which left a flat ribbon.
+- Only what is still near the tip keeps coming; the shaft stays where the hand laid it. Limbs come out more like tubes and less like straight cones.
+- Points are fed up the shaft by how far the hand has pulled. They used to be pushed toward the tip on every frame without end, until a long pull crumpled, and the same pull gave another limb at another frame rate.
+- A pull shorter than about a brush size keeps its skin detail; past that the shaft is gradually rounded off.
+- With Dyntopo off, the tip carries fewer points than before.
+
 ## 2026-12-24 — Exact mirror: no crash when a grab comes first
 - WebGPU: with the exact-pairs mirror on, Move, Limb or Pose as the first stroke of a session closed the app. They read a buffer that only the other brushes made.
 
