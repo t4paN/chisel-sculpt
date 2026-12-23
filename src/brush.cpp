@@ -1144,11 +1144,16 @@ void BrushStroke::set_anchor(const Mesh& mesh, const Camera& cam,
     // dab (plane cache taps, unprojected) and push radially from its centre. Nearby
     // verts then move nearly in parallel, so detail rides along unchanged while the
     // area grows. Flat ground: the centre sits far below and the push is nearly
-    // straight. A limb thinner than the dab: the centre lands near its axis, so it
-    // fattens all round. Algebraic (Kasa) fit, linear: |q - c|^2 = r^2 becomes
+    // straight. Algebraic (Kasa) fit, linear: |q - c|^2 = r^2 becomes
     // 2 c.q - s = |q|^2 with s = |c|^2 - r^2, in dab-local units (q = (p - anchor) / R)
     // so the 4x4 stays well conditioned. On flat data the depth of c is undetermined;
     // a light pull toward a point 4 R below the anchor settles it.
+    // That pull is far too strong for a limb thinner than the dab: the centre lands way
+    // behind it, everything goes the same way, and the sides stay flat. There each vert's
+    // own normal is the right push, all round. So the more the form turns under the brush,
+    // the smaller the sphere's share (|form_sign|). The turn comes from a line fitted
+    // through normal against position, R / radius on anything round; wrinkles tilt the
+    // normals both ways alike and drop out of it.
     form_sign = 0.0f;
     if (want_form && renderer.plane_valid) {
         static const bool form_on = [] {
@@ -1161,6 +1166,7 @@ void BrushStroke::set_anchor(const Mesh& mesh, const Camera& cam,
         const int step = std::max(1, r / 16);           // at most ~33x33 taps
         double M[4][5] = {};                            // normal equations, augmented
         double wsum = 0.0;
+        double sq[2] = {}, sn[2] = {}, sqq[3] = {}, sqn[2][2] = {};   // screen right / up
         int hits = 0;
         for (int y = cy - r; form_on && y <= cy + r; y += step) {
             if (y < 0 || y >= renderer.plane_h) continue;
@@ -1188,6 +1194,18 @@ void BrushStroke::set_anchor(const Mesh& mesh, const Camera& cam,
                     for (int jj = 0; jj < 4; jj++) M[ii][jj] += w * a[ii] * a[jj];
                     M[ii][4] += w * a[ii] * t;
                 }
+                const double il = 1.0 / std::sqrt((double)l2);
+                const double qs[2] = { q.dot(right), q.dot(up) };
+                const double ns[2] = { (n[0] * right.x + n[1] * right.y + n[2] * right.z) * il,
+                                       (n[0] * up.x + n[1] * up.y + n[2] * up.z) * il };
+                for (int ii = 0; ii < 2; ii++) {
+                    sq[ii] += w * qs[ii];
+                    sn[ii] += w * ns[ii];
+                    for (int jj = 0; jj < 2; jj++) sqn[ii][jj] += w * qs[ii] * ns[jj];
+                }
+                sqq[0] += w * qs[0] * qs[0];
+                sqq[1] += w * qs[0] * qs[1];
+                sqq[2] += w * qs[1] * qs[1];
                 wsum += w;
                 hits++;
             }
@@ -1214,6 +1232,23 @@ void BrushStroke::set_anchor(const Mesh& mesh, const Camera& cam,
                 if (std::isfinite(c[0]) && std::isfinite(c[1]) && std::isfinite(c[2])) {
                     form_center = anchor_pos + Vec3((float)c[0], (float)c[1], (float)c[2]) * Rw;
                     form_sign = (c[0] * an[0] + c[1] * an[1] + c[2] * an[2]) < 0.0 ? 1.0f : -1.0f;
+                    // slope of normal over position (2x2), its most convex direction
+                    const double xx = sqq[0] - sq[0] * sq[0] / wsum + 1e-4 * wsum;
+                    const double xy = sqq[1] - sq[0] * sq[1] / wsum;
+                    const double yy = sqq[2] - sq[1] * sq[1] / wsum + 1e-4 * wsum;
+                    double g[2][2];
+                    for (int ii = 0; ii < 2; ii++)
+                        for (int jj = 0; jj < 2; jj++) g[ii][jj] = sqn[ii][jj] - sq[ii] * sn[jj] / wsum;
+                    const double det = xx * yy - xy * xy;
+                    const double s00 = (yy * g[0][0] - xy * g[1][0]) / det;
+                    const double s11 = (xx * g[1][1] - xy * g[0][1]) / det;
+                    const double s01 = 0.5 * ((yy * g[0][1] - xy * g[1][1]) + (xx * g[1][0] - xy * g[0][0])) / det;
+                    const double turn = 0.5 * (s00 + s11)
+                                      + std::sqrt(0.25 * (s00 - s11) * (s00 - s11) + s01 * s01);
+                    // 1.25: a form 1.6 dabs thick, all sphere. 2.5: 0.8 of a dab, all own normal.
+                    double f = (turn - 1.25) / 1.25;
+                    f = f > 0.0 ? (f < 1.0 ? f : 1.0) : 0.0;
+                    form_sign *= (float)(1.0 - f * f * (3.0 - 2.0 * f));
                 }
             }
         }

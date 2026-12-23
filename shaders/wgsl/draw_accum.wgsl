@@ -32,7 +32,7 @@ struct Params {
     clay_sign        : i32,         // 104     (+1 build / -1 carve; clay's fill-clamp direction)
     clay_melt        : f32,         // 108     (0 = phase-1 preserve; >0 melts proud verts)
     form_center_a    : vec3<f32>,   // 112..123 inflate: centre of the sphere fitted under the dab
-    form_sign        : f32,         // 124     +1 convex, -1 concave, 0 = no fit (own normal)
+    form_sign        : f32,         // 124     + convex, - concave; size = share against the own normal (0 = no fit)
     form_center_b    : vec3<f32>,   // 128..139 the mirrored lobe's centre
     _pad0            : f32,         // 140
 };
@@ -154,6 +154,7 @@ fn brush_falloff(dist : f32, radius : f32) -> f32 {
 // set_anchor): neighbours move nearly in parallel, so detail rides along while the
 // area swells. Where the radial direction turns away from the vert's own surface (an
 // overhang, the far side of a limb past the centre) it hands back to the own normal.
+// On forms that turn fast under the brush (thin limbs) so does all of it: |form_sign|.
 fn inflate_dir(vp : vec3<f32>, vn : vec3<f32>, form_c : vec3<f32>) -> vec3<f32> {
     if (P.form_sign == 0.0) {
         return vn;
@@ -164,7 +165,7 @@ fn inflate_dir(vp : vec3<f32>, vn : vec3<f32>, form_c : vec3<f32>) -> vec3<f32> 
         return vn;
     }
     let rdir = d / L;
-    let k = smoothstep(-0.1, 0.3, dot(rdir, vn));
+    let k = smoothstep(-0.1, 0.3, dot(rdir, vn)) * abs(P.form_sign);
     let m = mix(vn, rdir, k);
     let ml = length(m);
     if (ml < 1e-6) {

@@ -41,7 +41,7 @@ layout(std140, binding = 63) uniform Params {
     int   clay_sign;        // 104  (+1 build / -1 carve; clay's fill-clamp direction)
     float clay_melt;        // 108  (0 = phase-1 preserve; >0 melts proud verts)
     vec3  form_center_a;    // 112..123  inflate: centre of the sphere fitted under the dab
-    float form_sign;        // 124  +1 convex, -1 concave, 0 = no fit (own normal)
+    float form_sign;        // 124  + convex, - concave; size = share against the own normal (0 = no fit)
     vec3  form_center_b;    // 128..139  the mirrored lobe's centre
     float _pad0;            // 140
 } P;
@@ -121,7 +121,7 @@ vec3 inflate_dir(vec3 vp, vec3 vn, vec3 form_c) {
     float L = length(d);
     if (L < 1e-12) return vn;
     vec3 rdir = d / L;
-    float k = smoothstep(-0.1, 0.3, dot(rdir, vn));
+    float k = smoothstep(-0.1, 0.3, dot(rdir, vn)) * abs(P.form_sign);
     vec3 m = mix(vn, rdir, k);
     float ml = length(m);
     return ml < 1e-6 ? vn : m / ml;

@@ -2,6 +2,10 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-24 — Inflate fattens thin limbs all round
+- How much the form curves under the brush now decides which way Inflate pushes: broad forms swell as one and keep their detail, thin limbs swell along their own surface, with a blend in between. A limb thinner than the brush used to come out flat on the sides with a ridge on top.
+- Wrinkles don't count as curvature, so a wrinkled broad surface inflates as before.
+
 ## 2026-12-23 — Dyntopo: clean surface beside a mask, no dead points
 - A pull beside a mask gets new triangles all the way down to the mask's edge. Every triangle with a masked corner used to be left alone, so the row across the edge took the whole stretch as long slivers.
 - Masked points still don't move, and triangles masked on every corner stay exactly as they are. The surface that grows out beside a full mask is unmasked, so the next stroke can move it.

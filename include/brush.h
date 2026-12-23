@@ -193,7 +193,8 @@ struct BrushStroke {
     bool area_plane_valid;
     // Inflate's form (set_anchor with want_form): centre of a sphere fitted to the
     // pen-down surface under the whole dab. form_sign +1 = convex (centre inside),
-    // -1 = concave, 0 = no fit (inflate falls back to each vert's own normal).
+    // -1 = concave, 0 = no fit (inflate falls back to each vert's own normal). In between
+    // = the sphere's share, less the more the form turns under the brush.
     Vec3  form_center;
     float form_sign = 0.0f;
     float screen_slack;  // screen bbox expansion for grazing angles (1.0 facing, up to 3.0 at silhouette)
