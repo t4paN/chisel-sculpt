@@ -252,6 +252,23 @@ void UndoStack::bring_to_pose(UndoEntry& e, Scene& scene) {
             for (float& v : *a) v *= detail_f;
         std::printf("[undo-pose] detail stroke seq %llu: %zu verts resized by %.4f\n",
                     (unsigned long long)e.seq, e.verts.size(), detail_f);
+    } else if (e.kind == UndoEntry::Kind::TOPO && e.topo) {
+        // A dyntopo or Remesh key patch: the vertices it slid and added are positions like a stroke's, the edge
+        // lengths it carries are lengths like a detail stroke's.
+        quad_dyntopo::TopoPatch& p = *e.topo;
+        std::vector<float> x, y, z;
+        for (std::vector<float>* a : {&p.moved0, &p.moved1, &p.add_pos}) {
+            const size_t n = a->size() / 3;
+            x.resize(n); y.resize(n); z.resize(n);
+            for (size_t i = 0; i < n; i++) { x[i] = (*a)[3*i]; y[i] = (*a)[3*i+1]; z[i] = (*a)[3*i+2]; }
+            carry(x, y, z);
+            for (size_t i = 0; i < n; i++) { (*a)[3*i] = x[i]; (*a)[3*i+1] = y[i]; (*a)[3*i+2] = z[i]; }
+        }
+        for (auto* a : {&p.add_ref, &p.ref0, &p.ref1})
+            for (float& v : *a) v *= detail_f;
+        std::printf("[undo-pose] topology seq %llu: %zu verts carried through %zu transform%s\n",
+                    (unsigned long long)e.seq, (p.moved0.size() + p.add_pos.size()) / 3, pose_log.size() - from,
+                    pose_log.size() - from == 1 ? "" : "s");
     } else if ((e.kind == UndoEntry::Kind::PROJECTION || e.kind == UndoEntry::Kind::LEVEL)
                && !e.before.empty()) {
         if (e.before.has_base) carry(e.before.base_px, e.before.base_py, e.before.base_pz);
@@ -272,7 +289,20 @@ bool UndoStack::apply(UndoEntry& e, MeshEntity& ent, Scene& scene, bool forward)
         // Strokes undone just before this were reverted on the GPU; the patch rewrites
         // the CPU mesh, so that has to come down first.
         scene.materialize_active_cpu();
-        quad_dyntopo::topo_patch_apply(ent.mesh, *e.topo, forward);
+        bring_to_pose(e, scene);     // moved, turned or scaled in Object mode since: the patch goes along
+        const quad_dyntopo::TopoPatch& p = *e.topo;
+        const bool keep_ref = p.has_ref && ent.dyn_ref.fits(ent.mesh);
+        quad_dyntopo::topo_patch_apply(ent.mesh, p, forward);
+        if (keep_ref) {
+            std::vector<float>& ref = ent.dyn_ref.ref;
+            const std::vector<float>& old = forward ? p.ref1 : p.ref0;
+            ref.resize(p.vc0);
+            for (size_t i = 0; i < p.ref_ids.size(); i++) ref[p.ref_ids[i]] = old[i];
+            if (forward) ref.insert(ref.end(), p.add_ref.begin(), p.add_ref.end());
+            ent.dyn_ref.stamp(ent.mesh);
+        } else {
+            ent.dyn_ref.clear();     // the next dyntopo stroke measures
+        }
         // No levels when the patch was made, none now: the base is the mesh.
         const int level = ent.multires.base_level;
         ent.multires = MultiresStack{};

@@ -632,8 +632,8 @@ void retopo_load(RetopoState& st, RetopoSnapshot&& s);
 // An OBJ object exported as a retopo (our <mesh>-LO) back into one, to hand retopo_load:
 // faces as written, mirror twins paired by position (x = 0 within a hair = on the seam),
 // and its vt, if every corner has one, as the UV layout, islands and seams read off where
-// the UVs split. Strokes don't survive an OBJ: Build would start the low over. False if
-// the object has no faces.
+// the UVs split. Strokes don't survive an OBJ: it comes back as one edited island, which
+// Build keeps. False if the object has no faces.
 bool retopo_from_obj(const ObjPart& p, RetopoSnapshot& out);
 
 // Select mode moved, scaled or turned the sculpt: its retopo goes along, history and any

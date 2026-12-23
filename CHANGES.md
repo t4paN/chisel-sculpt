@@ -2,6 +2,15 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-23 — Dyntopo keeps its density; faster SDF fill; retopo faces stay
+- Triangle dyntopo: the density a mesh started with is remembered per mesh, through undo, redo, switching meshes and a masked Remesh. It was measured again after each of those, on a mesh dyntopo had already refined, so every stroke over the same spot came out denser than the last.
+- It follows an Object mode scale too. A scaled-up mesh used to get far finer triangles under the brush, a scaled-down one coarser.
+- Undo and redo of a dyntopo stroke made before an Object mode move, turn or scale: the points it added come back where the mesh is now. They used to land where it had been, as long spikes.
+- SDF remesh and merge: telling inside from outside takes a fraction of the time, with the same result. Surfaces with holes still get the slower way, and the log says so.
+- Retopo: an imported low-poly is an island of its own, "Imported" in the list. It had none, so the first strip drawn after the import removed it.
+- Retopo: when an island others were joined to is deleted, the shared points go to the ones that stay. Their edge used to vanish from the wireframe, and quads extruded from it were lost at the next stroke. Projects saved in that state get the faces back as "Recovered" islands.
+- Retopo and UV: Ctrl+Z does nothing while the button is held. In the middle of a Grab it threw points across the model.
+
 ## 2026-12-23 — Remesh (/) with a mask: the patch decides, clean mask edge
 - The unmasked part alone decides between triangles and quads, so a patch comes back as what it was. The whole mesh used to decide, and once dyntopo had left both kinds side by side the answer had little to do with the patch.
 - The mask edge is evened out before either kind is laid: it and three rows each side slide along the surface. It follows whole faces, so a pull turned it into long teeth that the new mesh was built against, and the triangle remesh had no blend there at all. Same switch as before (Masked remesh blends the seam).

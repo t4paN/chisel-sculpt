@@ -477,6 +477,21 @@ void measure_ref(const MeshView& m, std::vector<float>& ref) {
     for (uint32_t v = 0; v < m.vc; ++v) ref[v] = cnt[v] ? ref[v] / cnt[v] : 0.0f;
 }
 
+float measure_ref_at(const MeshView& m, uint32_t v) {
+    float sum = 0.0f;
+    int n = 0;
+    for (uint32_t j = m.vt_off[v]; j < m.vt_off[v + 1]; ++j) {
+        const uint32_t* i = &m.idx[3 * size_t(m.vt_list[j])];
+        for (int k = 0; k < 3; ++k) {
+            if (i[k] == v) continue;
+            const float dx = m.x[i[k]] - m.x[v], dy = m.y[i[k]] - m.y[v], dz = m.z[i[k]] - m.z[v];
+            sum += std::sqrt(dx * dx + dy * dy + dz * dz);
+            ++n;
+        }
+    }
+    return n ? sum / float(n) : 0.0f;
+}
+
 bool remesh_region(const MeshView& m, const std::vector<float>& ref, const std::vector<uint32_t>& touched,
                    const Params& p, Result& out, Stats& st) {
     auto t0 = Clock::now();

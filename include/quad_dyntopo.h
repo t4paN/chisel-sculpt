@@ -276,11 +276,19 @@ struct TopoPatch {
     // are in moved). Each list is empty when the mesh has no such channel.
     std::vector<uint32_t> reused, recolor0, recolor1;
     std::vector<float>    remask0, remask1, reden0, reden1;
+    // Tri dyntopo's edge lengths (MeshEntity::dyn_ref) across this patch, so undo and redo put them back instead of
+    // measuring a refined mesh as if it were the original: those of vertices vc0..vc1, and old ids whose length changed
+    // (an area the Remesh key laid afresh). has_ref false = not known, the next stroke measures.
+    bool has_ref = false;
+    std::vector<float>    add_ref;
+    std::vector<uint32_t> ref_ids;
+    std::vector<float>    ref0, ref1;
     size_t bytes() const {
         return (slots.size() + idx0.size() + idx1.size() + moved.size() + add_color.size()) * 4 + qd0.size() + qd1.size()
              + (moved0.size() + moved1.size() + add_pos.size() + add_mask.size() + add_density.size()) * 4
              + (reused.size() + recolor0.size() + recolor1.size() + remask0.size() + remask1.size() + reden0.size()
-                + reden1.size()) * 4;
+                + reden1.size()) * 4
+             + (add_ref.size() + ref_ids.size() + ref0.size() + ref1.size()) * 4;
     }
 };
 void topo_patch_apply(::Mesh& m, const TopoPatch& p, bool forward);

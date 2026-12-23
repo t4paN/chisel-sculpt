@@ -14,19 +14,21 @@ namespace {
 // rather than about bytes.
 constexpr size_t MAX_GESTURES = 64;
 
-// A transform landed on `e`: log it for the entries captured before it, and carry the
-// pose brush's hinge along. The hinge is world space like the mesh, and it used to
+// A transform landed on `e`: log it for the entries captured before it, resize the edge
+// lengths dyntopo judges strokes by (left alone, a mesh scaled up looked stretched all
+// over and refined wherever it was touched), and carry the pose brush's hinge along. The hinge is world space like the mesh, and it used to
 // stay behind — after a turn the next swing started from where the limb no longer was.
 // Its recorded swings move too, since undoing one puts the lever back to its `from`.
 void land_pose_step(MeshEntity& e, const PoseStep& s) {
     e.undo.note_pose(s);
+    const float f = pose_detail_factor(s);
+    if (f != 1.0f) for (float& r : e.dyn_ref.ref) r *= f;
     PoseHinge& h = e.pose;
     if (!h.set && h.moves.empty()) return;
     auto carry = [&](Vec3& p) { pose_map_points(s, &p.x, &p.y, &p.z, 1); };
     carry(h.anchor);
     carry(h.lever);
-    const float f = pose_detail_factor(s);   // a scale resizes the limb and the hold on it
-    h.radius *= f;
+    h.radius *= f;   // a scale resizes the limb and the hold on it
     h.grip *= f;
     for (PoseMove& m : h.moves) { carry(m.from); carry(m.to); }
 }

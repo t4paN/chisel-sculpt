@@ -1495,13 +1495,35 @@ uint32_t retopo_pick(const RetopoState& st, const Camera& cam, int win_w, int wi
 
 // ---- Prune, freeze, weld ---------------------------------------------------------
 
+namespace {
+void rebuild_edges(RetopoMesh& rm);
+
+// A vertex two joined islands share belongs to the first of them. That one deleted, it
+// goes to an island still using it: left with the dead id, nothing drawn from it had an
+// owner either, and the next Build dropped those faces.
+void adopt_vertices(RetopoState& st) {
+    RetopoMesh& rm = st.result;
+    std::vector<uint8_t> live(st.next_id, 0);
+    for (const RetopoStroke& s : st.strokes) if (s.id < st.next_id) live[s.id] = 1;
+    auto ok = [&](uint32_t id) { return id < live.size() && live[id]; };
+    for (size_t f = 0; f < rm.face_count(); f++)
+        for (uint32_t k = rm.face_off[f]; k < rm.face_off[f + 1]; k++) {
+            uint32_t& o = rm.v_owner[rm.faces[k]];
+            if (!ok(o)) o = rm.face_owner[f];
+        }
+}
+}  // namespace
+
 void RetopoState::prune() {
     RetopoMesh keep;
     extract(result, keep, [&](uint32_t owner) { return find(owner) != nullptr; });
     result = std::move(keep);
     loop_edges.clear();
     built = !result.faces.empty();
-    if (built) build_topology(result);
+    if (built) {
+        adopt_vertices(*this);
+        rebuild_edges(result);   // from the faces: a joined side was the deleted island's too
+    }
 }
 
 namespace {
@@ -3906,11 +3928,19 @@ const char* retopo_extrude(RetopoState& st, const Mesh& m, const Camera& cam, in
     }
 
     st.checkpoint();
-    const uint32_t owner = rm.v_owner[C[0]];
+    // The island of the face it grows from. The loop's vertices may still belong to a
+    // neighbour it was joined to, and deleting that one would take these quads with it.
+    faces_with_side(rm, at(0), at(1), fs);
+    const uint32_t owner = rm.face_owner[fs[0]];
+    uint32_t twin_owner = owner;
+    if (twinned) {
+        std::vector<uint32_t> tf;
+        faces_with_side(rm, rm.mirror[at(0)], rm.mirror[at(1)], tf);
+        twin_owner = tf.empty() ? rm.v_owner[rm.mirror[C[0]]] : rm.face_owner[tf[0]];
+    }
     // Wound against the face on the loop: quad (prev k, prev k+1, new k+1, new k) has the
     // side C[k] -> C[k+1], which that face must run the other way.
     bool flip = false;
-    faces_with_side(rm, at(0), at(1), fs);
     {
         const int fc = face_corners(rm, fs[0], c);
         for (int i = 0; i < fc; i++) if (c[i] == at(0) && c[(i + 1) % fc] == at(1)) flip = true;
@@ -3968,7 +3998,7 @@ const char* retopo_extrude(RetopoState& st, const Mesh& m, const Camera& cam, in
                 w = (uint32_t)rm.v.size();
                 rm.v.push_back(refl(rm.v[v]));
                 rm.n.push_back(refl(rm.n[v]));
-                rm.v_owner.push_back(rm.v_owner[rm.mirror[C[0]]]);
+                rm.v_owner.push_back(twin_owner);
                 rm.mirror.push_back(v);
                 rm.mirror[v] = w;
             }
@@ -3978,13 +4008,13 @@ const char* retopo_extrude(RetopoState& st, const Mesh& m, const Camera& cam, in
         for (uint32_t f = first_face; f < nface; f++) {
             const uint32_t* q = rm.face(f);
             const uint32_t t4[4] = {tw_of(q[3]), tw_of(q[2]), tw_of(q[1]), tw_of(q[0])};
-            rm.add_face(t4, 4, rm.v_owner[rm.mirror[C[0]]]);
+            rm.add_face(t4, 4, twin_owner);
         }
         for (uint32_t v : prev) tw_last.push_back(tw_of(v));
     }
 
     std::vector<uint32_t> touched{owner};
-    if (twinned) touched.push_back(rm.v_owner[rm.mirror[C[0]]]);
+    if (twinned) touched.push_back(twin_owner);
     rebuild_edges(rm);
     freeze_touched(st, touched);
     // The new outer loop (and its twin) is the pick now: the next stroke carries on.
@@ -6319,8 +6349,25 @@ void retopo_load(RetopoState& st, RetopoSnapshot&& s) {
     for (uint32_t o : st.result.face_owner) next = std::max(next, o + 1);
     st.next_id = next;
     st.built = s.built && st.result.face_count() > 0;
-    if (st.built) rebuild_edges(st.result);
-    else          st.result.clear();
+    // Faces no island owns (projects saved after an import or a delete that left them so,
+    // before 2026-12-23): the next Build would drop them, so each owner becomes an island.
+    if (st.built) {
+        std::vector<uint32_t> lost;
+        for (uint32_t o : st.result.face_owner)
+            if (!st.find(o) && std::find(lost.begin(), lost.end(), o) == lost.end()) lost.push_back(o);
+        for (uint32_t o : lost) {
+            RetopoStroke k;
+            k.id = o;
+            k.frozen = k.closed = k.selected = true;
+            k.name = "Recovered";
+            st.strokes.push_back(std::move(k));
+        }
+        if (!lost.empty()) std::printf("[retopo] load: %zu island(s) had no row, put back\n", lost.size());
+        adopt_vertices(st);
+        rebuild_edges(st.result);
+    } else {
+        st.result.clear();
+    }
     if (st.built && s.uv.fits(st.result)) st.uv = std::move(s.uv);
 }
 
@@ -6332,8 +6379,13 @@ bool retopo_from_obj(const ObjPart& p, RetopoSnapshot& out) {
     RetopoMesh& rm = out.result;
     rm.v.resize(nv);
     for (uint32_t i = 0; i < nv; i++) rm.v[i] = Vec3(m.pos_x[i], m.pos_y[i], m.pos_z[i]);
-    // One owner for the lot: there are no strokes left to say which face came from where.
+    // One island for the lot: there are no strokes left to say which face came from where.
     const uint32_t owner = 1;
+    RetopoStroke island;
+    island.id = owner;
+    island.frozen = island.closed = island.selected = true;
+    island.name = "Imported";
+    out.strokes.push_back(std::move(island));
     for (size_t f = 0; f + 1 < p.poly_off.size(); f++)
         rm.add_face(&p.poly[p.poly_off[f]], (int)(p.poly_off[f + 1] - p.poly_off[f]), owner);
     rm.v_owner.assign(nv, owner);

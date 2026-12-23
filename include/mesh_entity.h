@@ -8,6 +8,19 @@
 #include "retopo.h"
 #include <string>
 
+// Tri dyntopo: each vertex's edge length before any stroke, what a stroke's refining is judged against. Kept with
+// the mesh, so sculpting another one and coming back doesn't lose it: measured again off a refined mesh, every spot
+// would refine again on the next stroke. Good only for the exact triangles it was stamped on.
+struct DyntopoRef {
+    std::vector<float> ref;   // one per vertex; empty = never measured
+    uint32_t tc = 0, topo = 0;
+    bool fits(const Mesh& m) const {
+        return !ref.empty() && ref.size() == m.vertex_count() && tc == m.tri_count() && topo == m.topo_version;
+    }
+    void stamp(const Mesh& m) { tc = m.tri_count(); topo = m.topo_version; }
+    void clear() { ref.clear(); tc = topo = 0; }
+};
+
 // A self-contained mesh entity: owns its Mesh data and MultiresStack
 // independently of every other entity in the scene.
 //
@@ -26,6 +39,8 @@ struct MeshEntity {
 
     Mesh          mesh;
     MultiresStack multires;
+
+    DyntopoRef    dyn_ref;
 
     // GPU residency mirror of the active editing level (Phase 1 of GPU-resident
     // undo). CPU `multires` stays authoritative; this is a read-side SSBO copy

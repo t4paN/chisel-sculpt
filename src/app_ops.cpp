@@ -1260,6 +1260,30 @@ static bool app_masked_remesh_start_on(App& a, bool levels) {
     return true;
 }
 
+// The Remesh key laid an area afresh: its vertices' edge lengths before any stroke (MeshEntity::dyn_ref) are what they
+// are now, and the rest of the mesh keeps its own (measured again, what strokes refined elsewhere would pass for the
+// original). Call right after topo_patch_apply; `had` = they fitted the mesh before it.
+static void dyntopo_ref_area(MeshEntity& ent, quad_dyntopo::TopoPatch& p, std::vector<uint32_t> laid, bool had) {
+    if (!had) { ent.dyn_ref.clear(); return; }
+    const Mesh& m = ent.mesh;
+    tri_dyntopo::MeshView mv;
+    mv.x = m.pos_x.data(); mv.y = m.pos_y.data(); mv.z = m.pos_z.data(); mv.vc = m.vertex_count();
+    mv.idx = m.indices.data(); mv.tc = m.tri_count();
+    mv.vt_off = m.vert_tri_offset.data(); mv.vt_list = m.vert_tri_list.data();
+    std::sort(laid.begin(), laid.end());
+    laid.erase(std::unique(laid.begin(), laid.end()), laid.end());
+    std::vector<float>& ref = ent.dyn_ref.ref;
+    ref.resize(p.vc1, 0.0f);
+    for (uint32_t v : laid) {
+        const float l = tri_dyntopo::measure_ref_at(mv, v);
+        if (v < p.vc0) { p.ref_ids.push_back(v); p.ref0.push_back(ref[v]); p.ref1.push_back(l); }
+        ref[v] = l;
+    }
+    p.add_ref.assign(ref.begin() + p.vc0, ref.end());
+    p.has_ref = true;
+    ent.dyn_ref.stamp(m);
+}
+
 // Each frame: a finished run is written into the mesh (if it's still the mesh it was made from).
 static void app_masked_remesh_poll(App& a) {
     if (!g_local || !recorder::job_done("local_remesh", g_local->done)) return;
@@ -1376,7 +1400,9 @@ static void app_masked_remesh_poll(App& a) {
         }
         if (nslid) std::printf("[masked-remesh] seam blend wrote %d old points\n", nslid);
     }
+    const bool had_ref = ent.dyn_ref.fits(m);
     quad_dyntopo::topo_patch_apply(m, p, true);
+    dyntopo_ref_area(ent, p, std::vector<uint32_t>(st.new_ids.begin(), st.new_ids.end()), had_ref);
     const int level = run->levels ? 0 : ent.multires.base_level;
     ent.multires = MultiresStack{};
     multires_stack_init_from_lock(ent.multires, m, level, false);
@@ -1572,7 +1598,16 @@ static void app_tri_area_poll(App& a) {
         say("%s", "already even, nothing to change");
     } else {
         std::shared_ptr<quad_dyntopo::TopoPatch> patch = tri_topo_patch(m, run->r);
+        const bool had_ref = ent.dyn_ref.fits(m);
         quad_dyntopo::topo_patch_apply(m, *patch, true);
+        {   // laid afresh = every vertex inside the area; its rim still belongs to the triangles outside too
+            std::unordered_map<uint32_t, uint32_t> in;
+            in.reserve(run->r.tris.size() / 4);
+            for (uint32_t v : run->r.tris) ++in[v];
+            std::vector<uint32_t> laid;
+            for (const auto& [v, n] : in) if (n == m.vert_tri_offset[v + 1] - m.vert_tri_offset[v]) laid.push_back(v);
+            dyntopo_ref_area(ent, *patch, std::move(laid), had_ref);
+        }
         const int level = run->levels ? 0 : ent.multires.base_level;
         ent.multires = MultiresStack{};
         multires_stack_init_from_lock(ent.multires, m, level, false);
@@ -4208,14 +4243,8 @@ void app_ops_remesh_and_merge(App& a) {
 namespace {
 quad_dyntopo::Cache g_qdt;
 bool g_qdt_ok = false;   // this stroke's pen-down found a mesh it can refine
-// Tri dyntopo (tri_dyntopo.h): what the dyntopo switch does (dyntopo_lays_tris). Each vertex's edge length before any
-// stroke, kept while the mesh it was measured on is.
-struct TriCache {
-    std::vector<float> ref;
-    bool valid = false;
-    uint32_t entity = 0, vc = 0, tc = 0, topo = 0;
-};
-TriCache g_tdt;
+// Tri dyntopo (tri_dyntopo.h): what the dyntopo switch does (dyntopo_lays_tris). Its edge lengths are kept with each
+// mesh (MeshEntity::dyn_ref).
 bool g_tdt_on = false;   // this stroke's pen-down chose the triangle path
 }
 static void app_tri_dyntopo_after_stroke(App& a);
@@ -4342,16 +4371,14 @@ void app_quad_dyntopo_pen_down(App& a) {
         if (dyntopo_lays_tris(input, ent.mesh)) {
             // the triangle path: (re)measure each vertex's edge length if the mesh isn't the one it was measured on
             Mesh& m = ent.mesh;
-            if (!g_tdt.valid || g_tdt.entity != ent.id || g_tdt.vc != m.vertex_count() || g_tdt.tc != m.tri_count()
-                || g_tdt.topo != m.topo_version || g_tdt.ref.size() < m.vertex_count()) {
+            if (!ent.dyn_ref.fits(m)) {
                 const auto t0 = std::chrono::steady_clock::now();
                 if (m.vert_tri_offset.size() != size_t(m.vertex_count()) + 1) m.build_adjacency();
                 tri_dyntopo::MeshView mv;
                 mv.x = m.pos_x.data(); mv.y = m.pos_y.data(); mv.z = m.pos_z.data(); mv.vc = m.vertex_count();
                 mv.idx = m.indices.data(); mv.tc = m.tri_count();
-                tri_dyntopo::measure_ref(mv, g_tdt.ref);
-                g_tdt.valid = true; g_tdt.entity = ent.id; g_tdt.vc = m.vertex_count(); g_tdt.tc = m.tri_count();
-                g_tdt.topo = m.topo_version;
+                tri_dyntopo::measure_ref(mv, ent.dyn_ref.ref);
+                ent.dyn_ref.stamp(m);
                 static uint32_t told_quads = 0xFFFFFFFFu;   // once per mesh
                 if (told_quads != ent.id && mesh_is_quads(m)) {
                     told_quads = ent.id;
@@ -4752,8 +4779,8 @@ static void app_tri_dyntopo_after_stroke(App& a) {
     scene.materialize_active_cpu(&touched);
     if (touched.empty()) touched = top->verts;
     const double ms_pull = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    if (!g_tdt.valid || g_tdt.entity != ent.id || g_tdt.ref.size() < m.vertex_count()) return;
-    if (m.vert_tri_offset.size() != size_t(m.vertex_count()) + 1) m.build_adjacency();
+    if (!ent.dyn_ref.fits(m)) return;
+    if (m.vert_tri_offset.size() != size_t(m.vertex_count()) + 1) { m.build_adjacency(); ent.dyn_ref.stamp(m); }
 
     tri_dyntopo::Params p;
     p.size = input.quad_dyntopo_size / 1.2f;   // the meter's 50% (x1.2 for quads) = x1: what stretched, at the mesh's own density
@@ -4766,7 +4793,7 @@ static void app_tri_dyntopo_after_stroke(App& a) {
     mv.mask = m.mask.size() == m.vertex_count() ? m.mask.data() : nullptr;
     tri_dyntopo::Result r;
     tri_dyntopo::Stats st;
-    const bool changed = tri_dyntopo::remesh_region(mv, g_tdt.ref, touched, p, r, st);
+    const bool changed = tri_dyntopo::remesh_region(mv, ent.dyn_ref.ref, touched, p, r, st);
     std::printf("[tri-dyntopo] stroke touched %zu verts: %d tris (%d rim verts) -> %d | %d splits, %d collapses (%d refused), "
                 "%d flips | +%d -%d verts%s | %.1f ms (cut %.1f, remesh %.1f, snap %.1f), pull %.1f ms\n",
                 touched.size(), st.region_tris, st.pinned, st.tris_out, st.splits, st.collapses, st.refused_collapse,
@@ -4777,10 +4804,14 @@ static void app_tri_dyntopo_after_stroke(App& a) {
     const auto t1 = std::chrono::steady_clock::now();
     const uint32_t vc0 = m.vertex_count(), tc0 = m.tri_count();
     std::shared_ptr<quad_dyntopo::TopoPatch> patch = tri_topo_patch(m, r);
+    patch->has_ref = true;       // the new vertices' edge lengths before any stroke = their parents'
+    patch->add_ref = r.add_ref;
     const quad_dyntopo::TopoPatch& tp = *patch;
     const double ms_patch = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
     const auto t2 = std::chrono::steady_clock::now();
     quad_dyntopo::topo_patch_apply(m, tp, true);
+    ent.dyn_ref.ref.insert(ent.dyn_ref.ref.end(), tp.add_ref.begin(), tp.add_ref.end());
+    ent.dyn_ref.stamp(m);
     const int level = ent.multires.base_level;
     ent.multires = MultiresStack{};
     multires_stack_init_from_lock(ent.multires, m, level, false);
@@ -4792,11 +4823,7 @@ static void app_tri_dyntopo_after_stroke(App& a) {
     undo.push(std::move(e));
     scene.mark_edited();
     app_topology_changed(a);
-    // the new vertices' edge lengths before any stroke = their parents'; the cache follows the mesh it now is
     Mesh& m2 = scene.active_mesh();
-    g_tdt.ref.resize(vc0);
-    g_tdt.ref.insert(g_tdt.ref.end(), r.add_ref.begin(), r.add_ref.end());
-    g_tdt.vc = m2.vertex_count(); g_tdt.tc = m2.tri_count(); g_tdt.topo = m2.topo_version;
     std::printf("[tri-dyntopo]   %u v / %u t -> %u v / %u t | patch %.1f ms, write + refresh %.1f ms, undo %zu KB\n",
                 vc0, tc0, m2.vertex_count(), m2.tri_count(), ms_patch,
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t2).count(), tp.bytes() >> 10);

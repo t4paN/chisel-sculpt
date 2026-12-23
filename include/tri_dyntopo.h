@@ -82,5 +82,7 @@ bool remesh_area(const MeshView& m, const std::vector<uint8_t>& area, const std:
 
 // Mean length of each vertex's edges (0 for a vertex with none).
 void measure_ref(const MeshView& m, std::vector<float>& ref);
+// The same for one vertex (needs vt_off / vt_list).
+float measure_ref_at(const MeshView& m, uint32_t v);
 
 }  // namespace tri_dyntopo

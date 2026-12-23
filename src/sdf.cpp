@@ -606,6 +606,40 @@ void flood_fill_sign(std::vector<float>& field, uint32_t R, float band_far) {
         if (!known[c]) field[c] = band_far;
 }
 
+// The same answer without the flood, for any surface that closes: walk each row of
+// corners from the padded wall (outside) and give the off-band ones the last band
+// sign passed. The flood took 2 s of frozen window on a 385^3 grid and 5.4 s on 513^3.
+// Then the proof: an off-band corner agreeing with all six neighbours, everywhere,
+// means each off-band region has one sign and it's the one its band side has, which is
+// what the flood finds. A surface that leaks (open edges) fails it somewhere; then the
+// flood decides, as it always did. It only trusts band corners, and those aren't touched.
+void fill_off_band_sign(std::vector<float>& field, uint32_t R, float band_far) {
+    const size_t S = (size_t)R + 1;
+    const float known_thresh = band_far * 0.5f;
+    // Any pair a[i], b[i] of neighbours with opposite signs, not both in the band?
+    auto clash = [known_thresh](const float* a, const float* b, size_t n) {
+        uint32_t bad = 0;
+        for (size_t i = 0; i < n; i++)
+            bad |= (uint32_t)((std::fabs(a[i]) >= known_thresh) | (std::fabs(b[i]) >= known_thresh))
+                 & (uint32_t)((a[i] < 0.0f) != (b[i] < 0.0f));
+        return bad != 0;
+    };
+    for (size_t k = 0; k < S; k++)
+        for (size_t j = 0; j < S; j++) {
+            float* row = &field[S * (j + S * k)];
+            float s = band_far;
+            for (size_t i = 0; i < S; i++) {
+                if (std::fabs(row[i]) < known_thresh) s = row[i] < 0.0f ? -band_far : band_far;
+                else row[i] = s;
+            }
+            if (clash(row, row + 1, S - 1) || (j && clash(row, row - S, S)) || (k && clash(row, row - S * S, S))) {
+                std::printf("[sdf] the surface has gaps: inside and outside worked out by the slower flood\n");
+                flood_fill_sign(field, R, band_far);
+                return;
+            }
+        }
+}
+
 // ---- Thin skin wrap ---------------------------------------------------------
 // Some imports (AI-generated GLBs) are closed, correctly wound films squeezed flat,
 // 4-8x thinner than a voxel at the top resolution. The winding number is right, but
@@ -738,7 +772,7 @@ float sample_field(const std::vector<float>& f, const SdfGrid& g, Vec3 p) {
     uint32_t S = g.R + 1;
 
     // Gather the 8 cell corners. Off-band corners carry the ±BAND_FAR sentinel
-    // (set by flood_fill_sign). Left raw, one such corner would swamp the
+    // (set by fill_off_band_sign). Left raw, one such corner would swamp the
     // trilinear blend with a ~1e18 value and fling the relax reprojection off to
     // infinity. Replace each sentinel with a finite, sign-preserving stand-in —
     // the largest genuine |distance| in this stencil (a real band value), or a
@@ -6743,7 +6777,7 @@ VoxelMergeStatus voxel_merge_tick(Scene& scene, ComputeState& cs,
         read_in_pieces(cs, j.wrap ? j.dist : j.field,
                        (uint64_t)j.corner_count*sizeof(float), j.field_cpu.data());
         if (j.wrap) wrap_thin_skin(j.field_cpu, grid.R, j.wrap_t, BAND_FAR);
-        else        flood_fill_sign(j.field_cpu, grid.R, BAND_FAR);
+        else        fill_off_band_sign(j.field_cpu, grid.R, BAND_FAR);
         // Anti-pimple: flatten the lattice-frequency scallop of the trilinear
         // zero set before anything reads the field (extractor, relax reprojection,
         // cross-field Hessian). Two gentle passes; form stays, pimples go.

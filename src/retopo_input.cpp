@@ -162,6 +162,12 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
         if (swallowed) input.drag_mode = InputState::DragMode::NONE;
     }
     const bool retopo_press = retopo_on && input.drag_mode == InputState::DragMode::RETOPO;
+    // No undo or redo under a held button (UV mode's seam strokes too): a drag keeps the
+    // numbers of the vertices it holds, and in the mesh an undo brings back those are other
+    // vertices. A Grab threw them across the model.
+    if (input.interaction_mode == InputState::InteractionMode::RETOPO
+        && input.drag_mode == InputState::DragMode::RETOPO)
+        input.undo_requested = input.redo_requested = false;
     // Mouths (a capped tube's open end) are holes too, but telling one takes the sculpt:
     // marked once an edit settles, so the wash shows on them. Every rebuild unmarks them.
     {
