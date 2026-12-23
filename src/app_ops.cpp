@@ -1045,8 +1045,18 @@ struct LocalRun {
 };
 std::shared_ptr<LocalRun> g_local;
 
+constexpr int kEaseRounds = 20;   // local_ease_edge before a masked remesh: more hardly changes it
+
 void local_run(LocalRun& r) {
     r.ok = false;
+    if (r.blend_rings > 0) {
+        std::vector<uint32_t> mv; std::vector<double> to;
+        patch_layout::local_ease_edge(r.in.V.size() / 3, [&](size_t v, double* p) { for (size_t k = 0; k < 3; ++k) p[k] = r.in.V[3 * v + k]; },
+                                      r.in.F.data(), r.in.F.size() / 3, r.in.quad_diag.data(), r.in_r.data(), kEaseRounds,
+                                      r.blend_rings, r.mirror, mv, to);
+        for (size_t i = 0; i < mv.size(); ++i) for (size_t k = 0; k < 3; ++k) r.in.V[3 * size_t(mv[i]) + k] = to[3 * i + k];
+        std::printf("[masked-remesh] mask edge evened out: %zu points slid\n", mv.size());
+    }
     patch_layout::local_border(r.in, r.in_r, r.b);
     std::printf("[masked-remesh] border: %s%s | %zu loop(s), %zu piece(s) | fixes: %d split quads, %d pinches, %d parity\n",
                 r.b.ok ? "ok" : "NOT LAYABLE: ", r.b.ok ? "" : r.b.why.c_str(), r.b.loops.size(), r.b.comps.size(),
@@ -1098,8 +1108,45 @@ void local_run(LocalRun& r) {
 static bool app_masked_remesh_start_on(App& a, bool levels);
 static bool mesh_is_quads(const Mesh& m);
 static bool app_tri_area_start(App& a, bool whole);
-// The Remesh key with a mask lands here. The mesh decides: mostly quads get quads (below), anything else triangles
-// (app_tri_area_start). True = taken (started or refused).
+// dev: CHISEL_LOCAL_DUMP=PREFIX saves what a masked remesh gets, for chisel-layout MESH local --mask (PREFIX.obj,
+// PREFIX-mask.txt; chisel-debug.sh sets it): a hand test replays headless
+static void dump_masked_input(const Mesh& m) {
+    const char* dp = std::getenv("CHISEL_LOCAL_DUMP");
+    if (!dp) return;
+    const uint32_t vc = m.vertex_count();
+    patch_layout::LocalMesh lm;
+    lm.V.resize(3 * size_t(vc));
+    for (uint32_t v = 0; v < vc; ++v) { lm.V[3 * v] = m.pos_x[v]; lm.V[3 * v + 1] = m.pos_y[v]; lm.V[3 * v + 2] = m.pos_z[v]; }
+    lm.F.assign(m.indices.begin(), m.indices.end());
+    if (m.quad_diag.size() == m.tri_count()) lm.quad_diag = m.quad_diag;
+    else lm.quad_diag.assign(m.tri_count(), 0xFF);
+    const std::string pre(dp);
+    const bool ok = patch_layout::save_obj_local(pre + ".obj", lm);
+    if (FILE* f = std::fopen((pre + "-mask.txt").c_str(), "w")) {
+        for (uint32_t v = 0; v < vc; ++v) std::fprintf(f, "%g\n", double(m.mask[v]));
+        std::fclose(f);
+    }
+    std::printf("[masked-remesh] dev: input saved to %s.obj / -mask.txt%s\n", pre.c_str(), ok ? "" : " (obj FAILED)");
+}
+// What the unmasked faces are made of: at least half of their triangles paired into quads. The rest of the mesh has no
+// say: dyntopo leaves quads and triangles side by side, and the patch should come back as what it was.
+static bool unmasked_is_quads(const Mesh& m) {
+    std::vector<int32_t> mate;
+    if (!m.quad_mates(mate)) return false;
+    auto free_tri = [&](size_t t) {
+        for (int k = 0; k < 3; ++k) if (m.mask[m.indices[3 * t + k]] >= 0.5f) return false;
+        return true;
+    };
+    size_t n = 0, paired = 0;
+    for (size_t t = 0; t < m.tri_count(); ++t) {
+        if (!free_tri(t) || (mate[t] >= 0 && !free_tri(size_t(mate[t])))) continue;
+        ++n; paired += mate[t] >= 0;
+    }
+    std::printf("[masked-remesh] the unmasked part: %zu of %zu triangles are halves of quads\n", paired, n);
+    return n && 2 * paired >= n;
+}
+// The Remesh key with a mask lands here. The unmasked part decides: mostly quads get quads (below), anything else
+// triangles (app_tri_area_start). True = taken (started or refused).
 static bool app_masked_remesh_start(App& a) {
     auto& input = a.input;
     auto& scene = a.scene;
@@ -1119,8 +1166,9 @@ static bool app_masked_remesh_start(App& a) {
     if (!free_) return refuse("Masked remesh: everything is masked, nothing to re-lay");
     if (m.has_uv() || m.texture || m.normal_map) return refuse("Masked remesh: not on a mesh with UVs yet");
     if (!m.paint_layers.empty()) return refuse("Masked remesh: not on a mesh with paint layers yet");
-    if (!mesh_is_quads(m)) return app_tri_area_start(a, false);
     if (g_local) return true;
+    dump_masked_input(m);
+    if (!unmasked_is_quads(m)) return app_tri_area_start(a, false);
     // Subdivision levels: the level on screen is re-laid and the stack goes, as with the ordinary remesh (its
     // dialog says so); Undo reaches the rescue copy taken here, which keeps the levels.
     const bool levels = ent.multires.locked && (!ent.multires.disp.empty() || ent.multires.current_level != ent.multires.base_level);
@@ -1187,17 +1235,6 @@ static bool app_masked_remesh_start_on(App& a, bool levels) {
     else run->in.quad_diag.assign(tc, 0xFF);
     const int nr = unmasked_area(m, run->in.V, run->in_r, run->bits);
     if (!nr) return refuse("Masked remesh: no whole unmasked face to re-lay");
-    // dev: CHISEL_LOCAL_DUMP=PREFIX saves what the layout gets, for chisel-layout MESH local --mask (PREFIX.obj,
-    // PREFIX-mask.txt; chisel-debug.sh sets it): a failed hand test replays headless
-    if (const char* dp = std::getenv("CHISEL_LOCAL_DUMP")) {
-        const std::string pre(dp);
-        const bool ok = patch_layout::save_obj_local(pre + ".obj", run->in);
-        if (FILE* f = std::fopen((pre + "-mask.txt").c_str(), "w")) {
-            for (uint32_t v = 0; v < vc; ++v) std::fprintf(f, "%g\n", double(m.mask[v]));
-            std::fclose(f);
-        }
-        std::printf("[masked-remesh] dev: input saved to %s.obj / -mask.txt%s\n", pre.c_str(), ok ? "" : " (obj FAILED)");
-    }
 #ifdef CHISEL_LAYOUT_GPU_APP
     run->gpu = layout_gpu::app_context();   // here: the main thread makes windows
 #elif defined(CHISEL_LAYOUT_GPU_WEB)
@@ -1373,15 +1410,16 @@ static void app_masked_remesh_poll(App& a) {
 
 // ---- Triangle areas: the Remesh key on a triangle mesh with a mask, and on a whole one a merge can't take ----
 // The unmasked area is remeshed in place by tri dyntopo's engine (tri_dyntopo::remesh_area): even triangles sized to
-// the mesh round it, on the sculpted surface, the masked side's edge met point for point. Mirror on: an area that is
+// the mesh round it, on the sculpted surface, the masked side's edge met point for point (after local_ease_edge). Mirror on: an area that is
 // its own reflection is done on +X and copied; any other keeps both its sides. On a thread (the web: the frame
 // waits), written back as one TOPO undo entry, like the quads.
 namespace {
 struct TriRun {
     std::vector<float> x, y, z, size;
     std::vector<uint32_t> idx, off, list;
-    std::vector<uint8_t> area;
+    std::vector<uint8_t> area, quad_diag;
     int bits = 0;                      // small leftovers of mask pulled in
+    int blend_rings = 0;               // as LocalRun's: the mask edge evened out this many rings either side, 0 = off
     float detail = 1.0f;
     bool mirror = false, levels = false, whole = false;
     uint32_t entity = 0, vc = 0, tc = 0, area_tris = 0;
@@ -1395,10 +1433,30 @@ struct TriRun {
 std::shared_ptr<TriRun> g_tri_run;
 
 void tri_run(TriRun& r) {
+    std::vector<uint32_t> slid; std::vector<double> to;
+    if (r.blend_rings > 0) {
+        patch_layout::local_ease_edge(r.vc, [&](size_t v, double* p) { p[0] = r.x[v]; p[1] = r.y[v]; p[2] = r.z[v]; },
+                                      reinterpret_cast<const int32_t*>(r.idx.data()), r.tc, r.quad_diag.empty() ? nullptr : r.quad_diag.data(),
+                                      reinterpret_cast<const char*>(r.area.data()), kEaseRounds, r.blend_rings, r.mirror, slid, to);
+        for (size_t i = 0; i < slid.size(); ++i) {
+            const size_t v = slid[i];
+            r.x[v] = float(to[3 * i]); r.y[v] = float(to[3 * i + 1]); r.z[v] = float(to[3 * i + 2]);
+        }
+        std::printf("[tri-remesh] mask edge evened out: %zu points slid\n", slid.size());
+    }
     tri_dyntopo::MeshView mv;
     mv.x = r.x.data(); mv.y = r.y.data(); mv.z = r.z.data(); mv.vc = r.vc;
     mv.idx = r.idx.data(); mv.tc = r.tc; mv.vt_off = r.off.data(); mv.vt_list = r.list.data();
     r.ok = tri_dyntopo::remesh_area(mv, r.area, r.size, r.detail, r.mirror, &r.progress, r.r, r.as);
+    if (r.ok && !slid.empty()) {   // the remesh reports what it moved itself: the slid points it left alone go with them
+        std::vector<uint8_t> has(r.vc, 0);
+        for (uint32_t v : r.r.moved) has[v] = 1;
+        for (uint32_t v : r.r.gone) has[v] = 1;
+        for (uint32_t v : slid) if (!has[v]) {
+            r.r.moved.push_back(v);
+            r.r.moved_pos.insert(r.r.moved_pos.end(), {r.x[v], r.y[v], r.z[v]});
+        }
+    }
     r.done.store(true);
 }
 
@@ -1443,6 +1501,8 @@ static bool app_tri_area_start(App& a, bool whole) {
         run->area_tris = uint32_t(unmasked_area(m, V, in, run->bits));
         run->area.assign(in.begin(), in.end());
         if (!run->area_tris) return refuse("no whole unmasked triangle to remesh");
+        run->blend_rings = input.masked_remesh_blend ? 3 : 0;
+        if (m.quad_diag.size() == tc) run->quad_diag = m.quad_diag;
     }
     run->detail = input.remesh_detail;
     double grow = std::max(1.0f, run->detail);
@@ -1530,8 +1590,8 @@ static void app_tri_area_poll(App& a) {
         app_topology_changed(a);
         a.mesh->compute_bounding_sphere(a.mesh_center, a.mesh_radius);
         const auto& st = run->as.st;
-        std::printf("[tri-remesh] %d piece(s), edge %.4f..%.4f | %d splits, %d collapses, %d flips | %.0f ms (snap %.0f) | undo %zu KB\n",
-                    run->as.pieces, run->as.edge_min, run->as.edge_max, st.splits, st.collapses, st.flips, st.ms, st.ms_project,
+        std::printf("[tri-remesh] %d piece(s), edge %.4f..%.4f (the mesh's typical %.4f) | %d splits, %d collapses, %d flips | %.0f ms (snap %.0f) | undo %zu KB\n",
+                    run->as.pieces, run->as.edge_min, run->as.edge_max, run->as.typical, st.splits, st.collapses, st.flips, st.ms, st.ms_project,
                     patch->bytes() >> 10);
         say("%u -> %d triangles%s (%.1f s)%s%s", run->area_tris, st.tris_out, run->as.mirrored ? ", mirrored" : "",
             glfwGetTime() - run->t0, mask_bits_note(run->bits).c_str(),
@@ -3592,7 +3652,7 @@ void app_ops_remesh_and_merge(App& a) {
         mesh = &scene.active_mesh();
         multires = &scene.active_multires();
 
-        // A mask: the masked part stays exactly as it is, the rest is remeshed as what the mesh is made of
+        // A mask: the masked part stays exactly as it is, the rest is remeshed as what that part is made of
         // (app_masked_remesh_start). No mask: the SDF remesh, or the triangle path (app_remesh_whole).
         const bool taken = !remesh_chained_from_merge && (app_masked_remesh_start(a) || app_remesh_whole(a));
         input.remesh_confirmed = false;
@@ -4148,8 +4208,8 @@ void app_ops_remesh_and_merge(App& a) {
 namespace {
 quad_dyntopo::Cache g_qdt;
 bool g_qdt_ok = false;   // this stroke's pen-down found a mesh it can refine
-// Tri dyntopo (tri_dyntopo.h): the dyntopo switch on a triangle mesh (anything that isn't mostly quads), or on any
-// mesh with CHISEL_TDT=1. Each vertex's edge length before any stroke, kept while the mesh it was measured on is.
+// Tri dyntopo (tri_dyntopo.h): what the dyntopo switch does (dyntopo_lays_tris). Each vertex's edge length before any
+// stroke, kept while the mesh it was measured on is.
 struct TriCache {
     std::vector<float> ref;
     bool valid = false;
@@ -4167,6 +4227,14 @@ static bool mesh_is_quads(const Mesh& m) {
     size_t paired = 0;
     for (int32_t x : mate) paired += x >= 0;
     return paired * 2 >= mate.size();
+}
+
+// Triangles everywhere, unless the experimental quads are on and the mesh is quads. CHISEL_TDT = 1 / 0 (dev) stands in
+// for the setting: 0 lays quads again when replaying a session recorded before it existed.
+static bool dyntopo_lays_tris(const InputState& in, const Mesh& m) {
+    static const char* e = std::getenv("CHISEL_TDT");
+    const bool quads = e && *e ? std::atoi(e) == 0 : in.dyntopo_quads;
+    return !quads || !mesh_is_quads(m);
 }
 
 void app_topology_changed(App& a) {
@@ -4204,14 +4272,12 @@ bool app_quad_dyntopo_ask_collapse(App& a) {
         return false;
     }
     if (asked == ent.id) return false;
-    // Only where collapsing is all it takes: no UVs, no paint layers. A quad mesh's levels are quads (quad dyntopo),
-    // a triangle mesh's triangles (tri dyntopo).
+    // Only where collapsing is all it takes: no UVs, no paint layers.
     const Mesh& m = ent.mesh;
     if (m.has_uv() || m.texture || m.normal_map || !m.paint_layers.empty())
         return false;
     asked = ent.id;
-    static const bool force_tri = std::getenv("CHISEL_TDT") && std::atoi(std::getenv("CHISEL_TDT")) != 0;
-    input.qdt_collapse_tris = force_tri || !mesh_is_quads(m);
+    input.qdt_collapse_tris = dyntopo_lays_tris(input, m);
     input.qdt_collapse_level = mr.current_level;
     input.qdt_collapse_quads = input.qdt_collapse_tris ? m.tri_count() : m.tri_count() / 2;
     input.qdt_collapse_confirm_pending = true;
@@ -4273,8 +4339,7 @@ void app_quad_dyntopo_pen_down(App& a) {
         why = "Dyntopo: not on a mesh with paint layers yet";
     if (!why) {
         scene.materialize_active_cpu();
-        static const bool force_tri = std::getenv("CHISEL_TDT") && std::atoi(std::getenv("CHISEL_TDT")) != 0;
-        if (force_tri || !mesh_is_quads(ent.mesh)) {
+        if (dyntopo_lays_tris(input, ent.mesh)) {
             // the triangle path: (re)measure each vertex's edge length if the mesh isn't the one it was measured on
             Mesh& m = ent.mesh;
             if (!g_tdt.valid || g_tdt.entity != ent.id || g_tdt.vc != m.vertex_count() || g_tdt.tc != m.tri_count()
@@ -4287,6 +4352,13 @@ void app_quad_dyntopo_pen_down(App& a) {
                 tri_dyntopo::measure_ref(mv, g_tdt.ref);
                 g_tdt.valid = true; g_tdt.entity = ent.id; g_tdt.vc = m.vertex_count(); g_tdt.tc = m.tri_count();
                 g_tdt.topo = m.topo_version;
+                static uint32_t told_quads = 0xFFFFFFFFu;   // once per mesh
+                if (told_quads != ent.id && mesh_is_quads(m)) {
+                    told_quads = ent.id;
+                    std::snprintf(input.notification, sizeof(input.notification),
+                                  "Dyntopo: this quad mesh turns into triangles where you sculpt");
+                    input.notification_timer = 4.0f;
+                }
                 std::printf("[tri-dyntopo] measured %u verts' edge lengths (%.1f ms)\n", m.vertex_count(),
                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
             }

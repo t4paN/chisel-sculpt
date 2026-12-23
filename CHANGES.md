@@ -2,6 +2,18 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-23 — Remesh (/) with a mask: the patch decides, clean mask edge
+- The unmasked part alone decides between triangles and quads, so a patch comes back as what it was. The whole mesh used to decide, and once dyntopo had left both kinds side by side the answer had little to do with the patch.
+- The mask edge is evened out before either kind is laid: it and three rows each side slide along the surface. It follows whole faces, so a pull turned it into long teeth that the new mesh was built against, and the triangle remesh had no blend there at all. Same switch as before (Masked remesh blends the seam).
+- A triangle patch over twice as dense as the mesh typically is comes back at the typical size. It used to ask for its own density again, so a dense patch could only grow. Density paint keeps one finer.
+- Crumpled pockets (surface pulled out and pushed back in) are cleared. The check against folding used to protect the knot.
+
+## 2026-12-23 — Dyntopo: triangles on every mesh; quads become an experimental switch
+- Dynamic topology lays triangles, on quad meshes too, where a message says so once. They keep up with any pull; the quads could take seconds, come out rough or be refused.
+- Quads on quad meshes (experimental) in the settings menu brings the quads back, off by default and remembered. Its own options only show while it is on.
+- Quad dyntopo, big pulls: folds are ironed out and each patch is judged on its own, so one bad spot no longer throws the whole lay away. A patch that would come out worse than the stroke left it stays as it was.
+- Triangle dyntopo: a side squeezed to no length no longer leaves points without a position, and two points on the edge of the stroke that are already joined outside it aren't joined a second time.
+
 ## 2026-12-23 — Pose brush: a soft bend reaches out to the lever
 - Below half Hardness the bend spreads along the limb, at 0 all the way to the lever, so a long leg or a tail curves. It used to stop a little past the joint, which left a leg solid red from the knee down.
 - With mirror on, the skin where both hinges reach (between two legs) is shared by how much each holds. It used to be halved along a line, which tore on a big swing.

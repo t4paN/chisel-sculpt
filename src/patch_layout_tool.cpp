@@ -206,6 +206,7 @@ static int run_local(int argc, char** argv) {
         if (bits) std::printf("[local] %d small bit(s) of mask pulled in (%d triangles)\n", bits, bt);
         nr = 0;
         for (int fc = 0; fc < nfaces; ++fc) nr += in_r[face_tri[fc]];
+        if (const char* d = std::getenv("CHISEL_AREA_OUT")) if (FILE* g = std::fopen(d, "wb")) { std::fwrite(in_r.data(), 1, in_r.size(), g); std::fclose(g); }
     }
     if (rect >= 0) {
         std::string note;
@@ -233,6 +234,15 @@ static int run_local(int argc, char** argv) {
         const auto& L = b.loops[i];
         std::printf("[local-border]   loop %zu (piece %d): %zu edges, length %.4f, edges %.4f..%.4f (mean %.4f)\n", i, L.comp,
                     L.v.size(), L.length, L.min_edge, L.max_edge, L.v.empty() ? 0.0 : L.length / L.v.size());
+    }
+    if (const char* e = std::getenv("CHISEL_EASE")) {   // dev: rounds,rings
+        int rounds = 10, rings = 3; std::sscanf(e, "%d,%d", &rounds, &rings);
+        std::vector<uint32_t> mv; std::vector<double> to;
+        const int n = patch_layout::local_ease_edge(m.V.size() / 3, [&](size_t v, double* p) { for (int k = 0; k < 3; ++k) p[k] = m.V[3 * v + size_t(k)]; },
+                                                    m.F.data(), m.F.size() / 3, m.quad_diag.data(), in_r.data(), rounds, rings, mirror != 0, mv, to);
+        for (size_t i = 0; i < mv.size(); ++i) for (int k = 0; k < 3; ++k) m.V[3 * size_t(mv[i]) + size_t(k)] = to[3 * i + size_t(k)];
+        std::printf("[ease] %d points moved\n", n);
+        if (const char* d = std::getenv("CHISEL_EASE_OUT")) patch_layout::save_obj_local(d, m);
     }
     // C1: each disc piece laid as one patch with a support loop (--lay 0: the mesh goes out as it came)
     patch_layout::LocalMesh res = m;

@@ -1816,11 +1816,12 @@ void draw_settings_menu_items(InputState& input, MultiresInfo mres, bool sync_ta
                                  "Ctrl+click to type an exact value.", live_key_label(KeyAction::REMESH));
             ImGui::Checkbox("Masked remesh blends the seam", &input.masked_remesh_blend);
             if (ImGui::IsItemHovered())
-                ui_skin_menu_tip("On: after a masked remesh, the first few rows of masked\n"
-                                 "quads slide along the surface to meet the new ones\n"
-                                 "evenly, fading out three rows in. Their quads stay the\n"
-                                 "same quads and the shape stays put.\n"
-                                 "Off: the masked side doesn't move at all.");
+                ui_skin_menu_tip("On: in a masked remesh, the first few rows past the mask\n"
+                                 "edge slide along the surface so old and new meet evenly,\n"
+                                 "fading out three rows in. They stay the same quads or\n"
+                                 "triangles and the shape stays put.\n"
+                                 "Off: the masked side doesn't move at all. Where strokes\n"
+                                 "stretched the mesh, the seam comes out ragged.");
 #if defined(CHISEL_LAYOUT_GPU_APP) || defined(CHISEL_LAYOUT_GPU_WEB)
             ImGui::Checkbox("Masked remesh keeps the flow (test)", &input.masked_remesh_guide);
             if (ImGui::IsItemHovered())
@@ -1831,65 +1832,81 @@ void draw_settings_menu_items(InputState& input, MultiresInfo mres, bool sync_ta
                                  "Leave it off when the area is the mess being cleaned up.");
 #endif
 
-            ImGui::Checkbox("Quad dyntopo (test)", &input.quad_dyntopo);
+            ImGui::Checkbox("Dynamic topology", &input.quad_dyntopo);
             if (ImGui::IsItemHovered())
-                ui_skin_menu_tip("On: after every sculpt stroke, the quads the stroke\n"
-                                 "stretched are laid again as clean patches of the grid\n"
-                                 "around them, quads only.\n\n"
-                                 "Needs an all-quad mesh (Quad Patch Layout) with no\n"
-                                 "subdivision levels, UVs or paint layers.\n"
-                                 "Mirror works in World Space while it is on.\n"
+                ui_skin_menu_tip("On: after every sculpt stroke, the triangles the stroke\n"
+                                 "stretched or squeezed are remeshed evenly in place.\n"
+                                 "The rest of the mesh stays as it is. A quad mesh turns\n"
+                                 "into triangles where you sculpt.\n\n"
+                                 "Needs a mesh with no subdivision levels, UVs or\n"
+                                 "paint layers. Mirror works in World Space while it is on.\n"
                                  "Not saved - it is off at every launch.");
-            // The row cuts are parked (quad_dyntopo.h Params::cuts); their bar shows only when they're back on.
-            static const bool cuts_on = std::getenv("CHISEL_QDT_CUTS") && std::atoi(std::getenv("CHISEL_QDT_CUTS")) != 0;
-            if (cuts_on) {
+            {   // One size for both kinds, counted from each one's own default (x1 for triangles, x1.2 for quads).
+                const float unit = input.dyntopo_quads ? 1.0f : 1.2f;
+                float size = input.quad_dyntopo_size / unit;
                 ImGui::SetNextItemWidth(mw);
-                ImGui::SliderFloat("##qdtGrow", &input.quad_dyntopo_grow, 1.2f, 3.0f, "cut at x%.2f stretch");
+                if (ImGui::SliderFloat("##qdtSize", &size, 0.5f / unit, 2.9f / unit,
+                                       input.dyntopo_quads ? "re-laid quads x%.2f" : "new triangles x%.2f"))
+                    input.quad_dyntopo_size = size * unit;
                 if (ImGui::IsItemHovered())
-                    ui_skin_menu_tip("A quad is cut once it is this many times its size\n"
-                                     "before you started sculpting it. Lower = more quads.");
+                    ui_skin_menu_tip("How big the new faces are against the ones that were\n"
+                                     "there: x1 = the same size, lower = finer (nostrils,\n"
+                                     "ears), higher = fewer and bigger. Same setting as the\n"
+                                     "Dynamic topology detail. Ctrl+click to type a value.");
             }
-            ImGui::Checkbox("Re-lay pulled areas", &input.quad_dyntopo_relay);
+            if (ImGui::Checkbox("Quads on quad meshes (experimental)", &input.dyntopo_quads) && input.dyntopo_quads) {
+                std::snprintf(input.notification, sizeof(input.notification),
+                              "Quad dyntopo is experimental: big pulls take seconds and can come out rough");
+                input.notification_timer = 6.0f;
+            }
             if (ImGui::IsItemHovered())
-                ui_skin_menu_tip("On (default): at pen-up the quads a stroke stretched are\n"
-                                 "laid again as clean patches of the grid around them: rows\n"
-                                 "along a pulled horn, a flat quad on its tip. A long or\n"
-                                 "slanted stroke, or one across a pole, is split into\n"
-                                 "several patches. A spot it can't lay stays stretched.\n"
-                                 "Off: only Rebuild pulled horns below changes the quads.");
-#if defined(CHISEL_LAYOUT_GPU_APP) || defined(CHISEL_LAYOUT_GPU_WEB)
-            if (input.quad_dyntopo_relay) {
-                ImGui::Checkbox("Lay with the remesher (test)", &input.quad_dyntopo_trace);
-                if (ImGui::IsItemHovered())
-                    ui_skin_menu_tip("On: the stretched area is laid again by the quad\n"
-                                     "remesher itself, whatever its shape, poles and all.\n"
-                                     "Off: the old way, rectangles of the grid only.");
-                if (input.quad_dyntopo_trace) {
-                    ImGui::Checkbox("Keep the old flow (test)", &input.quad_dyntopo_guide);
+                ui_skin_menu_tip("Experimental. On: dyntopo keeps a quad mesh in quads, laying\n"
+                                 "the stretched ones again as patches of the grid around them.\n"
+                                 "A big pull can take seconds, come out rough, or be left\n"
+                                 "stretched. Triangle meshes aren't affected.\n\n"
+                                 "Off (default): triangles on every mesh, in an instant.");
+            if (input.dyntopo_quads) {
+                // The row cuts are parked (quad_dyntopo.h Params::cuts); their bar shows only when they're back on.
+                static const bool cuts_on = std::getenv("CHISEL_QDT_CUTS") && std::atoi(std::getenv("CHISEL_QDT_CUTS")) != 0;
+                if (cuts_on) {
+                    ImGui::SetNextItemWidth(mw);
+                    ImGui::SliderFloat("##qdtGrow", &input.quad_dyntopo_grow, 1.2f, 3.0f, "cut at x%.2f stretch");
                     if (ImGui::IsItemHovered())
-                        ui_skin_menu_tip("On: the new quads follow the directions of the\n"
-                                         "quads the stroke stretched, so loops and rings\n"
-                                         "carry on through the re-laid spot.\n"
-                                         "Off: they follow the surface's curvature.");
+                        ui_skin_menu_tip("A quad is cut once it is this many times its size\n"
+                                         "before you started sculpting it. Lower = more quads.");
                 }
-            }
-#endif
-            if (input.quad_dyntopo_relay) {
-                ImGui::SetNextItemWidth(mw);
-                ImGui::SliderFloat("##qdtSize", &input.quad_dyntopo_size, 0.5f, 2.9f, "re-laid quads x%.2f");
+                ImGui::Checkbox("Re-lay pulled areas", &input.quad_dyntopo_relay);
                 if (ImGui::IsItemHovered())
-                    ui_skin_menu_tip("How big the re-laid quads are against the quads\n"
-                                     "around the stroke: x1 = the same size, lower = finer\n"
-                                     "(nostrils, ears), higher = fewer,\n"
-                                     "bigger quads. Same setting as the brush panel's\n"
-                                     "Dynamic topology meter. Ctrl+click to type a value.");
+                    ui_skin_menu_tip("On (default): at pen-up the quads a stroke stretched are\n"
+                                     "laid again as clean patches of the grid around them: rows\n"
+                                     "along a pulled horn, a flat quad on its tip. A long or\n"
+                                     "slanted stroke, or one across a pole, is split into\n"
+                                     "several patches. A spot it can't lay stays stretched.\n"
+                                     "Off: only Rebuild pulled horns below changes the quads.");
+#if defined(CHISEL_LAYOUT_GPU_APP) || defined(CHISEL_LAYOUT_GPU_WEB)
+                if (input.quad_dyntopo_relay) {
+                    ImGui::Checkbox("Lay with the remesher (test)", &input.quad_dyntopo_trace);
+                    if (ImGui::IsItemHovered())
+                        ui_skin_menu_tip("On: the stretched area is laid again by the quad\n"
+                                         "remesher itself, whatever its shape, poles and all.\n"
+                                         "Off: the old way, rectangles of the grid only.");
+                    if (input.quad_dyntopo_trace) {
+                        ImGui::Checkbox("Keep the old flow (test)", &input.quad_dyntopo_guide);
+                        if (ImGui::IsItemHovered())
+                            ui_skin_menu_tip("On: the new quads follow the directions of the\n"
+                                             "quads the stroke stretched, so loops and rings\n"
+                                             "carry on through the re-laid spot.\n"
+                                             "Off: they follow the surface's curvature.");
+                    }
+                }
+#endif
+                ImGui::Checkbox("Rebuild pulled horns", &input.quad_dyntopo_horns);
+                if (ImGui::IsItemHovered())
+                    ui_skin_menu_tip("With Re-lay pulled areas off: a stroke that pulls out a\n"
+                                     "horn or a finger gets it laid again as clean rings round\n"
+                                     "it. The rings thin out toward the tip (a band of pole\n"
+                                     "pairs each time) and end in a small cap.");
             }
-            ImGui::Checkbox("Rebuild pulled horns", &input.quad_dyntopo_horns);
-            if (ImGui::IsItemHovered())
-                ui_skin_menu_tip("With Re-lay pulled areas off: a stroke that pulls out a\n"
-                                 "horn or a finger gets it laid again as clean rings round\n"
-                                 "it. The rings thin out toward the tip (a band of pole\n"
-                                 "pairs each time) and end in a small cap.");
 
             ImGui::Separator();
 

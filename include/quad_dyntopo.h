@@ -159,6 +159,14 @@ struct Params {
     // 0 = no limit (CHISEL_QDT_BUDGET=ms).
     float local_budget_ms = 300.f;
     float local_band_w  = 2.0f;   // the band's half-width past the crease's own walls, in quads
+    int   local_relax_more = 40000;   // the traced lay's GPU relax goes on until settled (LocalOptions::relax_more)
+    bool  local_unfold  = true;   // folds the relax leaves are ironed out before a piece is given up (unfold_spots)
+    float local_shape   = 2.0f;   // ...and is given up if the stroke's surface is further than this from the lay, in quads
+    float local_crumple = 0.03f;  // ...or if the lay folded at more edges than this per quad before the ironing
+    float local_beats   = 0.8f;   // ...or if its bad quads cover more than this x the share the stroke's covered
+    // local_trace_max where the GPU does every stage of the trace: 7-10k quads take a few seconds in the background
+    // there, and one patch stretched over a pull that size folds or comes out several times too dense.
+    int   local_trace_max_gpu = 12000;
 };
 
 // What a stroke has refined so far: the faces it made, and the ones still waiting on an odd side count.

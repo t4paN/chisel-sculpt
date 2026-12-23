@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace tri_dyntopo {
 namespace {
@@ -25,8 +26,27 @@ static inline V3 cross(V3 a, V3 b) { return {a.y * b.z - a.z * b.y, a.z * b.x - 
 static inline float len(V3 a) { return std::sqrt(dot(a, a)); }
 
 // Closest point on triangle abc to p (Ericson, Real-Time Collision Detection 5.1.5), with its barycentrics.
+// A triangle squashed to a line or a point has no inside to land in, and the divisions below would be by zero (a NaN
+// passes every "is this worse" test after it): that one answers with the closest of its three sides.
 static V3 closest_on_tri(V3 p, V3 a, V3 b, V3 c, float w[3]) {
     V3 ab = sub(b, a), ac = sub(c, a), ap = sub(p, a);
+    {
+        const V3 bc = sub(c, b), n = cross(ab, ac);
+        const float e2 = std::max(dot(ab, ab), std::max(dot(ac, ac), dot(bc, bc)));
+        if (!(dot(n, n) > 1e-10f * e2 * e2)) {
+            const V3 at[3] = {a, b, c}, along[3] = {ab, bc, mul(ac, -1.0f)};
+            V3 best = a; float best_d = -1.0f;
+            for (int k = 0; k < 3; ++k) {
+                const float l2 = dot(along[k], along[k]);
+                const float s = l2 > 0 ? std::min(1.0f, std::max(0.0f, dot(sub(p, at[k]), along[k]) / l2)) : 0.0f;
+                const V3 q = add(at[k], mul(along[k], s)), d = sub(q, p);
+                if (best_d >= 0 && dot(d, d) >= best_d) continue;
+                best = q; best_d = dot(d, d);
+                w[k] = 1.0f - s; w[(k + 1) % 3] = s; w[(k + 2) % 3] = 0.0f;
+            }
+            return best;
+        }
+    }
     float d1 = dot(ab, ap), d2 = dot(ac, ap);
     if (d1 <= 0 && d2 <= 0) { w[0] = 1; w[1] = w[2] = 0; return a; }
     V3 bp = sub(p, b);
@@ -110,10 +130,14 @@ struct Local {
     std::vector<std::vector<int>> vt;   // per vertex: its live triangles
     std::vector<int> T;                 // 3 per triangle
     std::vector<uint8_t> talive;
+    std::unordered_set<uint64_t> outer;   // edges outside the cut-out between two of its rim vertices
 
     int nv() const { return int(P.size()); }
     int nt() const { return int(T.size() / 3); }
     int valence(int v) const { return int(vt[v].size()) * (seam[v] ? 2 : 1) + ext[v]; }
+    static uint64_t pair(int a, int b) { return (uint64_t(uint32_t(std::min(a, b))) << 32) | uint32_t(std::max(a, b)); }
+    // Already joined on the far side of the rim: an edge between them inside would be that edge a second time.
+    bool joined_outside(int a, int b) const { return pin[a] && pin[b] && outer.count(pair(a, b)); }
     bool has(int t, int v) const { return T[3 * t] == v || T[3 * t + 1] == v || T[3 * t + 2] == v; }
     // the (up to two) live triangles on edge a-b; returns how many (3 = non-manifold, leave alone)
     int edge_tris(int a, int b, int out[2]) const {
@@ -261,6 +285,7 @@ static int collapse_pass(Local& L, const Params& p, int& refused) {
         bool chord = false;
         for (int u : ra) {
             if (std::find(rb.begin(), rb.end(), u) != rb.end()) ++common;
+            else if (u != b && L.joined_outside(u, b)) chord = true;
             else if (u != b && L.seam[u] && L.seam[b] && !on_seam) chord = true;   // two seam vertices joined through the inside: its mirror image would be the same edge
         }
         if (common != (on_seam ? 1 : 2) || chord) { ++refused; continue; }
@@ -270,11 +295,15 @@ static int collapse_pass(Local& L, const Params& p, int& refused) {
         V3 to = L.pin[b] || (L.seam[b] && !on_seam) ? L.P[b] : mul(add(L.P[a], L.P[b]), 0.5f);
         // no folds, and no new edge past the split bar (or the next round splits it again)
         bool ok = true;
-        for (int t : L.vt[a]) {
+        // A crumpled pocket (surface pulled out, pushed back in) is folds all through, so the fold check would keep it,
+        // knot and all. Over a whole area, an edge this short may go whatever it does to the triangles round it.
+        const float speck = 0.2f * target(L, p, a, b);
+        const bool tiny = p.even_all && e0.l2 < speck * speck;
+        if (!tiny) for (int t : L.vt[a]) {
             if (t == tt[0] || t == tt[1]) continue;
             if (!tri_ok_after(L, t, a, to, 0.3f)) { ok = false; break; }
         }
-        if (ok && !L.pin[b] && !(L.seam[b] && !on_seam)) for (int t : L.vt[b]) {
+        if (ok && !tiny && !L.pin[b] && !(L.seam[b] && !on_seam)) for (int t : L.vt[b]) {
             if (t == tt[0] || t == tt[1]) continue;
             if (!tri_ok_after(L, t, b, to, 0.3f)) { ok = false; break; }
         }
@@ -329,6 +358,7 @@ static int flip_pass(Local& L) {
             const int sa = L.seam[a] ? 2 : 1, sb = L.seam[b] ? 2 : 1, sc = L.seam[c] ? 2 : 1, sd = L.seam[d] ? 2 : 1;
             if (va - sa < 3 || vb - sb < 3) continue;
             if (L.seam[c] && L.seam[d]) continue;   // a chord between two seam vertices (collapse_pass)
+            if (L.joined_outside(c, d)) continue;
             auto dev = [](int v) { return std::abs(v - 6); };
             int before = dev(va) + dev(vb) + dev(vc) + dev(vd);
             int after = dev(va - sa) + dev(vb - sb) + dev(vc + sc) + dev(vd + sd);
@@ -536,6 +566,18 @@ bool remesh_region(const MeshView& m, const std::vector<float>& ref, const std::
         L.ext[v] = all - int(L.vt[v].size()) * (L.seam[v] ? 2 : 1);
         if (L.ext[v] > 0 || masked(g)) { L.pin[v] = 1; ++st.pinned; }
     }
+    for (int v = 0; v < L.nv(); ++v) {
+        if (L.ext[v] <= 0) continue;
+        const uint32_t g = L.gid[v];
+        for (uint32_t j = m.vt_off[g]; j < m.vt_off[g + 1]; ++j) {
+            const uint32_t t = m.vt_list[j];
+            if (std::binary_search(tris.begin(), tris.end(), t)) continue;
+            for (int k = 0; k < 3; ++k) {
+                const auto it = lid.find(m.idx[3 * size_t(t) + k]);
+                if (it != lid.end() && it->second > v && L.pin[it->second]) L.outer.insert(Local::pair(v, it->second));
+            }
+        }
+    }
     st.region_tris = int(tris.size()); st.region_verts = L.nv();
     const int nv0 = L.nv();
     R.build();
@@ -618,6 +660,16 @@ bool remesh_area(const MeshView& m, const std::vector<uint8_t>& area, const std:
         const float dx = m.x[a] - m.x[b], dy = m.y[a] - m.y[b], dz = m.z[a] - m.z[b];
         return std::sqrt(dx * dx + dy * dy + dz * dz);
     };
+    // A triangle in even ones: itself, or when it's clearly stretched, as many as its width gives (a pull keeps the
+    // size across it).
+    struct Even { double area, n; };
+    auto even = [&](const uint32_t* c) {
+        const float e0 = edge(c[0], c[1]), e1 = edge(c[1], c[2]), e2 = edge(c[2], c[0]);
+        const double hs = 0.5 * (double(e0) + e1 + e2);
+        const double ar = std::sqrt(std::max(0.0, hs * (hs - e0) * (hs - e1) * (hs - e2)));
+        const double wd = 2.0 * ar / std::max(1e-20, double(std::max(e0, std::max(e1, e2)))) / 0.8660254;   // as an edge length
+        return Even{ar, wd > 0 && ar > 4.0 * 0.4330127 * wd * wd ? ar / (0.4330127 * wd * wd) : 1.0};
+    };
     // ---- pieces: connected areas, each with its own edge length ----
     std::vector<uint32_t> par(m.vc);
     for (uint32_t v = 0; v < m.vc; ++v) par[v] = v;
@@ -644,14 +696,9 @@ bool remesh_area(const MeshView& m, const std::vector<uint8_t>& area, const std:
         const uint32_t r = find(c[0]);
         if (piece[r] < 0) { piece[r] = int32_t(ps.size()); ps.emplace_back(); }
         Piece& p = ps[size_t(piece[r])];
-        // How many even triangles this one asks for: itself, or when it's clearly stretched, as many as its width gives
-        // (a pull keeps the size across it)
-        const float e0 = edge(c[0], c[1]), e1 = edge(c[1], c[2]), e2 = edge(c[2], c[0]);
-        const double hs = 0.5 * (double(e0) + e1 + e2);
-        const double ar = std::sqrt(std::max(0.0, hs * (hs - e0) * (hs - e1) * (hs - e2)));
-        const double wd = 2.0 * ar / std::max(1e-20, double(std::max(e0, std::max(e1, e2)))) / 0.8660254;   // as an edge length
-        p.area += ar;
-        p.tris += wd > 0 && ar > 4.0 * 0.4330127 * wd * wd ? ar / (0.4330127 * wd * wd) : 1.0;
+        const Even ev = even(c);   // how many even triangles this one asks for
+        p.area += ev.area;
+        p.tris += ev.n;
         for (int k = 0; k < 3; ++k) {
             const uint32_t a = c[k], b = c[(k + 1) % 3];
             const float l = edge(a, b);
@@ -666,6 +713,22 @@ bool remesh_area(const MeshView& m, const std::vector<uint8_t>& area, const std:
     }
     as.pieces = int(ps.size());
     const float fine = 1.0f / std::sqrt(std::max(0.01f, detail));
+    // The mesh's typical edge: half its surface is on finer triangles, half on coarser. By surface, not by count, so a
+    // small patch gone very dense doesn't drag it down.
+    float typical = 0.0f;
+    {
+        std::vector<std::pair<float, float>> le(m.tc);   // edge length as an even triangle, area
+        double all = 0;
+        for (uint32_t t = 0; t < m.tc; ++t) {
+            const Even ev = even(&m.idx[3 * size_t(t)]);
+            le[t] = {float(std::sqrt(ev.area / (0.4330127 * ev.n))), float(ev.area)};
+            all += ev.area;
+        }
+        std::sort(le.begin(), le.end());
+        double sum = 0;
+        for (const auto& x : le) if ((sum += x.second) >= 0.5 * all) { typical = x.first; break; }
+    }
+    as.typical = typical;
     as.edge_min = 1e30f;
     for (Piece& p : ps) {
         std::nth_element(p.own.begin(), p.own.begin() + p.own.size() / 2, p.own.end());
@@ -673,6 +736,9 @@ bool remesh_area(const MeshView& m, const std::vector<uint8_t>& area, const std:
         // Finer than that where the area is stretched, but no finer than the mask edge: its own density otherwise (a
         // coarse body masked at a dense neck stays coarse and only grades into it).
         if (p.nrim) p.L = std::min(p.L, std::max(float(p.rim / p.nrim), float(std::sqrt(p.area / (0.4330127 * std::max(1.0, p.tris))))));
+        // Over twice as dense as the mesh typically is: it gets the typical size. A patch that strokes made very dense
+        // asked for its own density back, so remeshing it could only add to it. Milder differences are kept.
+        if (p.L < 0.7f * typical) p.L = typical;
         p.L *= fine;
         as.edge_min = std::min(as.edge_min, p.L); as.edge_max = std::max(as.edge_max, p.L);
         std::vector<float>().swap(p.own);

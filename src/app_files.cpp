@@ -904,7 +904,7 @@ void app_files_frame(App& a) {
                 std::printf("[auto-quad-pair] %u of %u triangles paired\n", 2 * pairs, tc);
             }
             if (const char* q = std::getenv("CHISEL_AUTO_QDT")) {   // "noregrid": horns cut, not relaid
-                input.quad_dyntopo = true;
+                input.quad_dyntopo = input.dyntopo_quads = true;
                 if (!std::strcmp(q, "noregrid")) input.quad_dyntopo_horns = false;
                 if (!std::strcmp(q, "relay")) input.quad_dyntopo_relay = true;
             }
@@ -1074,6 +1074,7 @@ void app_files_frame(App& a) {
         if (!stroke_dumped && bench::auto_stroke_done() && multires && std::getenv("CHISEL_AUTO_STROKE_UNDO")
             && undo_phase < 40) {
             input.wake_requested = true;
+            if (input.qdt_busy) return;   // a re-lay still running: undo would wait for it, the dump wouldn't
             ++undo_phase;
             if (undo_phase == 1) input.undo_requested = true;
             if (undo_phase == 15) {

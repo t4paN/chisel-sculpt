@@ -256,14 +256,30 @@ so and falls back to the World Space mirror for that stroke. The HUD reads
 `Mirror: Topological` when it is on. The button takes effect immediately — the next dab
 already uses the new mode — so you can flip between the two mid-sculpt to compare.
 
-**Mirror and quad dyntopo.** Dyntopo re-lays the quads a stroke stretched, and under mirror
-it lays a stretched patch once and copies it across, so both halves get the same quads. It
+**Mirror and quad dyntopo** (the experimental quads, see Dynamic topology). It re-lays the
+quads a stroke stretched, and under mirror it lays a stretched patch once and copies it across, so both halves get the same quads. It
 can only do that where the two halves still line up; where they don't (a patch on the
 centre line, or one whose other half came out a little different), each side is laid on
 its own. Over many strokes the two halves' quads drift apart. The shape stays mirrored,
 but on a lighter model (around 50k polygons) the different quads can show as a slightly
 different surface finish on each side. Start symmetric: remesh with **M** (mirror-remesh)
 before turning dyntopo on, and again whenever the two sides start to differ.
+
+## Dynamic topology
+
+The **Dynamic topology** button in the top bar (also in the menu) remeshes what each stroke
+stretched or squeezed, as soon as you lift the pen: pull out a horn and it gets the triangles
+it needs, while the rest of the mesh stays as it is. Hover the button to pick the detail (Low,
+Mid, High); Mid keeps the size the triangles had there. Ctrl+Z takes back the stroke and its
+new triangles together. It is off at every launch.
+
+- It works on one level: on a mesh with subdivision levels it asks to collapse them first. A
+  mesh with a UV unwrap or paint layers is left alone.
+- A quad mesh turns into triangles where you sculpt. Remesh to quads when the form is there.
+- A spot that is already very dense stays dense, and grows as you pull it. To thin it out, mask
+  everything else and press **/**: it comes back at the mesh's typical size.
+- **Quads on quad meshes** in the menu keeps a quad mesh in quads instead. It is
+  **experimental**: big pulls can take seconds, come out rough, or be left stretched.
 
 ## Subdivision levels (multires)
 
@@ -293,9 +309,15 @@ Layout). The density stays what it was, the shape and vertex paint are carried a
 heavy Move strokes are the usual suspects. **remesh detail** in the settings menu asks for
 more or fewer.
 
-- **With a mask**, only the unmasked part is remeshed. Masked areas stay exactly as they are
-  and the new mesh meets their edge. Only tiny leftovers, a speck or a sliver missed between
-  two strokes, are remeshed along with what's round them; the message says how many.
+- **With a mask**, only the unmasked part is remeshed, and it comes back as what it was:
+  mostly quads gives quads, mostly triangles gives triangles, whatever the rest of the mesh
+  is. The masked side keeps its shape and its own quads or triangles; the first three rows
+  past the mask edge slide along the surface so the two sides meet evenly (**Masked remesh
+  blends the seam** in the settings menu; off, the masked side doesn't move at all). Only tiny
+  leftovers, a speck or a sliver missed between two strokes, are remeshed along with what's
+  round them; the message says how many. A triangle part more than twice as dense as the mesh
+  typically is comes back at the typical size; paint it red in Paint > Density first to keep
+  it finer.
 - **Whole mesh**: this is the SDF remesh (**J**) with nothing to set, on the active mesh
   alone, so parts that pass through each other fuse. An open or paper-thin triangle mesh, or
   one with density paint, is remeshed on its own surface instead: openings stay open and the

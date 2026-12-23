@@ -25,6 +25,7 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <functional>
 #include <vector>
 
 namespace patch_layout {
@@ -300,6 +301,21 @@ bool local_audit(const LocalMesh& before, const std::vector<char>& in_r, const L
 // local_audit). Returns how many points it moved.
 // no_folds: when it leaves quads folded onto each other, also tried with every such move taken back; the fewer folds win.
 int local_seam_relax(const LocalMesh& before, const std::vector<char>& in_r, LocalMesh& after, int rounds, int rings, bool no_folds = false);
+// Before a masked remesh: the mask edge follows whole faces, so where strokes stretched them it is a row of long steps.
+// The edge and `rings` rings either side slide along the surface, less with each ring, `rounds` times. Topology
+// untouched; kept points DO move. in_r: per triangle, 1 = to be remeshed. hold_x0: points on the mirror plane stay on it.
+// Returns how many points move: `moved` and where to, xyz each, in `pos`.
+int local_ease_edge(size_t nv, const std::function<void(size_t, double*)>& at, const int32_t* F, size_t nt, const uint8_t* quad_diag,
+                    const char* in_r, int rounds, int rings, bool hold_x0, std::vector<uint32_t>& moved, std::vector<double>& pos);
+// Irons the spots where two neighbouring faces lie folded back on each other: the points within a few rings of the
+// fold are smoothed off the surface, less the further out, over wider spots until none are left. Everything else
+// stays. faces: 3 or 4 corners (the 4th -1 = a triangle); may: 1 = the point can move. onto(x, y): y = the closest
+// point to x on the surface the faces stand for; the smoothed points walk back to it as far as nothing folds again.
+// Returns the folds left; moved = the points it moved, far = the furthest any ended up from where it was.
+int unfold_spots(std::vector<double>& V, const std::vector<std::array<int, 4>>& faces, const std::vector<char>& may,
+                 const std::function<bool(const double*, double*)>& onto, std::vector<int>& moved, double& far);
+// One flag per point (3 doubles each): 1 = no triangle of `m` with use[t] lies within `reach` of it.
+std::vector<char> points_off(const std::vector<double>& pts, const LocalMesh& m, const std::vector<char>& use, double reach);
 
 // C1 (patch_layout.cpp): each piece of R that is a disc laid as ONE patch: a support loop (a ring of quads along
 // B, one per B edge; a corner quad where B turns sharply out, an extra one where it turns sharply in), then one

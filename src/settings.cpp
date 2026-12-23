@@ -227,6 +227,7 @@ std::string serialize(const InputState& in) {
     append_kv(s, "sdf_pattern",         in.voxel_merge_pattern);
     append_kv(s, "sdf_quad_rings",      in.voxel_merge_quad_rings);
     append_kv(s, "sdf_quad_fast",       in.voxel_merge_quad_fast);
+    append_kv(s, "dyntopo_quads",       in.dyntopo_quads);
     append_kv(s, "uv_padding",          in.uv_padding);
     append_kv(s, "sphere_kind",         (int)in.sphere_kind);
     append_kv(s, "gpu_memory_gb",       in.gpu_memory_gb);
@@ -482,6 +483,7 @@ void apply_global_key(InputState& in, const std::string& key, const std::string&
     }
     else if (key == "sdf_quad_rings") in.voxel_merge_quad_rings = std::min(2, std::max(0, (int)std::strtol(val.c_str(), nullptr, 10)));
     else if (key == "sdf_quad_fast") in.voxel_merge_quad_fast = parse_bool(val);
+    else if (key == "dyntopo_quads") in.dyntopo_quads = parse_bool(val);
     else if (key == "fill_angle") in.fill_angle = clampf(std::strtof(val.c_str(), nullptr), 0.0f, 180.0f);
     else if (key == "bucket_paint_walls") in.bucket_paint_walls = parse_bool(val);
 }
@@ -626,6 +628,7 @@ void settings_reset(InputState& input) {
     input.camera_perspective = fresh.camera_perspective;
     input.camera_fov         = fresh.camera_fov;
     input.remesh_detail      = fresh.remesh_detail;
+    input.dyntopo_quads      = fresh.dyntopo_quads;
     input.voxel_merge_surface_nets = fresh.voxel_merge_surface_nets;
     input.voxel_merge_pattern      = fresh.voxel_merge_pattern;
     input.voxel_merge_poles        = fresh.voxel_merge_poles;

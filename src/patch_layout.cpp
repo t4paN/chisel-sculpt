@@ -5974,7 +5974,8 @@ bool local_lay(const LocalMesh& m, const std::vector<char>& in_r, const LocalBor
 // and `rings` rings of kept points past B are relaxed together, each kept ring moving less, every round back onto
 // `before`'s surface. The new topology still stops at B; only points slide, so the first rows either side of the
 // seam even out instead of bunching (a masked re-lay's new grid met the kept rows squeezed, 2026-12-14).
-static int seam_relax(const LocalMesh& before, const std::vector<char>& in_r, LocalMesh& after, int rounds, int rings, bool no_folds, int& left) {
+// edge_only: the mask edge evened out before a remesh (local_ease_edge): the inside moves by rings too, not all of it.
+static int seam_relax(const LocalMesh& before, const std::vector<char>& in_r, LocalMesh& after, int rounds, int rings, bool no_folds, int& left, bool edge_only = false) {
     left = 0;
     const size_t ntb = before.F.size() / 3, nta = after.F.size() / 3, nv = after.V.size() / 3;
     if (rounds <= 0 || in_r.size() != ntb || nta == 0) return 0;
@@ -6011,7 +6012,7 @@ static int seam_relax(const LocalMesh& before, const std::vector<char>& in_r, Lo
     for (size_t v = 0; v < nv; ++v) {
         bool on_laid = false, on_kept = false;
         for (int f : vfs[v]) (laidf[size_t(f)] ? on_laid : on_kept) = true;
-        if (on_laid) { w[v] = 0.5f; if (on_kept) front.push_back(int(v)); }
+        if (on_laid && (on_kept || !edge_only)) { w[v] = 0.5f; if (on_kept) front.push_back(int(v)); }
     }
     for (int r = 1; r <= rings; ++r) {
         std::vector<int> next;
@@ -6114,5 +6115,247 @@ int local_seam_relax(const LocalMesh& before, const std::vector<char>& in_r, Loc
     std::printf("[seam-blend] folds left: %d blended freely, %d with crossings taken back: %s\n", left, left2, left2 < left ? "the second" : "the first");
     if (left2 >= left) after.V.swap(v1);
     return n;
+}
+
+int local_ease_edge(size_t nv, const std::function<void(size_t, double*)>& at, const int32_t* F, size_t nt, const uint8_t* quad_diag,
+                    const char* in_r, int rounds, int rings, bool hold_x0, std::vector<uint32_t>& moved, std::vector<double>& pos) {
+    moved.clear(); pos.clear();
+    // Only a band of triangles round the edge is looked at: far more rings than move, so nothing near its own rim does.
+    std::vector<uint8_t> side(nv, 0);
+    for (size_t t = 0; t < nt; ++t) for (int k = 0; k < 3; ++k) side[size_t(F[3 * t + size_t(k)])] |= in_r[t] ? 1 : 2;
+    std::vector<uint8_t> near(nv, 0);
+    bool any = false;
+    for (size_t v = 0; v < nv; ++v) if (side[v] == 3) { near[v] = 1; any = true; }
+    if (!any) return 0;
+    std::vector<uint8_t> band(nt, 0);
+    std::vector<uint32_t> tris, fresh;
+    for (int r = 0; r < 2 * (rings + 1) + 1; ++r) {   // a quad's far corner is two triangles away
+        fresh.clear();
+        for (size_t t = 0; t < nt; ++t) {
+            if (band[t] || !(near[size_t(F[3 * t])] | near[size_t(F[3 * t + 1])] | near[size_t(F[3 * t + 2])])) continue;
+            band[t] = 1; fresh.push_back(uint32_t(t));
+        }
+        for (uint32_t t : fresh) for (int k = 0; k < 3; ++k) near[size_t(F[3 * size_t(t) + size_t(k)])] = 1;
+        tris.insert(tris.end(), fresh.begin(), fresh.end());
+    }
+    std::sort(tris.begin(), tris.end());
+    LocalMesh m;
+    std::vector<int32_t> id(nv, -1);
+    std::vector<uint32_t> gid;
+    std::vector<char> in;
+    for (uint32_t t : tris) {
+        for (int k = 0; k < 3; ++k) {
+            const size_t v = size_t(F[3 * size_t(t) + size_t(k)]);
+            if (id[v] < 0) {
+                id[v] = int32_t(gid.size()); gid.push_back(uint32_t(v));
+                double p[3]; at(v, p);
+                m.V.insert(m.V.end(), p, p + 3);
+            }
+            m.F.push_back(id[v]);
+        }
+        m.quad_diag.push_back(quad_diag ? quad_diag[t] : 0xFF);
+        in.push_back(in_r[t]);
+    }
+    const LocalMesh before = m;
+    int left = 0;
+    seam_relax(before, in, m, rounds, rings, true, left, true);
+    double edge = 0;
+    for (size_t t = 0; t < before.F.size() / 3; ++t) {
+        const double* a = &before.V[3 * size_t(before.F[3 * t])]; const double* b = &before.V[3 * size_t(before.F[3 * t + 1])];
+        edge += norm(V3{a[0] - b[0], a[1] - b[1], a[2] - b[2]});
+    }
+    edge /= double(std::max<size_t>(1, before.F.size() / 3));
+    if (hold_x0) {
+        // Mirror on: the slide follows each side's own triangles, and a quad's two halves needn't be split the same way on
+        // both. Where every slid point had a twin that slid too, the two share the middle.
+        const size_t n = gid.size();
+        const double cell = 0.05 * edge;
+        auto key = [&](double x, double y, double z) {
+            auto q = [&](double c) { return uint64_t(int64_t(std::floor(c / cell)) & 0x1FFFFF); };
+            return (q(x) << 42) | (q(y) << 21) | q(z);
+        };
+        auto slid = [&](size_t v) { return m.V[3 * v] != before.V[3 * v] || m.V[3 * v + 1] != before.V[3 * v + 1] || m.V[3 * v + 2] != before.V[3 * v + 2]; };
+        std::unordered_multimap<uint64_t, uint32_t> grid;
+        for (size_t v = 0; v < n; ++v) if (slid(v)) grid.emplace(key(before.V[3 * v], before.V[3 * v + 1], before.V[3 * v + 2]), uint32_t(v));
+        std::vector<uint32_t> twin(n, UINT32_MAX);
+        bool all = true;
+        for (size_t v = 0; v < n && all; ++v) {
+            if (!slid(v)) continue;
+            const double* o = &before.V[3 * v];
+            double best = cell * cell;
+            for (int c = 0; c < 27; ++c) {
+                const auto r = grid.equal_range(key(-o[0] + (c % 3 - 1) * cell, o[1] + (c / 3 % 3 - 1) * cell, o[2] + (c / 9 - 1) * cell));
+                for (auto it = r.first; it != r.second; ++it) {
+                    const double* q = &before.V[3 * size_t(it->second)];
+                    const double d = (q[0] + o[0]) * (q[0] + o[0]) + (q[1] - o[1]) * (q[1] - o[1]) + (q[2] - o[2]) * (q[2] - o[2]);
+                    if (d < best) { best = d; twin[v] = it->second; }
+                }
+            }
+            all = twin[v] != UINT32_MAX;
+        }
+        for (size_t v = 0; v < n && all; ++v) if (twin[v] != UINT32_MAX && twin[twin[v]] != v) all = false;
+        if (all) for (size_t v = 0; v < n; ++v) {
+            const size_t u = twin[v];
+            if (u == UINT32_MAX || u < v) continue;
+            double* p = &m.V[3 * v]; double* q = &m.V[3 * u];
+            const double x = 0.5 * (p[0] - q[0]), y = 0.5 * (p[1] + q[1]), z = 0.5 * (p[2] + q[2]);
+            p[0] = x; q[0] = -x; p[1] = q[1] = y; p[2] = q[2] = z;   // on the plane it is its own twin: x = 0
+        }
+    }
+    for (size_t v = 0; v < gid.size(); ++v) {
+        double* p = &m.V[3 * v]; const double* o = &before.V[3 * v];
+        if (hold_x0 && std::fabs(o[0]) <= 1e-3 * edge) p[0] = o[0];   // the mirror plane's own points stay on it
+        if (p[0] == o[0] && p[1] == o[1] && p[2] == o[2]) continue;
+        moved.push_back(gid[v]);
+        pos.insert(pos.end(), p, p + 3);
+    }
+    return int(moved.size());
+}
+
+int unfold_spots(std::vector<double>& V, const std::vector<std::array<int, 4>>& faces, const std::vector<char>& may,
+                 const std::function<bool(const double*, double*)>& onto, std::vector<int>& moved, double& far) {
+    moved.clear(); far = 0;
+    const size_t nv = V.size() / 3, nf = faces.size();
+    auto P = [&](int v) { return V3{V[3 * size_t(v)], V[3 * size_t(v) + 1], V[3 * size_t(v) + 2]}; };
+    auto corners = [&](size_t f) { return faces[f][3] < 0 ? 3 : 4; };
+    auto normal = [&](int f) {   // a quad's two halves together, whichever way it is split
+        const auto& q = faces[size_t(f)];
+        return q[3] < 0 ? cross(P(q[1]) - P(q[0]), P(q[2]) - P(q[0])) : cross(P(q[2]) - P(q[0]), P(q[3]) - P(q[1]));
+    };
+    std::vector<std::array<int, 2>> pairs;   // faces across an edge
+    {
+        std::unordered_map<uint64_t, int> open;
+        for (size_t f = 0; f < nf; ++f) for (int k = 0, n = corners(f); k < n; ++k) {
+            const int a = faces[f][size_t(k)], b = faces[f][size_t((k + 1) % n)];
+            const uint64_t key = (uint64_t(uint32_t(std::min(a, b))) << 32) | uint32_t(std::max(a, b));
+            const auto it = open.find(key);
+            if (it == open.end()) open.emplace(key, int(f)); else pairs.push_back({it->second, int(f)});
+        }
+    }
+    auto folds = [&](std::vector<int>* at) {
+        int n = 0;
+        for (const auto& p : pairs) {
+            const V3 a = normal(p[0]), b = normal(p[1]);
+            const double l = std::sqrt(dot(a, a) * dot(b, b));
+            if (!(l > 0) || dot(a, b) >= -0.7 * l) continue;
+            ++n;
+            if (at) { at->push_back(p[0]); at->push_back(p[1]); }
+        }
+        return n;
+    };
+    std::vector<int> at;
+    int left = folds(&at);
+    if (!left) return 0;
+    std::vector<std::vector<int>> vf(nv);
+    for (size_t f = 0; f < nf; ++f) for (int k = 0; k < corners(f); ++k) vf[size_t(faces[f][size_t(k)])].push_back(int(f));
+    const std::vector<double> V0 = V;
+    std::vector<double> best = V;
+    int best_left = left;
+    std::vector<char> hit(nv, 0);
+    for (const int rings : {2, 3, 4, 6, 8}) {
+        std::vector<float> w(nv, 0.f);
+        std::vector<int> front, pts;
+        for (int f : at) for (int k = 0; k < corners(size_t(f)); ++k) {
+            const int v = faces[size_t(f)][size_t(k)];
+            if (may[size_t(v)] && w[size_t(v)] == 0.f) { w[size_t(v)] = 0.5f; front.push_back(v); pts.push_back(v); }
+        }
+        for (int r = 1; r <= rings; ++r) {
+            std::vector<int> next;
+            for (int v : front) for (int f : vf[size_t(v)]) for (int k = 0; k < corners(size_t(f)); ++k) {
+                const int u = faces[size_t(f)][size_t(k)];
+                if (!may[size_t(u)] || w[size_t(u)] > 0.f) continue;
+                w[size_t(u)] = 0.5f * (1.f - float(r) / float(rings + 1)); next.push_back(u); pts.push_back(u);
+            }
+            front.swap(next);
+        }
+        for (int v : pts) hit[size_t(v)] = 1;
+        std::vector<V3> nx(pts.size());
+        for (int round = 0; round < 12 * rings && left; ++round) {
+            for (size_t i = 0; i < pts.size(); ++i) {
+                const int v = pts[i];
+                V3 c{};
+                for (int f : vf[size_t(v)]) {
+                    V3 fc{};
+                    const int n = corners(size_t(f));
+                    for (int k = 0; k < n; ++k) fc = fc + P(faces[size_t(f)][size_t(k)]);
+                    c = c + fc * (1.0 / n);
+                }
+                nx[i] = P(v) + (c * (1.0 / double(vf[size_t(v)].size())) - P(v)) * double(w[size_t(v)]);
+            }
+            for (size_t i = 0; i < pts.size(); ++i) {
+                const size_t v = size_t(pts[i]);
+                V[3 * v] = nx[i].x; V[3 * v + 1] = nx[i].y; V[3 * v + 2] = nx[i].z;
+            }
+            if (round % 4 != 3) continue;
+            left = folds(nullptr);
+            if (left < best_left) { best_left = left; best = V; }
+        }
+        if (!left) break;
+        at.clear(); left = folds(&at);
+    }
+    V.swap(best);
+    if (onto) {
+        // Back onto the surface: half the way there each round, a step that folds a face over its neighbour taken back
+        std::vector<std::vector<int>> fp(nf);
+        for (size_t i = 0; i < pairs.size(); ++i) for (int f : pairs[i]) fp[size_t(f)].push_back(int(i));
+        auto clean = [&](int v) {
+            for (int f : vf[size_t(v)]) for (int i : fp[size_t(f)]) {
+                const V3 a = normal(pairs[size_t(i)][0]), b = normal(pairs[size_t(i)][1]);
+                if (dot(a, b) < -0.5 * std::sqrt(dot(a, a) * dot(b, b))) return false;
+            }
+            return true;
+        };
+        for (int round = 0; round < 8; ++round)
+            for (size_t v = 0; v < nv; ++v) {
+                if (!hit[v]) continue;
+                const double x[3] = {V[3 * v], V[3 * v + 1], V[3 * v + 2]};
+                double y[3];
+                if (!onto(x, y)) continue;
+                const double s = round < 7 ? 0.5 : 1.0;
+                for (int k = 0; k < 3; ++k) V[3 * v + size_t(k)] = x[k] + (y[k] - x[k]) * s;
+                if (!clean(int(v))) for (int k = 0; k < 3; ++k) V[3 * v + size_t(k)] = x[k];
+            }
+    }
+    for (size_t v = 0; v < nv; ++v) {
+        if (!hit[v]) continue;
+        const V3 d = P(int(v)) - V3{V0[3 * v], V0[3 * v + 1], V0[3 * v + 2]};
+        const double l = norm(d);
+        if (l > 0) { moved.push_back(int(v)); far = std::max(far, l); }
+    }
+    return best_left;
+}
+
+std::vector<char> points_off(const std::vector<double>& pts, const LocalMesh& m, const std::vector<char>& use, double reach) {
+    const size_t np = pts.size() / 3, nt = m.F.size() / 3;
+    std::vector<char> off(np, 1);
+    if (!(reach > 0)) return off;
+    auto at = [&](double x) { return long(std::floor(x / reach)); };
+    auto key = [](long i, long j, long k) { return (uint64_t(i & 0x1FFFFF) << 42) | (uint64_t(j & 0x1FFFFF) << 21) | uint64_t(k & 0x1FFFFF); };
+    std::unordered_map<uint64_t, std::vector<int>> cells;   // cells a point sits in; the triangles come to them
+    for (size_t p = 0; p < np; ++p) cells[key(at(pts[3 * p]), at(pts[3 * p + 1]), at(pts[3 * p + 2]))].push_back(int(p));
+    auto V = [&](int v) { return V3{m.V[3 * size_t(v)], m.V[3 * size_t(v) + 1], m.V[3 * size_t(v) + 2]}; };
+    for (size_t t = 0; t < nt; ++t) {
+        if (!use[t]) continue;
+        const V3 a = V(m.F[3 * t]), b = V(m.F[3 * t + 1]), c = V(m.F[3 * t + 2]);
+        const long i0 = at(std::min({a.x, b.x, c.x})) - 1, i1 = at(std::max({a.x, b.x, c.x})) + 1;
+        const long j0 = at(std::min({a.y, b.y, c.y})) - 1, j1 = at(std::max({a.y, b.y, c.y})) + 1;
+        const long k0 = at(std::min({a.z, b.z, c.z})) - 1, k1 = at(std::max({a.z, b.z, c.z})) + 1;
+        const V3 e0 = b - a, e1 = c - a;
+        const double d00 = dot(e0, e0), d01 = dot(e0, e1), d11 = dot(e1, e1), den = d00 * d11 - d01 * d01;
+        for (long i = i0; i <= i1; ++i) for (long j = j0; j <= j1; ++j) for (long k = k0; k <= k1; ++k) {
+            const auto it = cells.find(key(i, j, k));
+            if (it == cells.end()) continue;
+            for (int p : it->second) {
+                if (!off[size_t(p)]) continue;
+                const V3 x{pts[3 * size_t(p)], pts[3 * size_t(p) + 1], pts[3 * size_t(p) + 2]}, w = x - a;
+                const double d20 = dot(w, e0), d21 = dot(w, e1);
+                double u = den != 0 ? (d11 * d20 - d01 * d21) / den : 0, v = den != 0 ? (d00 * d21 - d01 * d20) / den : 0;
+                u = std::max(0.0, u); v = std::max(0.0, v);
+                if (u + v > 1) { const double s = u + v; u /= s; v /= s; }
+                if (norm(a + e0 * u + e1 * v - x) <= reach) off[size_t(p)] = 0;
+            }
+        }
+    }
+    return off;
 }
 } // namespace patch_layout

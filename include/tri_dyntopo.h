@@ -71,11 +71,12 @@ bool remesh_region(const MeshView& m, const std::vector<float>& ref, const std::
                    const Params& p, Result& out, Stats& st);
 
 // A whole area remeshed evenly (the Remesh key on a masked triangle mesh): `area` marks its triangles, everything
-// else stays as it is. Each connected piece keeps its own density, with stretched triangles counted by their width (no
-// finer than the mesh round it unless it already was); `detail` multiplies the triangle count, and `size` (per vertex, may be empty) the edge
-// length on top. mirror: an area that is its own reflection in x = 0, triangle for triangle, is remeshed on +x and
-// copied across, so the two sides stay twins; any other area is remeshed as it stands and nothing is copied.
-struct AreaStats { int pieces = 0; bool mirrored = false; float edge_min = 0, edge_max = 0; Stats st; };
+// else stays as it is. Each connected piece keeps its own density, with stretched triangles counted by their width
+// (no finer than the mesh round it unless it already was); one over twice as dense as the whole mesh typically is
+// gets the typical size instead. `detail` multiplies the triangle count, and `size` (per vertex, may be empty) the
+// edge length on top. mirror: an area that is its own reflection in x = 0, triangle for triangle, is remeshed on +x
+// and copied across, so the two sides stay twins; any other area is remeshed as it stands and nothing is copied.
+struct AreaStats { int pieces = 0; bool mirrored = false; float edge_min = 0, edge_max = 0, typical = 0; Stats st; };
 bool remesh_area(const MeshView& m, const std::vector<uint8_t>& area, const std::vector<float>& size, float detail,
                  bool mirror, std::atomic<float>* progress, Result& out, AreaStats& as);
 
