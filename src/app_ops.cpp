@@ -4255,7 +4255,7 @@ bool g_qdt_ok = false;   // this stroke's pen-down found a mesh it can refine
 // mesh (MeshEntity::dyn_ref).
 bool g_tdt_on = false;   // this stroke's pen-down chose the triangle path
 }
-static void app_tri_dyntopo_after_stroke(App& a);
+static void app_tri_dyntopo_after_stroke(App& a, bool smooth);
 
 // Mostly quads (half its triangles paired, or more): quad dyntopo's. Anything else is a triangle mesh.
 static bool mesh_is_quads(const Mesh& m) {
@@ -4418,7 +4418,7 @@ void app_quad_dyntopo_pen_down(App& a) {
 }
 
 void app_quad_dyntopo_after_smooth(App& a) {
-    g_tdt_on = false;   // tri: a Smooth stroke evens triangles out, nothing to refine
+    if (g_tdt_on) { g_tdt_on = false; app_tri_dyntopo_after_stroke(a, true); return; }
     if (!g_qdt_ok) return;
     g_qdt_ok = false;
     MeshEntity& ent = a.scene.active_entity();
@@ -4535,7 +4535,7 @@ static void qdt_finish(App& a, QdtRun& r) {
 void app_quad_dyntopo_after_stroke(App& a) {
     auto& input = a.input;
     auto& scene = a.scene;
-    if (g_tdt_on) { g_tdt_on = false; app_tri_dyntopo_after_stroke(a); return; }
+    if (g_tdt_on) { g_tdt_on = false; app_tri_dyntopo_after_stroke(a, false); return; }
     if (!g_qdt_ok) return;
     g_qdt_ok = false;
     UndoStack& undo = scene.active_undo();
@@ -4805,48 +4805,24 @@ static std::shared_ptr<quad_dyntopo::TopoPatch> tri_topo_patch(Mesh& m, const tr
     return patch;
 }
 
-// Pen-up on a triangle mesh: what the stroke stretched is remeshed in place (tri_dyntopo.cpp) and written as one
-// TOPO undo entry riding on the stroke's, like quad dyntopo's. Fast enough to run right here on the main thread
-// (a stroke's few thousand triangles: a few ms), on every platform.
-static void app_tri_dyntopo_after_stroke(App& a) {
-    auto& input = a.input;
-    auto& scene = a.scene;
-    UndoStack& undo = scene.active_undo();
-    const UndoEntry* top = undo.peek_undo();
-    if (!top || top->kind != UndoEntry::Kind::STROKE) return;      // a paint or mask stroke
-    MeshEntity& ent = scene.active_entity();
-    Mesh& m = ent.mesh;
-    const auto t0 = std::chrono::steady_clock::now();
-    std::vector<uint32_t> touched;
-    scene.materialize_active_cpu(&touched);
-    if (touched.empty()) touched = top->verts;
-    const double ms_pull = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    if (!ent.dyn_ref.fits(m)) return;
-    if (m.vert_tri_offset.size() != size_t(m.vertex_count()) + 1) { m.build_adjacency(); ent.dyn_ref.stamp(m); }
-
-    tri_dyntopo::Params p;
-    p.size = input.quad_dyntopo_size / 1.2f;   // the meter's 50% (x1.2 for quads) = x1: what stretched, at the mesh's own density
-    if (const char* e = std::getenv("CHISEL_TDT_SIZE")) p.size = float(std::atof(e));
-    if (const char* e = std::getenv("CHISEL_TDT_ROUNDS")) p.rounds = std::atoi(e);
+static tri_dyntopo::MeshView tri_view(const Mesh& m) {
     tri_dyntopo::MeshView mv;
     mv.x = m.pos_x.data(); mv.y = m.pos_y.data(); mv.z = m.pos_z.data(); mv.vc = m.vertex_count();
     mv.idx = m.indices.data(); mv.tc = m.tri_count();
     mv.vt_off = m.vert_tri_offset.data(); mv.vt_list = m.vert_tri_list.data();
     mv.mask = m.mask.size() == m.vertex_count() ? m.mask.data() : nullptr;
-    tri_dyntopo::Result r;
-    tri_dyntopo::Stats st;
-    const bool changed = tri_dyntopo::remesh_region(mv, ent.dyn_ref.ref, touched, p, r, st);
-    std::printf("[tri-dyntopo] stroke touched %zu verts: %d tris (%d rim verts) -> %d | %d splits, %d collapses (%d refused), "
-                "%d flips | +%d -%d verts%s | %.1f ms (cut %.1f, remesh %.1f, snap %.1f), pull %.1f ms\n",
-                touched.size(), st.region_tris, st.pinned, st.tris_out, st.splits, st.collapses, st.refused_collapse,
-                st.flips, st.verts_added, st.verts_gone, st.capped ? " CAPPED" : "", st.ms, st.ms_cut, st.ms_remesh,
-                st.ms_project, ms_pull);
-    if (!changed) return;
+    return mv;
+}
 
+// A pen-up's result into the active mesh, its GPU copy and the undo stack: one TOPO entry riding on the stroke's.
+static void tri_topo_write(App& a, tri_dyntopo::Result& r) {
+    auto& scene = a.scene;
+    MeshEntity& ent = scene.active_entity();
+    Mesh& m = ent.mesh;
     const auto t1 = std::chrono::steady_clock::now();
     const uint32_t vc0 = m.vertex_count(), tc0 = m.tri_count();
     if (!ent.dyn_ref.spare_known) ent.dyn_ref.find_spare(m);
-    tri_dyntopo::take_spare(mv, r, ent.dyn_ref.spare);
+    tri_dyntopo::take_spare(tri_view(m), r, ent.dyn_ref.spare);
     std::shared_ptr<quad_dyntopo::TopoPatch> patch = tri_topo_patch(m, r);
     patch->has_ref = true;       // the new vertices' edge lengths before any stroke = their parents'
     {
@@ -4873,7 +4849,7 @@ static void app_tri_dyntopo_after_stroke(App& a) {
     e.topo          = patch;
     e.with_previous = true;      // one Ctrl+Z takes it and the stroke under it
     e.level         = level;
-    undo.push(std::move(e));
+    scene.active_undo().push(std::move(e));
     scene.mark_edited();
     app_topology_changed(a);
     Mesh& m2 = scene.active_mesh();
@@ -4883,4 +4859,65 @@ static void app_tri_dyntopo_after_stroke(App& a) {
                 "%zu ids used again, %zu spare\n",
                 vc0, tc0, m2.vertex_count(), m2.tri_count(), ms_patch, ms_of(t2, t5), ms_of(t2, t3), ms_of(t3, t4),
                 ms_of(t4, t5), tp.bytes() >> 10, tp.reused.size(), scene.active_entity().dyn_ref.spare.size());
+}
+
+// Pen-up on a triangle mesh: what the stroke stretched is remeshed in place (tri_dyntopo.cpp) and written as one
+// TOPO undo entry riding on the stroke's, like quad dyntopo's. Fast enough to run right here on the main thread
+// (a stroke's few thousand triangles: a few ms), on every platform.
+// `smooth`: a Smooth stroke evens triangles out, so only bubbles are looked for, and only their joins remeshed.
+static void app_tri_dyntopo_after_stroke(App& a, bool smooth) {
+    auto& input = a.input;
+    auto& scene = a.scene;
+    UndoStack& undo = scene.active_undo();
+    const UndoEntry* top = undo.peek_undo();
+    if (!top || top->kind != UndoEntry::Kind::STROKE) return;      // a paint or mask stroke
+    static const char* force = std::getenv("CHISEL_UNTANGLE");   // dev: 1 / 0 stands in for the setting
+    const bool untangle_on = force && *force ? std::atoi(force) != 0 : input.dyntopo_untangle;
+    if (smooth && !untangle_on) return;
+    MeshEntity& ent = scene.active_entity();
+    Mesh& m = ent.mesh;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<uint32_t> touched;
+    scene.materialize_active_cpu(&touched);
+    if (touched.empty()) touched = top->verts;
+    const double ms_pull = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (!ent.dyn_ref.fits(m)) return;
+    if (m.vert_tri_offset.size() != size_t(m.vertex_count()) + 1) { m.build_adjacency(); ent.dyn_ref.stamp(m); }
+
+    tri_dyntopo::Params p;
+    p.size = input.quad_dyntopo_size / 1.2f;   // the meter's 50% (x1.2 for quads) = x1: what stretched, at the mesh's own density
+    if (const char* e = std::getenv("CHISEL_TDT_SIZE")) p.size = float(std::atof(e));
+    if (const char* e = std::getenv("CHISEL_TDT_ROUNDS")) p.rounds = std::atoi(e);
+    // Bubbles first (untangle.cpp), so the remesh goes over the joins too.
+    if (untangle_on) {
+        tri_dyntopo::Result cut;
+        tri_dyntopo::TangleStats ts;
+        const bool fixed = tri_dyntopo::untangle(tri_view(m), touched, cut, ts);
+        if (ts.pairs)
+            std::printf("[untangle] %d tris checked in %.1f ms, %d crossing pairs | seams %d, closed %d | pieces dropped %d, turned back %d | "
+                        "rims %d (longest %d) | -%d +%d tris, %.1f ms%s%s\n",
+                        ts.checked, ts.ms_find, ts.pairs, ts.seams, ts.closed, ts.bubbles, ts.turned, ts.rims, ts.rim_max,
+                        ts.tris_gone, ts.tris_new, ts.ms_fix, ts.why ? " | left open: " : "", ts.why ? ts.why : "");
+        if (smooth) touched.clear();
+        if (fixed) {
+            touched.insert(touched.end(), cut.tris.begin(), cut.tris.end());
+            tri_topo_write(a, cut);
+            const auto& off = m.vert_tri_offset;   // what lost its last triangle has nothing to remesh
+            touched.erase(std::remove_if(touched.begin(), touched.end(), [&](uint32_t v) { return off[v] == off[v + 1]; }), touched.end());
+            std::sort(touched.begin(), touched.end());
+            touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
+            std::snprintf(input.notification, sizeof(input.notification), ts.bubbles ? "Dyntopo removed a hidden bubble" : "Dyntopo untangled the skin");
+            input.notification_timer = 2.5f;
+        }
+    }
+    if (touched.empty()) return;
+    tri_dyntopo::Result r;
+    tri_dyntopo::Stats st;
+    const bool changed = tri_dyntopo::remesh_region(tri_view(m), ent.dyn_ref.ref, touched, p, r, st);
+    std::printf("[tri-dyntopo] stroke touched %zu verts: %d tris (%d rim verts) -> %d | %d splits, %d collapses (%d refused), "
+                "%d flips | +%d -%d verts%s | %.1f ms (cut %.1f, remesh %.1f, snap %.1f), pull %.1f ms\n",
+                touched.size(), st.region_tris, st.pinned, st.tris_out, st.splits, st.collapses, st.refused_collapse,
+                st.flips, st.verts_added, st.verts_gone, st.capped ? " CAPPED" : "", st.ms, st.ms_cut, st.ms_remesh,
+                st.ms_project, ms_pull);
+    if (changed) tri_topo_write(a, r);
 }

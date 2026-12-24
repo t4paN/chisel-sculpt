@@ -282,6 +282,7 @@ add_executable(chisel
     src/app_ops.cpp
     src/quad_dyntopo.cpp
     src/tri_dyntopo.cpp
+    src/untangle.cpp
     src/app_render.cpp
     src/app_idle.cpp
     src/retopo.cpp

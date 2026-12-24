@@ -2,6 +2,13 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-24 — Dyntopo removes hidden bubbles
+- Brush over a line where the skin runs through itself, with any brush, Smooth included: at pen-up the skin buried behind that line goes and the two edges are joined and remeshed. Smooth and Remesh couldn't fix this, because both work along the surface and never see that another layer is in the way.
+- The line is followed past the brush to its end, since half of it can't be closed. A loop of skin turned inside out is turned back instead of dropped.
+- Left alone: masked skin, separate parts of one mesh that overlap, open edges, folds with next to nothing behind them, and any spot that wouldn't close into whole skin.
+- Undo takes it back together with the stroke.
+- Triangle dyntopo only. "Remove hidden bubbles" under the Dyntopo button switches it off. Dev: `CHISEL_UNTANGLE=0/1` overrides the setting.
+
 ## 2026-12-24 — Dyntopo settings sit under the Dyntopo button
 - Modern and DOS: hover the Dyntopo button and every setting is there, under Low / Mid / High: the exact size, quads on quad meshes and its own switches. They are gone from the menu. Classic and 2000s have no such button, so there they stay in the menu.
 - The drop-down stays open while a slider is dragged past its edge or a value is typed.

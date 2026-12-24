@@ -91,6 +91,20 @@ struct AreaStats { int pieces = 0; bool mirrored = false; float edge_min = 0, ed
 bool remesh_area(const MeshView& m, const std::vector<uint8_t>& area, const std::vector<float>& size, float detail,
                  bool mirror, std::atomic<float>* progress, Result& out, AreaStats& as);
 
+// Bubbles (untangle.cpp): where the skin the stroke touched passes through itself, the seam is followed to its end, the
+// skin buried behind it is dropped, a loop turned inside out is turned back, and the edges are joined on the rim's own
+// vertices (out.add_* stay empty).
+// Separate parts of one mesh that overlap, and masked skin, are left alone. False = nothing to change.
+struct TangleStats {
+    int checked = 0, found = 0, pairs = 0;            // triangles looked at; crossing pairs among them, along whole seams
+    int seams = 0, closed = 0, bubbles = 0, turned = 0;   // seams met, closed; pieces dropped, turned back
+    int rims = 0, rim_max = 0, tris_gone = 0, tris_new = 0;
+    const char* why = nullptr;                        // what kept a seam open
+    double ms_find = 0, ms_fix = 0;
+    bool trace = false;
+};
+bool untangle(const MeshView& m, const std::vector<uint32_t>& touched, Result& out, TangleStats& st);
+
 // Mean length of each vertex's edges (0 for a vertex with none).
 void measure_ref(const MeshView& m, std::vector<float>& ref);
 // The same for one vertex (needs vt_off / vt_list).

@@ -460,6 +460,7 @@ struct InputState {
     // without subdivision levels or UVs. Triangles (tri_dyntopo.h) on any mesh, unless dyntopo_quads.
     bool  quad_dyntopo = false;
     bool  dyntopo_quads = false;       // experimental: quad meshes get quads (quad_dyntopo.h); the settings below are its own
+    bool  dyntopo_untangle = true;     // triangles: a stroke over skin that passes through itself drops what is buried (untangle.cpp)
     float quad_dyntopo_grow = 1.5f;
     bool  quad_dyntopo_horns = false;  // lay a pulled-out tube again as rings instead of cutting it (off by default)
     bool  quad_dyntopo_relay = true;   // lay the stretched area again as patches of the grid (local Patch Layout); the row cuts are parked

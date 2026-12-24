@@ -1468,6 +1468,14 @@ void draw_dyntopo_settings(InputState& input, float mw) {
                              "ears), higher = fewer and bigger.\n"
                              "Ctrl+click to type a value.");
     }
+    ImGui::Checkbox("Remove hidden bubbles", &input.dyntopo_untangle);
+    if (ImGui::IsItemHovered())
+        ui_skin_menu_tip("On (default): brush over a line where the skin runs through\n"
+                         "itself, with any brush, and what is buried behind it goes\n"
+                         "and the edges are joined. Skin turned inside out is turned\n"
+                         "back. Only the seams you touch, each one to its end.\n"
+                         "Masked skin and separate parts that overlap are left alone.\n"
+                         "Triangles only. Undo takes it back with the stroke.");
     if (ImGui::Checkbox(kDyntopoQuadsLabel, &input.dyntopo_quads) && input.dyntopo_quads) {
         std::snprintf(input.notification, sizeof(input.notification),
                       "Quad dyntopo is experimental: big pulls take seconds and can come out rough");
