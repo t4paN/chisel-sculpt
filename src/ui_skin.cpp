@@ -424,15 +424,18 @@ void dock_pre(DockGrow& d, bool touch) {
     g_dock_solid = d.big;
 }
 
-// Right after begin_panel, before any widget: decide this press's fate.
-void dock_hit(DockGrow& d, bool touch) {
+// Right after begin_panel, before any widget: decide this press's fate. `drop` = a panel
+// hung under this dock (not a popup): a press on it isn't "outside" either.
+void dock_hit(DockGrow& d, bool touch, const char* drop = nullptr) {
     g_dock_live = true;
     if (!touch) return;
     const ImGuiIO& io = ImGui::GetIO();
     // A press inside one of this dock's popups (the burger menu, the brush strip)
     // isn't "outside": leave the dock as it is while one is open.
     const bool popup = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
-    if (io.MouseClicked[0] && !popup) {
+    const ImGuiWindow* hw = ImGui::GetCurrentContext()->HoveredWindow;
+    const bool on_drop = drop && hw && hw == ImGui::FindWindowByName(drop);
+    if (io.MouseClicked[0] && !popup && !on_drop) {
         const bool over = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
         const bool was = d.big;
         if (over) { d.armed = d.big; d.big = true; }   // small: this tap only grows it
@@ -2079,13 +2082,14 @@ void file_panel(InputState& input, const SkinStats& st) {
 }
 
 // The dyntopo button's drop-down, hung under it while the pointer is on either (a short
-// grace covers the gap between them). On/off is the button; this only sets the detail,
-// three stops on the same quad-size scale the old meter used (InputState::dyntopo_feel):
-// Low = x1.87 the surrounding quads, Mid = x1.2 (the default), High = x0.77.
-static void dyntopo_drop(InputState& input, ImVec2 btn, float bb, bool btn_hover) {
+// grace covers the gap between them). On/off is the button; this has every other setting:
+// the detail in three stops, on the same quad-size scale the old meter used
+// (InputState::dyntopo_feel; Low = x1.87 the surrounding quads, Mid = x1.2, the default,
+// High = x0.77), then the rows of draw_dyntopo_settings.
+constexpr const char* kDynDrop = "##mDynDrop";
+static void dyntopo_drop(InputState& input, ImVec2 btn, float bb, bool btn_hover, float win_w) {
     static bool open = false;
     static double left_at = 0.0;
-    static bool dragging = false;
     if (btn_hover) { open = true; left_at = 0.0; }
     if (!open) return;
     static const float kStops[3] = {0.25f, 0.5f, 0.75f};
@@ -2101,9 +2105,12 @@ static void dyntopo_drop(InputState& input, ImVec2 btn, float bb, bool btn_hover
             if (d < best) { best = d; cur = i; }
         }
     }
-    const float w = 180.0f;
-    bool over = false;
-    if (begin_panel("##mDynDrop", ImVec2(btn.x + bb * 0.5f, btn.y + bb + 4.0f), ImVec2(0.5f, 0.0f),
+    const float w = std::max(180.0f, ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x
+                                         + ImGui::CalcTextSize(kDyntopoQuadsLabel).x);
+    const float half = w * 0.5f + 14.0f;   // under the button, but never off the window's edge
+    const float cx = std::max(kEdge + half, std::min(btn.x + bb * 0.5f, win_w - kEdge - half));
+    bool over = false, held = false;
+    if (begin_panel(kDynDrop, ImVec2(cx, btn.y + bb + 4.0f), ImVec2(0.5f, 0.0f),
                     ImVec2(14, 10), 6.0f, 12.0f)) {
         // In front of every dock it hangs over (the Meshes dock sits right under the bar).
         ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
@@ -2111,6 +2118,7 @@ static void dyntopo_drop(InputState& input, ImVec2 btn, float bb, bool btn_hover
         {   // Heading: the name, and whether it's on (the button switches it).
             const ImVec2 p = ImGui::GetCursorScreenPos();
             ImGui::Dummy(ImVec2(w, 20.0f));
+            if (ImGui::IsItemHovered()) ui_skin_menu_tip("%s", kDyntopoTip);
             text_at(dl, UiFont::SansSemibold, 13.0f, ImVec2(p.x, p.y + 2.0f), kText, "Dynamic topology");
             const char* st = input.quad_dyntopo ? "On" : "Off";
             const ImVec2 ss = text_size(UiFont::Mono, 12.0f, st);
@@ -2119,11 +2127,11 @@ static void dyntopo_drop(InputState& input, ImVec2 btn, float bb, bool btn_hover
         }
         {   // Detail: a track with three stops; click or drag snaps to the nearest.
             const ImVec2 p = ImGui::GetCursorScreenPos();
-            const float h = 38.0f, pad = 16.0f, ty = p.y + 12.0f;
+            const float h = 38.0f, ty = p.y + 12.0f;
+            const float pad = std::max(16.0f, text_size(UiFont::Sans, 12.0f, kNames[2]).x * 0.5f);   // the end labels fit
             ImGui::InvisibleButton("##dynDetail", ImVec2(w, h));
             const bool hov = ImGui::IsItemHovered();
-            dragging = ImGui::IsItemActive();
-            if (dragging) {
+            if (ImGui::IsItemActive()) {
                 const float t = (ImGui::GetIO().MousePos.x - (p.x + pad)) / (w - 2.0f * pad);
                 const int pick = std::max(0, std::min(2, (int)std::floor(t * 2.0f + 0.5f)));
                 if (pick != cur) {
@@ -2145,12 +2153,18 @@ static void dyntopo_drop(InputState& input, ImVec2 btn, float bb, bool btn_hover
                         i == cur ? kText : kMuted, kNames[i]);
             }
         }
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f, 7.0f));   // the menu's rhythm
+        draw_dyntopo_settings(input, w);
+        ImGui::PopStyleVar();
         over = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+        const ImGuiContext& g = *ImGui::GetCurrentContext();
+        held = g.ActiveId != 0 && g.ActiveIdWindow == ImGui::GetCurrentWindow();
     }
     end_panel();
-    // Closes a moment after the pointer is off both (not mid-drag); frames keep coming
-    // meanwhile, so it closes on time even when nothing else is moving.
-    if (btn_hover || over || dragging) { left_at = 0.0; return; }
+    // Closes a moment after the pointer is off both (not mid-drag, nor while a value is
+    // being typed); frames keep coming meanwhile, so it closes on time even when nothing
+    // else is moving.
+    if (btn_hover || over || held) { left_at = 0.0; return; }
     const double now = ImGui::GetTime();
     if (left_at == 0.0) left_at = now;
     if (now - left_at > 0.3) { open = false; left_at = 0.0; }
@@ -2163,7 +2177,7 @@ void command_panel(InputState& input, int win_w, int win_h, MultiresInfo mres, c
     const float k = g_k, bb = kBarBtn * k;
     if (!begin_panel("##mCmd", ImVec2((float)win_w - kEdge, kEdge), ImVec2(1, 0),
                      ImVec2(4 * k, 4 * k), 2.0f * k, 12.0f * k)) { dock_post(dock); end_panel(); return; }
-    dock_hit(dock, input.touch_mode);
+    dock_hit(dock, input.touch_mode, kDynDrop);
     BtnOpts o;
     o.tip = "Undo"; o.key = input.key_label(KeyAction::UNDO);
     if (icon_button("cUndo", Icon::CmdUndo, kBarBtn, o)) input.undo_requested = true;
@@ -2229,7 +2243,7 @@ void command_panel(InputState& input, int win_w, int win_h, MultiresInfo mres, c
         o.tip = nullptr; o.key = nullptr;   // the drop-down is its tooltip
         if (icon_button("cDyn", Icon::CmdDyntopo, kBarBtn, o)) input.quad_dyntopo = !input.quad_dyntopo;
         o.on = false;
-        dyntopo_drop(input, at, bb, ImGui::IsItemHovered());
+        dyntopo_drop(input, at, bb, ImGui::IsItemHovered(), (float)win_w);
     }
     vdivider();
 

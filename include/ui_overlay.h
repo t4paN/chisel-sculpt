@@ -63,6 +63,16 @@ void draw_button_islands(InputState& input, int win_w, int win_h,
 // sync_tabs = true on the frame the menu opened, see the profile tabs), and the
 // shortcut card (call inside the window that opens "##helppopup").
 void draw_settings_menu_items(InputState& input, MultiresInfo mres, bool sync_tabs);
+void draw_dyntopo_settings(InputState& input, float mw);
+inline constexpr const char* kDyntopoQuadsLabel = "Quads on quad meshes (experimental)";   // its widest row
+inline constexpr const char* kDyntopoTip =
+    "On: after every sculpt stroke, the triangles the stroke\n"
+    "stretched or squeezed are remeshed evenly in place.\n"
+    "The rest of the mesh stays as it is. A quad mesh turns\n"
+    "into triangles where you sculpt.\n\n"
+    "Needs a mesh with no subdivision levels, UVs or\n"
+    "paint layers. Mirror works in World Space while it is on.\n"
+    "Not saved - it is off at every launch.";
 void draw_help_popup(InputState& input, int win_w, int win_h);
 // Burger menu -> Key bindings: the centred rebinding window. Call once per frame at
 // the top level (outside any ImGui window), after the skin's UI.

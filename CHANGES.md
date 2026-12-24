@@ -2,6 +2,12 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-24 — Dyntopo settings sit under the Dyntopo button
+- Modern and DOS: hover the Dyntopo button and every setting is there, under Low / Mid / High: the exact size, quads on quad meshes and its own switches. They are gone from the menu. Classic and 2000s have no such button, so there they stay in the menu.
+- The drop-down stays open while a slider is dragged past its edge or a value is typed.
+- Touch: a tap in the drop-down no longer counts as a tap outside the top bar, which closed both before the setting could change.
+- DOS: the Low and High labels fit inside the frame.
+
 ## 2026-12-24 — Limb: round limbs that follow the hand
 - The tip turns to face the pull, so a limb stays round when it is pulled sideways or through a curve. It used to slide without turning, which left a flat ribbon.
 - Only what is still near the tip keeps coming; the shaft stays where the hand laid it. Limbs come out more like tubes and less like straight cones.
