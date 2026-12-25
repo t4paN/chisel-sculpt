@@ -2,6 +2,9 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-25 — Retopo: faces stay visible up close
+- Orthographic view: zoomed in close, the sculpt covered the retopo faces nearest to you.
+
 ## 2026-12-25 — Retopo: even spacing in lasso grids
 - The ring of quads round a lasso grid now evens out together with the grid inside it. On a lopsided lasso it stayed wide and squeezed the rows next to it.
 

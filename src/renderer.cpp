@@ -657,7 +657,9 @@ void main() {
 // Overlay wire: the debug ribbon, but each segment pulled from a per-frame buffer of
 // 10 floats (a xyz, b xyz, rgba bits, width px, pull, spare). The pull moves only the
 // depth: the point is drawn where it is and depth-tested as if `pull` world units
-// nearer the eye (never past a tenth of its own depth, so it can't cross the eye).
+// nearer the eye. In perspective never past a tenth of its own depth, so it can't cross
+// the eye; ortho has no eye to cross, and zoomed in, the sculpt reaches past z = 0, where
+// that limit held the point back behind the sculpt.
 static const char* ov_line_vert_src =
 "#version 430 core\n"
 "layout(std430, binding = 0) readonly buffer SegIn { float seg[]; };\n"
@@ -666,6 +668,7 @@ R"(
 out vec4 vCol;
 out float vLat;
 out float vHw;
+float lifted(float z, float pull) { return uProj[3][3] > 0.5 ? z + pull : min(z + pull, z * 0.1); }
 void main() {
     uint vid = uint(gl_VertexID);
     uint e = vid / 6u;
@@ -676,8 +679,8 @@ void main() {
     float pull = seg[s+8u];
     float hw = seg[s+7u] * 0.5 + 0.5;
     vec4 ca = uProj * va, cb = uProj * vb;
-    vec4 pa = uProj * vec4(va.xy, min(va.z + pull, va.z * 0.1), 1.0);
-    vec4 pb = uProj * vec4(vb.xy, min(vb.z + pull, vb.z * 0.1), 1.0);
+    vec4 pa = uProj * vec4(va.xy, lifted(va.z, pull), 1.0);
+    vec4 pb = uProj * vec4(vb.xy, lifted(vb.z, pull), 1.0);
     vec2 sa = (ca.xy / ca.w * 0.5 + 0.5) * uViewport;
     vec2 sb = (cb.xy / cb.w * 0.5 + 0.5) * uViewport;
     vec2 d  = sb - sa;
@@ -717,11 +720,12 @@ static const char* ov_tri_vert_src =
 DEBUG_PARAMS_BLOCK
 R"(
 out vec4 vCol;
+float lifted(float z, float pull) { return uProj[3][3] > 0.5 ? z + pull : min(z + pull, z * 0.1); }
 void main() {
     uint s = uint(gl_VertexID) * 5u;
     vec4 v = uView * vec4(tv[s], tv[s+1u], tv[s+2u], 1.0);
     vec4 c = uProj * v;
-    vec4 p = uProj * vec4(v.xy, min(v.z + tv[s+4u], v.z * 0.1), 1.0);
+    vec4 p = uProj * vec4(v.xy, lifted(v.z, tv[s+4u]), 1.0);
     gl_Position = vec4(c.xy, max(p.z / p.w, -0.9999) * c.w, c.w);
     vCol = unpackUnorm4x8(floatBitsToUint(tv[s+3u]));
 }
@@ -1487,6 +1491,11 @@ struct VSOut {
     @location(1) lat: f32,
     @location(2) hw: f32,
 };
+fn lifted(z: f32, pull: f32) -> f32 {
+    let ortho = P.proj[3][3] > 0.5;
+    if (ortho) { return z + pull; }
+    return min(z + pull, z * 0.1);
+}
 @vertex
 fn vs_main(@builtin(vertex_index) vid: u32) -> VSOut {
     let e = vid / 6u;
@@ -1498,8 +1507,8 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VSOut {
     let hw = seg[s+7u] * 0.5 + 0.5;
     let ca = P.proj * va;
     let cb = P.proj * vb;
-    let pa = P.proj * vec4<f32>(va.xy, min(va.z + pull, va.z * 0.1), 1.0);
-    let pb = P.proj * vec4<f32>(vb.xy, min(vb.z + pull, vb.z * 0.1), 1.0);
+    let pa = P.proj * vec4<f32>(va.xy, lifted(va.z, pull), 1.0);
+    let pb = P.proj * vec4<f32>(vb.xy, lifted(vb.z, pull), 1.0);
     let sa = (ca.xy / ca.w * 0.5 + vec2<f32>(0.5)) * P.viewport;
     let sb = (cb.xy / cb.w * 0.5 + vec2<f32>(0.5)) * P.viewport;
     let d  = sb - sa;
@@ -1537,12 +1546,17 @@ struct Params {
 @group(0) @binding(63) var<uniform> P: Params;
 @group(0) @binding(0) var<storage, read> tv: array<f32>;
 struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) col: vec4<f32> };
+fn lifted(z: f32, pull: f32) -> f32 {
+    let ortho = P.proj[3][3] > 0.5;
+    if (ortho) { return z + pull; }
+    return min(z + pull, z * 0.1);
+}
 @vertex
 fn vs_main(@builtin(vertex_index) vid: u32) -> VSOut {
     let s = vid * 5u;
     let v = P.view * vec4<f32>(tv[s], tv[s+1u], tv[s+2u], 1.0);
     let c = P.proj * v;
-    let p = P.proj * vec4<f32>(v.xy, min(v.z + tv[s+4u], v.z * 0.1), 1.0);
+    let p = P.proj * vec4<f32>(v.xy, lifted(v.z, tv[s+4u]), 1.0);
     var o: VSOut;
     o.pos = vec4<f32>(c.xy, max(p.z / p.w, 0.0001) * c.w, c.w);
     o.col = unpack4x8unorm(bitcast<u32>(tv[s+3u]));
