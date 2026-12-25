@@ -2,6 +2,23 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-26 — Retopo: Draw shows the quad it would lay
+- The ring is now a quad on the surface at your brush size, turned the way your hand moves, with a short trail behind it. While you draw a strip, you see it cut into quads.
+- Against a loop, the quad sits on the edge and points out into open space.
+- Hovering lights only edges a strip can start from, and edges facing you win over ones seen from the side.
+
+## 2026-12-26 — Retopo: bridges and strips join up
+- With mirror on, a line that reaches the middle joins the mirror edge. The side you start on is copied exactly to the other, with an edge down the middle unless it follows a neighbour with an odd count.
+- A bridge beside another one shares its side; they used to leave a thin hole between them. A line from one edge to another is always a bridge, however close it runs to the last one.
+- A strip drawn up into a narrow corner closes it with a triangle, and an end no longer hooks onto an edge facing away from it.
+- Whether a strip's side joins no longer depends on Density.
+
+## 2026-12-26 — Retopo: loops pulled into a hole stay even
+- Extruding inward takes small, equal steps and stops where the surface falls away. An eye loop used to land at the back of the socket, tangled.
+
+## 2026-12-26 — Retopo: welded islands become one
+- Islands that share corners join on their own, in older files too. A new strip keeps its sliders until you pick or draw something else.
+
 ## 2026-12-25 — Retopo: extruding a loop over a curve
 - Extrude measures the drag along the surface. Pulling a loop out of an eye socket and over the brow was refused as too short, because only the part straight out from the loop counted.
 - A drag that really is too short says so, instead of asking to draw outward.

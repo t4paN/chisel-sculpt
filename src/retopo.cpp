@@ -938,6 +938,8 @@ bool half_stroke(const RetopoStroke& s, RetopoStroke& out, bool& seam0, bool& se
 bool alive(const RetopoMesh& rm, uint32_t i) { return rm.nb_off[i + 1] > rm.nb_off[i]; }
 bool on_border(const RetopoMesh& rm, uint32_t i) { return rm.border_nb[i * 2] != ~0u; }
 
+void faces_with_side(const RetopoMesh& rm, uint32_t a, uint32_t b, std::vector<uint32_t>& out);   // Erase, below
+
 // Distance from p to the nearest face not owned by `owner`; its owner in `who`.
 float dist_to_others(const RetopoMesh& rm, uint32_t owner, Vec3 p, uint32_t& who) {
     float best = 1e30f;
@@ -959,9 +961,11 @@ float dist_to_others(const RetopoMesh& rm, uint32_t owner, Vec3 p, uint32_t& who
 // island's run of edge vertices that lines up best with it: shared vertices, shared
 // edges, no T-junction. The island keeps its shape; the strip's last row stretches to
 // meet it. `end` 0 = the first spoke, 1 = the last; i0/i1 step in past what's cut.
-// rm's topology must be current.
+// rm's topology must be current. Refused because the edge there runs along the strip or faces away, the
+// rows cut are put back for join_side to use, and counted in `back`.
 bool join_end(RetopoMesh& rm, const Grid& G, int end, uint32_t owner, int& i0, int& i1,
-              std::vector<uint32_t>& idx) {
+              std::vector<uint32_t>& idx, int& back) {
+    const int was0 = i0, was1 = i1;
     const int W = G.W, dir = end == 0 ? 1 : -1;
     int ie = end == 0 ? i0 : i1;
     const float along = (G.centre(ie + dir) - G.centre(ie)).length();
@@ -1034,7 +1038,27 @@ bool join_end(RetopoMesh& rm, const Grid& G, int end, uint32_t owner, int& i0, i
         const Vec3 run = rm.v[chain[best_s + W - 1]] - rm.v[chain[best_s]];
         const Vec3 spoke = G.v[(size_t)ie * W + W - 1] - G.v[(size_t)ie * W];
         const float lr = run.length(), ls = spoke.length();
-        if (lr > 1e-9f && ls > 1e-9f && std::fabs(run.dot(spoke)) < kParallelCos * lr * ls) return false;
+        // Nor one facing the way the strip is heading: drawn down beside an island and let go
+        // near its foot, the end hooked round onto the foot's edge.
+        std::vector<uint32_t> fs, c;
+        const uint32_t ra = chain[best_s], rb = chain[best_s + 1];
+        faces_with_side(rm, ra, rb, fs);
+        bool away = false;
+        if (!fs.empty()) {
+            const int n = face_corners(rm, fs[0], c);
+            Vec3 mid(0, 0, 0);
+            for (int k = 0; k < n; k++) mid = mid + rm.v[c[k]] * (1.0f / (float)n);
+            const Vec3 e = (rm.v[rb] - rm.v[ra]).normalized();
+            Vec3 out = (rm.v[ra] + rm.v[rb]) * 0.5f - mid;
+            out = out - e * out.dot(e);
+            away = out.dot(G.centre(ie) - G.centre(ie + dir)) > 0.0f;
+        }
+        if (away || (lr > 1e-9f && ls > 1e-9f && std::fabs(run.dot(spoke)) < kParallelCos * lr * ls)) {
+            back = end == 0 ? i0 - was0 : was1 - i1;
+            i0 = was0;
+            i1 = was1;
+            return false;
+        }
     }
     for (int j = 0; j < W; j++)
         idx[(size_t)ie * W + j] = chain[best_s + (best_rev ? W - 1 - j : j)];
@@ -1096,8 +1120,9 @@ void even_out_rows(const RetopoMesh& rm, const SnapGrid& g, Grid& G, int i0, int
 // (the user's "parallel strips magnetise", 2026-10-24). One side per strip: zipping
 // both would need the two islands' vertex counts to agree. Returns the island vertices
 // taken; rm's topology must be current.
+struct Zip { int a = -1, b = -1, s = 0; uint32_t first = ~0u, second = ~0u, last = ~0u, before_last = ~0u; };
 int join_side(RetopoMesh& rm, const SnapGrid& g, Grid& G, uint32_t owner, int i0, int& i1,
-              std::vector<uint32_t>& idx, bool pin0, bool pin1) {
+              std::vector<uint32_t>& idx, bool pin0, bool pin1, Zip& zip) {
     const int W = G.W, Q = W - 1;
     if (G.closed || Q < 1 || i1 - i0 < 1) return 0;
     std::vector<uint32_t> border;
@@ -1107,7 +1132,9 @@ int join_side(RetopoMesh& rm, const SnapGrid& g, Grid& G, uint32_t owner, int i0
     if (border.empty()) return 0;
 
     // Per side, each spoke's side vertex: the island edge vertex within reach (3/4 of
-    // the strip's own quad there, across or along, whichever is bigger), if any. The
+    // the strip's own quad there, across or along, whichever is bigger), if any, or the
+    // nearer end of an edge within reach that the side runs along: measured to vertices
+    // alone, a side half-way down a long edge let go of it at one density and not the next. The
     // longest unbroken run on one island wins, either side.
     int best_s = -1, best_a = 0, best_b = -1;
     std::vector<uint32_t> near((size_t)G.n), best_near;
@@ -1130,6 +1157,19 @@ int join_side(RetopoMesh& rm, const SnapGrid& g, Grid& G, uint32_t owner, int i0
                 const Vec3 d = rm.v[b] - p;
                 if (d.dot(d) < bd) { bd = d.dot(d); near[i] = b; }
             }
+            if (pinned) continue;
+            const Vec3 way = G.v[(size_t)std::min(i1, i + 1) * W + s] - G.v[(size_t)std::max(i0, i - 1) * W + s];
+            for (uint32_t b : border)
+                for (int k = 0; k < 2; k++) {
+                    const uint32_t c = rm.border_nb[b * 2 + k];
+                    if (c == ~0u || c < b) continue;   // each edge once
+                    const Vec3 e = rm.v[c] - rm.v[b];
+                    const float l2 = e.dot(e);
+                    if (l2 <= 0.0f || std::fabs(e.dot(way)) < kParallelCos * std::sqrt(l2) * way.length()) continue;
+                    const float u = std::max(0.0f, std::min(1.0f, (p - rm.v[b]).dot(e) / l2));
+                    const Vec3 d = rm.v[b] + e * u - p;
+                    if (d.dot(d) < bd) { bd = d.dot(d); near[i] = u < 0.5f ? b : c; }
+                }
         }
         for (int a = i0; a <= i1;) {
             if (near[a] == ~0u) { a++; continue; }
@@ -1223,7 +1263,43 @@ int join_side(RetopoMesh& rm, const SnapGrid& g, Grid& G, uint32_t owner, int i0
     std::printf("[retopo] zip: side %d, spokes %d..%d of %d onto %d island vertices\n", s, ra, rb, G.n, m);
     G.n += m - (rb - ra + 1);
     i1 += m - (rb - ra + 1);
+    zip = {ra, ra + m - 1, s, chain[0], chain[1], chain[m - 1], chain[m - 2]};
     return m;
+}
+
+// A zipped strip that starts (or ends) in a narrow corner, between the edge it lies along
+// and the next one round: the corner is closed with a triangle instead of left open. Its
+// tip is the outline vertex past the zip, taken when the line was drawn past the last
+// vertex it shares and the outline turns back sharply there. The strip's far rail ends on
+// the corner's other edge vertex when that's near. Returns the tip, ~0u = no such corner.
+uint32_t corner_tip(const RetopoMesh& rm, const Grid& G, const Zip& z, int end, Vec3 drawn, std::vector<uint32_t>& idx) {
+    if (z.a < 0 || G.W != 2) return ~0u;
+    const uint32_t a = end == 0 ? z.first : z.last, in = end == 0 ? z.second : z.before_last;
+    const uint32_t u = rm.border_nb[a * 2] == in ? rm.border_nb[a * 2 + 1] : rm.border_nb[a * 2];
+    if (u == ~0u || u == in) return ~0u;
+    const uint32_t w = rm.border_nb[u * 2] == a ? rm.border_nb[u * 2 + 1] : rm.border_nb[u * 2];
+    if (w == ~0u || w == a || w == in) return ~0u;
+    const Vec3 ua = rm.v[a] - rm.v[u], uw = rm.v[w] - rm.v[u];
+    const float la = ua.length(), lw = uw.length();
+    if (la < 1e-9f || lw < 1e-9f || ua.dot(uw) < 0.26f * la * lw) return ~0u;   // wider than ~75 degrees
+    if ((drawn - rm.v[a]).dot(ua) > -0.1f * la * la) return ~0u;                // not drawn up into it
+    const size_t f = (size_t)(end == 0 ? z.a : z.b) * G.W + (1 - z.s);
+    if (idx[f] != ~0u) return ~0u;
+    const float width = (G.v[f] - rm.v[a]).length();
+    if (la > 2.0f * width) return ~0u;
+    // The far rail ends by the corner's other vertex and takes it, or at least lies on that
+    // side of the edge: else it's not this corner.
+    if ((G.v[f] - rm.v[w]).length() < width) idx[f] = w;
+    else if (ua.cross(G.v[f] - rm.v[u]).dot(ua.cross(uw)) <= 0.0f) return ~0u;
+    return u;
+}
+
+// The triangle itself, wound against the quad beside it.
+void add_tip(RetopoMesh& rm, uint32_t u, uint32_t a, uint32_t f, uint32_t owner) {
+    uint32_t t[3] = {u, a, f};
+    if (has_side(rm, a, f)) std::swap(t[1], t[2]);
+    rm.add_face(t, 3, owner);
+    add_edge(rm, u, f, owner);
 }
 
 // Copy into dst the faces whose owner passes keep(), the vertices they use, and the
@@ -1377,16 +1453,25 @@ double retopo_build(RetopoState& st, const Mesh& m, bool mirror) {
                 if (nn.length() > 1e-6f) nn = nn.normalized();
             }
         }
+        Zip zip;
+        uint32_t tip[2] = {~0u, ~0u};
         if (!G.closed && !rm.faces.empty()) {
             dedupe_edges(rm);
             build_topology(rm);
             // Seam ends meet their twin, not an island.
             const int joins0 = joins, zips0 = zips;
-            if (!t.seam0) joins += join_end(rm, G, 0, t.s.id, i0, i1, idx);
-            if (!t.seam1) joins += join_end(rm, G, 1, t.s.id, i0, i1, idx);
+            int back0 = 0, back1 = 0;
+            const bool end0 = !t.seam0 && join_end(rm, G, 0, t.s.id, i0, i1, idx, back0);
+            const bool end1 = !t.seam1 && join_end(rm, G, 1, t.s.id, i0, i1, idx, back1);
+            joins += (int)end0 + (int)end1;
             // A half-mouth zips too (a strip across the seam drawn beside an island);
             // its seam spoke only onto the island's seam vertex, then flat on x = 0 again.
-            zips += join_side(rm, g, G, t.s.id, i0, i1, idx, t.seam0, t.seam1) > 0;
+            zips += join_side(rm, g, G, t.s.id, i0, i1, idx, t.seam0, t.seam1, zip) > 0;
+            // Rows put back for the side that it didn't take: they lie on the island, off they go.
+            if (back0 && zip.a != i0) i0 = std::min(i0 + back0, zip.a < 0 ? i1 : zip.a);
+            if (back1 && zip.b != i1) i1 = std::max(i1 - back1, zip.a < 0 ? i0 : zip.b);
+            if (!end0 && !t.seam0 && zip.a == i0) tip[0] = corner_tip(rm, G, zip, 0, t.s.pts.front(), idx);
+            if (!end1 && !t.seam1 && zip.b == i1) tip[1] = corner_tip(rm, G, zip, 1, t.s.pts.back(), idx);
             if (joins != joins0 || zips != zips0) even_out_rows(rm, g, G, i0, i1, idx, seam_j);
             for (int e = 0; e < 2; e++) {
                 if (!(e ? t.seam1 : t.seam0)) continue;
@@ -1398,6 +1483,16 @@ double retopo_build(RetopoState& st, const Mesh& m, bool mirror) {
         const uint32_t first_new = (uint32_t)rm.v.size();
         emit_grid(rm, G, i0, i1, idx, t.s.id);
         if (t.twin) emit_twin(rm, G, i0, i1, idx, first_new, t.s.id, t.seam0, t.seam1, seam_j);
+        for (int e = 0; e < 2; e++) {
+            if (tip[e] == ~0u) continue;
+            const size_t row = (size_t)(e ? i1 : i0) * G.W;
+            const uint32_t c[3] = {tip[e], idx[row + zip.s], idx[row + 1 - zip.s]};
+            add_tip(rm, c[0], c[1], c[2], t.s.id);
+            const uint32_t m[3] = {rm.mirror[c[0]], rm.mirror[c[1]], rm.mirror[c[2]]};
+            const bool twin = t.twin && m[0] != ~0u && m[1] != ~0u && m[2] != ~0u;
+            if (twin) add_tip(rm, m[0], m[1], m[2], t.s.id);
+            std::printf("[retopo] corner: a triangle closes the strip's %s%s\n", e ? "end" : "start", twin ? ", twin too" : "");
+        }
     }
     dedupe_edges(rm);
     st.built = !rm.faces.empty();
@@ -3183,7 +3278,7 @@ const char* retopo_dissolve(RetopoState& st, bool mirror, int& dissolved) {
 
 // ---- Alongside (Draw from an island, along its edge) -------------------------------
 
-bool retopo_alongside(RetopoState& st) {
+bool retopo_alongside(RetopoState& st, bool mirror) {
     const RetopoMesh& rm = st.result;
     RetopoStroke& L = st.live;
     const size_t np = L.pts.size();
@@ -3250,6 +3345,36 @@ bool retopo_alongside(RetopoState& st) {
                 total > 0.0f ? 100.0f * along / total : 0.0f, along >= kAlongsideShare * total ? ": a strip beside it" : "");
     if (along < kAlongsideShare * total) return false;
 
+    // It leaves one edge squarely and comes squarely into another (or, mirrored, carries on
+    // over the middle to its twin): a bridge, however close beside the last one it runs.
+    // Its long side joins the neighbour there.
+    auto square_on = [&](bool start, const Side* not_this) -> const Side* {
+        const Vec3 p = start ? L.pts.front() : L.pts.back();
+        const Side* best = nullptr;
+        float bd = 1e30f;
+        for (const Side& s : sides) {
+            if (&s == not_this) continue;
+            const float len = s.e.length();
+            const float u = len > 0.0f ? std::max(0.0f, std::min(1.0f, (p - s.a).dot(s.e) / (len * len))) : 0.0f;
+            const float d = (p - (s.a + s.e * u)).length();
+            if (d > 0.5f * len || d >= bd) continue;
+            // The way it goes there, over about an edge's length.
+            Vec3 q = p;
+            for (size_t k = 0; k < np && (q - p).length() < len; k++) q = L.pts[start ? k : np - 1 - k];
+            if ((q - p).length() < 1e-9f || (q - p).normalized().dot(s.out) < kParallelCos) continue;
+            bd = d;
+            best = &s;
+        }
+        return best;
+    };
+    if (const Side* from = square_on(true, nullptr)) {
+        const float x0 = (from->a + from->e * 0.5f).x, x1 = L.pts.back().x;
+        if ((mirror && x0 * x1 < 0.0f) || square_on(false, from)) {
+            std::printf("[retopo] alongside: but it goes from one edge to another: a bridge\n");
+            return false;
+        }
+    }
+
     // Slide it off: the band's near edge onto the island's (centre half a band out).
     // Points that strayed from the edge carry their neighbour's shift; a light smooth
     // keeps it from kinking where the nearest edge changes.
@@ -3272,6 +3397,7 @@ bool retopo_alongside(RetopoState& st) {
 namespace {
 // A fan piece per this much turned: a square corner takes two, round its turn.
 constexpr float kCornerFanDeg = 70.0f;
+constexpr float kCornerLooseDeg = 135.0f;
 
 // A line joined two islands: `gone` becomes part of `keep`, which is shown and the selection.
 void join_two(RetopoState& st, uint32_t keep, uint32_t gone) {
@@ -3356,7 +3482,8 @@ bool bridge_corner(RetopoState& st, const std::vector<Vec3>& pts, const std::vec
     auto turned = [&](Vec3 p) { float a = ang(p) * sgn; return a < 0.0f ? a + kTau : a; };
     const float sweep = turned(rm.v[o1]);
     const float deg = sweep * 360.0f / kTau;
-    if (deg < 15.0f || deg > 200.0f) return false;
+    // Turned well back past square, let go short of any edge: a strip growing out, not a fan.
+    if (deg < 15.0f || deg > (land ? 200.0f : kCornerLooseDeg)) return false;
     for (uint32_t f = 0; f < rm.face_count(); f++) {
         if (st.hidden(rm.face_owner[f])) continue;
         const int k = face_corners(rm, f, c);
@@ -3478,7 +3605,7 @@ bool bridge_corner(RetopoState& st, const std::vector<Vec3>& pts, const std::vec
 // ---- Bridge (Draw from an edited island) ------------------------------------------
 
 const char* retopo_bridge(RetopoState& st, const Mesh& m, const Camera& cam, int win_w, int win_h,
-                          uint32_t to_id, bool mirror) {
+                          uint32_t& to_id, bool mirror) {
     RetopoMesh& rm = st.result;
     const uint32_t from_id = st.bridge_from;
     const std::vector<Vec3>& pts = st.live.pts;
@@ -3570,6 +3697,40 @@ const char* retopo_bridge(RetopoState& st, const Mesh& m, const Camera& cam, int
     for (size_t i = (size_t)std::floor(out->s) + 1; (float)i < s_end && i < np; i++) line.push_back(pts[i]);
     line.push_back(in ? (rm.v[in->a] + rm.v[in->b]) * 0.5f : at(s_end));
 
+    // Mirror on, a line that reaches the middle carries on as its own reflection, onto the
+    // twin of the edge it left: one strip across, its own twin. The side it starts on is
+    // the one that counts, wherever past x = 0 it was let go.
+    if (mirror && rm.mirror.size() == nv) {
+        const uint32_t ma = rm.mirror[out->a], mb = rm.mirror[out->b];
+        const bool pair = ma < nv && mb < nv && ma != out->a && mb != out->b && ma != out->b
+                       && (rm.border_nb[ma * 2] == mb || rm.border_nb[ma * 2 + 1] == mb);
+        if (pair) {
+            const Vec3 far_mid = (rm.v[ma] + rm.v[mb]) * 0.5f;
+            const float w = (rm.v[out->a] - rm.v[out->b]).length();
+            size_t i = 1;
+            while (i < line.size() && line[i].x * line[0].x > 0.0f) i++;
+            std::vector<Vec3> half;
+            if (i < line.size()) {
+                half.assign(line.begin(), line.begin() + i);
+                const Vec3 a = line[i - 1], b = line[i];
+                half.push_back(a + (b - a) * (a.x / (a.x - b.x)));
+            } else if (!in && std::fabs(line.back().x) < 0.25f * w) {
+                half = line;   // let go a hair short of the middle
+            }
+            uint32_t owner = 0;
+            for (size_t e = 0; e + 1 < rm.edges.size() && !owner; e += 2)
+                if (edge_key(rm.edges[e], rm.edges[e + 1]) == edge_key(ma, mb)) owner = rm.edge_owner[e / 2];
+            if (half.size() >= 2 && owner && !st.locked(owner)) {
+                half.back().x = 0.0f;
+                line = half;
+                for (size_t k = half.size() - 1; k-- > 0;) line.push_back({-half[k].x, half[k].y, half[k].z});
+                line.back() = far_mid;
+                beside = {ma, mb, owner, (float)(np - 1)};
+                in = &beside;
+                to_id = owner;
+            }
+        }
+    }
     // Mirror on, a line run down the seam (seam_line, reach = the strip's width) is forced
     // onto it. Off an edge across the seam: centred on x = 0, its own twin (seam 1). Off an
     // edge with one end on the seam: that end's rail runs down x = 0 and the far side gets
@@ -3630,7 +3791,7 @@ const char* retopo_bridge(RetopoState& st, const Mesh& m, const Camera& cam, int
     };
     float q = face_size_at(out->a, out->b);
     if (in) q = 0.5f * (q + face_size_at(in->a, in->b));
-    const int n = std::max(1, (int)std::lround(len / std::max(q, 1e-6f)));
+    int n = std::max(1, (int)std::lround(len / std::max(q, 1e-6f)));
 
     // Which end vertex is on the line's left: the side = normal x heading.
     auto left_first = [&](uint32_t a, uint32_t b, Vec3 heading) {
@@ -3653,6 +3814,66 @@ const char* retopo_bridge(RetopoState& st, const Mesh& m, const Camera& cam, int
     const float wB = in ? (rm.v[LB] - rm.v[RB]).length() : wA;
     const Vec3 dA = (rm.v[LA] - rm.v[RA]).normalized();
     const Vec3 dB = in ? (rm.v[LB] - rm.v[RB]).normalized() : dA;
+
+    // Onto its own twin: an even count, so a spoke lies on x = 0 and no quad straddles it.
+    const bool onto_twin = in && mirror && rm.mirror.size() == nv && rm.mirror[LA] == LB && rm.mirror[RA] == RB;
+    if (onto_twin) n = 2 * std::max(1, (int)std::lround(0.5f * len / std::max(q, 1e-6f)));
+
+    // A side that runs right beside the outline between the two edges' ends (a second
+    // bridge next to a first) takes that outline's vertices, and its count: left to its own
+    // spokes it lay a hair off, a slit open from end to end. Beside = every vertex of it
+    // within a strip's width of the line, so at most half a width off the side.
+    std::vector<uint32_t> zip[2];   // per side (L, R): the outline from A to B, or empty
+    if (in && !seam) {
+        float best_off = 1e30f;
+        for (int k = 0; k < 2; k++) {
+            const uint32_t a = k ? RA : LA, b = k ? RB : LB, a2 = k ? LA : RA, b2 = k ? LB : RB;
+            if (a == b) continue;
+            std::vector<uint32_t> ch{a};
+            uint32_t prev = a2, cur = a;
+            bool ok = rm.border_nb[a * 2] == a2 || rm.border_nb[a * 2 + 1] == a2;
+            float off = 0.0f, run = 0.0f;
+            while (ok && cur != b) {
+                const uint32_t nx = rm.border_nb[cur * 2] == prev ? rm.border_nb[cur * 2 + 1] : rm.border_nb[cur * 2];
+                ok = nx != ~0u && nx != a && nx != a2 && nx != b2 && ch.size() <= 64 && !st.locked(rm.v_owner[nx]);
+                if (!ok) break;
+                run += (rm.v[nx] - rm.v[cur]).length();
+                prev = cur;
+                cur = nx;
+                ch.push_back(nx);
+                if (nx == b) break;
+                float d = 1e30f, at_d = 0.0f;
+                for (size_t i = 1; i < line.size(); i++) {
+                    const Vec3 e = line[i] - line[i - 1];
+                    const float l2 = e.dot(e);
+                    const float u = l2 > 0.0f ? std::max(0.0f, std::min(1.0f, (rm.v[nx] - line[i - 1]).dot(e) / l2)) : 0.0f;
+                    const float di = (rm.v[nx] - (line[i - 1] + e * u)).length();
+                    if (di < d) { d = di; at_d = arc[i - 1] + u * (arc[i] - arc[i - 1]); }
+                }
+                const float w = wA + (wB - wA) * at_d / std::max(len, 1e-9f);
+                off = std::max(off, d / std::max(w, 1e-9f));
+                ok = d < w && d > 0.2f * w && (!mirror || rm.mirror.size() != nv || rm.mirror[nx] != ~0u);
+            }
+            ok = ok && ch.size() >= 3 && run < 2.0f * len;
+            for (size_t i = 0; ok && onto_twin && i < ch.size(); i++) ok = rm.mirror[ch[i]] == ch[ch.size() - 1 - i];
+            if (!ok) continue;
+            if (!zip[0].empty() && zip[0].size() != ch.size()) {   // counts that differ: the nearer side
+                if (off >= best_off) continue;
+                zip[0].clear();
+            }
+            best_off = off;
+            zip[k] = ch;
+        }
+        for (const auto& z : zip) if (!z.empty()) n = (int)z.size() - 1;
+    }
+    // How far along the line each spoke sits: even steps, or as the joined outline's go.
+    std::vector<float> at_len(n + 1);
+    for (int i = 0; i <= n; i++) at_len[i] = len * (float)i / (float)n;
+    if (const std::vector<uint32_t>& z = zip[0].empty() ? zip[1] : zip[0]; !z.empty()) {
+        float run = 0.0f;
+        for (int i = 1; i <= n; i++) at_len[i] = run += (rm.v[z[i]] - rm.v[z[i - 1]]).length();
+        for (float& d : at_len) d *= len / std::max(run, 1e-9f);
+    }
 
     // The snap grid, over the islands and the line (a loose strip can run past them).
     SnapGrid g;
@@ -3688,10 +3909,9 @@ const char* retopo_bridge(RetopoState& st, const Mesh& m, const Camera& cam, int
     L[0] = LA; R[0] = RA;
     if (in) { L[n] = LB; R[n] = RB; }
     const uint32_t first_new = (uint32_t)rm.v.size();
-    const float step = len / (float)n;
     for (int i = 1; i <= n; i++) {
         if (i == n && in) break;
-        const float f = (float)i / (float)n;
+        const float f = at_len[i] / len, step = at_len[i] - at_len[i - 1];
         Vec3 nn;
         const Vec3 cen = snap(along(f * len), nn);
         const Vec3 tan = (along(std::min(len, (f + 0.5f / n) * len)) - along(std::max(0.0f, (f - 0.5f / n) * len))).normalized();
@@ -3718,11 +3938,13 @@ const char* retopo_bridge(RetopoState& st, const Mesh& m, const Camera& cam, int
         // Whatever picked the sides, the rails must not cross: a spoke whose ends sit
         // nearer the other rail's last vertex is a bow-tie waiting to happen. Swap it.
         const Vec3 pl = rm.v[L[i - 1]], pr = rm.v[R[i - 1]];
-        if ((sp[1] - pl).length() + (sp[0] - pr).length() < (sp[0] - pl).length() + (sp[1] - pr).length()) {
+        const bool zipped = !zip[0].empty() || !zip[1].empty();
+        if (!zipped && (sp[1] - pl).length() + (sp[0] - pr).length() < (sp[0] - pl).length() + (sp[1] - pr).length()) {
             std::swap(sp[0], sp[1]);
             std::swap(sn[0], sn[1]);
         }
         for (int k = 0; k < 2; k++) {
+            if (!zip[k].empty()) { (k ? R : L)[i] = zip[k][i]; continue; }
             rm.v.push_back(sp[k]);
             rm.n.push_back(sn[k]);
             rm.v_owner.push_back(keep);
@@ -3731,7 +3953,7 @@ const char* retopo_bridge(RetopoState& st, const Mesh& m, const Camera& cam, int
         }
     }
     // The landing edge's ends too: picked by heading, kept only if the rails don't cross.
-    if (in) {
+    if (in && zip[0].empty() && zip[1].empty()) {
         const Vec3 pl = rm.v[L[n - 1]], pr = rm.v[R[n - 1]];
         if ((rm.v[R[n]] - pl).length() + (rm.v[L[n]] - pr).length()
             < (rm.v[L[n]] - pl).length() + (rm.v[R[n]] - pr).length())
@@ -3747,8 +3969,8 @@ const char* retopo_bridge(RetopoState& st, const Mesh& m, const Camera& cam, int
     const uint32_t first_face = rm.face_count();
     for (int i = 0; i < n; i++) { uint32_t qd[4]; quad(i, qd); rm.add_face(qd, 4, keep); }
 
-    // Mirror. A bridge from an island to its own twin is its own twin: spoke i pairs with
-    // spoke n - i, evened out across the seam. Otherwise, with both ends twinned and the
+    // Mirror. A bridge from an island to its own twin is its own twin: spoke n - i is spoke
+    // i's exact reflection, the side the line started on copied over. Otherwise, with both ends twinned and the
     // line on one side, it gets a twin bridge, reflected vertex by vertex. One forced onto
     // the seam (above) is its own twin spoke by spoke, or gets a twin sharing its seam rail.
     int twin = 0;
@@ -3789,9 +4011,15 @@ const char* retopo_bridge(RetopoState& st, const Mesh& m, const Camera& cam, int
                 for (int k = 0; k < 2; k++) {
                     const uint32_t x = (k ? R : L)[i];
                     const uint32_t y = same_rail ? (k ? R : L)[j] : (k ? L : R)[j];
-                    if (x == y) { rm.v[x].x = 0.0f; rm.mirror[x] = x; continue; }
-                    const Vec3 mid = (rm.v[x] + refl(rm.v[y])) * 0.5f;
-                    rm.v[x] = mid; rm.v[y] = refl(mid);
+                    if (x < first_new || y < first_new) continue;   // a joined outline's, paired already
+                    if (x == y) {
+                        rm.v[x].x = 0.0f;
+                        rm.n[x].x = 0.0f;
+                        if (rm.n[x].length() > 1e-6f) rm.n[x] = rm.n[x].normalized();
+                        rm.mirror[x] = x;
+                        continue;
+                    }
+                    rm.v[y] = refl(rm.v[x]);
                     rm.n[y] = refl(rm.n[x]);
                     rm.mirror[x] = y; rm.mirror[y] = x;
                 }
@@ -3824,15 +4052,18 @@ const char* retopo_bridge(RetopoState& st, const Mesh& m, const Camera& cam, int
     }
     if (twin) no_twin = nullptr;
 
+    int sides = 0;
+    for (const auto& z : zip) sides += !z.empty();
     settle();
     // One piece now: the islands it joins are one island (the oldest keeps its name).
     if (to_id && to_id != from_id) {
         join_two(st, keep, keep == from_id ? to_id : from_id);
     }
     rebuild_edges(rm);
-    std::printf("[retopo] bridge: %s, %d quads (step %.3f, width %.3f -> %.3f)%s%s%s%s\n",
+    std::printf("[retopo] bridge: %s, %d quads (step %.3f, width %.3f -> %.3f)%s%s%s%s%s\n",
                 to_id ? (to_id == from_id ? "within one island" : "two islands joined") : "loose strip",
-                n, q, wA, wB, twin == 1 ? ", its own twin" : twin == 2 ? ", twin built" : "",
+                n, q, wA, wB, sides == 2 ? ", joined along both sides" : sides ? ", joined along one side" : "",
+                twin == 1 ? ", its own twin" : twin == 2 ? ", twin built" : "",
                 seam ? ", forced onto the seam" : "", no_twin ? ", " : "", no_twin ? no_twin : "");
     return nullptr;
 }
@@ -3888,6 +4119,81 @@ uint32_t retopo_loop_point(const RetopoState& st, const Camera& cam, int win_w, 
             if (edge_key(rm.edges[k], rm.edges[k + 1]) == edge_key(a, b)) owner = rm.edge_owner[k / 2];
     }
     return owner;
+}
+
+// Between two samples, this much deeper than across is a fall to something behind.
+constexpr float kExtrudeFall = 6.0f;
+// Growing into a hole: the loop closes at this rate or faster (a flat round hole is -2 pi, a
+// tube 0), each new side (and the gap across) keeps this much of the one before it, and the step can
+// shrink to this; rows after the first stop sooner, rather than bunch up in the middle.
+constexpr float kHoleCloses = -1.0f, kHoleKeep = 0.35f, kHoleTimid = 0.3f, kHoleStop = 0.6f;
+
+// One row into a hole, all or nothing: every vertex goes `step` from the one it grows from,
+// so the row is even all round, in a direction shared with its neighbours (a short side
+// ties them harder), so they can't cross. own = how hard each holds to straight out: where
+// a side would bunch up, turn back or jump to the wall opposite, the vertices round it
+// loosen and lean, the rest stay square. False = no lean fits: try a shorter step.
+template <class Snap>
+bool hole_row(const std::vector<Vec3>& P, const std::vector<Vec3>& N, const std::vector<Vec3>& out, float step,
+              Snap&& snap, std::vector<Vec3>& Q, std::vector<Vec3>& QN) {
+    const int n = (int)P.size();
+    std::vector<Vec3> d, d2(n);
+    std::vector<float> w(n), own(n, 4.0f);   // w: side k, from k to k + 1
+    for (int k = 0; k < n; k++) w[k] = 1.0f / std::max(1e-9f, (P[(k + 1) % n] - P[k]).length() / step);
+    for (int go = 0; go < 16; go++) {
+        d = out;
+        Q.assign(n, Vec3(0, 0, 0));
+        QN.assign(n, Vec3(0, 0, 0));
+        for (int pass = 0; pass < 12; pass++) {
+            for (int k = 0; k < n; k++) {
+                const int a = (k + n - 1) % n, b = (k + 1) % n;
+                const Vec3 v = d[k] + d[a] * w[a] + d[b] * w[k] + out[k] * own[k];
+                d2[k] = v.length() > 1e-6f ? v.normalized() : d[k];
+            }
+            for (int k = 0; k < n; k++) {
+                // Onto the surface, and back out to the step.
+                Vec3 nn;
+                Q[k] = snap(P[k] + d2[k] * step, nn);
+                if (nn.dot(N[k]) < -0.3f) nn = Vec3(0, 0, 0);   // the wall opposite: not this one's
+                else if ((Q[k] - P[k]).length() > 0.3f * step) d2[k] = (Q[k] - P[k]).normalized();
+                QN[k] = nn;
+            }
+            d.swap(d2);
+        }
+        std::vector<uint8_t> bad(n, 0);
+        bool ok = true;
+        for (int k = 0; k < n; k++) {
+            const int b = (k + 1) % n;
+            const Vec3 e = P[b] - P[k], q = Q[b] - Q[k];
+            const float l = (Q[k] - P[k]).length();
+            const bool side = q.dot(e) < kHoleKeep * e.dot(e);
+            if (side || QN[k].length() < 0.5f || l < 0.8f * step || l > 1.2f * step) {
+                bad[k] = 1;
+                if (side) bad[b] = 1;
+                ok = false;
+            }
+            // A folded quad.
+            const Vec3 c[4] = {P[k], P[b], Q[b], Q[k]};
+            Vec3 nn(0, 0, 0);
+            for (int i = 0; i < 4; i++) nn = nn + (c[i] - c[0]).cross(c[(i + 1) % 4] - c[0]);
+            for (int i = 0; i < 4; i++)
+                if ((c[(i + 1) % 4] - c[i]).cross(c[(i + 2) % 4] - c[(i + 1) % 4]).dot(nn) < 0.0f) { bad[k] = bad[b] = 1; ok = false; }
+            // The far side of a narrow hole, met or passed.
+            for (int j = k + 2; j < n; j++) {
+                const Vec3 D = P[j] - P[k];
+                if (D.dot(D) > 16.0f * step * step || (Q[j] - Q[k]).dot(D) >= kHoleKeep * D.dot(D)) continue;
+                bad[k] = bad[j] = 1;
+                ok = false;
+            }
+        }
+        if (ok) return true;
+        for (int k = 0; k < n; k++) {
+            if (!bad[k]) continue;
+            own[k] *= 0.3f;
+            for (int o : {(k + n - 1) % n, (k + 1) % n}) own[o] *= 0.6f;
+        }
+    }
+    return false;
 }
 
 const char* retopo_extrude(RetopoState& st, const Mesh& m, const Camera& cam, int win_w, int win_h,
@@ -4007,19 +4313,31 @@ const char* retopo_extrude(RetopoState& st, const Mesh& m, const Camera& cam, in
     const float side = (rm.n[at(k0)] + rm.n[at(k0 + 1)]).cross(run).dot(out_e[k0]) < 0.0f ? -1.0f : 1.0f;
     float dist = (line.front() - base).dot(out_e[k0]);
     Vec3 away = out_e[k0];
-    for (size_t i = 1; i < line.size(); i++) {
+    const Vec3 view = cam.get_view_direction();
+    bool fell = false;
+    for (size_t i = 1; i < line.size() && !fell; i++) {
+        // Off the edge of what it was on (an eyelid, onto the back of the socket): the drag
+        // ends there. The fall itself counted as distance and grew rows to match.
+        const Vec3 d = line[i] - line[i - 1];
+        const float deep = std::fabs(d.dot(view)), across = (d - view * d.dot(view)).length();
+        if (deep > 0.5f * edge && deep > kExtrudeFall * across) { fell = true; break; }
         if (st.live.nrm.size() == line.size()) {
             const Vec3 o = (st.live.nrm[i - 1] + st.live.nrm[i]).normalized().cross(run) * side;
             if (o.length() > 0.2f) away = o.normalized();   // else the surface faces along the edge: as before
         }
         dist += (line[i] - line[i - 1]).dot(away);
     }
+    if (fell) dist = std::max(dist, 0.5f * edge);   // drawn right off its edge: meant, all the same
     if (dist < 0.25f * edge) {
         std::printf("[retopo] extrude: no, %.3f out (edge %.3f, needs a quarter)\n", dist, edge);
         return dist > 0.0f ? "Draw a bit further out from the loop" : "Draw outward, away from the faces the loop borders";
     }
-    const int rows = std::max(1, (int)std::lround(dist / std::max(1e-9f, edge)));
-    const float step = dist / (float)rows;
+    int rows = std::max(1, (int)std::lround(dist / std::max(1e-9f, edge)));
+    float step = dist / (float)rows;
+    // Into a hole? How fast the loop's length changes as it grows.
+    float closes = 0.0f;
+    for (int k = 0; k < ne; k++) closes += (out[closed ? (k + 1) % n : k + 1] - out[k]).dot((rm.v[at(k + 1)] - rm.v[at(k)]).normalized());
+    const bool hole = closed && closes < kHoleCloses;
 
     // Snap grid over the loop and as far out as it grows.
     SnapGrid g;
@@ -4080,8 +4398,29 @@ const char* retopo_extrude(RetopoState& st, const Mesh& m, const Camera& cam, in
     }
     const uint32_t first_new = (uint32_t)rm.v.size(), first_face = rm.face_count();
     std::vector<uint32_t> prev(C), cur(n);
+    std::vector<Vec3> hp(n), hn(n), hq, hqn;
+    float first_step = step;
     for (int r = 0; r < rows; r++) {
-        for (int k = 0; k < n; k++) {
+        bool laid = false;
+        if (hole) {
+            for (int k = 0; k < n; k++) { hp[k] = rm.v[prev[k]]; hn[k] = rm.n[prev[k]]; }
+            float s = step;
+            const float least = r ? kHoleStop * first_step : kHoleTimid * step;
+            for (; !laid && s >= least; s *= 0.8f) laid = hole_row(hp, hn, out, s, snap, hq, hqn);
+            if (!laid && r > 0) { rows = r; break; }   // no room left: what fits is what it gets
+            if (laid) step = s / 0.8f;                 // the rows after it no longer than this one
+            else { rows = 1; step *= kHoleTimid; }      // nothing fits clean: one short row, as it falls
+            if (!r) first_step = step;
+        }
+        for (int k = 0; k < n && laid; k++) {
+            out[k] = (hq[k] - hp[k]).normalized();
+            rm.v.push_back(hq[k]);
+            rm.n.push_back(hqn[k]);
+            rm.v_owner.push_back(owner);
+            rm.mirror.push_back(~0u);
+            cur[k] = (uint32_t)rm.v.size() - 1;
+        }
+        for (int k = 0; k < n && !laid; k++) {
             // Walked across the surface: out a step, onto it, stretched back to the step.
             const Vec3 p = rm.v[prev[k]];
             Vec3 dir = out[k] - rm.n[prev[k]] * out[k].dot(rm.n[prev[k]]);
@@ -4159,8 +4498,9 @@ const char* retopo_extrude(RetopoState& st, const Mesh& m, const Camera& cam, in
             st.loop_edges.push_back((*L)[k]);
             st.loop_edges.push_back((*L)[(k + 1) % L->size()]);
         }
-    std::printf("[retopo] extrude: %s loop of %d verts, %d row(s) of %.3f (edge %.3f)%s\n",
-                closed ? "closed" : "open", n, rows, step, edge,
+    std::printf("[retopo] extrude: %s loop of %d verts, %d row(s) of %.3f (edge %.3f)%s%s%s\n",
+                closed ? "closed" : "open", n, rows, step, edge, hole ? ", into a hole" : "",
+                fell ? ", the line fell off its edge" : "",
                 self ? ", its own twin" : twinned ? ", twin too" : "");
     return nullptr;
 }
@@ -4201,6 +4541,52 @@ void join_round(RetopoState& st, std::vector<uint32_t>& touched) {
     if (RetopoStroke* k = st.find(keep)) { k->visible |= vis; k->selected |= sel; }
 }
 
+}  // namespace
+
+// Islands welded together are one island: the wire is one piece, so a click on any part of
+// it takes the lot. A strip still on its sliders keeps them while it's selected (it was
+// just drawn); let go of, it joins the edited island it's welded to. Strips welded only to
+// each other stay as they are: they're all still a sketch.
+int retopo_join_welded(RetopoState& st) {
+    RetopoMesh& rm = st.result;
+    if (!st.built || st.strokes.size() < 2) return 0;
+    static std::vector<uint32_t> up, first;
+    static std::vector<uint8_t> kind;   // per id: 1 = may join, 2 = and it's edited
+    up.resize(st.next_id);
+    kind.assign(st.next_id, 0);
+    for (uint32_t i = 0; i < st.next_id; i++) up[i] = i;
+    for (const RetopoStroke& s : st.strokes)
+        if (s.id < st.next_id && s.visible) kind[s.id] = s.frozen ? 2 : s.selected ? 0 : 1;
+    auto root = [&](uint32_t x) { while (up[x] != x) x = up[x] = up[up[x]]; return x; };
+    first.assign(rm.v.size(), ~0u);
+    for (uint32_t q = 0; q < rm.face_count(); q++) {
+        const uint32_t o = rm.face_owner[q];
+        if (o >= st.next_id || !kind[o]) continue;
+        for (uint32_t k = rm.face_off[q]; k < rm.face_off[q + 1]; k++) {
+            uint32_t& f = first[rm.faces[k]];
+            if (f == ~0u) f = o;
+            else          up[root(f)] = root(o);
+        }
+    }
+    int gone = 0;
+    for (uint32_t r = 1; r < st.next_id; r++) {
+        if (!kind[r] || root(r) != r) continue;
+        std::vector<uint32_t> group;
+        bool edited = false;
+        for (uint32_t i = 1; i < st.next_id; i++)
+            if (kind[i] && root(i) == r) { group.push_back(i); edited |= kind[i] == 2; }
+        if (group.size() < 2 || !edited) continue;
+        gone += (int)group.size() - 1;
+        join_round(st, group);
+    }
+    if (gone) {
+        st.refresh_hidden();
+        std::printf("[retopo] welded islands joined: %d fewer, %zu left\n", gone, st.strokes.size());
+    }
+    return gone;
+}
+
+namespace {
 // Fill's work. only_rim >= 0: that rim alone (the wand), picks ignored; record = false:
 // no undo step (the wand works on a copy and takes its own step when one is kept).
 int fill_rims(RetopoState& st, const Mesh& m, bool mirror, int& rims, int& odd, int only_rim, bool record,
@@ -5361,22 +5747,40 @@ void retopo_draw_snap(RetopoState& st, const Camera& cam, int win_w, int win_h,
         return false;
     };
     // A press lights only what it would draw a line from (a bridge or a spine): a dot on
-    // a plain strip's vertex would promise a line and deliver a band.
-    const uint32_t v = retopo_snap_vertex(st, cam, win_w, win_h, x, y, kRetopoDrawSnapPx);
-    if (v != ~0u && (any || frozen(rm.v_owner[v]) || hole_rim_of(rm, v) >= 0)) {
-        st.draw_v = v;
-        return;
+    // a plain strip's vertex would promise a line and deliver a band. A line leaves by the
+    // outline, so nothing inside an island lights either.
+    auto starts = [&](uint32_t v) { return any || (on_border(rm, v) && frozen(rm.v_owner[v])) || hole_rim_of(rm, v) >= 0; };
+    // Seen side-on, an edge has to be pointed at more closely: the one facing us wins.
+    auto reach = [&](float facing) { return std::max(0.3f, std::min(1.0f, facing / 0.6f)); };
+    const size_t nv = rm.v.size();
+    static std::vector<float> sx, sy, face;   // face < 0: off screen or turned away
+    sx.resize(nv); sy.resize(nv); face.assign(nv, -1.0f);
+    for (uint32_t i = 0; i < nv; i++) {
+        const Vec3 to_eye = cam.perspective ? cam.get_position() - rm.v[i] : cam.get_view_direction() * -1.0f;
+        const float f = rm.n[i].dot(to_eye.normalized());
+        if (f > 0.0f && cam.world_to_screen(rm.v[i], win_w, win_h, sx[i], sy[i])) face[i] = f;
     }
-    uint32_t a, b;
-    if (!edge_under(st, cam, win_w, win_h, x, y, a, b, kRetopoDrawSnapPx)) return;
-    if (!any && !(frozen(rm.v_owner[a]) && frozen(rm.v_owner[b]))) return;
-    float ax, ay, bx, by;
-    cam.world_to_screen(rm.v[a], win_w, win_h, ax, ay);
-    cam.world_to_screen(rm.v[b], win_w, win_h, bx, by);
-    const float ex = bx - ax, ey = by - ay, l2 = ex * ex + ey * ey;
-    st.draw_ea = a;
-    st.draw_eb = b;
-    st.draw_t = l2 > 0.0f ? std::max(0.0f, std::min(1.0f, ((x - ax) * ex + (y - ay) * ey) / l2)) : 0.5f;
+    float best = kRetopoDrawSnapPx;
+    for (uint32_t i = 0; i < nv; i++) {
+        if (face[i] < 0.0f || !alive(rm, i) || st.locked(rm.v_owner[i])) continue;
+        const float d = std::hypot(sx[i] - x, sy[i] - y) / reach(face[i]);
+        if (d < best && starts(i)) { best = d; st.draw_v = i; }
+    }
+    if (st.draw_v != ~0u) return;
+    for (size_t e = 0; e + 1 < rm.edges.size(); e += 2) {
+        const uint32_t a = rm.edges[e], b = rm.edges[e + 1];
+        if (a == b || face[a] < 0.0f || face[b] < 0.0f || st.locked(rm.edge_owner[e / 2])) continue;
+        const float ex = sx[b] - sx[a], ey = sy[b] - sy[a], l2 = ex * ex + ey * ey;
+        const float t = l2 > 0.0f ? std::max(0.0f, std::min(1.0f, ((x - sx[a]) * ex + (y - sy[a]) * ey) / l2)) : 0.5f;
+        const float d = std::hypot(x - sx[a] - ex * t, y - sy[a] - ey * t) / reach(0.5f * (face[a] + face[b]));
+        if (d >= best) continue;
+        if (!any && (!(rm.border_nb[a * 2] == b || rm.border_nb[a * 2 + 1] == b)
+                     || !frozen(rm.v_owner[a]) || !frozen(rm.v_owner[b]))) continue;
+        best = d;
+        st.draw_ea = a;
+        st.draw_eb = b;
+        st.draw_t = t;
+    }
 }
 
 bool retopo_draw_snap_point(const RetopoState& st, Vec3& p, Vec3& n) {

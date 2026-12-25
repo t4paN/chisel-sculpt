@@ -366,6 +366,10 @@ uint32_t retopo_pick(const RetopoState& st, const Camera& cam, int win_w, int wi
 // User-paced and CPU-only; returns the build time in ms.
 double retopo_build(RetopoState& st, const Mesh& m, bool mirror);
 
+// Islands that share vertices become one (the oldest keeps its name). Returns how many went.
+// Call it between edits only: it renames owners.
+int retopo_join_welded(RetopoState& st);
+
 // Editing the built quads. retopo_edit_begin at pen-down for Smooth and Grab alike:
 // it re-reads the sculpt for snapping (must be current on the CPU).
 // Both freeze every stroke whose quads they move (and every island joined to it: a
@@ -503,15 +507,16 @@ int retopo_erase_face_dab(RetopoState& st, const Camera& cam, int win_w, int win
 // the other's, its steps the size of the quads it joins. to_id 0 = a loose strip grown
 // out of the edge to the line's end. The islands and the bridge become one island (the
 // oldest keeps its name). Mirror: a twin bridge, or, from an island to its own twin, a
-// bridge that is its own twin. Returns nullptr when built, else why not (nothing done).
+// bridge that is its own twin. A line that only reaches the middle goes on to the twin edge
+// too, and to_id then says whose that is. Returns nullptr when built, else why not (nothing done).
 // Pen-up on a stroke that started on an edited island: true when most of the line ran
 // along an island's outer edge (within a band's width, near parallel) rather than out
 // of it. The live line is then slid off the island, its band's near edge onto the
 // island's, to be kept as a plain strip that Build zips on (join_side). False = a bridge.
-bool retopo_alongside(RetopoState& st);
+bool retopo_alongside(RetopoState& st, bool mirror);
 
 const char* retopo_bridge(RetopoState& st, const Mesh& m, const Camera& cam, int win_w, int win_h,
-                          uint32_t to_id, bool mirror);
+                          uint32_t& to_id, bool mirror);
 
 // Fill (H in mode 0, the dock's Fill): quads over holes. With edge loops picked
 // (double-click), every picked loop that is a whole outline, hole or outer edge; else
@@ -772,7 +777,8 @@ bool retopo_focus(const RetopoState& retopo, Camera& camera, float mesh_radius);
 void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& mesh,
                   Renderer& renderer, const Camera& camera, const Tablet& tablet,
                   int win_w, int win_h, bool screen_buffers_dirty, bool imgui_wants_mouse);
-// The green ring (red for the eraser, a dot for Cut and the wand; UV's seam brush is red too).
+// Draw: the quad a stroke would lay, with its trail. Else the green ring (red for the eraser,
+// a dot for Cut and the wand; UV's seam brush is red too).
 void draw_retopo_cursor(Renderer& renderer, const Camera& camera, const InputState& input,
                         const RetopoState& retopo, float cursor_x, float cursor_y, int win_w, int win_h);
 // The dock and the overlay, mode 0 and UV mode (whose panel lists the meshes: uv_rows).
