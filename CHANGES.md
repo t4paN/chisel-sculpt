@@ -2,6 +2,10 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-25 — Retopo: the wheel over a new grid no longer takes back later work
+- After a lasso grid or contours, any change in the dock or to the mask keeps the grid as it is, and the wheel zooms again. The wheel used to put everything back as it was before the grid.
+- A lasso grid or contours that couldn't be made no longer clears redo.
+
 ## 2026-12-25 — No long freeze after a stroke over folds; full speed after picking another mesh
 - The fold guard works on the folds and the points around them, not the whole stroke.
 - A dab that touched more points than it had room for sent the fold guard and Autosmooth over the whole mesh. They now skip that stroke; undo still covers it.

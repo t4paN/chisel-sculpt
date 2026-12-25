@@ -260,6 +260,7 @@ struct RetopoState {
     // mode change keeps it.
     bool grid_open = false;
     RetopoSnapshot grid_base;
+    uint64_t grid_seen = 0;                 // the state as the grid left it (retopo_grid_live)
     uint32_t grid_id = 0;
     std::vector<Vec3> grid_pts, grid_nrm;   // the outline on the sculpt, as lassoed
     int grid_sides = 0;                     // vertices round the outline (even)
@@ -747,6 +748,9 @@ const char* retopo_add_island(RetopoState& st, const std::vector<Vec3>& v, const
 void retopo_grid_redo(RetopoState& st, const Mesh& m, int sides);
 void retopo_grid_close(RetopoState& st);
 void retopo_grid_cancel(RetopoState& st);
+// Open, and nothing changed since it was made or re-made. The dock, the mask keys and undo edit the state on
+// their own; re-making the grid from grid_base after that would take their work back.
+bool retopo_grid_live(const RetopoState& st);
 
 // ---- The main loop's side (retopo_input.cpp) ----
 struct InputState;

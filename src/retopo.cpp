@@ -7787,10 +7787,36 @@ const char* contour_apply(RetopoState& st, const Mesh& m) {
 }
 }  // namespace
 
+// What an open grid stands on: any edit, and the islands' selection and eyes (which bump no rev).
+static uint64_t grid_stamp(const RetopoState& st) {
+    uint64_t k = 1469598103934665603ull ^ st.rev;
+    for (const RetopoStroke& s : st.strokes)
+        k = (k ^ ((uint64_t)s.id << 2 | (uint64_t)s.selected << 1 | (uint64_t)s.visible)) * 1099511628211ull;
+    return k;
+}
+
+bool retopo_grid_live(const RetopoState& st) { return st.grid_open && st.grid_seen == grid_stamp(st); }
+
+// The first try at a grid or contours, open and set up. Its undo step goes on only once it worked: a refused
+// one leaves undo and redo as they were.
+static const char* grid_first(RetopoState& st, const char* why) {
+    if (why) {
+        put(st, st.grid_base);
+        st.rev++;
+        retopo_grid_close(st);
+        return why;
+    }
+    st.last_tag = 0;
+    push_capped(st.undo_stack, RetopoSnapshot(st.grid_base));   // one Ctrl+Z takes it back, whatever the wheel did
+    st.redo_stack.clear();
+    st.grid_seen = grid_stamp(st);
+    return nullptr;
+}
+
 const char* retopo_contour(RetopoState& st, const Mesh& m, const std::vector<Vec3>& pts,
                            const std::vector<uint32_t>& tris, float edge, bool mirror) {
     if (pts.size() < 2 || pts.size() != tris.size()) return "Draw the line along the limb, on the model";
-    st.checkpoint();   // one Ctrl+Z takes the contours back, whatever the wheel did
+    st.loop_edges.clear();
     st.grid_base = snapshot_of(st);
     st.grid_id = st.next_id++;
     st.grid_pts = pts;
@@ -7804,17 +7830,13 @@ const char* retopo_contour(RetopoState& st, const Mesh& m, const std::vector<Vec
     st.grid_wheel = 0.0f;
     st.grid_contour = true;
     st.grid_open = true;
-    if (const char* why = contour_apply(st, m)) {
-        retopo_grid_cancel(st);
-        return why;
-    }
-    return nullptr;
+    return grid_first(st, contour_apply(st, m));
 }
 
 const char* retopo_grid(RetopoState& st, const Mesh& m, const std::vector<Vec3>& pts,
                         const std::vector<Vec3>& nrm, int sides, bool mirror) {
     if (pts.size() < 3 || pts.size() != nrm.size()) return "No surface under that lasso";
-    st.checkpoint();   // one Ctrl+Z takes the grid back, whatever the wheel did
+    st.loop_edges.clear();
     st.grid_base = snapshot_of(st);
     st.grid_id = st.next_id++;
     st.grid_pts = pts;
@@ -7823,21 +7845,19 @@ const char* retopo_grid(RetopoState& st, const Mesh& m, const std::vector<Vec3>&
     st.grid_mirror = mirror;
     st.grid_wheel = 0.0f;
     st.grid_open = true;
-    if (const char* why = grid_apply(st, m)) {
-        retopo_grid_cancel(st);
-        return why;
-    }
-    return nullptr;
+    return grid_first(st, grid_apply(st, m));
 }
 
 void retopo_grid_redo(RetopoState& st, const Mesh& m, int sides) {
     if (!st.grid_open) return;
+    if (!retopo_grid_live(st)) { retopo_grid_close(st); return; }   // grid_base would undo what came since
     st.grid_sides = sides;
     put(st, st.grid_base);
     if (const char* why = st.grid_contour ? contour_apply(st, m) : grid_apply(st, m)) {
         std::printf("[retopo] %s at %d round refused: %s\n", st.grid_contour ? "contours" : "grid", sides, why);
         st.rev++;   // the spot stays bare
     }
+    st.grid_seen = grid_stamp(st);
 }
 
 void retopo_grid_close(RetopoState& st) {

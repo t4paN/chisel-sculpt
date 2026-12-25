@@ -802,9 +802,10 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
             || input.retopo_build_requested || input.retopo_fill_requested
             || input.retopo_dissolve_requested || input.retopo_symmetrize_request))
         retopo_paste_close(retopo);
-    // A lasso grid stays as it is (the wheel no longer re-makes it) on the same.
+    // A lasso grid stays as it is (the wheel no longer re-makes it) on the same, and once
+    // the dock or a mask key changed anything.
     if (retopo.grid_open
-        && (!retopo_on || retopo_press || input.undo_requested || input.redo_requested
+        && (!retopo_grid_live(retopo) || !retopo_on || retopo_press || input.undo_requested || input.redo_requested
             || input.retopo_build_requested || input.retopo_fill_requested
             || input.retopo_dissolve_requested || input.retopo_symmetrize_request))
         retopo_grid_close(retopo);

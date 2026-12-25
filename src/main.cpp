@@ -1812,7 +1812,7 @@ int main(int argc, char* argv[]) {
         // Consume scroll for camera zoom
         {
             float scroll = input_consume_scroll();
-            if (std::fabs(scroll) > 0.01f && scene.active_entity().retopo.grid_open) {
+            if (std::fabs(scroll) > 0.01f && retopo_grid_live(scene.active_entity().retopo)) {
                 // A lasso grid just made: the wheel sets its density (retopo_frame).
                 // Contours: the wheel sets the rings, Ctrl+wheel the count round.
                 RetopoState& rs = scene.active_entity().retopo;
