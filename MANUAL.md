@@ -274,7 +274,9 @@ Mid, High); Mid keeps the size the triangles had there. Ctrl+Z takes back the st
 new triangles together. It is off at every launch.
 
 - It works on one level: on a mesh with subdivision levels it asks to collapse them first. A
-  mesh with a UV unwrap or paint layers is left alone.
+  mesh with a UV unwrap is left alone.
+- Paint layers come along: new triangles take their paint from the ones around them, on every
+  layer. (Not with **Quads on quad meshes**, which leaves a painted quad mesh alone.)
 - A quad mesh turns into triangles where you sculpt. Remesh to quads when the form is there.
 - A spot that is already very dense stays dense, and grows as you pull it. To thin it out, mask
   everything else and press **/**: it comes back at the mesh's typical size.

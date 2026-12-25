@@ -362,6 +362,44 @@ void paint_layers_end_carry(PaintLayerStack& s, uint32_t vcount) {
     }
 }
 
+void paint_layer_write(PaintLayer& L, uint32_t vcount, const std::vector<uint32_t>& ids,
+                       const std::vector<uint32_t>& px) {
+    L.vcount = vcount;
+    if (L.dense) {
+        L.rgba.resize(vcount, 0u);
+        for (size_t k = 0; k < ids.size(); k++)
+            if (ids[k] < vcount) L.rgba[ids[k]] = px[k];
+        return;
+    }
+    // Both lists ascend: merge them. An edit with no coverage takes its vertex out.
+    std::vector<uint32_t> nid, npx;
+    nid.reserve(L.ids.size() + ids.size());
+    npx.reserve(L.ids.size() + ids.size());
+    size_t a = 0, b = 0;
+    while (a < L.ids.size() || b < ids.size()) {
+        const uint32_t va = a < L.ids.size() ? L.ids[a] : 0xFFFFFFFFu;
+        const uint32_t vb = b < ids.size() ? ids[b] : 0xFFFFFFFFu;
+        const uint32_t v = std::min(va, vb);
+        if (v >= vcount) break;
+        const uint32_t c = vb == v ? px[b] : L.rgba[a];
+        if (va == v) a++;
+        if (vb == v) b++;
+        if (c >> 24) { nid.push_back(v); npx.push_back(c); }
+    }
+    L.ids  = std::move(nid);
+    L.rgba = std::move(npx);
+}
+
+uint32_t paint_mix3(const uint32_t c[3], const float w[3]) {
+    uint32_t out = 0;
+    for (int j = 0; j < 4; j++) {
+        float ch = 0.5f;
+        for (int k = 0; k < 3; k++) ch += w[k] * (float)((c[k] >> (8 * j)) & 0xFFu);
+        out |= (uint32_t)std::min(255.0f, std::max(0.0f, ch)) << (8 * j);
+    }
+    return out;
+}
+
 int paint_layers_drop_stale(PaintLayerStack& s, uint32_t vcount) {
     int dropped = 0;
     for (int i = 0; i < (int)s.layers.size(); i++) {

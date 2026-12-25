@@ -298,8 +298,11 @@ bool Scene::sync_topology() {
     if (!ed.ok || ed.topo1 != m.topo_version || bound_active_id_ != active_id_ || bound_topo_ != ed.topo0 || bound_vc_ != ed.vc0
         || bound_tc_ != ed.tc0 || !compute_.has_lists() || !compute_.has_normals()
         || mg.cpu_dirty || !mg.supported || mg.level != e->multires.base_level || !e->multires.disp.empty()
-        || mg.base_capacity < ed.vc0 || !m.paint_layers.empty() || m.has_uv() || m.texture || m.normal_map)
+        || mg.base_capacity < ed.vc0 || m.has_uv() || m.texture || m.normal_map)
         return false;
+    // Stored paint layers came through the edit (topo_patch_apply); one that didn't needs the full path's fitting.
+    for (int i = 0; i < (int)m.paint_layers.layers.size(); i++)
+        if (i != m.paint_layers.active && m.paint_layers.layers[i].vcount != vc) return false;
     const auto t0 = std::chrono::steady_clock::now();
 
     // Room first. Growing makes new buffers with the old contents, so the aliases move.
@@ -331,7 +334,7 @@ bool Scene::sync_topology() {
         compute_.scatter_write(renderer_.vbo_mask, 1, words.data());
         for (uint32_t i = 0; i < na; i++) put(i, ed.attrs[i] < m.density.size() ? m.density[ed.attrs[i]] : 0.5f);
         compute_.scatter_write(renderer_.vbo_density, 1, words.data());
-        // No layers here (checked above): the active one is Mesh::color, and it shows as it is.
+        // The active layer is Mesh::color; what shows is the whole stack.
         for (uint32_t i = 0; i < na; i++) words[i] = ed.attrs[i] < m.color.size() ? m.color[ed.attrs[i]] : 0xFFFFFFFFu;
         compute_.scatter_write(renderer_.ssbo_paint_layer, 1, words.data());
         for (uint32_t i = 0; i < na; i++) words[i] = paint_composite_vertex(m.paint_layers, m.color, ed.attrs[i]);

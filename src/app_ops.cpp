@@ -4312,9 +4312,9 @@ bool app_quad_dyntopo_ask_collapse(App& a) {
         return false;
     }
     if (asked == ent.id) return false;
-    // Only where collapsing is all it takes: no UVs, no paint layers.
+    // Only where collapsing is all it takes: no UVs, and no paint layers where quads are laid (cache_ensure).
     const Mesh& m = ent.mesh;
-    if (m.has_uv() || m.texture || m.normal_map || !m.paint_layers.empty())
+    if (m.has_uv() || m.texture || m.normal_map || (!m.paint_layers.empty() && !dyntopo_lays_tris(input, m)))
         return false;
     asked = ent.id;
     input.qdt_collapse_tris = dyntopo_lays_tris(input, m);
@@ -4375,8 +4375,6 @@ void app_quad_dyntopo_pen_down(App& a) {
         why = "Dyntopo: not on a mesh with subdivision levels";
     else if (ent.mesh.has_uv() || ent.mesh.texture || ent.mesh.normal_map)
         why = "Dyntopo: not on a mesh with UVs";
-    else if (!ent.mesh.paint_layers.empty())
-        why = "Dyntopo: not on a mesh with paint layers yet";
     if (!why) {
         scene.materialize_active_cpu();
         if (dyntopo_lays_tris(input, ent.mesh)) {
@@ -4756,6 +4754,11 @@ static std::shared_ptr<quad_dyntopo::TopoPatch> tri_topo_patch(Mesh& m, const tr
     }
     const size_t na = r.add_pos.size() / 3;
     const bool has_c = m.color.size() == vc0, has_m = m.mask.size() == vc0, has_d = m.density.size() == vc0;
+    // Paint layers: where each new vertex sits, to mix it on every layer, and the ids used again as they were.
+    const PaintLayerStack& pl = m.paint_layers;
+    tp.color_id = paint_layers_active_id(pl);
+    for (int i = 0; i < int(pl.layers.size()); ++i)
+        if (i != pl.active) { tp.under.emplace_back(); tp.under.back().id = pl.layers[i].id; }
     for (size_t i = 0; i < na; ++i) {
         const uint32_t* c = &r.add_src[3 * i];
         const float* w = &r.add_bary[3 * i];
@@ -4764,18 +4767,21 @@ static std::shared_ptr<quad_dyntopo::TopoPatch> tri_topo_patch(Mesh& m, const tr
         const uint32_t v = r.add_id.empty() ? vc0 + uint32_t(i) : r.add_id[i];
         const bool again = v < vc0;
         const float* at = &r.add_pos[3 * i];
+        tp.made.push_back(v);
+        tp.made_src.insert(tp.made_src.end(), c, c + 3);
+        tp.made_w.insert(tp.made_w.end(), w, w + 3);
         if (again) {
+            size_t u = 0;
+            for (int l = 0; l < int(pl.layers.size()); ++l)
+                if (l != pl.active) tp.under[u++].px0.push_back(paint_layers_value(pl, m.color, l, v));
             tp.reused.push_back(v);
             tp.moved.push_back(v);
             tp.moved0.insert(tp.moved0.end(), {m.pos_x[v], m.pos_y[v], m.pos_z[v]});
             tp.moved1.insert(tp.moved1.end(), at, at + 3);
         } else tp.add_pos.insert(tp.add_pos.end(), at, at + 3);
         if (has_c) {
-            float ch[4] = {0, 0, 0, 0};
-            for (int k = 0; k < 3; ++k)
-                for (int j = 0; j < 4; ++j) ch[j] += w[k] * float((m.color[c[k]] >> (8 * j)) & 0xFF);
-            uint32_t col = 0;
-            for (int j = 0; j < 4; ++j) col |= uint32_t(std::min(255.0f, std::max(0.0f, ch[j] + 0.5f))) << (8 * j);
+            const uint32_t cc[3] = { m.color[c[0]], m.color[c[1]], m.color[c[2]] };
+            const uint32_t col = paint_mix3(cc, w);
             if (again) { tp.recolor0.push_back(m.color[v]); tp.recolor1.push_back(col); }
             else tp.add_color.push_back(col);
         }

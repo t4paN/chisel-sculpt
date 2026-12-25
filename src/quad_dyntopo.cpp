@@ -3795,6 +3795,45 @@ bool after_stroke_write(Cache& c, ::Mesh& m, uint32_t entity, const std::vector<
     return true;
 }
 
+// The patch's vertices in every paint layer, the active one (Mesh::color) included. Before anything else in the
+// mesh changes: a new vertex mixes what its sources hold now, and some land on ids that are sources of others.
+static void layers_apply(::Mesh& m, const TopoPatch& p, bool forward) {
+    PaintLayerStack& s = m.paint_layers;
+    const uint32_t vc = forward ? p.vc1 : p.vc0;
+    std::vector<uint32_t> ids, px;
+    std::vector<std::pair<uint32_t, uint32_t>> rows;
+    for (int i = 0; i < int(s.layers.size()); ++i) {
+        PaintLayer& L = s.layers[i];
+        const bool act = i == s.active, own = L.id == p.color_id;
+        rows.clear();
+        if (forward && !p.made.empty()) {
+            for (size_t k = 0; k < p.made.size(); ++k) {
+                uint32_t c[3];
+                for (int j = 0; j < 3; ++j) c[j] = paint_layers_value(s, m.color, i, p.made_src[3 * k + j]);
+                rows.push_back({ p.made[k], paint_mix3(c, &p.made_w[3 * k]) });
+            }
+        } else {
+            const std::vector<uint32_t>* re = own ? (forward ? &p.recolor1 : &p.recolor0) : nullptr;
+            if (!own && !forward) for (const TopoPatch::LayerPx& u : p.under) if (u.id == L.id) re = &u.px0;
+            if (re) for (size_t k = 0; k < p.reused.size() && k < re->size(); ++k) rows.push_back({ p.reused[k], (*re)[k] });
+            if (forward) for (uint32_t v = p.vc0; v < p.vc1; ++v) {
+                const size_t k = v - p.vc0;
+                rows.push_back({ v, own && k < p.add_color.size() ? p.add_color[k] : L.id == 0 ? 0xFFFFFFFFu : 0u });
+            }
+        }
+        if (act) {
+            if (m.color.empty()) continue;      // unpainted Base stays that way
+            m.color.resize(vc, L.id == 0 ? 0xFFFFFFFFu : 0u);
+            for (const auto& r : rows) if (r.first < vc) m.color[r.first] = r.second;
+            continue;
+        }
+        std::sort(rows.begin(), rows.end());
+        ids.clear(); px.clear();
+        for (const auto& r : rows) { ids.push_back(r.first); px.push_back(r.second); }
+        paint_layer_write(L, vc, ids, px);
+    }
+}
+
 void topo_patch_apply(::Mesh& m, const TopoPatch& p, bool forward, ::TopoEdit* edit) {
     const uint32_t vc = forward ? p.vc1 : p.vc0;
     const uint32_t tc = forward ? p.tc1 : p.tc0;
@@ -3802,6 +3841,8 @@ void topo_patch_apply(::Mesh& m, const TopoPatch& p, bool forward, ::TopoEdit* e
     ::TopoEdit& ed = edit ? *edit : local_edit;
     ed = ::TopoEdit{};
     ed.vc0 = m.vertex_count(); ed.tc0 = m.tri_count(); ed.topo0 = m.topo_version;
+    const bool layered = !m.paint_layers.empty();
+    if (layered) layers_apply(m, p, forward);
     // Normals as they are now must be the whole mesh's; an imported normal map's own are put back by the full pass only.
     const bool local = m.norm_x.size() == ed.vc0 && m.map_pos.empty();
     const auto& idx = forward ? p.idx1 : p.idx0;
@@ -3830,7 +3871,7 @@ void topo_patch_apply(::Mesh& m, const TopoPatch& p, bool forward, ::TopoEdit* e
         for (uint32_t v = p.vc0; v < p.vc1; ++v) {
             const size_t k = v - p.vc0;
             m.pos_x[v] = p.add_pos[3 * k]; m.pos_y[v] = p.add_pos[3 * k + 1]; m.pos_z[v] = p.add_pos[3 * k + 2];
-            if (!p.add_color.empty() && m.color.size() == vc) m.color[v] = p.add_color[k];
+            if (!layered && !p.add_color.empty() && m.color.size() == vc) m.color[v] = p.add_color[k];
             if (!p.add_mask.empty() && m.mask.size() == vc) m.mask[v] = p.add_mask[k];
             if (!p.add_density.empty() && m.density.size() == vc) m.density[v] = p.add_density[k];
         }
@@ -3841,7 +3882,7 @@ void topo_patch_apply(::Mesh& m, const TopoPatch& p, bool forward, ::TopoEdit* e
         const auto& rd = forward ? p.reden1 : p.reden0;
         for (size_t k = 0; k < p.reused.size(); ++k) {
             const uint32_t v = p.reused[k];
-            if (k < rc.size() && v < m.color.size()) m.color[v] = rc[k];
+            if (!layered && k < rc.size() && v < m.color.size()) m.color[v] = rc[k];
             if (k < rm.size() && v < m.mask.size()) m.mask[v] = rm[k];
             if (k < rd.size() && v < m.density.size()) m.density[v] = rd[k];
         }

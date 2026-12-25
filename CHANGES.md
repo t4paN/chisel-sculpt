@@ -2,6 +2,12 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-25 — Dyntopo works on meshes with paint layers
+- New points mix their paint from the ones around them, on every layer; undo and redo put each layer back.
+- A painted mesh with subdivision levels is asked about collapsing them, like an unpainted one.
+- Undoing a dyntopo stroke made before the mesh had layers no longer clears the inactive ones.
+- Still refused with paint layers: "Quads on quad meshes", and Remesh on a masked area.
+
 ## 2026-12-25 — Lifting the pen after a big stroke: no long pause, no GPU reset
 - The fold guard looks for folds first and only relaxes when it finds some. It used to run in full after every stroke.
 - GL: each step after a stroke is its own GPU job. Together they could run into the time limit Linux puts on AMD GPUs, which reset the GPU and closed the app.

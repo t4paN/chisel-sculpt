@@ -277,6 +277,15 @@ struct TopoPatch {
     // mask / density before and after (positions are in moved). Each list is empty when the mesh has no such channel.
     std::vector<uint32_t> reused, recolor0, recolor1;
     std::vector<float>    remask0, remask1, reden0, reden1;
+    // Paint layers. The colour lists above belong to the layer that was active then, `color_id` (PaintLayer::id, 0 =
+    // Base, also without layers). Every other layer: a new vertex mixes its three source vertices again on each redo
+    // (made / made_src / made_w; tri dyntopo only), so layers added or merged in between get theirs too, and `under`
+    // is what the reused ids held, per layer, for undo.
+    uint32_t color_id = 0;
+    std::vector<uint32_t> made, made_src;      // the new vertices' ids; 3 sources each
+    std::vector<float>    made_w;              // 3 weights each
+    struct LayerPx { uint32_t id = 0; std::vector<uint32_t> px0; };   // px0: one per `reused`
+    std::vector<LayerPx> under;
     // Tri dyntopo's edge lengths (MeshEntity::dyn_ref) across this patch, so undo and redo put them back instead of
     // measuring a refined mesh as if it were the original: those of vertices vc0..vc1, and old ids whose length changed
     // (an area the Remesh key laid afresh). has_ref false = not known, the next stroke measures.
@@ -285,7 +294,9 @@ struct TopoPatch {
     std::vector<uint32_t> ref_ids;
     std::vector<float>    ref0, ref1;
     size_t bytes() const {
-        return (slots.size() + idx0.size() + idx1.size() + moved.size() + add_color.size()) * 4 + qd0.size() + qd1.size()
+        size_t lay = made.size() + made_src.size() + made_w.size();
+        for (const LayerPx& l : under) lay += l.px0.size();
+        return lay * 4 + (slots.size() + idx0.size() + idx1.size() + moved.size() + add_color.size()) * 4 + qd0.size() + qd1.size()
              + (moved0.size() + moved1.size() + add_pos.size() + add_mask.size() + add_density.size()) * 4
              + (reused.size() + recolor0.size() + recolor1.size() + remask0.size() + remask1.size() + reden0.size()
                 + reden1.size()) * 4

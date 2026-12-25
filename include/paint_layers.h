@@ -187,6 +187,13 @@ template <class F> inline void paint_layers_each_stored(PaintLayerStack& s, F f)
     for (int i = 0; i < (int)s.layers.size(); i++)
         if (i != s.active) f(s.layers[i].rgba);
 }
+// A local topology edit (dyntopo) on one stored layer: the mesh now has vcount vertices, and
+// `ids` (ascending, no repeats) hold `px`. Vertices past the new count go; new ones not in
+// `ids` are uncovered.
+void paint_layer_write(PaintLayer& L, uint32_t vcount, const std::vector<uint32_t>& ids,
+                       const std::vector<uint32_t>& px);
+// Three premultiplied colours by weight (a new vertex inside a triangle).
+uint32_t paint_mix3(const uint32_t c[3], const float w[3]);
 // A stored layer whose vcount doesn't match a plain (non-multires) mesh can't be
 // fitted: an op changed the topology without carrying it. Clears its pixels and says
 // so on the console rather than drawing another mesh's paint. Returns layers cleared.
