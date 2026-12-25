@@ -2,6 +2,10 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-25 — Retopo: extruding a loop over a curve
+- Extrude measures the drag along the surface. Pulling a loop out of an eye socket and over the brow was refused as too short, because only the part straight out from the loop counted.
+- A drag that really is too short says so, instead of asking to draw outward.
+
 ## 2026-12-25 — Retopo: the dock has one row per mesh
 - Click a row to work on that mesh. Its eye hides or shows all its islands, and brings back any hidden one by one in an older file.
 - Right-click an island on the model for its Size / Rings / Density while it still has them, and to delete it. With several selected, Delete takes them all. The Wand's menu has Delete too.

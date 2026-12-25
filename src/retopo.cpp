@@ -3989,15 +3989,35 @@ const char* retopo_extrude(RetopoState& st, const Mesh& m, const Camera& cam, in
         out[k] = (o - nn * o.dot(nn)).normalized();
     }
 
-    // How far: the line's end, measured out from the loop vertex nearest its start.
-    int kn = 0;
+    // How far: along the line as it lies on the surface, the part of each step that heads
+    // away from the loop edge nearest its start. Outward turns with the surface: measured
+    // straight along the edge's own outward, a line out of an eye socket and over the brow
+    // came to almost nothing and was refused.
+    int k0 = 0;
+    Vec3 base = line.front();
     float bd = 1e30f;
-    for (int k = 0; k < n; k++) {
-        const float d = (rm.v[C[k]] - line.front()).length();
-        if (d < bd) { bd = d; kn = k; }
+    for (int k = 0; k < ne; k++) {
+        const Vec3 a = rm.v[at(k)], e = rm.v[at(k + 1)] - a;
+        const float l2 = e.dot(e);
+        const float t = l2 > 0.0f ? std::max(0.0f, std::min(1.0f, (line.front() - a).dot(e) / l2)) : 0.0f;
+        const float d = (a + e * t - line.front()).length();
+        if (d < bd) { bd = d; k0 = k; base = a + e * t; }
     }
-    const float dist = (line.back() - rm.v[C[kn]]).dot(out[kn]);
-    if (dist < 0.25f * edge) return "Draw outward, away from the faces the loop borders";
+    const Vec3 run = (rm.v[at(k0 + 1)] - rm.v[at(k0)]).normalized();
+    const float side = (rm.n[at(k0)] + rm.n[at(k0 + 1)]).cross(run).dot(out_e[k0]) < 0.0f ? -1.0f : 1.0f;
+    float dist = (line.front() - base).dot(out_e[k0]);
+    Vec3 away = out_e[k0];
+    for (size_t i = 1; i < line.size(); i++) {
+        if (st.live.nrm.size() == line.size()) {
+            const Vec3 o = (st.live.nrm[i - 1] + st.live.nrm[i]).normalized().cross(run) * side;
+            if (o.length() > 0.2f) away = o.normalized();   // else the surface faces along the edge: as before
+        }
+        dist += (line[i] - line[i - 1]).dot(away);
+    }
+    if (dist < 0.25f * edge) {
+        std::printf("[retopo] extrude: no, %.3f out (edge %.3f, needs a quarter)\n", dist, edge);
+        return dist > 0.0f ? "Draw a bit further out from the loop" : "Draw outward, away from the faces the loop borders";
+    }
     const int rows = std::max(1, (int)std::lround(dist / std::max(1e-9f, edge)));
     const float step = dist / (float)rows;
 
@@ -4066,6 +4086,7 @@ const char* retopo_extrude(RetopoState& st, const Mesh& m, const Camera& cam, in
             const Vec3 p = rm.v[prev[k]];
             Vec3 dir = out[k] - rm.n[prev[k]] * out[k].dot(rm.n[prev[k]]);
             if (dir.length() < 1e-9f) dir = out[k];
+            out[k] = dir.normalized();   // turned with the surface, for the next row
             Vec3 q = p + dir.normalized() * step, nn;
             for (int it = 0; it < 2; it++) {
                 q = snap(q, nn);
