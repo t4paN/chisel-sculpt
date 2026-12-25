@@ -213,31 +213,14 @@ const char* RetopoState::click_select(uint32_t id, bool add) {
     return nullptr;
 }
 
-int RetopoState::merge_selected() {
-    if (merge_candidates() < 2) return 0;
+void RetopoState::delete_selected() {
+    const auto sel = [](const RetopoStroke& s) { return s.selected; };
+    const size_t n = std::count_if(strokes.begin(), strokes.end(), sel);
+    if (!n) return;
     checkpoint();
-    uint32_t keep = ~0u;
-    for (const RetopoStroke& s : strokes) if (s.selected && s.frozen) keep = std::min(keep, s.id);
-    std::vector<uint8_t> into(next_id, 0);
-    int n = 0;
-    for (const RetopoStroke& s : strokes)
-        if (s.selected && s.frozen && s.id != keep && s.id < next_id) { into[s.id] = 1; n++; }
-    auto remap = [&](std::vector<uint32_t>& owners) {
-        for (uint32_t& o : owners) if (o < into.size() && into[o]) o = keep;
-    };
-    remap(result.face_owner);
-    remap(result.v_owner);
-    remap(result.edge_owner);
-    strokes.erase(std::remove_if(strokes.begin(), strokes.end(), [&](const RetopoStroke& s) {
-        return s.id < into.size() && into[s.id];
-    }), strokes.end());
-    if (RetopoStroke* k = find(keep)) {
-        k->selected = true;
-        // A hidden island merged into a shown one shows; the merged piece is one thing.
-        k->visible = true;
-    }
-    std::printf("[retopo] merge: %d island(s) into id %u\n", n, keep);
-    return n;
+    strokes.erase(std::remove_if(strokes.begin(), strokes.end(), sel), strokes.end());
+    prune();   // their quads go now, not at the next Build
+    std::printf("[retopo] deleted %zu island(s)\n", n);
 }
 
 void RetopoState::clear_all() {

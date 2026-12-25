@@ -327,7 +327,7 @@ struct RetopoState {
     bool hidden(uint32_t owner) const { return owner < hidden_ids.size() && hidden_ids[owner]; }
     // Locked: hidden, or, while Grab or Smooth is down, not the piece it was pressed on (only_ids, empty =
     // no press: everything shown on this mesh is live). So an edit never welds onto a neighbour; joining
-    // two islands takes a line, a Fill or Merge. Build and UV seams go by hidden alone.
+    // two islands takes a line or a Fill. Build and UV seams go by hidden alone.
     std::vector<uint8_t> only_ids;
     std::vector<uint8_t> locked_ids;
     bool locked(uint32_t owner) const { return owner < locked_ids.size() ? locked_ids[owner] != 0 : hidden(owner); }
@@ -345,16 +345,8 @@ struct RetopoState {
     // Frozen and editable islands never share a selection: returns a message saying so
     // and leaves the selection alone, else nullptr.
     const char* click_select(uint32_t id, bool add);
-    // Merge: the selected edited islands become one, the oldest (first drawn), which
-    // keeps its name, row and selection; the others' rows go and their faces, edges and
-    // vertices are its. Shared or not, nothing moves. Needs two or more; returns how
-    // many went into it (0 = nothing done).
-    int merge_selected();
-    int merge_candidates() const {
-        int n = 0;
-        for (const RetopoStroke& s : strokes) n += s.selected && s.frozen;
-        return n;
-    }
+    // The selected islands and their quads go, as one undo step.
+    void delete_selected();
     RetopoStroke* first_selected() {
         for (RetopoStroke& s : strokes) if (s.selected) return &s;
         return nullptr;

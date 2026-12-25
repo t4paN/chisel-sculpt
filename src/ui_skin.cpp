@@ -5345,13 +5345,13 @@ void draw_pose_menu(InputState& input) {
 // The export button of retopo's and UV mode's docks: the one way out, one size.
 static const float kExportBtn = 40.0f, kExportIcon = 25.0f;
 
-// Retopo mode's "Polygon Layers" dock, like paint mode's layer docker: one row per
-// stroke, newest on top (eye / name / trash). Hovering a row lights that stroke and its
-// quads on the model; click selects, Ctrl+click adds, double-click renames. The
-// selection's row opens to show its Size / Rings / Density, every other row carries them
-// as a grey footnote. The next stroke's settings are in the tool dock. Build, undo, view toggles, Export and the readout close it. Built from
+// Retopo mode's "Polygon Layers" dock, the Meshes dock's sibling: one row per mesh, newest
+// on top, saying what its low-poly has. A click works on that mesh; the one being worked on
+// is outlined and has the eye, for all its islands at once. Islands have no rows: they're
+// picked, set (Size / Rings / Density) and deleted on the model. The next stroke's settings
+// are in the tool dock. Build, undo, view toggles, Export and the readout close it. Built from
 // the skin's own parts, so it wears the live skin.
-void draw_retopo_dock(InputState& input, RetopoState& st, int win_w, int win_h) {
+void draw_retopo_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int n_rows, int win_w, int win_h) {
     st.hover_id = 0;
     st.refresh_hidden();   // eyes, deletes, undo: whatever changed since last frame
     const float bh = 30.0f, gap = 6.0f;
@@ -5393,32 +5393,9 @@ void draw_retopo_dock(InputState& input, RetopoState& st, int win_w, int win_h) 
     BtnOpts o;
     o.look = Look::Bar; o.side = TipSide::Left; o.icon_px = 18.0f;
 
-    static uint32_t rename_id = 0;
-    static bool rename_focus = false;
-    static char rename_buf[48];
     const ImU32 donut_col = g_dos ? cga::light_cyan : IM_COL32(0x8C, 0xE3, 0xEE, 255);
     const ImU32 strip_col = kBrush;
     const float sh = std::round(bh * 0.7f), sgap = 3.0f;
-    const RetopoStroke* first = st.first_selected();
-    int n_sel = 0;
-    for (const RetopoStroke& s : st.strokes) n_sel += s.selected ? 1 : 0;
-    // The open row: the selection's first stroke, unless it has been edited (frozen):
-    // the sliders can't reach it any more, so it closes to the footnote like the rest.
-    const RetopoStroke* open_s = first && !first->frozen ? first : nullptr;
-    // The moment the open row's island is first edited it collapses in a way you catch
-    // from the corner of your eye: the sliders jiggle and squash away (kSquash), then the
-    // footnote spreads out from its middle (kReveal). Skins without motion just switch.
-    constexpr float kSquash = 0.28f, kReveal = 0.22f;
-    static uint32_t prev_open = 0, anim_id = 0;
-    static double anim_t0 = 0.0;
-    if (prev_open && (!open_s || open_s->id != prev_open))
-        for (const RetopoStroke& s : st.strokes)
-            if (s.id == prev_open && s.frozen && g_motion) { anim_id = s.id; anim_t0 = ImGui::GetTime(); }
-    prev_open = open_s ? open_s->id : 0;
-    const float anim_t = anim_id ? (float)(ImGui::GetTime() - anim_t0) : 0.0f;
-    if (anim_id && anim_t > kSquash + kReveal) anim_id = 0;
-    if (anim_id) input.wake_requested = true;   // keep frames coming until it lands
-
     label_item(UiFont::SansSemibold, 13.0f, kText, "Polygon Layers", w, 18.0f);
     // The list takes whatever height the footer leaves. The footer's height is last
     // frame's measurement (it changes when the next-stroke sliders come and go).
@@ -5426,171 +5403,72 @@ void draw_retopo_dock(InputState& input, RetopoState& st, int win_w, int win_h) 
     if (foot_h <= 0.0f) foot_h = 16.0f + sh * 3.0f + sgap * 2.0f + 7.0f + bh * 2.0f + 18.0f + gap * 6.0f;
     const float list_h = std::max(row_h, ImGui::GetContentRegionAvail().y - foot_h);
     ImGui::BeginChild("##retopoList", ImVec2(w, list_h), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float row_w = w - (ImGui::GetScrollMaxY() > 0.0f ? ImGui::GetStyle().ScrollbarSize + 2.0f : 0.0f);
+    const float ioff = (row_h - bh) * 0.5f;   // the eye sits centred in the row
+    for (int i = n_rows - 1; i >= 0; i--) {
+        const UvMeshRow& m = rows[i];
+        RetopoState& t = *m.st;
+        ImGui::PushID((int)m.id);
+        const ImVec2 r0 = ImGui::GetCursorScreenPos(), r1(r0.x + row_w, r0.y + row_h);
+        const float lx = ImGui::GetCursorPosX(), ly = ImGui::GetCursorPosY();
+        // The eye: every island of the mesh at once, and the active mesh's only (no other
+        // mesh's low-poly is drawn). A file can bring single hidden islands: they count as
+        // hidden, so one click shows them all.
+        if (m.active) {
+            bool shown_all = true;
+            for (const RetopoStroke& k : t.strokes) shown_all = shown_all && k.visible;
+            ImGui::SetCursorPos(ImVec2(lx + kIn, ly + ioff));
+            o.on = false;
+            o.enabled = !t.strokes.empty();
+            o.tip = shown_all ? "Hide its low-poly on the model" : "Show its low-poly on the model";
+            o.icol = shown_all ? 0 : kMuted;
+            if (icon_button("vis", shown_all ? Icon::ViewPaintShow : Icon::ViewPaintHide, bh, o)) {
+                for (RetopoStroke& k : t.strokes) k.visible = !shown_all;
+                t.refresh_hidden();
+            }
+            o.icol = 0; o.enabled = true;
+        }
+        const float name_x = kIn + bh + 4.0f, name_w = row_w - name_x - kIn;
+        ImGui::SetCursorPos(ImVec2(lx + name_x, ly));
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        ImGui::InvisibleButton("##name", ImVec2(name_w, row_h));
+        const bool hov = ImGui::IsItemHovered();
+        if (hov)
+            dl->AddRectFilled(ImVec2(p.x, p.y + ioff), ImVec2(p.x + name_w, p.y + ioff + bh),
+                              IM_COL32(255, 255, 255, 14), rad(6.0f));
+        // Name over a grey footnote, centred as a block, as in the Meshes dock.
+        char foot[64];
+        const int islands = (int)t.strokes.size();
+        if (!islands) std::snprintf(foot, sizeof foot, "no low-poly yet");
+        else std::snprintf(foot, sizeof foot, "%u faces | %d island%s", t.built ? t.result.face_count() : 0u, islands,
+                           islands == 1 ? "" : "s");
+        const UiFont nf = m.active ? UiFont::SansSemibold : UiFont::Sans;
+        const ImVec2 ts = text_size(nf, 13.0f, m.shown), fs = text_size(UiFont::Mono, 12.0f, foot);
+        const float name_y = p.y + (row_h - ts.y - 5.0f - fs.y) * 0.5f;
+        dl->PushClipRect(p, ImVec2(p.x + name_w, p.y + row_h), true);
+        text_at(dl, nf, 13.0f, ImVec2(p.x + 6.0f, name_y), kText, m.shown);
+        text_at(dl, UiFont::Mono, 12.0f, ImVec2(p.x + 6.0f, name_y + ts.y + 5.0f), kMuted, foot);
+        dl->PopClipRect();
+        if (ImGui::IsItemClicked(ImGuiMouseButton_Left) && (!m.active || ImGui::GetIO().KeyCtrl)) {
+            input.mesh_layer_pick = m.id;
+            input.mesh_layer_pick_add = ImGui::GetIO().KeyCtrl;
+        }
+        if (hov)
+            tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Left,
+                    m.active ? "The mesh you're working on. Right-click an island on the model for its settings, or to delete it"
+                             : "Click works on it, Ctrl+click adds it or takes it out", nullptr);
+        if (m.active)        dl->AddRect(r0, r1, kAccent, rad(9.0f), 0, 2.0f);
+        else if (m.selected) dl->AddRect(r0, r1, with_alpha(kAccent, 0.45f), rad(9.0f), 0, 1.5f);
+        ImGui::SetCursorScreenPos(ImVec2(r0.x, r1.y + gap));
+        ImGui::PopID();
+    }
     if (st.strokes.empty()) {
         label_item(UiFont::Sans, 12.0f, kMuted, "Sketch on the model:", 0.0f, 16.0f);
         label_item(UiFont::Sans, 12.0f, kMuted, "a closed ring is a donut,", 0.0f, 16.0f);
         label_item(UiFont::Sans, 12.0f, kMuted, "an open line a strip", 0.0f, 16.0f);
-    } else {
-        ImDrawList* dl = ImGui::GetWindowDrawList();
-        const float row_w = w - (ImGui::GetScrollMaxY() > 0.0f ? ImGui::GetStyle().ScrollbarSize + 2.0f : 0.0f);
-        const float ioff = (row_h - bh) * 0.5f;              // icons sit centred in the row
-        const float sx = kIn + bh + 4.0f;                     // sliders start past the eye
-        const float sw = row_w - sx - kIn - 4.0f;             // and stop short of the outline
-        int del = -1;
-        for (int i = (int)st.strokes.size() - 1; i >= 0; i--) {
-            RetopoStroke& s = st.strokes[i];
-            ImGui::PushID((int)s.id);
-            const ImVec2 r0 = ImGui::GetCursorScreenPos();   // the row's outline
-            ImVec2 r1(r0.x + row_w, r0.y + row_h);
-            const float lx = ImGui::GetCursorPosX(), ly = ImGui::GetCursorPosY();
-            ImGui::BeginGroup();
-            ImGui::SetCursorPos(ImVec2(lx + kIn, ly + ioff));
-            // The eye: white like the trash can while it shows, grey once hidden (no tile
-            // either way: it's a switch, not a mode).
-            o.on = false;
-            o.tip = s.visible ? "Hide it on the model" : "Show it on the model";
-            o.icol = s.visible ? 0 : kMuted;
-            if (icon_button("vis", s.visible ? Icon::ViewPaintShow : Icon::ViewPaintHide, bh, o)) {
-                s.visible = !s.visible;
-                st.refresh_hidden();
-            }
-            o.icol = 0;
-            ImGui::SameLine(0.0f, 4.0f);
-            ImGui::SetCursorPosY(ly);
-            const float name_w = row_w - 2.0f * bh - 8.0f - 2.0f * kIn;
-            if (rename_id == s.id) {
-                // Enter or clicking away keeps it, Esc drops it, empty keeps the old name.
-                if (rename_focus) { ImGui::SetKeyboardFocusHere(); rename_focus = false; }
-                ImGui::SetNextItemWidth(name_w);
-                ImGui::SetCursorPosY(ly + (row_h - ImGui::GetFrameHeight()) * 0.5f);
-                ImGui::InputText("##rename", rename_buf, sizeof(rename_buf),
-                                 ImGuiInputTextFlags_AutoSelectAll);
-                if (ImGui::IsItemDeactivated()) {
-                    if (!ImGui::IsKeyPressed(ImGuiKey_Escape) && rename_buf[0]) s.name = rename_buf;
-                    rename_id = 0;
-                }
-            } else {
-                // The whole space between eye and trash is the row's button: name on the
-                // left, what it is on the right.
-                const ImVec2 p = ImGui::GetCursorScreenPos();
-                ImGui::InvisibleButton("##name", ImVec2(name_w, row_h));
-                if (ImGui::IsItemHovered())
-                    dl->AddRectFilled(ImVec2(p.x, p.y + ioff), ImVec2(p.x + name_w, p.y + ioff + bh),
-                                      IM_COL32(255, 255, 255, 14), rad(6.0f));
-                // A closed row (not the open one) carries its settings as a grey footnote
-                // under the name instead of sliders; the two lines sit centred as a block.
-                const bool squashing = s.id == anim_id && anim_t < kSquash;
-                const bool open = &s == open_s || squashing;
-                char foot[48];
-                std::snprintf(foot, sizeof foot, "S: %.1fx | R: %d | D: %.1fx", s.width, s.rings, s.density);
-                const ImVec2 ts = text_size(UiFont::SansSemibold, 13.0f, s.name.c_str());
-                const ImVec2 fs = text_size(UiFont::Mono, 12.0f, foot);
-                const float line_gap = 5.0f;
-                const float name_y = open ? p.y + (row_h - ts.y) * 0.5f
-                                          : p.y + (row_h - ts.y - line_gap - fs.y) * 0.5f;
-                text_at(dl, UiFont::SansSemibold, 13.0f, ImVec2(p.x + 6.0f, name_y),
-                        s.frozen ? kText : s.closed ? donut_col : strip_col, s.name.c_str());
-                const char* kind = s.frozen ? "edited" : s.closed ? "donut" : "strip";
-                const ImVec2 ks = text_size(UiFont::Mono, 11.0f, kind);
-                text_at(dl, UiFont::Mono, 11.0f, ImVec2(p.x + name_w - ks.x - 6.0f, name_y + (ts.y - ks.y) * 0.5f),
-                        kMuted, kind);
-                if (!open) {
-                    const ImVec2 fp(p.x + std::max(2.0f, (name_w - fs.x) * 0.5f), name_y + ts.y + line_gap);   // centred
-                    if (s.id == anim_id) {
-                        // The reveal: a clip window opening from the line's middle.
-                        const float u = std::min(1.0f, (anim_t - kSquash) / kReveal);
-                        const float half = fs.x * 0.5f * (1.0f - (1.0f - u) * (1.0f - u)), cx = fp.x + fs.x * 0.5f;
-                        dl->PushClipRect(ImVec2(cx - half, fp.y), ImVec2(cx + half, fp.y + fs.y), true);
-                        text_at(dl, UiFont::Mono, 12.0f, fp, kMuted, foot);
-                        dl->PopClipRect();
-                    } else {
-                        text_at(dl, UiFont::Mono, 12.0f, fp, kMuted, foot);
-                    }
-                }
-                if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
-                    if (const char* msg = st.click_select(s.id, ImGui::GetIO().KeyCtrl)) {
-                        std::snprintf(input.notification, sizeof(input.notification), "%s", msg);
-                        input.notification_timer = 2.0f;
-                    }
-                }
-                if (ImGui::IsItemHovered()) {
-                    if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-                        rename_id = s.id;
-                        rename_focus = true;
-                        std::snprintf(rename_buf, sizeof(rename_buf), "%s", s.name.c_str());
-                    }
-                    tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Left,
-                            "Click selects, Ctrl+click adds, double-click renames", nullptr);
-                }
-            }
-            ImGui::SameLine(0.0f, 4.0f);
-            ImGui::SetCursorPosY(ly + ioff);
-            o.on = false; o.tip = "Delete this stroke";
-            if (icon_button("del", Icon::UiTrash, bh, o)) del = i;
-            ImGui::EndGroup();
-            const bool row_hov = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
-            ImGui::SetCursorPosY(ly + row_h + gap);
-            // The selection's row opens: its sliders hang under it, indented past the eye.
-            // With several selected they set them all, so only the first one opens.
-            if (&s == open_s) {
-                ImGui::SetCursorPosY(ly + row_h);
-                ImGui::Indent(sx);
-                if (n_sel > 1) {
-                    char head[40];
-                    std::snprintf(head, sizeof head, "Sets all %d selected", n_sel);
-                    label_item(UiFont::Sans, 12.0f, kMuted, head, 0.0f, 16.0f);
-                }
-                retopo_sliders(input, st, sh, sgap, sw, TipSide::Left);
-                ImGui::Unindent(sx);
-                r1.y = ImGui::GetItemRectMax().y + 9.0f;
-                ImGui::SetCursorScreenPos(ImVec2(r0.x, r1.y + gap));
-            } else if (s.id == anim_id && anim_t < kSquash) {
-                // The squash: stand-ins for the three sliders (they take no input), shaken
-                // sideways in alternate directions and flattened up into the row, the
-                // labels fading out in the first half.
-                const float u = anim_t / kSquash, c = 1.0f - u * u * (3.0f - 2.0f * u);
-                const float shake = 4.0f * std::sin(anim_t * 2.0f * 3.14159265f * 18.0f) * c;
-                const float bx = r0.x + sx, y0 = r1.y, hgt = (sh * 3.0f + sgap * 2.0f) * c;
-                const float fill[3] = {(s.width - 0.1f) / 1.9f, (float)(s.rings - 1) / 7.0f,
-                                       (s.density - 0.1f) / 0.9f};
-                char lab[3][24];
-                std::snprintf(lab[0], sizeof lab[0], "Size: %.1fx", s.width);
-                std::snprintf(lab[1], sizeof lab[1], "Rings: %d", s.rings);
-                std::snprintf(lab[2], sizeof lab[2], "Density: %.1fx", s.density);
-                const float la = std::max(0.0f, 1.0f - u * 2.0f), r = rad(6.0f) * c;
-                for (int k = 0; k < 3; k++) {
-                    const float x = bx + (k % 2 ? -shake : shake), y = y0 + (float)k * (sh + sgap) * c;
-                    const ImVec2 a(x, y), b(x + sw, y + std::max(1.0f, sh * c));
-                    dl->AddRectFilled(a, b, IM_COL32(255, 255, 255, 14), r);
-                    dl->AddRectFilled(a, ImVec2(x + sw * fill[k], b.y), kTint, r);
-                    dl->AddRect(a, b, kBorder, r);
-                    if (la > 0.0f) {
-                        const ImVec2 lt = text_size(UiFont::SansSemibold, 12.0f, lab[k]);
-                        text_at(dl, UiFont::SansSemibold, 12.0f,
-                                ImVec2(x + (sw - lt.x) * 0.5f, a.y + (b.y - a.y - lt.y) * 0.5f),
-                                with_alpha(kText, la), lab[k]);
-                    }
-                }
-                r1.y = y0 + hgt + 9.0f * c;
-                ImGui::SetCursorScreenPos(ImVec2(r0.x, r1.y + gap));
-            }
-            ImGui::Dummy(ImVec2(0.0f, 0.0f));
-            ImGui::SetCursorScreenPos(ImVec2(r0.x, r1.y + gap));
-            if (s.selected)
-                dl->AddRect(r0, r1, kAccent, rad(9.0f), 0, 2.0f);
-            if (row_hov) {
-                st.hover_id = s.id;
-                dl->AddRect(r0, r1, s.closed ? donut_col : strip_col, rad(9.0f), 0, 1.5f);
-            }
-            ImGui::PopID();
-        }
-        ImGui::Dummy(ImVec2(0.0f, 0.0f));   // the cursor moves above count as the list's extent
-        if (del >= 0) {
-            st.checkpoint();
-            st.strokes.erase(st.strokes.begin() + del);
-            st.prune();   // its quads go now, not at the next Build
-        }
     }
+    ImGui::Dummy(ImVec2(0.0f, 0.0f));   // the cursor moves above count as the list's extent
     ImGui::EndChild();
 
     const float fy0 = ImGui::GetCursorPosY();
@@ -5602,15 +5480,7 @@ void draw_retopo_dock(InputState& input, RetopoState& st, int win_w, int win_h) 
     ImGui::SameLine(0.0f, 4.0f);
     if (chip("Clear", false, bh)) st.clear_all();
     if (ImGui::IsItemHovered()) tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Left,
-                                        "Remove every stroke (Ctrl+Z brings them back)", nullptr);
-    ImGui::SameLine(0.0f, 4.0f);
-    // Live once two or more edited islands are selected (Ctrl+click on the model or here).
-    const int merge_n = st.merge_candidates();
-    if (chip("Merge", false, bh, merge_n >= 2)) st.merge_selected();
-    if (ImGui::IsItemHovered())
-        tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Left,
-                merge_n >= 2 ? "Merge the selected edited islands into one"
-                             : "Select two or more edited islands to merge (Ctrl+click)", nullptr);
+                                        "Remove this mesh's whole low-poly (Ctrl+Z brings it back)", nullptr);
     ImGui::SameLine(0.0f, 4.0f);
     // Holes: green = an even count of sides (fills with quads), amber = odd.
     int holes = 0, holes_odd = 0;
@@ -5683,8 +5553,16 @@ void draw_retopo_dock(InputState& input, RetopoState& st, int win_w, int win_h) 
         ImGui::Dummy(ImVec2(0.0f, 0.0f));   // ImGui wants an item after a cursor move, or it complains
     }
 
-    // Right-click menu on an island (main.cpp asks): the same three sliders, for the
-    // selection, where the pointer is. A click anywhere else closes it.
+    // Right-click menu on an island (retopo_frame asks): its three sliders while it still has
+    // them, and Delete, for the selection, where the pointer is. A click anywhere else closes it.
+    // The selection's Delete, in both right-click menus: hovering it lights a lone island.
+    auto delete_chip = [&](int n, uint32_t id) {
+        char lab[32];
+        if (n == 1) std::snprintf(lab, sizeof lab, "Delete island");
+        else        std::snprintf(lab, sizeof lab, "Delete %d islands", n);
+        if (chip(lab, false, bh, n > 0)) { st.delete_selected(); ImGui::CloseCurrentPopup(); }
+        else if (n == 1 && ImGui::IsItemHovered()) st.hover_id = id;
+    };
     if (input.retopo_menu_request) {
         input.retopo_menu_request = false;
         ImGui::SetNextWindowPos(ImGui::GetIO().MousePos, ImGuiCond_Always);
@@ -5697,27 +5575,19 @@ void draw_retopo_dock(InputState& input, RetopoState& st, int win_w, int win_h) 
         int n = 0;
         const RetopoStroke* first = nullptr;
         for (const RetopoStroke& s : st.strokes) if (s.selected) { n++; if (!first) first = &s; }
-        if (first && first->frozen) {
-            // Edited islands: no sliders reach them, but two or more can become one.
-            if (st.merge_candidates() < 2) {
-                ImGui::CloseCurrentPopup();
-            } else {
-                char head[64];
-                std::snprintf(head, sizeof head, "%d edited islands", st.merge_candidates());
-                label_item(UiFont::SansSemibold, 13.0f, kText, head, 0.0f, 20.0f);
-                if (chip("Merge", false, sh)) {
-                    st.merge_selected();
-                    ImGui::CloseCurrentPopup();
-                }
-            }
-        } else if (!first) {
+        if (!first) {
             ImGui::CloseCurrentPopup();   // the selection went away
         } else {
             char head[64];
             if (n == 1) std::snprintf(head, sizeof head, "%s", first->name.c_str());
             else        std::snprintf(head, sizeof head, "%d islands", n);
-            label_item(UiFont::SansSemibold, 13.0f, first->closed ? donut_col : strip_col, head, 0.0f, 20.0f);
-            retopo_sliders(input, st, sh, sgap, 150.0f, TipSide::Below);
+            label_item(UiFont::SansSemibold, 13.0f, first->frozen ? kText : first->closed ? donut_col : strip_col,
+                       head, 0.0f, 20.0f);
+            if (first->frozen)
+                label_item(UiFont::Sans, 12.0f, kMuted, "Edited: Size, Rings and Density are set", 0.0f, 16.0f);
+            else
+                retopo_sliders(input, st, sh, sgap, 150.0f, TipSide::Below);
+            delete_chip(n, first->id);
         }
         ImGui::EndPopup();
     }
@@ -5784,6 +5654,11 @@ void draw_retopo_dock(InputState& input, RetopoState& st, int win_w, int win_h) 
                     can_paste ? "Drop the copy onto the lasso, fitted to what's there"
                     : st.has_clip() ? "Drag the wand round bare sculpt first: that's where it goes"
                                     : "Copy an island first", nullptr);
+        // The right-click selected the island under it (retopo_frame), if there was one.
+        int n = 0;
+        uint32_t id = 0;
+        for (const RetopoStroke& k : st.strokes) if (can_copy && k.selected) { n++; id = k.id; }
+        if (n) delete_chip(n, id);
         if (ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }

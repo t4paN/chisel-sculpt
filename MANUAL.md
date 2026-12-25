@@ -483,8 +483,9 @@ mesh's**, so pick the one you mean (Meshes panel, or Object mode) before pressin
 closed (back near its start) it is a **donut** (rings round an eye or a mouth), open it
 is a **strip**. A small panel by the pen sets its **Size**, **Rings** (quads across) and
 **Density** (quads along). A strip whose end reaches another island joins it; one drawn
-alongside an island zips onto its edge. Strokes are listed in the dock, one row each, with
-an eye, a name and the same sliders.
+alongside an island zips onto its edge. The dock lists the meshes, one row each: click one to
+work on it, its eye hides or shows its whole low-poly. Right-click an island on the model for
+its sliders, or to delete it.
 
 Once grabbed, smoothed, cut or joined, an island is **edited geometry**: Build keeps it as
 it is, and lines drawn from its lit vertices (orange dot) or edges (bold blue) connect
@@ -511,7 +512,7 @@ draw a line from one to the other.
 | Double-click on or beside an edge | Pick its edge loop, on any island (Ctrl adds it, finishes one half picked, or drops one picked whole) |
 | Shift + Ctrl + click | Pick the shortest run of edges from the last edge picked |
 | F / Ctrl + F | Frame the piece being worked on / centre on it and step back out |
-| RMB on an island | Its Size / Rings / Density, or Merge for several edited islands |
+| RMB on an island | Its Size / Rings / Density until it's edited, and Delete (Ctrl+click first for several) |
 | Ctrl+Z / Ctrl+Shift+Z | Retopo's own undo; the sculpt's history is left alone |
 
 **Lines from an edited island** (Draw, starting on a lit vertex or edge): out into open

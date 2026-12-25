@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-25 — Retopo: the dock has one row per mesh
+- Click a row to work on that mesh. Its eye hides or shows all its islands, and brings back any hidden one by one in an older file.
+- Right-click an island on the model for its Size / Rings / Density while it still has them, and to delete it. With several selected, Delete takes them all. The Wand's menu has Delete too.
+- Merge is gone, and so are the rows, names and eyes of single islands. Draw a line between two islands, or Fill, to join them.
+
 ## 2026-12-25 — Retopo: every island on the mesh is live, no selecting first
 - Every tool works on any island of the active mesh, and the first drag already counts. A press on an unselected island used to only select it.
 - Double-click picks the nearest loop on any island, and says so when there's none. Ctrl finishes a half-picked loop before it drops one.

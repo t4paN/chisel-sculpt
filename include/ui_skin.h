@@ -112,8 +112,10 @@ void ui_skin_push_dropdown_bg();
 
 // Retopo mode's "Polygon Layers" dock: movable, resizable, always up in mode 0 (the caller gates it).
 // Drawn with this file's parts so it wears the live skin; call at the top level.
+// One row per mesh, the same rows as UV mode's panel; clicks come back through input.mesh_layer_pick.
 struct RetopoState;
-void draw_retopo_dock(InputState& input, RetopoState& st, int win_w, int win_h);
+struct UvMeshRow;
+void draw_retopo_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int n, int win_w, int win_h);
 // Sculpt / Select modes' "Meshes" dock: the scene's meshes as layers. The caller fills
 // one row per mesh from the scene; the dock edits name and eye in place (and sets
 // input.mesh_layers_changed), and asks for picks and deletes through input.mesh_layer_*.

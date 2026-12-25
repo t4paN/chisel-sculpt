@@ -942,7 +942,7 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
             }
         }
     }
-    // Right-click on an editable island: the rings / density / width menu, for the
+    // Right-click on an island: its menu (sliders while it has them, Delete), for the
     // selection if the island is in it, else for the island alone.
     if (retopo_on && input.mouse2_just_released && !imgui_wants_mouse
         && !input.zoom_modifier_held()
@@ -955,14 +955,10 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
             // The wand's own menu: Copy the piece under the pointer, Paste onto the lasso.
             retopo.clip_face = retopo_face_at(retopo, camera, win_w, win_h, input.mouse2_press_x,
                                               input.mouse2_press_y, kRetopoDrawSnapPx);
+            const RetopoStroke* c = retopo.clip_face < retopo.result.face_count()
+                                  ? retopo.find(retopo.result.face_owner[retopo.clip_face]) : nullptr;
+            if (c && !c->selected) retopo.click_select(c->id, false);   // Delete takes the selection
             input.retopo_clip_menu_request = true;
-        } else if (s && s->frozen && s->selected && retopo.merge_candidates() >= 2) {
-            input.retopo_menu_request = true;   // the menu offers Merge
-        } else if (s && s->frozen) {
-            std::snprintf(input.notification, sizeof(input.notification),
-                          "%s is edited geometry now: rings, density and width don't reach it",
-                          s->name.c_str());
-            input.notification_timer = 2.5f;
         } else if (s) {
             if (!s->selected) retopo.click_select(id, false);
             input.retopo_menu_request = true;
@@ -1565,7 +1561,7 @@ void draw_retopo_ui(InputState& input, RetopoState& retopo, UvMeshRow* uv_rows, 
     // Dock first: it sets which stroke the cursor is over, and the overlay lights it
     // the same frame (background list, so it still draws under the dock).
     if (input.uv_mode) draw_uv_dock(input, retopo, uv_rows, uv_n, win_w, win_h);
-    else               draw_retopo_dock(input, retopo, win_w, win_h);
+    else               draw_retopo_dock(input, retopo, uv_rows, uv_n, win_w, win_h);
     if (retopo.rev != audited_rev) { audited_rev = retopo.rev; retopo_audit(retopo); }
     uint32_t act_id = 0;
     for (int i = 0; i < uv_n; i++) if (uv_rows[i].active) act_id = uv_rows[i].id;
