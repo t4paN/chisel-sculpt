@@ -2,6 +2,13 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-25 — Retopo: every island on the mesh is live, no selecting first
+- Every tool works on any island of the active mesh, and the first drag already counts. A press on an unselected island used to only select it.
+- Double-click picks the nearest loop on any island, and says so when there's none. Ctrl finishes a half-picked loop before it drops one.
+- A line from a picked loop to another island bridges to it. Letting go beside an edge counts as landing, and strips still on their sliders can be bridged to.
+- Grab and Smooth keep to the island they were pressed on; joining two takes a line.
+- Session replays pair double-clicks the way they were recorded.
+
 ## 2026-12-25 — Retopo: faces stay visible up close
 - Orthographic view: zoomed in close, the sculpt covered the retopo faces nearest to you.
 

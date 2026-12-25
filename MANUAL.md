@@ -490,6 +490,10 @@ Once grabbed, smoothed, cut or joined, an island is **edited geometry**: Build k
 it is, and lines drawn from its lit vertices (orange dot) or edges (bold blue) connect
 things instead of drawing new strips.
 
+Every tool works on any island of the active mesh, selected or not. **Grab and Smooth keep to
+the island they were pressed on**: pushed against a neighbour they don't join it. To join two,
+draw a line from one to the other.
+
 | Input | Action |
 |---|---|
 | D | Draw: strips and donuts; from an edited island, lines (below) |
@@ -504,7 +508,7 @@ things instead of drawing new strips.
 | H | Fill every hole with an even number of sides (or just the outlines double-clicked) |
 | Space | Build: rebuild every unedited stroke |
 | Del | Dissolve the picked edges |
-| Double-click an edge | Pick its edge loop (Ctrl adds or drops one) |
+| Double-click on or beside an edge | Pick its edge loop, on any island (Ctrl adds it, finishes one half picked, or drops one picked whole) |
 | Shift + Ctrl + click | Pick the shortest run of edges from the last edge picked |
 | F / Ctrl + F | Frame the piece being worked on / centre on it and step back out |
 | RMB on an island | Its Size / Rings / Density, or Merge for several edited islands |
@@ -514,7 +518,8 @@ things instead of drawing new strips.
 space or across to another island, a one-quad-wide **bridge**; from a hole's rim through
 the hole to the rim again, a **spine** with the hole filled round it; vertex to vertex of
 one outline across a notch, the **notch** closes; outline edge to outline vertex, the gap
-closes with a quad. Starting on a picked loop **extrudes** it as far as the line goes.
+closes with a quad. Starting on a picked loop **extrudes** it as far as the line goes, or, let
+go on another island, bridges to it. Letting go close to an edge counts as landing on it.
 
 **Wand (Q).** Click a hole: every way to fill it is listed, hovering one shows it on the
 model, a click keeps it. Drag a lasso: cleanup inside it (near-miss vertices weld,

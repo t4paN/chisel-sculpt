@@ -1769,6 +1769,54 @@ void retopo_edit_begin(RetopoState& st, const Mesh& m) {
     }
 }
 
+bool retopo_hold_piece(RetopoState& st, const Camera& cam, int win_w, int win_h, float x, float y,
+                       float radius_px, bool mirror) {
+    const RetopoMesh& rm = st.result;
+    uint32_t id = retopo_pick(st, cam, win_w, win_h, x, y, mirror);
+    if (std::find(rm.face_owner.begin(), rm.face_owner.end(), id) == rm.face_owner.end()) id = 0;   // a bare sketch
+    if (!id) {
+        float best = radius_px * radius_px;
+        for (size_t i = 0; i < rm.v.size(); i++) {
+            if (!alive(rm, (uint32_t)i) || st.hidden(rm.v_owner[i])) continue;
+            const Vec3 to_eye = cam.perspective ? cam.get_position() - rm.v[i] : cam.get_view_direction() * -1.0f;
+            float sx, sy;
+            if (rm.n[i].dot(to_eye) <= 0.0f || !cam.world_to_screen(rm.v[i], win_w, win_h, sx, sy)) continue;
+            const float d2 = (sx - x) * (sx - x) + (sy - y) * (sy - y);
+            if (d2 < best) { best = d2; id = rm.v_owner[i]; }
+        }
+    }
+    if (!id) return false;
+    // Everything joined to it: islands that share a vertex through their faces.
+    std::vector<uint32_t> up(std::max(st.next_id, id + 1));
+    for (uint32_t i = 0; i < up.size(); i++) up[i] = i;
+    auto root = [&](uint32_t k) { while (up[k] != k) k = up[k] = up[up[k]]; return k; };
+    std::vector<uint32_t> first(rm.v.size(), ~0u);
+    for (size_t f = 0; f < rm.face_count(); f++) {
+        const uint32_t o = rm.face_owner[f];
+        if (o >= up.size()) continue;
+        for (uint32_t k = rm.face_off[f]; k < rm.face_off[f + 1]; k++) {
+            uint32_t& w = first[rm.faces[k]];
+            if (w == ~0u) w = o;
+            else          up[root(w)] = root(o);
+        }
+    }
+    // Mirror: its twin is the same piece, so the halves still meet on the seam.
+    for (size_t i = 0; mirror && i < rm.mirror.size(); i++)
+        if (rm.mirror[i] < rm.v.size() && alive(rm, (uint32_t)i) && rm.v_owner[i] < up.size()
+            && rm.v_owner[rm.mirror[i]] < up.size())
+            up[root(rm.v_owner[i])] = root(rm.v_owner[rm.mirror[i]]);
+    st.only_ids.assign(up.size(), 0);
+    for (uint32_t i = 0; i < up.size(); i++) st.only_ids[i] = root(i) == root(id);
+    st.refresh_hidden();
+    return true;
+}
+
+void retopo_release_piece(RetopoState& st) {
+    if (st.only_ids.empty()) return;
+    st.only_ids.clear();
+    st.refresh_hidden();
+}
+
 int retopo_smooth_dab(RetopoState& st, const Camera& cam, int win_w, int win_h,
                       float cx, float cy, float radius_px, float strength, bool mirror) {
     RetopoMesh& rm = st.result;
@@ -2093,14 +2141,35 @@ bool edge_under(const RetopoState& st, const Camera& cam, int win_w, int win_h, 
 
 int retopo_select_loop(RetopoState& st, const Camera& cam, int win_w, int win_h,
                        float x, float y, bool add, bool mirror) {
-    if (!add) st.loop_edges.clear();
-    st.path_a = st.path_b = ~0u;
+    if (!add) { st.loop_edges.clear(); st.path_a = st.path_b = ~0u; }   // a Ctrl miss changes nothing
     const RetopoMesh& rm = st.result;
     const uint32_t nv = (uint32_t)rm.v.size();
     if (!st.built || rm.nb_off.size() != nv + 1) return 0;
 
     uint32_t ea, eb;
-    if (!edge_under(st, cam, win_w, win_h, x, y, ea, eb)) return 0;
+    if (!edge_under(st, cam, win_w, win_h, x, y, ea, eb)) {
+        // The middle of a big quad: the nearest of its own sides.
+        const uint32_t f = retopo_face_at(st, cam, win_w, win_h, x, y, 0.0f);
+        float best = 1e30f;
+        for (uint32_t k = 0, n = f == ~0u ? 0 : rm.face_size(f); k < n; k++) {
+            const uint32_t a = rm.face(f)[k], b = rm.face(f)[(k + 1) % n];
+            float ax, ay, bx, by;
+            if (a == b || !cam.world_to_screen(rm.v[a], win_w, win_h, ax, ay)
+                || !cam.world_to_screen(rm.v[b], win_w, win_h, bx, by)) continue;
+            const float ex = bx - ax, ey = by - ay, l2 = ex * ex + ey * ey;
+            const float t = l2 > 0.0f ? std::max(0.0f, std::min(1.0f, ((x - ax) * ex + (y - ay) * ey) / l2)) : 0.0f;
+            const float d = std::hypot(x - (ax + ex * t), y - (ay + ey * t));
+            if (d < best) { best = d; ea = a; eb = b; }
+        }
+        if (ea == ~0u) { std::printf("[retopo] loop: no edge there\n"); return 0; }
+    }
+    // Its island is the one picked, whatever the double-click's first click did.
+    for (size_t e = 0; e + 1 < rm.edges.size(); e += 2)
+        if (edge_key(rm.edges[e], rm.edges[e + 1]) == edge_key(ea, eb)) {
+            RetopoStroke* s = st.find(rm.edge_owner[e / 2]);
+            if (s && !s->selected) st.click_select(s->id, add);
+            break;
+        }
 
     // Faces round each vertex (CSR), once per pick: retopo is a few thousand faces.
     std::vector<uint32_t> vf_off(nv + 1, 0), vf, c;
@@ -2194,10 +2263,13 @@ int retopo_select_loop(RetopoState& st, const Camera& cam, int win_w, int win_h,
         }
     }
 
-    // Ctrl on a loop already picked takes it out; otherwise it joins what's there.
-    bool had = false;
+    // Ctrl on a loop picked whole takes it out; otherwise it joins what's there, a part of it included.
+    std::vector<uint64_t> held;
     for (size_t i = 0; i + 1 < st.loop_edges.size(); i += 2)
-        had |= edge_key(st.loop_edges[i], st.loop_edges[i + 1]) == edge_key(ea, eb);
+        held.push_back(edge_key(st.loop_edges[i], st.loop_edges[i + 1]));
+    std::sort(held.begin(), held.end());
+    bool had = true;
+    for (uint64_t k : seen) had = had && std::binary_search(held.begin(), held.end(), k);
     std::vector<uint32_t> keep;
     for (size_t i = 0; i + 1 < st.loop_edges.size(); i += 2) {
         const uint64_t k = edge_key(st.loop_edges[i], st.loop_edges[i + 1]);
@@ -2207,6 +2279,8 @@ int retopo_select_loop(RetopoState& st, const Camera& cam, int win_w, int win_h,
     if (!had) {
         keep.insert(keep.end(), loop.begin(), loop.end());
         st.path_a = ea; st.path_b = eb;   // a Shift+Ctrl+click runs on from here
+    } else {
+        st.path_a = st.path_b = ~0u;
     }
     st.loop_edges.swap(keep);
     const bool outline = vf_off[ea + 1] - vf_off[ea] > 0 && [&] {
@@ -3216,6 +3290,19 @@ namespace {
 // A fan piece per this much turned: a square corner takes two, round its turn.
 constexpr float kCornerFanDeg = 70.0f;
 
+// A line joined two islands: `gone` becomes part of `keep`, which is shown and the selection.
+void join_two(RetopoState& st, uint32_t keep, uint32_t gone) {
+    RetopoMesh& rm = st.result;
+    for (std::vector<uint32_t>* ow : {&rm.face_owner, &rm.v_owner, &rm.edge_owner})
+        for (uint32_t& o : *ow) if (o == gone) o = keep;
+    st.strokes.erase(std::remove_if(st.strokes.begin(), st.strokes.end(),
+                                    [&](const RetopoStroke& s) { return s.id == gone; }), st.strokes.end());
+    for (RetopoStroke& s : st.strokes) {
+        s.selected = s.id == keep;
+        if (s.id == keep) s.visible = true;
+    }
+}
+
 // The line leaves one outline edge, turns, and comes back to another outline edge that
 // meets the first at a corner, or all but meets it: two corner vertices a hair apart with
 // a sliver hole between, welded here. Wanted (user, 2026-10-25): not a full-width quad
@@ -3396,11 +3483,7 @@ bool bridge_corner(RetopoState& st, const std::vector<Vec3>& pts, const std::vec
     }
     // One piece now: the islands it joins are one island (the oldest keeps its name).
     if (other != from_id) {
-        const uint32_t gone = keep == from_id ? other : from_id;
-        for (std::vector<uint32_t>* ow : {&rm.face_owner, &rm.v_owner, &rm.edge_owner})
-            for (uint32_t& o : *ow) if (o == gone) o = keep;
-        st.strokes.erase(std::remove_if(st.strokes.begin(), st.strokes.end(),
-                                        [&](const RetopoStroke& s) { return s.id == gone; }), st.strokes.end());
+        join_two(st, keep, keep == from_id ? other : from_id);
     }
     rebuild_edges(rm);
     std::printf("[retopo] bridge: round a corner, %.0f degrees, %d triangle(s)%s%s\n", deg, pieces,
@@ -3418,8 +3501,14 @@ const char* retopo_bridge(RetopoState& st, const Mesh& m, const Camera& cam, int
     const std::vector<Vec3>& pts = st.live.pts;
     const size_t np = pts.size();
     if (!st.built || !from_id || np < 2) return "Draw out of the island's edge to bridge it";
-    if (to_id && (!st.find(to_id) || !st.find(to_id)->frozen))
-        return "Bridges join edited islands only: Build or edit the other one first";
+    if (to_id && std::find(rm.face_owner.begin(), rm.face_owner.end(), to_id) == rm.face_owner.end())
+        return "Nothing built there to bridge to: Build first (Space)";
+    // An island still on its sliders is edited geometry from here on, at either end.
+    auto settle = [&] {
+        std::vector<uint32_t> ends{from_id};
+        if (to_id) ends.push_back(to_id);
+        freeze_touched(st, ends);
+    };
 
     // The line and the islands' outlines on screen. The bridge leaves `from` where the
     // line first crosses its edge, and lands where the line last crosses into `to`'s.
@@ -3457,13 +3546,31 @@ const char* retopo_bridge(RetopoState& st, const Mesh& m, const Camera& cam, int
         for (const Hit& h : hits)
             if (h.owner == to_id && h.s > out->s && edge_key(h.a, h.b) != edge_key(out->a, out->b)
                 && (!in || h.s > in->s)) in = &h;
+    // Let go on or beside another island without crossing its outline (a quick flick's last
+    // sample falls short): the outer edge nearest the line's end.
+    Hit beside;
+    if (to_id && to_id != from_id && !in) {
+        // Measured on the surface, not the screen: an edge round the back can't win.
+        const Vec3 end = pts[np - 1];
+        float best = 1e30f;
+        for (size_t e = 0; e + 1 < rm.edges.size(); e += 2) {
+            const uint32_t a = rm.edges[e], b = rm.edges[e + 1];
+            if (rm.edge_owner[e / 2] != to_id || !(rm.border_nb[a * 2] == b || rm.border_nb[a * 2 + 1] == b)) continue;
+            const Vec3 ab = rm.v[b] - rm.v[a];
+            const float t = std::max(0.0f, std::min(1.0f, (end - rm.v[a]).dot(ab) / std::max(1e-12f, ab.dot(ab))));
+            const float d = (end - (rm.v[a] + ab * t)).length();
+            if (d < best) { best = d; beside = {a, b, to_id, (float)(np - 1)}; in = &beside; }
+        }
+    }
     // Round an inside corner, back onto the outline beside it: a fan, not a strip. A line
     // leaving from an outline vertex leaves both its edges at once: either may be the one.
     for (const Hit& h : hits)
         if (h.owner == from_id && h.s <= out->s + 0.01f
             && bridge_corner(st, pts, st.live.nrm, (size_t)std::floor(h.s) + 1, h.a, h.b,
-                             in ? edge_key(in->a, in->b) : 0, from_id, mirror))
+                             in ? edge_key(in->a, in->b) : 0, from_id, mirror)) {
+            settle();
             return nullptr;
+        }
     if (to_id && !in) return "Land the bridge across the other island's edge";
 
     // The centreline: from the middle of the edge it leaves, along the line as drawn,
@@ -3734,13 +3841,10 @@ const char* retopo_bridge(RetopoState& st, const Mesh& m, const Camera& cam, int
     }
     if (twin) no_twin = nullptr;
 
+    settle();
     // One piece now: the islands it joins are one island (the oldest keeps its name).
     if (to_id && to_id != from_id) {
-        const uint32_t gone = keep == from_id ? to_id : from_id;
-        for (std::vector<uint32_t>* ow : {&rm.face_owner, &rm.v_owner, &rm.edge_owner})
-            for (uint32_t& o : *ow) if (o == gone) o = keep;
-        st.strokes.erase(std::remove_if(st.strokes.begin(), st.strokes.end(),
-                                        [&](const RetopoStroke& s) { return s.id == gone; }), st.strokes.end());
+        join_two(st, keep, keep == from_id ? to_id : from_id);
     }
     rebuild_edges(rm);
     std::printf("[retopo] bridge: %s, %d quads (step %.3f, width %.3f -> %.3f)%s%s%s%s\n",
@@ -3775,6 +3879,32 @@ bool retopo_on_loop(const RetopoState& st, const Camera& cam, int win_w, int win
         std::printf("[retopo] press %.0f px from the pick (counts within %.0f): %s\n", best, best_lim,
                     best < best_lim ? "extrude" : "not on it");
     return best < best_lim;
+}
+
+uint32_t retopo_loop_point(const RetopoState& st, const Camera& cam, int win_w, int win_h, float x, float y,
+                           Vec3& p, Vec3& n) {
+    const RetopoMesh& rm = st.result;
+    uint32_t owner = 0;
+    float best = 1e30f;
+    for (size_t e = 0; e + 1 < st.loop_edges.size(); e += 2) {
+        const uint32_t a = st.loop_edges[e], b = st.loop_edges[e + 1];
+        float ax, ay, bx, by;
+        if (a >= rm.v.size() || b >= rm.v.size() || !cam.world_to_screen(rm.v[a], win_w, win_h, ax, ay)
+            || !cam.world_to_screen(rm.v[b], win_w, win_h, bx, by)) continue;
+        const Vec3 to_eye = cam.perspective ? cam.get_position() - rm.v[a] : cam.get_view_direction() * -1.0f;
+        if (rm.n[a].dot(to_eye) <= 0.0f) continue;
+        const float ex = bx - ax, ey = by - ay, l2 = ex * ex + ey * ey;
+        const float t = l2 > 0.0f ? std::max(0.0f, std::min(1.0f, ((x - ax) * ex + (y - ay) * ey) / l2)) : 0.0f;
+        const float d = std::hypot(x - (ax + ex * t), y - (ay + ey * t));
+        if (d >= best) continue;
+        best = d;
+        p = rm.v[a] + (rm.v[b] - rm.v[a]) * t;
+        n = (rm.n[a] + (rm.n[b] - rm.n[a]) * t).normalized();
+        owner = 0;
+        for (size_t k = 0; k + 1 < rm.edges.size() && !owner; k += 2)
+            if (edge_key(rm.edges[k], rm.edges[k + 1]) == edge_key(a, b)) owner = rm.edge_owner[k / 2];
+    }
+    return owner;
 }
 
 const char* retopo_extrude(RetopoState& st, const Mesh& m, const Camera& cam, int win_w, int win_h,

@@ -325,16 +325,20 @@ struct RetopoState {
     // per vertex). The dock refreshes it every frame; an id past its end is visible.
     std::vector<uint8_t> hidden_ids;
     bool hidden(uint32_t owner) const { return owner < hidden_ids.size() && hidden_ids[owner]; }
-    // Locked: hidden, or not in the selection. The editing tools (grab, smooth, erase, mask, cut, the
-    // snaps lines start and end on, welds after an edit) reach only selected islands, so two islands
-    // never touch unless both are selected or merged. Build and UV seams still go by hidden alone.
+    // Locked: hidden, or, while Grab or Smooth is down, not the piece it was pressed on (only_ids, empty =
+    // no press: everything shown on this mesh is live). So an edit never welds onto a neighbour; joining
+    // two islands takes a line, a Fill or Merge. Build and UV seams go by hidden alone.
+    std::vector<uint8_t> only_ids;
     std::vector<uint8_t> locked_ids;
     bool locked(uint32_t owner) const { return owner < locked_ids.size() ? locked_ids[owner] != 0 : hidden(owner); }
     void refresh_hidden() {
         hidden_ids.assign(next_id, 0);
         locked_ids.assign(next_id, 0);
         for (const RetopoStroke& s : strokes)
-            if (s.id < next_id) { hidden_ids[s.id] = !s.visible; locked_ids[s.id] = !s.visible || !s.selected; }
+            if (s.id < next_id) {
+                hidden_ids[s.id] = !s.visible;
+                locked_ids[s.id] = !s.visible || (!only_ids.empty() && (s.id >= only_ids.size() || !only_ids[s.id]));
+            }
     }
     void clear_all();
     // Selection. A click picks one island (0 = clear); Ctrl adds or takes it out.
@@ -384,6 +388,12 @@ double retopo_build(RetopoState& st, const Mesh& m, bool mirror);
 // mirror, each moved vertex's twin is set to its reflection (welds mirror too).
 // Returns how many vertices moved. A rebuild throws the smoothing away.
 void retopo_edit_begin(RetopoState& st, const Mesh& m);
+// Grab and Smooth keep to one piece: the island under the pointer, else the nearest with a point inside the
+// ring, and every island sharing points with it (zipped strips). False = none there. Locks the rest until
+// retopo_release_piece.
+bool retopo_hold_piece(RetopoState& st, const Camera& cam, int win_w, int win_h, float x, float y,
+                       float radius_px, bool mirror);
+void retopo_release_piece(RetopoState& st);
 int  retopo_smooth_dab(RetopoState& st, const Camera& cam, int win_w, int win_h,
                        float cx, float cy, float radius_px, float strength, bool mirror);
 
@@ -537,6 +547,10 @@ void retopo_mark_mouths(RetopoState& st, const Mesh& m);
 // length of one of its edges, a few pixels at least, facing the eye): Draw extrudes it
 // rather than drawing.
 bool retopo_on_loop(const RetopoState& st, const Camera& cam, int win_w, int win_h, float x, float y);
+// The owner of the picked edge nearest (x, y) on screen, and the point on it: a line from a picked loop to
+// another island is a bridge out of there. 0 = nothing picked.
+uint32_t retopo_loop_point(const RetopoState& st, const Camera& cam, int win_w, int win_h, float x, float y,
+                           Vec3& p, Vec3& n);
 const char* retopo_extrude(RetopoState& st, const Mesh& m, const Camera& cam, int win_w, int win_h,
                            bool mirror);
 

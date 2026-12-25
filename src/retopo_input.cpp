@@ -12,10 +12,10 @@
 #if defined(__EMSCRIPTEN__)
 #include "web_bridge.h"
 #endif
+#include <GLFW/glfw3.h>
 #include <algorithm>
 #include <cctype>
 #include <map>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -134,11 +134,9 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
     static bool retopo_mask_smooth = false;     // Shift was held at the press: soften the edge
     static bool retopo_pointing = false;        // Points: this press has placed (or dropped) its point
     retopo.refresh_hidden();   // and locked: the selection may have changed since last frame
-    // A press on an island outside the selection only selects it (Ctrl adds it), whatever the tool:
-    // the rest of that press does nothing, the next press works on it. Not while something is half
-    // made (a line, an open grid or wand, Points picks, the contour counts), which a press finishes.
-    static bool swallowed = false;
-    if (!input.mouse1_down) swallowed = false;
+    // A press on an island outside the selection selects it and works on it, whatever the tool. Ctrl adds
+    // it at the click instead. Not while something is half made (a line, an open grid or wand, Points
+    // picks, the contour counts), which a press finishes.
     {
         static bool was_down = false;
         const bool down = retopo_on && input.drag_mode == InputState::DragMode::RETOPO;
@@ -148,18 +146,11 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
                                             (float)input.mouse_y, input.mirror_x);
             const RetopoStroke* s = id ? retopo.find(id) : nullptr;
             if (s && !s->selected) {
-                const bool add = input.ctrl_held && input.retopo_tool != InputState::RetopoTool::ERASE;
-                if (const char* msg = retopo.click_select(id, add)) {
-                    std::snprintf(input.notification, sizeof(input.notification), "%s", msg);
-                    input.notification_timer = 2.0f;
-                }
-                if (!add) retopo.loop_edges.clear();
-                retopo.refresh_hidden();
-                swallowed = true;
+                if (!input.ctrl_held || input.retopo_tool == InputState::RetopoTool::ERASE)
+                    retopo.click_select(id, false);
             }
         }
         was_down = down;
-        if (swallowed) input.drag_mode = InputState::DragMode::NONE;
     }
     const bool retopo_press = retopo_on && input.drag_mode == InputState::DragMode::RETOPO;
     // No undo or redo under a held button (UV mode's seam strokes too): a drag keeps the
@@ -396,6 +387,30 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
         }
         retopo.end_line();
     };
+    // Pen-up of a line off a picked loop, on another island: a bridge to it, not an extrude.
+    // It starts on the loop, whichever side of it the press fell.
+    uint32_t line_to = 0;   // the island a line was let go on, or beside (its lit vertex or edge)
+    if (!retopo_press && retopo.drawing && retopo.live.pts.size() >= 3
+        && (retopo.extruding || retopo.bridge_from)) {
+        const float ex = (float)input.mouse_x, ey = (float)input.mouse_y;
+        line_to = retopo_pick(retopo, camera, win_w, win_h, ex, ey, input.mirror_x);
+        Vec3 lp, ln;
+        const uint32_t from = retopo.extruding
+                            ? retopo_loop_point(retopo, camera, win_w, win_h, retopo_press_x, retopo_press_y, lp, ln)
+                            : retopo.bridge_from;
+        if (!line_to) {
+            retopo_draw_snap(retopo, camera, win_w, win_h, ex, ey, true);
+            const uint32_t v = retopo.draw_v != ~0u ? retopo.draw_v : retopo.draw_ea;
+            if (v != ~0u && retopo.result.v_owner[v] != from) line_to = retopo.result.v_owner[v];
+        }
+        if (retopo.extruding && from && line_to && line_to != from) {
+            retopo.extruding = false;
+            retopo.bridge_from = from;
+            retopo.live.pts[0] = lp;
+            retopo.live.nrm[0] = ln;
+            std::printf("[retopo] off the picked loop onto another island: a bridge\n");
+        }
+    }
     // Pen-up of a line (bridge, spine) on a lit vertex or edge: it ends exactly
     // there. The last sample, if it's that close anyway, moves onto it.
     if (!retopo_press && retopo.drawing && !retopo.extruding
@@ -459,7 +474,10 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
                 retopo_smoothing = true;
             }
         }
-        if (retopo_smoothing)
+        if (retopo_smoothing
+            && (!retopo.only_ids.empty()
+                || retopo_hold_piece(retopo, camera, win_w, win_h, (float)input.mouse_x, (float)input.mouse_y,
+                                     input.brush_size, input.mirror_x)))
             retopo_smooth_dab(retopo, camera, win_w, win_h, (float)input.mouse_x,
                               // Fixed for now: Size is the only knob (user).
                               (float)input.mouse_y, input.brush_size,
@@ -480,6 +498,7 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
                 retopo_edit_begin(retopo, mesh);
                 grab_x = (float)input.mouse_x;
                 grab_y = (float)input.mouse_y;
+                retopo_hold_piece(retopo, camera, win_w, win_h, grab_x, grab_y, input.brush_size, input.mirror_x);
                 retopo_grab_begin(retopo, camera, win_w, win_h, grab_x, grab_y,
                                   input.brush_size, input.mirror_x);
                 retopo_grabbing = true;
@@ -745,8 +764,7 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
                 input.retopo_menu_auto = true;
             }
         } else if (retopo.live.pts.size() >= 3) {
-            const uint32_t to = retopo_pick(retopo, camera, win_w, win_h, (float)input.mouse_x,
-                                            (float)input.mouse_y, input.mirror_x);
+            const uint32_t to = line_to;
             scene.materialize_active_cpu();   // its spokes snap onto mesh.pos
             const char* why = retopo_bridge(retopo, mesh, camera, win_w, win_h, to, input.mirror_x);
             std::snprintf(input.notification, sizeof(input.notification), "%s",
@@ -786,6 +804,7 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
     }
     if (!retopo_press) {
         if (retopo_smoothing || retopo_grabbing || retopo_erasing || retopo_masking) retopo.end_edit();
+        retopo_release_piece(retopo);
         retopo_smoothing = retopo_grabbing = retopo_erasing = retopo_erasing_faces = false;
         retopo_masking = retopo_mask_smooth = false;
         retopo_pointing = false;
@@ -866,7 +885,7 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
     // Ctrl+click with the eraser deletes a face; it doesn't pick.
     const bool path_mods = input.shift_held && input.ctrl_held
                         && input.retopo_tool == InputState::RetopoTool::DRAW;
-    if (retopo_on && input.mouse1_just_pressed && !swallowed && (!input.shift_held || path_mods) && !input.alt_held
+    if (retopo_on && input.mouse1_just_pressed && (!input.shift_held || path_mods) && !input.alt_held
         && !(input.ctrl_held && input.retopo_tool == InputState::RetopoTool::ERASE)) {
         click_armed = true;
         click_path = path_mods;
@@ -889,8 +908,7 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
                 input.notification_timer = 2.0f;
             }
         } else if (retopo_on) {
-            const double now = std::chrono::duration<double>(
-                std::chrono::steady_clock::now().time_since_epoch()).count();
+            const double now = glfwGetTime();   // the recorder's clock: a replay pairs clicks as the session did
             const bool dbl = input.retopo_tool == InputState::RetopoTool::DRAW
                           && now - last_click_t < 0.4
                           && std::hypot(click_x - last_click_x, click_y - last_click_y) <= 6.0f;
@@ -907,8 +925,12 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
                     input.retopo_wand_request = true;
                 }
             } else if (dbl) {
-                retopo_select_loop(retopo, camera, win_w, win_h, click_x, click_y,
-                                   input.ctrl_held, input.mirror_x);
+                if (!retopo_select_loop(retopo, camera, win_w, win_h, click_x, click_y,
+                                        input.ctrl_held, input.mirror_x) && retopo.built) {
+                    std::snprintf(input.notification, sizeof(input.notification),
+                                  "No edge there: double-click on or beside one");
+                    input.notification_timer = 2.0f;
+                }
             } else {
                 if (!input.ctrl_held) retopo.loop_edges.clear();
                 const uint32_t id = retopo_pick(retopo, camera, win_w, win_h, click_x, click_y,
@@ -1336,8 +1358,7 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
             retopo.begin_edit();
             retopo.seam_erase = input.ctrl_held && !path_keys;   // decided at the press, like the eraser
             seam_last = ~0u;
-            const double now = std::chrono::duration<double>(
-                std::chrono::steady_clock::now().time_since_epoch()).count();
+            const double now = glfwGetTime();   // the recorder's clock: a replay pairs clicks as the session did
             const bool dbl = !path_keys && now - last_click_t < 0.4
                           && std::hypot(mx - last_click_x, my - last_click_y) <= 6.0f;
             press_t = now; press_x = mx; press_y = my;
