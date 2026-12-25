@@ -2,7 +2,8 @@
 // Pen-up fold guard: over the stroke's touched verts, a vertex whose fan folded over itself
 // (coherence = |sum of unit face normals| / faces below the threshold, the [frames] CHECK
 // test) moves toward its one-ring centre, its ring at half strength; the rest stay. Mask-shielded, in place.
-// Each pass counts the folded verts it met into fold_count[pass_index].
+// Each pass counts the folded verts it met into fold_count[pass_index]. Pass 0 only counts;
+// a pass whose predecessor met none does nothing.
 // 16-byte std140 Params UBO at binding 63.
 #version 430
 layout(local_size_x = 256) in;
@@ -42,10 +43,16 @@ void main() {
     uint di = gl_GlobalInvocationID.x   // linear id: gpu::dispatch_1d may fold
            + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x;
     if (di >= P.dirty_count) return;
+    if (P.pass_index > 0u && fold_count[P.pass_index - 1u] == 0u) return;
     uint v = dirty_verts[di];
 
     float mscale = 1.0 - mask[v];
     if (mscale <= 0.0) return;
+
+    if (P.pass_index == 0u) {
+        if (coherence(v) < P.threshold) atomicAdd(fold_count[0], 1u);
+        return;
+    }
 
     // Folded: full strength. Next to a fold: half (the ring loosens a tangled knot).
     bool self_folded = coherence(v) < P.threshold;

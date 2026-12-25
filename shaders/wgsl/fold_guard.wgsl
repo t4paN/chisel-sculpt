@@ -16,6 +16,11 @@
 // read mid-pass may be old or new, which a relax step tolerates; the caller runs a few
 // passes. Each pass counts the folded verts it met into fold_count[pass_index].
 //
+// Pass 0 only counts, and a pass whose predecessor met no fold does nothing. Almost every
+// stroke is clean, and finding that out in a relax pass is dear: a healthy vertex tests
+// its whole ring too, seven fans instead of one, and used to do so in all 16 passes
+// (2 s for 338k verts on a Vega 8). Folds outside the stroke's own verts don't count.
+//
 // Bindings mirror the ComputeBinding enum in include/compute.h:
 //   0 positions (read_write)   2 indices (read)   4 adj_offset (read)
 //   5 adj_list (read)          6 dirty verts (read)   12 mask (read)
@@ -70,10 +75,24 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>,
     if (di >= P.dirty_count) {
         return;
     }
+    if (P.pass_index > 0u) {
+        let before = atomicLoad(&fold_count[P.pass_index - 1u]);
+        if (before == 0u) {
+            return;
+        }
+    }
     let v = dirty_verts[di];
 
     let mscale = 1.0 - mask[v];
     if (mscale <= 0.0) {
+        return;
+    }
+
+    if (P.pass_index == 0u) {
+        let coh = coherence(v);
+        if (coh < P.threshold) {
+            atomicAdd(&fold_count[0], 1u);
+        }
         return;
     }
 

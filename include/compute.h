@@ -953,7 +953,7 @@ struct ComputeState {
     // fans that folded over themselves before the diff stores them in the levels.
     // init once; reset zeroes the counters; each pass relaxes the folded verts it finds
     // and counts them into its slot. The ids are already in dirty_verts_ssbo.
-    static constexpr int kFoldGuardPasses = 16;   // passes per pen-up, one counter each
+    static constexpr int kFoldGuardPasses = 1 + 16;   // per pen-up: the check, then the relax passes; one counter each
     bool init_fold_guard();
     bool has_fold_guard() const { return fold_guard_pipeline.handle != 0; }
     void reset_fold_count();

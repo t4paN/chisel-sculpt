@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-25 — Lifting the pen after a big stroke: no long pause, no GPU reset
+- The fold guard looks for folds first and only relaxes when it finds some. It used to run in full after every stroke.
+- GL: each step after a stroke is its own GPU job. Together they could run into the time limit Linux puts on AMD GPUs, which reset the GPU and closed the app.
+- A fold outside the stroke's own points no longer makes the points beside it move.
+
 ## 2026-12-24 — Dyntopo removes hidden bubbles
 - Brush over a line where the skin runs through itself, with any brush, Smooth included: at pen-up the skin buried behind that line goes and the two edges are joined and remeshed. Smooth and Remesh couldn't fix this, because both work along the surface and never see that another layer is in the way.
 - The line is followed past the brush to its end, since half of it can't be closed. A loop of skin turned inside out is turned back instead of dropped.

@@ -3098,6 +3098,10 @@ bool BrushStroke::finalize(DabContext& ctx, Mesh& mesh, UndoStack& stack,
         // GPU touched list: the pen-up kernels read their ids from dirty_verts_ssbo;
         // put the stroke list there GPU-side instead of uploading snap_list.
         const uint32_t tn = fin_touched_n;
+        // Each step below goes to the GPU as its own job (gpu::flush, like the dabs and
+        // the Smooth passes). As one job, a big stroke's fold repair can pass 2 s on a
+        // Vega 8 iGPU, which trips the amdgpu watchdog: the GPU is reset and the app
+        // goes with it.
         if (tn) {
             compute->ensure_dirty_verts(tn);
             compute->copy_touched_ids(compute->dirty_verts_ssbo, 0, tn);
@@ -3117,6 +3121,7 @@ bool BrushStroke::finalize(DabContext& ctx, Mesh& mesh, UndoStack& stack,
                                          ctx.mirror_pairs, renderer.ebo);
             compute->flush_gpu_normals(vc_now, renderer.vbo_pos, renderer.vbo_norm,
                                        renderer.ebo);
+            gpu::flush(compute->gpu_dev);
             gpu_normals_deferred = true;
             gpu_positions_deferred = true;
         }
@@ -3149,6 +3154,7 @@ bool BrushStroke::finalize(DabContext& ctx, Mesh& mesh, UndoStack& stack,
                                                    renderer.ebo);
                 gpu_normals_deferred = true;
             }
+            gpu::flush(compute->gpu_dev);
             // Smoothing changed positions on the VBO; force the deferred-readback
             // path below so mesh.pos_* / multires sync to the new state.
             gpu_positions_deferred = true;
@@ -3177,9 +3183,13 @@ bool BrushStroke::finalize(DabContext& ctx, Mesh& mesh, UndoStack& stack,
             // Full-strength passes; measured on a crease + inflate replay, folds left
             // after save went 660 -> 265 at 4 passes, ~100 at 8, ~65 at 16 (where it
             // plateaus: what's left is the rim of a patch inverted as a whole, which a
-            // local relax only shrinks). ~1 ms of GPU time at pen-up.
-            for (int pass = 0; pass < ComputeState::kFoldGuardPasses; pass++)
+            // local relax only shrinks). Pass 0 only looks for folds; when it finds
+            // none (nearly every stroke) the rest do nothing. One GPU job per pass: with
+            // folds in a big stroke each is ~0.14 s on a Vega 8 iGPU (338k verts).
+            for (int pass = 0; pass < ComputeState::kFoldGuardPasses; pass++) {
                 compute->dispatch_fold_guard(fg_n, pass, 1.0f, renderer.vbo_pos, renderer.ebo);
+                gpu::flush(compute->gpu_dev);
+            }
             if (ctx.mirror_pairs)
                 compute->dispatch_mirror_project_ids(renderer.vbo_pos, vc_now, fg_n);
             if (tn) {
@@ -3190,6 +3200,7 @@ bool BrushStroke::finalize(DabContext& ctx, Mesh& mesh, UndoStack& stack,
                 compute->dispatch_compute_normals(snap_list.data(), fg_n, renderer.vbo_pos,
                                                   renderer.vbo_norm, renderer.ebo);
             }
+            gpu::flush(compute->gpu_dev);
             gpu_normals_deferred = true;
             fin_fold_tk = gpu::read_buffer_async(compute->gpu_dev, compute->fold_count_ssbo, 0,
                                                  ComputeState::kFoldGuardPasses * sizeof(uint32_t));
@@ -3364,9 +3375,10 @@ bool BrushStroke::finalize(DabContext& ctx, Mesh& mesh, UndoStack& stack,
         fin_fold_tk = 0;
         // Each pass counts the folded verts it met, so the row reads as "found, then what
         // was still folded at each later pass" (the last pass's leftovers aren't measured).
+        // Slot 0 is the check, slot 1 the first relax pass, which meets the same folds.
         if (ok && c[0]) {
             std::printf("[fold-guard] %u folded vert(s) relaxed; still folded per pass:", c[0]);
-            for (int i = 1; i < ComputeState::kFoldGuardPasses; i++) std::printf(" %u", c[i]);
+            for (int i = 2; i < ComputeState::kFoldGuardPasses; i++) std::printf(" %u", c[i]);
             std::printf("\n");
         }
     }
