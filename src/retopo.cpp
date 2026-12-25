@@ -6054,6 +6054,8 @@ namespace {
 // A vertex this close to x = 0 (x the mean edge) with no twin of its own is on the seam.
 constexpr float kSymSeamFrac = 0.1f;
 }  // namespace
+static void live_edges(const RetopoMesh& rm, const std::vector<uint32_t>& list, std::vector<uint32_t>& out);
+static void store_keys(std::vector<uint32_t>& list, const std::vector<uint64_t>& keys);
 
 const char* retopo_symmetrize(RetopoState& st, const Mesh& m, int keep, int& faces_out) {
     const RetopoMesh& rm = st.result;
@@ -6141,11 +6143,15 @@ const char* retopo_symmetrize(RetopoState& st, const Mesh& m, int keep, int& fac
     RetopoMesh out;
     std::vector<uint32_t> poly;
     int paired = 0, cut = 0, layered = 0;
+    std::vector<uint32_t> ik, ir;   // a vertex's kept copy and its reflection in `out`
+    std::unordered_map<uint64_t, uint32_t> crossing;
     for (;;) {
         out = RetopoMesh{};
         layered = 0;
-        std::vector<uint32_t> ik(nv, ~0u), ir(nv, ~0u), cross_v;
-        std::unordered_map<uint64_t, uint32_t> crossing;
+        ik.assign(nv, ~0u);
+        ir.assign(nv, ~0u);
+        crossing.clear();
+        std::vector<uint32_t> cross_v;
         auto push = [&](Vec3 p, Vec3 n, uint32_t owner, float mk) {
             out.v.push_back(p); out.n.push_back(n); out.v_owner.push_back(owner);
             out.mirror.push_back(~0u); out.mask.push_back(mk);
@@ -6311,6 +6317,32 @@ const char* retopo_symmetrize(RetopoState& st, const Mesh& m, int keep, int& fac
         if (!again) break;
     }
     rebuild_edges(out);
+
+    // UV seams and marks: the kept side's, and their reflections. One across the middle runs
+    // on to its partner, or stops at x = 0 where the piece was cut.
+    for (int which = 0; which < 2; which++) {
+        const std::vector<uint32_t>& from = which ? rm.marks : rm.seams;
+        std::vector<uint64_t> keys;
+        for (size_t i = 0; i + 1 < from.size(); i += 2) {
+            uint32_t a = from[i], b = from[i + 1];
+            if (a >= nv || b >= nv) continue;
+            if (side[a] < 0) std::swap(a, b);
+            uint32_t oa = side[a] >= 0 ? ik[a] : ~0u, ob = ~0u;
+            if (side[b] >= 0) ob = ik[b];
+            else if (side[a] > 0 && cut_piece[root(a)]) {
+                const auto it = crossing.find(edge_key(a, b));
+                if (it != crossing.end()) ob = it->second;
+            } else if (side[a] > 0 && partner[b] != ~0u) ob = side[partner[b]] ? ir[partner[b]] : ik[partner[b]];
+            if (oa == ~0u || ob == ~0u || oa == ob) continue;
+            keys.push_back(edge_key(oa, ob));
+            keys.push_back(edge_key(out.mirror[oa], out.mirror[ob]));
+        }
+        std::sort(keys.begin(), keys.end());
+        keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+        std::vector<uint32_t> all;
+        store_keys(all, keys);
+        live_edges(out, all, which ? out.marks : out.seams);
+    }
 
     // Islands: one that lost every face goes (it was all on the far side, its reflection
     // came from the kept one), the rest are geometry now.

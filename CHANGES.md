@@ -2,6 +2,9 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-25 — Retopo: Symmetrize keeps UV seams
+- Seams and marks on the side you keep stay, and are mirrored onto the other side. They used to be wiped on both.
+
 ## 2026-12-25 — Retopo: the wheel over a new grid no longer takes back later work
 - After a lasso grid or contours, any change in the dock or to the mask keeps the grid as it is, and the wheel zooms again. The wheel used to put everything back as it was before the grid.
 - A lasso grid or contours that couldn't be made no longer clears redo.
