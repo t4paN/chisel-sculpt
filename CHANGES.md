@@ -2,6 +2,9 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-25 — Retopo: even spacing in lasso grids
+- The ring of quads round a lasso grid now evens out together with the grid inside it. On a lopsided lasso it stayed wide and squeezed the rows next to it.
+
 ## 2026-12-25 — Retopo: Symmetrize keeps UV seams
 - Seams and marks on the side you keep stay, and are mirrored onto the other side. They used to be wiped on both.
 

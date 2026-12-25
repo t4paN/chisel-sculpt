@@ -4041,6 +4041,8 @@ constexpr float kFillAbove = 0.25f, kFillBelow = 1.5f;
 constexpr float kGridAbove = 0.6f;
 // Passes that slide a lasso grid's ring along itself, spacing out what its corners bunched.
 constexpr int kGridRingSlides = 12;
+// Passes over a lasso grid's ring and inside together, once both are laid. More gain nothing.
+constexpr int kGridSettle = 8;
 // Rims with this many sides or more get a ring of quads inside before the grid.
 constexpr int kFillRingMin = 12;
 
@@ -7479,6 +7481,40 @@ const char* grid_apply(RetopoState& st, const Mesh& m) {
         for (int k = 0; k < r1; k++) Q.insert(Q.end(), {Oi[k], Oi[md(k + 1)], Li[mk(k + 1)], Li[k]});
     for (int j = 0; j < Nn; j++)
         for (int i = 0; i < M; i++) Q.insert(Q.end(), {G(i, j), G(i + 1, j), G(i + 1, j + 1), G(i, j + 1)});
+    // The ring was laid a quad deep before the grid inside it, and stays put while that
+    // relaxes: on a lopsided outline it kept its width and the rows inside were squeezed.
+    // So both relax together, only the outline (and a half's middle line) held.
+    if (ring) {
+        const uint32_t cnt = (uint32_t)rm.v.size() - v0;
+        std::vector<uint64_t> ed;   // each edge both ways, by its first end
+        for (size_t q = 0; q < Q.size(); q += 4)
+            for (int k = 0; k < 4; k++) {
+                const uint64_t a = Q[q + k] - v0, b = Q[q + (k + 1) % 4] - v0;
+                ed.push_back(a << 32 | b);
+                ed.push_back(b << 32 | a);
+            }
+        std::sort(ed.begin(), ed.end());
+        ed.erase(std::unique(ed.begin(), ed.end()), ed.end());
+        std::vector<Vec3> sum(cnt);
+        std::vector<int> deg(cnt);
+        for (int pass = 0; pass < kGridSettle; pass++) {
+            std::fill(sum.begin(), sum.end(), Vec3(0, 0, 0));
+            std::fill(deg.begin(), deg.end(), 0);
+            for (uint64_t e : ed) {
+                const uint32_t a = (uint32_t)(e >> 32);
+                sum[a] = sum[a] + rm.v[v0 + (uint32_t)e];
+                deg[a]++;
+            }
+            for (uint32_t i = (uint32_t)N; i < cnt; i++) {   // the outline is the first N
+                if (!deg[i]) continue;
+                const Vec3 p = rm.v[v0 + i], n = rm.n[v0 + i];
+                Vec3 d = sum[i] * (1.0f / (float)deg[i]) - p, nn;
+                d = d - n * d.dot(n);
+                rm.v[v0 + i] = keep(snap(p + d, nn));
+                if (nn.length() > 0.5f) rm.n[v0 + i] = nn;
+            }
+        }
+    }
     float facing = 0.0f;
     for (size_t q = 0; q < Q.size(); q += 4) {
         const Vec3 a = rm.v[Q[q]], b = rm.v[Q[q + 1]], c = rm.v[Q[q + 2]];
