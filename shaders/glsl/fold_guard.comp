@@ -1,10 +1,11 @@
 // fold_guard.comp — GLSL 430 sibling of shaders/wgsl/fold_guard.wgsl (the why lives there).
-// Pen-up fold guard: over the stroke's touched verts, a vertex whose fan folded over itself
-// (coherence = |sum of unit face normals| / faces below the threshold, the [frames] CHECK
-// test) moves toward its one-ring centre, its ring at half strength; the rest stay. Mask-shielded, in place.
-// Each pass counts the folded verts it met into fold_count[pass_index]. Pass 0 only counts;
-// a pass whose predecessor met none does nothing.
-// 16-byte std140 Params UBO at binding 63.
+// Pen-up fold guard: a stroke vertex whose fan folded over itself (coherence = |sum of
+// unit face normals| / faces below the threshold, the [frames] CHECK test) moves toward its
+// one-ring centre, its ring at half strength; the rest stay. Mask-shielded, in place.
+// Mode 0 marks the stroke's verts, 1 looks for folds among them and lists each with its
+// ring, 2 relaxes that list (growing it where a fold spreads, never past the stroke).
+// fold_list: [0] how many ids, [1 + pass] folded verts that pass met, [ids_at..] the ids.
+// 32-byte std140 Params UBO at binding 63.
 #version 430
 layout(local_size_x = 256) in;
 
@@ -14,13 +15,18 @@ layout(std430, binding = 4)  readonly buffer AdjOffset  { uint adj_offset[]; };
 layout(std430, binding = 5)  readonly buffer AdjList    { uint adj_list[]; };
 layout(std430, binding = 6)  readonly buffer DirtyVerts { uint dirty_verts[]; };
 layout(std430, binding = 12) readonly buffer MaskBuf    { float mask[]; };
-layout(std430, binding = 54) buffer FoldCount           { uint fold_count[]; };
+layout(std430, binding = 49) buffer MarkBuf             { uint mark[]; };
+layout(std430, binding = 54) buffer FoldList            { uint fold_list[]; };
 
 layout(std140, binding = 63) uniform Params {
     uint  dirty_count;   // 0
     float strength;      // 4   fraction of the way to the one-ring centre per pass
     float threshold;     // 8   coherence below this = folded (0.5)
     uint  pass_index;    // 12  counter slot this pass adds to
+    uint  mode;          // 16  0 mark, 1 find, 2 relax
+    uint  stamp;         // 20  mark value: in the stroke; + 1: listed too
+    uint  vertex_count;  // 24
+    uint  ids_at;        // 28  where the ids start in fold_list
 } P;
 
 vec3 vpos(uint i) { return vec3(positions[i * 3u], positions[i * 3u + 1u], positions[i * 3u + 2u]); }
@@ -39,20 +45,43 @@ float coherence(uint u) {
     return faces == 0u ? 2.0 : length(nsum) / float(faces);
 }
 
+// Put a stroke vertex on the list, once.
+void claim(uint w) {
+    if (atomicCompSwap(mark[w], P.stamp, P.stamp + 1u) != P.stamp) return;
+    fold_list[P.ids_at + atomicAdd(fold_list[0], 1u)] = w;
+}
+
+void claim_fan(uint v) {
+    claim(v);
+    for (uint j = adj_offset[v]; j < adj_offset[v + 1u]; j++) {
+        uint t = adj_list[j];
+        claim(indices[t * 3u]); claim(indices[t * 3u + 1u]); claim(indices[t * 3u + 2u]);
+    }
+}
+
 void main() {
     uint di = gl_GlobalInvocationID.x   // linear id: gpu::dispatch_1d may fold
            + gl_GlobalInvocationID.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x;
-    if (di >= P.dirty_count) return;
-    if (P.pass_index > 0u && fold_count[P.pass_index - 1u] == 0u) return;
-    uint v = dirty_verts[di];
+    if (P.mode < 2u) {
+        if (di >= P.dirty_count) return;
+        uint d = dirty_verts[di];
+        if (d >= P.vertex_count) return;
+        if (P.mode == 0u) { atomicExchange(mark[d], P.stamp); return; }
+        if (mask[d] >= 1.0 || coherence(d) >= P.threshold) return;
+        atomicAdd(fold_list[1], 1u);
+        claim_fan(d);
+        return;
+    }
+
+    if (fold_list[P.pass_index] == 0u) return;   // the pass before met none: done
+    if (di >= min(fold_list[0], P.vertex_count)) return;
+    // A slot claimed while this pass runs may not be written yet and hold an old stroke's
+    // id: only what is on this stroke's list may move.
+    uint v = fold_list[P.ids_at + di];
+    if (v >= P.vertex_count || mark[v] != P.stamp + 1u) return;
 
     float mscale = 1.0 - mask[v];
     if (mscale <= 0.0) return;
-
-    if (P.pass_index == 0u) {
-        if (coherence(v) < P.threshold) atomicAdd(fold_count[0], 1u);
-        return;
-    }
 
     // Folded: full strength. Next to a fold: half (the ring loosens a tangled knot).
     bool self_folded = coherence(v) < P.threshold;
@@ -67,10 +96,13 @@ void main() {
         else if (v == i2) { a = i0; b = i1; }
         ring += vpos(a) + vpos(b);
         rcount += 2.0;
-        if (!self_folded && !near_fold && coherence(a) < P.threshold) near_fold = true;
+        if (!self_folded && coherence(a) < P.threshold) { near_fold = true; claim(a); }
     }
     if (!self_folded && !near_fold) return;
-    if (self_folded) atomicAdd(fold_count[P.pass_index], 1u);
+    if (self_folded) {
+        atomicAdd(fold_list[1u + P.pass_index], 1u);
+        claim_fan(v);
+    }
     if (rcount <= 0.0) return;
     float w = self_folded ? 1.0 : 0.5;
     vec3 p = vpos(v);

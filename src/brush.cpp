@@ -3028,6 +3028,7 @@ bool BrushStroke::finalize(DabContext& ctx, Mesh& mesh, UndoStack& stack,
         fin_brush_type = brush_type;
         fin_autosmooth = autosmooth;
         fin_ring_captured = false;
+        fin_whole_mesh = false;
         stroke_ring_base = SIZE_MAX;   // set below iff the pen-up diff captured into the ring (3b-iv)
         g_penup.begin();
     }
@@ -3083,8 +3084,15 @@ bool BrushStroke::finalize(DabContext& ctx, Mesh& mesh, UndoStack& stack,
                 gpu::write_buffer(compute->gpu_dev, compute->touched_list_ssbo, 0, all.data(),
                                   ((uint64_t)vertex_count + 2) * sizeof(uint32_t));
                 fin_touched_n = vertex_count;
+                fin_whole_mesh = true;
             }
         }
+        if (snapped_whole_mesh) fin_whole_mesh = true;
+        // The list is every vertex so undo stays exact, not because the stroke went there:
+        // nothing below may smooth or repair by it. On a 3.3M-vertex mesh the fold guard
+        // went over the whole of it, 10 s on a Vega 8.
+        if (fin_whole_mesh)
+            std::printf("[pen-up] touched list lost: no autosmooth or fold guard for this stroke\n");
         ScopedPen _kick(PenUpProbe::P_KICK);
 
         // Stage 1b: GPU-side pen-up work, then kick the async buffer reads.
@@ -3106,7 +3114,7 @@ bool BrushStroke::finalize(DabContext& ctx, Mesh& mesh, UndoStack& stack,
             compute->ensure_dirty_verts(tn);
             compute->copy_touched_ids(compute->dirty_verts_ssbo, 0, tn);
         }
-        if (tn && fin_autosmooth
+        if (tn && fin_autosmooth && !fin_whole_mesh
             && fin_brush_type == BrushType::DRAW
             && compute->has_stroke_smooth()
             && compute->adjacency_vertex_count > 0) {
@@ -3125,7 +3133,7 @@ bool BrushStroke::finalize(DabContext& ctx, Mesh& mesh, UndoStack& stack,
             gpu_normals_deferred = true;
             gpu_positions_deferred = true;
         }
-        if (fin_autosmooth
+        if (fin_autosmooth && !fin_whole_mesh
             && fin_brush_type == BrushType::DRAW
             && !snap_list.empty()
             && compute && compute->supported
@@ -3171,7 +3179,7 @@ bool BrushStroke::finalize(DabContext& ctx, Mesh& mesh, UndoStack& stack,
             return !(e && e[0] == '0');
         }();
         const uint32_t fg_n = tn ? tn : (uint32_t)snap_list.size();
-        if (fold_guard_on && gpu_positions_deferred && fg_n && compute && compute->supported
+        if (fold_guard_on && !fin_whole_mesh && gpu_positions_deferred && fg_n && compute && compute->supported
             && compute->has_fold_guard() && compute->adjacency_vertex_count > 0) {
             const uint32_t vc_now = mesh.vertex_count();
             if (!tn) {   // snap_list path: the ids aren't resident unless autosmooth put them there
@@ -3179,15 +3187,15 @@ bool BrushStroke::finalize(DabContext& ctx, Mesh& mesh, UndoStack& stack,
                 gpu::write_buffer(compute->gpu_dev, compute->dirty_verts_ssbo, 0, snap_list.data(),
                                   (uint64_t)fg_n * sizeof(uint32_t));
             }
-            compute->reset_fold_count();
+            const bool fg_ok = compute->begin_fold_guard(fg_n, vc_now, renderer.vbo_pos, renderer.ebo);
             // Full-strength passes; measured on a crease + inflate replay, folds left
             // after save went 660 -> 265 at 4 passes, ~100 at 8, ~65 at 16 (where it
             // plateaus: what's left is the rim of a patch inverted as a whole, which a
-            // local relax only shrinks). Pass 0 only looks for folds; when it finds
-            // none (nearly every stroke) the rest do nothing. One GPU job per pass: with
-            // folds in a big stroke each is ~0.14 s on a Vega 8 iGPU (338k verts).
-            for (int pass = 0; pass < ComputeState::kFoldGuardPasses; pass++) {
-                compute->dispatch_fold_guard(fg_n, pass, 1.0f, renderer.vbo_pos, renderer.ebo);
+            // local relax only shrinks). Pass 0 looks for folds and lists them with
+            // their rings; the rest only visit that list, and do nothing when it is empty
+            // (nearly every stroke). One GPU job per pass.
+            for (int pass = 0; fg_ok && pass < ComputeState::kFoldGuardPasses; pass++) {
+                compute->dispatch_fold_guard(fg_n, vc_now, pass, 1.0f, renderer.vbo_pos, renderer.ebo);
                 gpu::flush(compute->gpu_dev);
             }
             if (ctx.mirror_pairs)
@@ -3202,8 +3210,9 @@ bool BrushStroke::finalize(DabContext& ctx, Mesh& mesh, UndoStack& stack,
             }
             gpu::flush(compute->gpu_dev);
             gpu_normals_deferred = true;
-            fin_fold_tk = gpu::read_buffer_async(compute->gpu_dev, compute->fold_count_ssbo, 0,
-                                                 ComputeState::kFoldGuardPasses * sizeof(uint32_t));
+            if (fg_ok)
+                fin_fold_tk = gpu::read_buffer_async(compute->gpu_dev, compute->fold_list_ssbo, sizeof(uint32_t),
+                                                     ComputeState::kFoldGuardPasses * sizeof(uint32_t));
             g_penup.read(ComputeState::kFoldGuardPasses * sizeof(uint32_t));
         }
 

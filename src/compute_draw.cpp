@@ -83,6 +83,11 @@ void ComputeState::trim_scratch(uint32_t vc) {
         gpu::release_buffer(touched_list_ssbo);
         touched_capacity = 0;
     }
+    if (over(fold_capacity)) {
+        gpu::release_buffer(fold_mark_ssbo);
+        gpu::release_buffer(fold_list_ssbo);
+        fold_capacity = 0;
+    }
     // The cascade's hand-off to residency (cascade_out_valid) is consumed before this
     // runs, so its disp/frames scratch holds nothing anyone will read.
     if (over(cascade_pos_capacity)) {

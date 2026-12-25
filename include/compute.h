@@ -355,8 +355,13 @@ struct ComputeState {
     gpu::ComputePipeline stroke_smooth_apply_pipeline;
     gpu::Buffer          stroke_smooth_ubo;   // 16-byte {dirty_count, strength} block
     gpu::ComputePipeline fold_guard_pipeline;
-    gpu::Buffer          fold_guard_ubo;      // 16-byte {dirty_count, strength, threshold, pass} block
-    gpu::Buffer          fold_count_ssbo;     // kFoldGuardPasses counters, zeroed per stroke
+    gpu::Buffer          fold_guard_ubo;      // 32-byte FoldGuardParamsGPU block
+    gpu::Buffer          fold_list_ssbo;      // [ids listed, kFoldGuardPasses counters, ids...]
+    gpu::Buffer          fold_mark_ssbo;      // per vertex: fold_stamp = in the stroke, + 1 = listed
+    gpu::Buffer          fold_region_ubo;     // fold_list as dirty_args' source
+    gpu::Buffer          fold_args_ssbo;      // the relax passes' workgroup counts
+    uint32_t             fold_capacity = 0;
+    uint32_t             fold_stamp = 0;      // even, + 2 per stroke; 0 = never
 
     // Mirror constraint projection: after each geometry dab (and the pen-up
     // autosmooth) re-imposes exact X-mirror symmetry over the touched verts —
@@ -951,13 +956,15 @@ struct ComputeState {
 
     // Pen-up fold guard (fold_guard.wgsl): over the stroke's touched verts, unfold the
     // fans that folded over themselves before the diff stores them in the levels.
-    // init once; reset zeroes the counters; each pass relaxes the folded verts it finds
-    // and counts them into its slot. The ids are already in dirty_verts_ssbo.
-    static constexpr int kFoldGuardPasses = 1 + 16;   // per pen-up: the check, then the relax passes; one counter each
+    // init once; begin marks the stroke's verts (ids already in dirty_verts_ssbo); pass 0
+    // lists the folded ones and their rings, each later pass relaxes that list and counts
+    // what was still folded into its slot (fold_list_ssbo, from word 1).
+    static constexpr int kFoldGuardPasses = 1 + 16;   // per pen-up: the look, then the relax passes; one counter each
     bool init_fold_guard();
     bool has_fold_guard() const { return fold_guard_pipeline.handle != 0; }
-    void reset_fold_count();
-    void dispatch_fold_guard(uint32_t count, int pass, float strength,
+    bool begin_fold_guard(uint32_t count, uint32_t vertex_count,
+                          const gpu::Buffer& pos_vbo, const gpu::Buffer& index_ebo);
+    void dispatch_fold_guard(uint32_t count, uint32_t vertex_count, int pass, float strength,
                              const gpu::Buffer& pos_vbo, const gpu::Buffer& index_ebo);
 
     // Compile the mirror constraint-projection shader. Called once at init.

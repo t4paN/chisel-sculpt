@@ -16,21 +16,30 @@
 // read mid-pass may be old or new, which a relax step tolerates; the caller runs a few
 // passes. Each pass counts the folded verts it met into fold_count[pass_index].
 //
-// Pass 0 only counts, and a pass whose predecessor met no fold does nothing. Almost every
-// stroke is clean, and finding that out in a relax pass is dear: a healthy vertex tests
-// its whole ring too, seven fans instead of one, and used to do so in all 16 passes
-// (2 s for 338k verts on a Vega 8). Folds outside the stroke's own verts don't count.
+// Three modes, so the cost follows the folds and not the stroke. 0 marks the stroke's
+// verts. 1 looks for folds among them, one fan each, and lists every folded vertex with its
+// ring. 2 relaxes that list, sized on the GPU (dirty_args reads fold_list[0]); a fold that
+// spreads brings its ring onto the list for the next pass, but never a vertex the stroke
+// didn't touch, whose move its undo entry would miss. Relaxing used to run over the whole
+// stroke in all 16 passes, seven fans per healthy vertex (2 s for 338k verts on a Vega 8).
+// A pass whose predecessor met no fold does nothing. Folds outside the stroke don't count.
+//
+// fold_list: [0] how many ids, [1 + pass] folded verts that pass met, [ids_at..] the ids.
 //
 // Bindings mirror the ComputeBinding enum in include/compute.h:
 //   0 positions (read_write)   2 indices (read)   4 adj_offset (read)
 //   5 adj_list (read)          6 dirty verts (read)   12 mask (read)
-//   54 fold counters (atomic)  63 params UBO (BIND_PARAMS)
+//   49 stroke / list marks (atomic)   54 fold list (atomic)   63 params UBO (BIND_PARAMS)
 
 struct Params {
-    dirty_count : u32,   // 0
-    strength    : f32,   // 4   fraction of the way to the one-ring centre per pass
-    threshold   : f32,   // 8   coherence below this = folded (0.5, as [frames] CHECK)
-    pass_index  : u32,   // 12  counter slot this pass adds to
+    dirty_count  : u32,   // 0
+    strength     : f32,   // 4   fraction of the way to the one-ring centre per pass
+    threshold    : f32,   // 8   coherence below this = folded (0.5, as [frames] CHECK)
+    pass_index   : u32,   // 12  counter slot this pass adds to
+    mode         : u32,   // 16  0 mark, 1 find, 2 relax
+    stamp        : u32,   // 20  mark value: in the stroke; + 1: listed too
+    vertex_count : u32,   // 24
+    ids_at       : u32,   // 28  where the ids start in fold_list
 };
 
 @group(0) @binding(0)  var<storage, read_write> positions   : array<f32>;
@@ -39,7 +48,8 @@ struct Params {
 @group(0) @binding(5)  var<storage, read>       adj_list    : array<u32>;
 @group(0) @binding(6)  var<storage, read>       dirty_verts : array<u32>;
 @group(0) @binding(12) var<storage, read>       mask        : array<f32>;
-@group(0) @binding(54) var<storage, read_write> fold_count  : array<atomic<u32>>;
+@group(0) @binding(49) var<storage, read_write> mark        : array<atomic<u32>>;
+@group(0) @binding(54) var<storage, read_write> fold_list   : array<atomic<u32>>;
 @group(0) @binding(63) var<uniform>             P           : Params;
 
 fn vpos(i : u32) -> vec3<f32> {
@@ -68,31 +78,81 @@ fn coherence(u : u32) -> f32 {
     return length(nsum) / f32(faces);
 }
 
+// Put a stroke vertex on the list, once. (compareExchangeWeak may fail for no reason, so
+// it is asked again until the mark itself says no.)
+fn claim(w : u32) {
+    loop {
+        let r = atomicCompareExchangeWeak(&mark[w], P.stamp, P.stamp + 1u);
+        if (r.exchanged) {
+            let slot = atomicAdd(&fold_list[0], 1u);
+            atomicStore(&fold_list[P.ids_at + slot], w);
+            return;
+        }
+        if (r.old_value != P.stamp) {
+            return;
+        }
+    }
+}
+
+fn claim_fan(v : u32) {
+    claim(v);
+    let e = adj_offset[v + 1u];
+    for (var j = adj_offset[v]; j < e; j = j + 1u) {
+        let t = adj_list[j];
+        claim(indices[t * 3u]);
+        claim(indices[t * 3u + 1u]);
+        claim(indices[t * 3u + 2u]);
+    }
+}
+
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid : vec3<u32>,
         @builtin(num_workgroups)        nwg : vec3<u32>) {
     let di = gid.x + gid.y * nwg.x * 256u;   // linear id: gpu::dispatch_1d may fold the count into rows
-    if (di >= P.dirty_count) {
-        return;
-    }
-    if (P.pass_index > 0u) {
-        let before = atomicLoad(&fold_count[P.pass_index - 1u]);
-        if (before == 0u) {
+    if (P.mode < 2u) {
+        if (di >= P.dirty_count) {
             return;
         }
+        let d = dirty_verts[di];
+        if (d >= P.vertex_count) {
+            return;
+        }
+        if (P.mode == 0u) {
+            atomicStore(&mark[d], P.stamp);
+            return;
+        }
+        if (mask[d] >= 1.0) {
+            return;
+        }
+        if (coherence(d) >= P.threshold) {
+            return;
+        }
+        atomicAdd(&fold_list[1], 1u);
+        claim_fan(d);
+        return;
     }
-    let v = dirty_verts[di];
+
+    let before = atomicLoad(&fold_list[P.pass_index]);   // the pass before met none: done
+    if (before == 0u) {
+        return;
+    }
+    let listed = atomicLoad(&fold_list[0]);
+    if (di >= min(listed, P.vertex_count)) {
+        return;
+    }
+    // A slot claimed while this pass runs may not be written yet and hold an old stroke's
+    // id: only what is on this stroke's list may move.
+    let v = atomicLoad(&fold_list[P.ids_at + di]);
+    if (v >= P.vertex_count) {
+        return;
+    }
+    let on_list = atomicLoad(&mark[v]);
+    if (on_list != P.stamp + 1u) {
+        return;
+    }
 
     let mscale = 1.0 - mask[v];
     if (mscale <= 0.0) {
-        return;
-    }
-
-    if (P.pass_index == 0u) {
-        let coh = coherence(v);
-        if (coh < P.threshold) {
-            atomicAdd(&fold_count[0], 1u);
-        }
         return;
     }
 
@@ -120,10 +180,11 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>,
         }
         ring = ring + vpos(a) + vpos(b);
         rcount = rcount + 2.0;
-        if (!self_folded && !near_fold) {
+        if (!self_folded) {
             // each ring vertex shows up in two fans; checking only 'a' still covers all
             if (coherence(a) < P.threshold) {
                 near_fold = true;
+                claim(a);
             }
         }
     }
@@ -131,7 +192,8 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>,
         return;
     }
     if (self_folded) {
-        atomicAdd(&fold_count[P.pass_index], 1u);
+        atomicAdd(&fold_list[1u + P.pass_index], 1u);
+        claim_fan(v);
     }
     if (rcount <= 0.0) {
         return;

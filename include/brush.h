@@ -479,6 +479,7 @@ struct BrushStroke {
     enum class FinState : uint8_t { IDLE, DRAIN, COUNT, READS };
     FinState fin_state = FinState::IDLE;
     bool reconciling() const { return fin_state != FinState::IDLE; }
+    bool fin_whole_mesh = false;   // the touched list was lost: this stroke's covers every vertex
     bool fin_ring_captured = false;
     BrushType fin_brush_type = BrushType::DRAW;   // captured at the first tick —
     bool      fin_autosmooth = false;             // input can change mid-reconcile

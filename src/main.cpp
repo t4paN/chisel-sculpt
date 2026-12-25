@@ -2472,6 +2472,30 @@ int main(int argc, char* argv[]) {
             }
         }
 
+        // The active mesh's level must be on the GPU for a stroke to keep its touched list there
+        // (BrushStroke::gpu_touched). Picking another mesh, from the list, the view or by a
+        // group hop, didn't see to that: its strokes took the per-dab readback path, with its
+        // whole-mesh fallback, until a remesh or a level switch came along.
+        if (app_state == AppState::IDLE && compute.supported && multires->locked) {
+            MultiresGPU& mg = scene.active_entity().multires_gpu;
+            const int level = multires->current_level, k = level - multires->base_level;
+            const size_t held = k <= 0 ? multires->base.vertex_count()
+                              : (size_t)k <= multires->disp.size() ? multires->disp[k - 1].size() : 0;
+            static uint32_t tried_id = 0xFFFFFFFFu;   // once per mesh and level, if it won't take
+            static int tried_level = -1;
+            if ((!mg.supported || mg.level != level) && !mg.cpu_dirty && !mg.stale_pending
+                && held == mesh->vertex_count()
+                && (tried_id != scene.active_mesh_id() || tried_level != level)) {
+                tried_id = scene.active_mesh_id();
+                tried_level = level;
+                compute.cascade_out_valid = false;   // nobody's hand-off by now, least of all this mesh's
+                refresh_active_gpu_residency();
+                std::printf("[residency] mesh %u L%d loaded for sculpting\n", tried_id, level);
+            } else if (mg.supported && mg.level == level) {
+                tried_id = 0xFFFFFFFFu;
+            }
+        }
+
         // Quad dyntopo's first stroke on a mesh with levels asks to collapse them; that stroke is dropped.
         if (app_state == AppState::IDLE && input.drag_mode == InputState::DragMode::SCULPT
             && app_quad_dyntopo_ask_collapse(app))

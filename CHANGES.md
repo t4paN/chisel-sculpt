@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-25 — No long freeze after a stroke over folds; full speed after picking another mesh
+- The fold guard works on the folds and the points around them, not the whole stroke.
+- A dab that touched more points than it had room for sent the fold guard and Autosmooth over the whole mesh. They now skip that stroke; undo still covers it.
+- Strokes on a mesh you just picked take the fast path right away, not only after the next remesh or level change.
+
 ## 2026-12-25 — Dyntopo works on meshes with paint layers
 - New points mix their paint from the ones around them, on every layer; undo and redo put each layer back.
 - A painted mesh with subdivision levels is asked about collapsing them, like an unpainted one.
