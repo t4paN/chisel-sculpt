@@ -3106,14 +3106,8 @@ void draw_retopo_overlay(const RetopoState& st, Renderer& renderer, const Camera
             if (pos != neg)   // the twin Build will make (retopo_build's rule)
                 retopo_band(dl, s, cam, win_w, win_h, fill & 0x3FFFFFFFu, line & 0x5FFFFFFFu, true, s.width);
         };
-        // Hovering a stroke in the bar lights it and dims the rest, hidden ones
-        // included — so you can see what a checkbox or trash can is about to hit.
-        const bool any_hover = st.hover_id != 0;
-        for (const RetopoStroke& s : st.strokes) {
-            const bool lit = s.id == st.hover_id;
-            // A frozen stroke is geometry now: no band, only its quads (lit when hovered).
-            if (!s.frozen && (s.visible || lit)) band(s, lit ? 130 : s.selected ? 90 : any_hover ? 25 : 55);
-        }
+        // A frozen stroke is geometry now: no band, only its quads.
+        for (const RetopoStroke& s : st.strokes) if (!s.frozen && s.visible) band(s, s.selected ? 90 : 55);
     }
     // The cut line under the pen: a thin bright line with a dark edge, no band. A bridge
     // (Draw from an edited island) is drawn the same way in blue: its width comes from
@@ -3256,7 +3250,6 @@ void draw_retopo_overlay(const RetopoState& st, Renderer& renderer, const Camera
         fac[i] = on_screen ? (facing ? 2 : 1) : 0;
     }
     const ImU32 dark = IM_COL32(15, 25, 35, 150), lite = IM_COL32(170, 240, 255, 235);
-    const ImU32 hot = IM_COL32(255, 235, 120, 255), dim = IM_COL32(170, 240, 255, 110);
     const ImU32 sel_col = IM_COL32(255, 150, 60, 255);
     // Selected strokes' ids: a handful at most, a linear look-up is fine.
     static std::vector<uint32_t> sel;
@@ -3316,7 +3309,7 @@ void draw_retopo_overlay(const RetopoState& st, Renderer& renderer, const Camera
         static std::vector<uint32_t> tri;
         for (uint32_t f = 0; f < rm.face_count(); f++) {
             const uint32_t ow = rm.face_owner[f];
-            if (st.hidden(ow) && ow != st.hover_id) continue;
+            if (st.hidden(ow)) continue;
             const uint32_t* q = rm.face(f);
             const uint32_t k = rm.face_size(f);
             bool ok = k >= 3 && face_front[f];
@@ -3325,10 +3318,7 @@ void draw_retopo_overlay(const RetopoState& st, Renderer& renderer, const Camera
             const uint32_t isl = tint ? st.uv.face_chart[f] : ~0u;
             const ImU32 col = isl != ~0u ? uv_island_color(mesh, isl, isl == st.uv_hover || isl == st.uv_sel ? 0.45f
                                                                 : island_lit ? 0.08f : 0.24f)
-                            : ow == st.hover_id ? IM_COL32(255, 240, 160, 48)
-                            : is_sel(ow)        ? IM_COL32(255, 190, 120, 40)
-                            : st.hover_id       ? IM_COL32(205, 245, 255, 16)
-                                                : IM_COL32(205, 245, 255, 36);
+                            : is_sel(ow) ? IM_COL32(255, 190, 120, 40) : IM_COL32(205, 245, 255, 36);
             // Quads and triangles fan; Erase's merged n-gons (maybe concave) ear-clip.
             tri.clear();
             if (k <= 4) for (uint32_t j = 1; j + 1 < k; j++) tri.insert(tri.end(), {0u, j, j + 1});
@@ -3358,7 +3348,7 @@ void draw_retopo_overlay(const RetopoState& st, Renderer& renderer, const Camera
             bool ok = true;
             for (uint32_t k = rm.rim_off[r]; k < rm.rim_off[r + 1] && ok; k++) {
                 const uint32_t v = rm.rim[k];
-                ok = vis[v] == 2 && !(st.hidden(rm.v_owner[v]) && rm.v_owner[v] != st.hover_id);
+                ok = vis[v] == 2 && !st.hidden(rm.v_owner[v]);
                 poly.push_back(at[v]);
             }
             if (!ok || poly.size() < 3) continue;
@@ -3380,15 +3370,14 @@ void draw_retopo_overlay(const RetopoState& st, Renderer& renderer, const Camera
             const bool front = edge_front(a, b);
             if (front != (layer != 1)) continue;
             const uint32_t ow = rm.edge_owner[e / 2];
-            if (st.hidden(ow) && ow != st.hover_id) continue;   // its eye is shut (hover still shows it)
-            const bool lit = ow == st.hover_id, on = is_sel(ow);
-            const ImU32 behind = lit ? IM_COL32(150, 135, 70, 190) : on ? IM_COL32(150, 90, 40, 170)
-                                     : IM_COL32(70, 110, 130, st.hover_id ? 70 : 150);
+            if (st.hidden(ow)) continue;   // its eye is shut
+            const bool on = is_sel(ow);
+            const ImU32 behind = on ? IM_COL32(150, 90, 40, 170) : IM_COL32(70, 110, 130, 150);
             const Vec3 &pa = rm.v[a], &pb = rm.v[b];
             if (layer == 0)      renderer.overlay_line(pa, pb, behind, 1.0f, pull, true);
             else if (layer == 1) renderer.overlay_line(pa, pb, behind, 1.0f, reach, false);
-            else if (layer == 2) renderer.overlay_line(pa, pb, dark, lit || on ? 4.0f : 3.0f, pull, false);
-            else renderer.overlay_line(pa, pb, lit ? hot : on ? sel_col : st.hover_id ? dim : lite, lit || on ? 2.0f : 1.5f, pull, false);
+            else if (layer == 2) renderer.overlay_line(pa, pb, dark, on ? 4.0f : 3.0f, pull, false);
+            else renderer.overlay_line(pa, pb, on ? sel_col : lite, on ? 2.0f : 1.5f, pull, false);
         }
     // UV seams and double-clicked edge loops, the same way over the wire: bold where seen,
     // thin x-ray where the sculpt is in front, thin from `reach` nearer where facing away.

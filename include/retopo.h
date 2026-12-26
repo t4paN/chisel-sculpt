@@ -220,7 +220,6 @@ struct RetopoState {
     bool wand_keep_shown = false;   // opened by a spine: closing it keeps what's shown
     bool show_result = true;
     bool show_strokes = true;
-    uint32_t hover_id = 0;            // stroke under the cursor in the bar (0 = none), lit in the overlay
     // Where the last press of any retopo tool landed on the sculpt: F frames the piece
     // nearest it (the island being worked on, not its mirror twin).
     Vec3 work_pos;
@@ -327,27 +326,16 @@ struct RetopoState {
     // per vertex). The dock refreshes it every frame; an id past its end is visible.
     std::vector<uint8_t> hidden_ids;
     bool hidden(uint32_t owner) const { return owner < hidden_ids.size() && hidden_ids[owner]; }
-    // Locked: hidden, or, while Grab or Smooth is down, not the piece it was pressed on (only_ids, empty =
-    // no press: everything shown on this mesh is live). So an edit never welds onto a neighbour; joining
-    // two islands takes a line or a Fill. Build and UV seams go by hidden alone.
-    std::vector<uint8_t> only_ids;
-    std::vector<uint8_t> locked_ids;
-    bool locked(uint32_t owner) const { return owner < locked_ids.size() ? locked_ids[owner] != 0 : hidden(owner); }
     void refresh_hidden() {
         hidden_ids.assign(next_id, 0);
-        locked_ids.assign(next_id, 0);
-        for (const RetopoStroke& s : strokes)
-            if (s.id < next_id) {
-                hidden_ids[s.id] = !s.visible;
-                locked_ids[s.id] = !s.visible || (!only_ids.empty() && (s.id >= only_ids.size() || !only_ids[s.id]));
-            }
+        for (const RetopoStroke& s : strokes) if (s.id < next_id) hidden_ids[s.id] = !s.visible;
     }
     void clear_all();
-    // Selection. A click picks one island (0 = clear); Ctrl adds or takes it out.
-    // Frozen and editable islands never share a selection: returns a message saying so
-    // and leaves the selection alone, else nullptr.
-    const char* click_select(uint32_t id, bool add);
-    // The selected islands and their quads go, as one undo step.
+    // A mesh's low-poly is one piece. Only a strip just drawn is apart from it, while its
+    // sliders are up: `selected` marks it. select_only(0) lets go of it, and the next
+    // retopo_settle makes it part of the rest.
+    void select_only(uint32_t id) { for (RetopoStroke& s : strokes) s.selected = s.id == id; }
+    // The selected strip and its quads go, as one undo step.
     void delete_selected();
     RetopoStroke* first_selected() {
         for (RetopoStroke& s : strokes) if (s.selected) return &s;
@@ -368,9 +356,17 @@ uint32_t retopo_pick(const RetopoState& st, const Camera& cam, int win_w, int wi
 // User-paced and CPU-only; returns the build time in ms.
 double retopo_build(RetopoState& st, const Mesh& m, bool mirror);
 
-// Islands that share vertices become one (the oldest keeps its name). Returns how many went.
-// Call it between edits only: it renames owners.
-int retopo_join_welded(RetopoState& st);
+// Everything built on the mesh becomes one piece (the oldest row's), edited geometry from here
+// on. Left out: the strip whose sliders are up, hidden rows of an older file, and sketches
+// with no quads yet. Call it between edits only: it renames owners. Returns how many rows went.
+int retopo_settle(RetopoState& st);
+// The built vertex a line let go at (x, y) lands on: a corner of the face there, else the
+// lit vertex or edge (st.draw_*, as retopo_draw_snap left it). ~0u = open sculpt.
+uint32_t retopo_land_vertex(const RetopoState& st, const Camera& cam, int win_w, int win_h, float x, float y);
+// Whether faces join a to b, however far round.
+bool retopo_connected(const RetopoState& st, uint32_t a, uint32_t b);
+// Every face joined to face f goes, and with mirror its twin's. One undo step. Returns how many.
+int retopo_delete_piece(RetopoState& st, uint32_t f, bool mirror);
 
 // Editing the built quads. retopo_edit_begin at pen-down for Smooth and Grab alike:
 // it re-reads the sculpt for snapping (must be current on the CPU).
@@ -386,12 +382,6 @@ int retopo_join_welded(RetopoState& st);
 // mirror, each moved vertex's twin is set to its reflection (welds mirror too).
 // Returns how many vertices moved. A rebuild throws the smoothing away.
 void retopo_edit_begin(RetopoState& st, const Mesh& m);
-// Grab and Smooth keep to one piece: the island under the pointer, else the nearest with a point inside the
-// ring, and every island sharing points with it (zipped strips). False = none there. Locks the rest until
-// retopo_release_piece.
-bool retopo_hold_piece(RetopoState& st, const Camera& cam, int win_w, int win_h, float x, float y,
-                       float radius_px, bool mirror);
-void retopo_release_piece(RetopoState& st);
 int  retopo_smooth_dab(RetopoState& st, const Camera& cam, int win_w, int win_h,
                        float cx, float cy, float radius_px, float strength, bool mirror);
 

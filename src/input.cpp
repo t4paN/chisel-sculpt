@@ -82,7 +82,7 @@ const KeyActionInfo kKeyActions[(int)KeyAction::COUNT] = {
     {"retopo_build",  "Retopo mode", "Build",            "Turn the strokes into quads (the bar's Build)", {GLFW_KEY_SPACE, 0}, KeyScope::Retopo},
     {"retopo_draw",   "Retopo mode", "Draw polygon strips", nullptr, {GLFW_KEY_D, 0}, KeyScope::Retopo},
     {"retopo_grab",   "Retopo mode", "Grab polygon strips", "Drag the built quads around", {GLFW_KEY_G, 0}, KeyScope::Retopo},
-    {"retopo_cut",    "Retopo mode", "Cut",              "Drag a line across islands", {GLFW_KEY_C, 0}, KeyScope::Retopo},
+    {"retopo_cut",    "Retopo mode", "Cut",              "Drag a line across the quads", {GLFW_KEY_C, 0}, KeyScope::Retopo},
     {"retopo_erase",  "Retopo mode", "Erase",            "Brush over the built quads: the edge nearest the ring's centre goes", {GLFW_KEY_E, 0}, KeyScope::Retopo},
     {"retopo_fill",   "Retopo mode", "Fill holes",       "Quads over every even hole, or over the outline loops double-clicked", {GLFW_KEY_H, 0}, KeyScope::Retopo},
     {"retopo_wand",   "Retopo mode", "Wand",             "Click a hole: hover the ways to fill it, click one to keep it", {GLFW_KEY_Q, 0}, KeyScope::Retopo},

@@ -936,7 +936,7 @@ struct InputState {
     bool retopo_dissolve_requested = false;  // Del in mode 0: dissolve the picked edges
     int  retopo_symmetrize_request = 0;      // the panel's Symmetrize: +1 keep +X, -1 keep -X
     bool retopo_build_quiet = false;   // a slider asked: rebuild without the toast
-    bool retopo_menu_request = false;  // a right-click on an island: the bar opens its menu
+    bool retopo_menu_request = false;  // a right-click on the quads: the bar opens their menu
     bool retopo_wand_request = false;  // the wand opened a hole's options: the bar shows them
     bool retopo_menu_auto = false;     // a stroke was just drawn: its sliders float by the pen
     // Wand copy / paste: a right-click opens the Copy / Paste menu; its picks and the

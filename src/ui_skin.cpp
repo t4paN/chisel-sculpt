@@ -2498,7 +2498,7 @@ float brush_panel(InputState& input, int win_h) {
         const bool contour = !smoothing && input.retopo_tool == InputState::RetopoTool::CONTOUR;
         const bool points = !smoothing && input.retopo_tool == InputState::RetopoTool::POINTS;
         // Cut and Contours draw a bare line and the wand only clicks: no width, so no Size either.
-        if (cutting) hint("Drag a line across islands");
+        if (cutting) hint("Drag a line across the quads");
         else if (contour) { hint("Drag along a limb"); hint("Rings go round it, bridged"); hint("Scroll: more or fewer round"); }
         else if (points) { hint("Click four points: a quad"); hint("Three, then the first again: a triangle"); hint("On a vertex: it's shared"); hint("Click a point again: gone"); }
         else if (wand) { hint("Click a hole"); hint("Hover a fill to see it"); hint("Click it to keep it"); }
@@ -5009,7 +5009,7 @@ void retopo_sliders(InputState& input, RetopoState& st, float sh, float sgap, fl
     float density = sel->density, width = sel->width;
     const int rings0 = rings;
     const float density0 = density, width0 = width;
-    const char* who = dead ? "Edited islands are geometry now: the sliders don't reach them" : nullptr;
+    const char* who = dead ? "It's geometry now: the sliders don't reach it" : nullptr;
     char tip[3][96];
     std::snprintf(tip[0], sizeof tip[0], "%s", who ? who : "Band size, as drawn x this (wheel steps it)");
     std::snprintf(tip[1], sizeof tip[1], "%s", who ? who : "Quads across the band (wheel steps it)");
@@ -5352,7 +5352,6 @@ static const float kExportBtn = 40.0f, kExportIcon = 25.0f;
 // are in the tool dock. Build, undo, view toggles, Export and the readout close it. Built from
 // the skin's own parts, so it wears the live skin.
 void draw_retopo_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int n_rows, int win_w, int win_h) {
-    st.hover_id = 0;
     st.refresh_hidden();   // eyes, deletes, undo: whatever changed since last frame
     const float bh = 30.0f, gap = 6.0f;
     const float row_h = 46.0f, kIn = 5.0f;   // a row, and its content's inset from the row outline
@@ -5412,9 +5411,9 @@ void draw_retopo_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int n
         ImGui::PushID((int)m.id);
         const ImVec2 r0 = ImGui::GetCursorScreenPos(), r1(r0.x + row_w, r0.y + row_h);
         const float lx = ImGui::GetCursorPosX(), ly = ImGui::GetCursorPosY();
-        // The eye: every island of the mesh at once, and the active mesh's only (no other
-        // mesh's low-poly is drawn). A file can bring single hidden islands: they count as
-        // hidden, so one click shows them all.
+        // The eye: the mesh's whole low-poly, and the active mesh's only (no other mesh's is
+        // drawn). An older file can bring hidden parts: they count as hidden, so one click
+        // shows them all.
         if (m.active) {
             bool shown_all = true;
             for (const RetopoStroke& k : t.strokes) shown_all = shown_all && k.visible;
@@ -5439,10 +5438,8 @@ void draw_retopo_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int n
                               IM_COL32(255, 255, 255, 14), rad(6.0f));
         // Name over a grey footnote, centred as a block, as in the Meshes dock.
         char foot[64];
-        const int islands = (int)t.strokes.size();
-        if (!islands) std::snprintf(foot, sizeof foot, "no low-poly yet");
-        else std::snprintf(foot, sizeof foot, "%u faces | %d island%s", t.built ? t.result.face_count() : 0u, islands,
-                           islands == 1 ? "" : "s");
+        if (t.strokes.empty()) std::snprintf(foot, sizeof foot, "no low-poly yet");
+        else std::snprintf(foot, sizeof foot, "%u faces", t.built ? t.result.face_count() : 0u);
         const UiFont nf = m.active ? UiFont::SansSemibold : UiFont::Sans;
         const ImVec2 ts = text_size(nf, 13.0f, m.shown), fs = text_size(UiFont::Mono, 12.0f, foot);
         const float name_y = p.y + (row_h - ts.y - 5.0f - fs.y) * 0.5f;
@@ -5456,7 +5453,7 @@ void draw_retopo_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int n
         }
         if (hov)
             tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Left,
-                    m.active ? "The mesh you're working on. Right-click an island on the model for its settings, or to delete it"
+                    m.active ? "The mesh you're working on. Right-click quads on the model to delete them, or a strip just drawn for its settings"
                              : "Click works on it, Ctrl+click adds it or takes it out", nullptr);
         if (m.active)        dl->AddRect(r0, r1, kAccent, rad(9.0f), 0, 2.0f);
         else if (m.selected) dl->AddRect(r0, r1, with_alpha(kAccent, 0.45f), rad(9.0f), 0, 1.5f);
@@ -5489,7 +5486,7 @@ void draw_retopo_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int n
     if (chip("Fill", false, bh, st.built && (holes > 0 || !st.loop_edges.empty()))) input.retopo_fill_requested = true;
     if (ImGui::IsItemHovered())
         tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Left,
-                !st.loop_edges.empty() ? "Fill the double-clicked outline loops with quads"
+                !st.loop_edges.empty() ? "Fill the picked outline loops with quads"
                                        : "Fill every green hole with quads (double-click an outline to fill just that)",
                 input.key_label(KeyAction::RETOPO_FILL));
     ImGui::SameLine();
@@ -5553,15 +5550,13 @@ void draw_retopo_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int n
         ImGui::Dummy(ImVec2(0.0f, 0.0f));   // ImGui wants an item after a cursor move, or it complains
     }
 
-    // Right-click menu on an island (retopo_frame asks): its three sliders while it still has
-    // them, and Delete, for the selection, where the pointer is. A click anywhere else closes it.
-    // The selection's Delete, in both right-click menus: hovering it lights a lone island.
-    auto delete_chip = [&](int n, uint32_t id) {
-        char lab[32];
-        if (n == 1) std::snprintf(lab, sizeof lab, "Delete island");
-        else        std::snprintf(lab, sizeof lab, "Delete %d islands", n);
-        if (chip(lab, false, bh, n > 0)) { st.delete_selected(); ImGui::CloseCurrentPopup(); }
-        else if (n == 1 && ImGui::IsItemHovered()) st.hover_id = id;
+    // Right-click menu on the quads (retopo_frame asks): the strip just drawn has its three
+    // sliders and Delete, anything else Delete for all it's joined to. A click elsewhere closes it.
+    auto delete_piece_chip = [&] {
+        if (chip("Delete piece", false, bh)) { retopo_delete_piece(st, st.clip_face, input.mirror_x); ImGui::CloseCurrentPopup(); }
+        if (ImGui::IsItemHovered())
+            tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Left,
+                    "These quads and every one joined to them (Ctrl+Z brings them back)", nullptr);
     };
     if (input.retopo_menu_request) {
         input.retopo_menu_request = false;
@@ -5572,22 +5567,14 @@ void draw_retopo_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int n
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 6.0f));
     if (ImGui::BeginPopup("##retopoMenu", ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings)) {
         window_panel(12.0f);
-        int n = 0;
-        const RetopoStroke* first = nullptr;
-        for (const RetopoStroke& s : st.strokes) if (s.selected) { n++; if (!first) first = &s; }
-        if (!first) {
-            ImGui::CloseCurrentPopup();   // the selection went away
+        if (const RetopoStroke* k = st.first_selected()) {
+            label_item(UiFont::SansSemibold, 13.0f, k->closed ? donut_col : strip_col, k->name.c_str(), 0.0f, 20.0f);
+            retopo_sliders(input, st, sh, sgap, 150.0f, TipSide::Below);
+            if (chip("Delete strip", false, bh)) { st.delete_selected(); ImGui::CloseCurrentPopup(); }
+        } else if (st.built && st.clip_face < st.result.face_count()) {
+            delete_piece_chip();
         } else {
-            char head[64];
-            if (n == 1) std::snprintf(head, sizeof head, "%s", first->name.c_str());
-            else        std::snprintf(head, sizeof head, "%d islands", n);
-            label_item(UiFont::SansSemibold, 13.0f, first->frozen ? kText : first->closed ? donut_col : strip_col,
-                       head, 0.0f, 20.0f);
-            if (first->frozen)
-                label_item(UiFont::Sans, 12.0f, kMuted, "Edited: Size, Rings and Density are set", 0.0f, 16.0f);
-            else
-                retopo_sliders(input, st, sh, sgap, 150.0f, TipSide::Below);
-            delete_chip(n, first->id);
+            ImGui::CloseCurrentPopup();   // it went away
         }
         ImGui::EndPopup();
     }
@@ -5638,14 +5625,14 @@ void draw_retopo_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int n
         window_panel(12.0f);
         const bool can_copy = st.built && st.clip_face < st.result.face_count();
         const bool can_paste = st.has_clip() && st.paste_ready;
-        if (chip("Copy island", false, bh, can_copy)) {
+        if (chip("Copy piece", false, bh, can_copy)) {
             input.retopo_copy_request = true;
             ImGui::CloseCurrentPopup();
         }
         if (ImGui::IsItemHovered())
             tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Left,
-                    can_copy ? "Copy the piece under the pointer" : "Right-click on an island to copy it", nullptr);
-        if (chip("Paste island", false, bh, can_paste)) {
+                    can_copy ? "Copy the piece under the pointer" : "Right-click on some quads to copy them", nullptr);
+        if (chip("Paste piece", false, bh, can_paste)) {
             input.retopo_paste_request = true;
             ImGui::CloseCurrentPopup();
         }
@@ -5653,12 +5640,8 @@ void draw_retopo_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int n
             tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Left,
                     can_paste ? "Drop the copy onto the lasso, fitted to what's there"
                     : st.has_clip() ? "Drag the wand round bare sculpt first: that's where it goes"
-                                    : "Copy an island first", nullptr);
-        // The right-click selected the island under it (retopo_frame), if there was one.
-        int n = 0;
-        uint32_t id = 0;
-        for (const RetopoStroke& k : st.strokes) if (can_copy && k.selected) { n++; id = k.id; }
-        if (n) delete_chip(n, id);
+                                    : "Copy a piece first", nullptr);
+        if (can_copy) delete_piece_chip();
         if (ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
@@ -5757,7 +5740,7 @@ void draw_retopo_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int n
     // (it's the selection). Not a popup: a popup swallows the next click outside it just
     // to close, and that click is the next stroke. This one only holds the mouse while
     // hovered; a press anywhere else closes it and still draws. Gone too once the
-    // selection is something else (empty, edited, a click on another island).
+    // strip is let go of (any press on the model).
     static bool quick = false;
     static ImVec2 quick_at, quick_size(190.0f, 150.0f);
     if (input.retopo_menu_auto) {
@@ -5776,12 +5759,7 @@ void draw_retopo_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int n
         if (p.x + quick_size.x > win_w - 8.0f) p.x = quick_at.x - 48.0f - quick_size.x;
         if (p.y + quick_size.y > win_h - 8.0f) p.y = std::max(8.0f, (float)win_h - 8.0f - quick_size.y);
         begin_panel("##retopoQuick", p, ImVec2(0, 0), ImVec2(10.0f, 8.0f), 6.0f, 12.0f);
-        int n = 0;
-        for (const RetopoStroke& s : st.strokes) n += s.selected;
-        char head[64];
-        if (n == 1) std::snprintf(head, sizeof head, "%s", qs->name.c_str());
-        else        std::snprintf(head, sizeof head, "%d islands", n);
-        label_item(UiFont::SansSemibold, 13.0f, qs->closed ? donut_col : strip_col, head, 0.0f, 20.0f);
+        label_item(UiFont::SansSemibold, 13.0f, qs->closed ? donut_col : strip_col, qs->name.c_str(), 0.0f, 20.0f);
         retopo_sliders(input, st, sh, sgap, 150.0f, TipSide::Below);
         quick_size = ImGui::GetWindowSize();
         const bool over = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows
@@ -6007,7 +5985,6 @@ bool layouts_overlap(const std::vector<const RetopoState*>& ls) {
 // active mesh's row folds out its islands: hover lights one on the model and in the
 // square, click opens its readout (share of the square, texel density).
 void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows, int win_w, int win_h) {
-    st.hover_id = 0;   // no stroke list here to hover, so the overlay lights none
     st.uv_hover = ~0u;
     static uint32_t last_hover = ~0u;   // last frame's, for drawing before this frame's is known
     // The big view: open, how far it has flown out of the dock (0..1), and where it looks.
@@ -6960,7 +6937,7 @@ void draw_partial_retopo_panel(InputState& input, int win_w, int win_h) {
     label_item(UiFont::SansSemibold, 13.0f, kText, "Partial quad retopo", 0.0f, 20.0f);
     const bool busy = input.partial_retopo_running;
     label_item(UiFont::Sans, 12.0f, kMuted,
-               busy ? "Laying quads\xE2\x80\xA6" : input.partial_rect_ok ? "Masked part \xE2\x86\x92 a new Retopo island"
+               busy ? "Laying quads\xE2\x80\xA6" : input.partial_rect_ok ? "Masked part \xE2\x86\x92 new Retopo quads"
                                                                        : "Mask the part to lay as quads", 0.0f, 18.0f);
     char txt[48];
     std::snprintf(txt, sizeof txt, "Quad size: %.1f%%", input.partial_retopo_size);

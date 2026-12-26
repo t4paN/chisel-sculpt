@@ -133,22 +133,17 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
     static bool retopo_masking = false;
     static bool retopo_mask_smooth = false;     // Shift was held at the press: soften the edge
     static bool retopo_pointing = false;        // Points: this press has placed (or dropped) its point
-    retopo.refresh_hidden();   // and locked: the selection may have changed since last frame
-    // A press on an island outside the selection selects it and works on it, whatever the tool. Ctrl adds
-    // it at the click instead. Not while something is half made (a line, an open grid or wand, Points
-    // picks, the contour counts), which a press finishes.
+    retopo.refresh_hidden();
+    // Any press lets go of the strip just drawn: it's part of the mesh's one low-poly from here
+    // on. Not while something is half made (a line, an open grid or wand, Points picks, the
+    // contour counts), which a press finishes.
     {
         static bool was_down = false;
         const bool down = retopo_on && input.drag_mode == InputState::DragMode::RETOPO;
         if (down && !was_down && !retopo.drawing && !retopo.extruding && !retopo.cutting && !retopo.grid_open
-            && !retopo.wand_open && retopo.points.empty() && !input.retopo_contour_panel) {
-            const uint32_t id = retopo_pick(retopo, camera, win_w, win_h, (float)input.mouse_x,
-                                            (float)input.mouse_y, input.mirror_x);
-            const RetopoStroke* s = id ? retopo.find(id) : nullptr;
-            if (s && !s->selected) {
-                if (!input.ctrl_held || input.retopo_tool == InputState::RetopoTool::ERASE)
-                    retopo.click_select(id, false);
-            }
+            && !retopo.wand_open && !retopo.paste_open && retopo.points.empty() && !input.retopo_contour_panel) {
+            retopo.select_only(0);
+            retopo_settle(retopo);
         }
         was_down = down;
     }
@@ -387,28 +382,27 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
         }
         retopo.end_line();
     };
-    // Pen-up of a line off a picked loop, on another island: a bridge to it, not an extrude.
-    // It starts on the loop, whichever side of it the press fell.
-    uint32_t line_to = 0;   // the island a line was let go on, or beside (its lit vertex or edge)
+    // Pen-up of a line off a picked loop, on quads the loop isn't part of: a bridge to them, not
+    // an extrude. It starts on the loop, whichever side of it the press fell.
+    uint32_t line_to = 0;   // the row a line was let go on, or beside (its lit vertex or edge)
     if (!retopo_press && retopo.drawing && retopo.live.pts.size() >= 3
         && (retopo.extruding || retopo.bridge_from)) {
         const float ex = (float)input.mouse_x, ey = (float)input.mouse_y;
-        line_to = retopo_pick(retopo, camera, win_w, win_h, ex, ey, input.mirror_x);
-        Vec3 lp, ln;
-        const uint32_t from = retopo.extruding
-                            ? retopo_loop_point(retopo, camera, win_w, win_h, retopo_press_x, retopo_press_y, lp, ln)
-                            : retopo.bridge_from;
-        if (!line_to) {
-            retopo_draw_snap(retopo, camera, win_w, win_h, ex, ey, true);
-            const uint32_t v = retopo.draw_v != ~0u ? retopo.draw_v : retopo.draw_ea;
-            if (v != ~0u && retopo.result.v_owner[v] != from) line_to = retopo.result.v_owner[v];
-        }
-        if (retopo.extruding && from && line_to && line_to != from) {
-            retopo.extruding = false;
-            retopo.bridge_from = from;
-            retopo.live.pts[0] = lp;
-            retopo.live.nrm[0] = ln;
-            std::printf("[retopo] off the picked loop onto another island: a bridge\n");
+        retopo_draw_snap(retopo, camera, win_w, win_h, ex, ey, true);
+        const uint32_t v = retopo_land_vertex(retopo, camera, win_w, win_h, ex, ey);
+        if (retopo.extruding) {
+            Vec3 lp, ln;
+            const uint32_t from = retopo_loop_point(retopo, camera, win_w, win_h, retopo_press_x, retopo_press_y, lp, ln);
+            if (from && v != ~0u && !retopo_connected(retopo, v, retopo.loop_edges[0])) {
+                line_to = retopo.result.v_owner[v];
+                retopo.extruding = false;
+                retopo.bridge_from = from;
+                retopo.live.pts[0] = lp;
+                retopo.live.nrm[0] = ln;
+                std::printf("[retopo] off the picked loop onto other quads: a bridge\n");
+            }
+        } else if (v != ~0u && v != retopo.line_from_v && v != retopo.line_from_ea && v != retopo.line_from_eb) {
+            line_to = retopo.result.v_owner[v];   // what's lit is where it lands
         }
     }
     // Pen-up of a line (bridge, spine) on a lit vertex or edge: it ends exactly
@@ -474,10 +468,7 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
                 retopo_smoothing = true;
             }
         }
-        if (retopo_smoothing
-            && (!retopo.only_ids.empty()
-                || retopo_hold_piece(retopo, camera, win_w, win_h, (float)input.mouse_x, (float)input.mouse_y,
-                                     input.brush_size, input.mirror_x)))
+        if (retopo_smoothing)
             retopo_smooth_dab(retopo, camera, win_w, win_h, (float)input.mouse_x,
                               // Fixed for now: Size is the only knob (user).
                               (float)input.mouse_y, input.brush_size,
@@ -498,7 +489,6 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
                 retopo_edit_begin(retopo, mesh);
                 grab_x = (float)input.mouse_x;
                 grab_y = (float)input.mouse_y;
-                retopo_hold_piece(retopo, camera, win_w, win_h, grab_x, grab_y, input.brush_size, input.mirror_x);
                 retopo_grab_begin(retopo, camera, win_w, win_h, grab_x, grab_y,
                                   input.brush_size, input.mirror_x);
                 retopo_grabbing = true;
@@ -661,7 +651,7 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
             retopo.live = RetopoStroke{};
             retopo.last_sx = mx - 1e3f;   // the press point always lands
             // Starting on a picked loop: this stroke extrudes it. Else, starting on
-            // an edited island: a bridge out of it.
+            // built quads: a bridge out of them.
             const float px = retopo_press_x, py = retopo_press_y;
             // One picked edge is no loop: the line grows a strip out of it, a bridge.
             const bool on_pick = retopo.built && retopo_on_loop(retopo, camera, win_w, win_h, px, py);
@@ -689,8 +679,7 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
             retopo.spine_from = retopo.extruding ? ~0u
                               : retopo_hole_vertex(retopo, camera, win_w, win_h, px, py);
             // On a lit vertex or edge (orange dot / bold blue): the line starts
-            // exactly there. An edited island's lit outline corner is a bridge
-            // even where the press itself falls just off its faces.
+            // exactly there, a bridge even where the press itself falls just off the faces.
             retopo_snap_first = false;
             retopo.line_from_v = retopo.line_from_ea = retopo.line_from_eb = ~0u;
             if (pick_id) {
@@ -778,9 +767,9 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
         retopo.end_line();
     } else if (retopo.drawing && retopo.bridge_from) {
         // Pen up on a bridge: built now, it joins geometry, not sketches. A few
-        // pixels is a click (it selects the island), not a bridge: no toast.
-        // A line that ran along the island's edge instead is a strip beside it:
-        // slid off the island and kept like any stroke, Build zips it on.
+        // pixels is a click (it picks the edge), not a bridge: no toast.
+        // A line that ran along the edge instead is a strip beside it:
+        // slid off the quads and kept like any stroke, Build zips it on.
         if (retopo.live.pts.size() >= 3 && retopo_alongside(retopo, input.mirror_x)) {
             if (retopo.finish_live(input.retopo_rings, input.retopo_density)) {
                 input.retopo_rings = 1;   // more rings are a one-off (user)
@@ -829,7 +818,6 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
     }
     if (!retopo_press) {
         if (retopo_smoothing || retopo_grabbing || retopo_erasing || retopo_masking) retopo.end_edit();
-        retopo_release_piece(retopo);
         retopo_smoothing = retopo_grabbing = retopo_erasing = retopo_erasing_faces = false;
         retopo_masking = retopo_mask_smooth = false;
         retopo_pointing = false;
@@ -901,8 +889,8 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
             || input.retopo_symmetrize_request || input.retopo_export_requested))
         retopo_wand_close(retopo, retopo.wand_keep_shown ? retopo.wand_shown : -1);
 
-    // A click (pressed and let go within a few pixels) picks an island: plain
-    // selects only it, Ctrl adds or takes out, on nothing clears. Shift is Smooth's,
+    // A click (pressed and let go within a few pixels) in Draw picks the edge there: plain
+    // picks only it, Ctrl adds or takes out, on nothing clears. Shift is Smooth's,
     // except Shift+Ctrl in Draw: the shortest edge path from the last edge picked.
     // A press on the bar never gets here: ImGui ate mouse1_just_pressed.
     static bool click_armed = false, click_path = false;
@@ -920,7 +908,7 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
     if (click_armed && std::hypot((float)input.mouse_x - click_x, (float)input.mouse_y - click_y) > 4.0f)
         click_armed = false;
     // A second click soon after, on the same spot, with the pencil out: the edge
-    // loop there instead (the first click already picked its island).
+    // loop there instead (the first click picked the one edge).
     static double last_click_t = -1.0;
     static float last_click_x = 0.0f, last_click_y = 0.0f;
     static std::vector<uint32_t> before_click;   // the pick as a double-click's first click found it
@@ -930,7 +918,7 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
             last_click_t = -1.0;   // never half of a double-click
             if (retopo_select_path(retopo, camera, win_w, win_h, click_x, click_y, input.mirror_x) < 0) {
                 std::snprintf(input.notification, sizeof(input.notification),
-                              "No edges join those two: separate islands");
+                              "No edges join those two");
                 input.notification_timer = 2.0f;
             }
         } else if (retopo_on) {
@@ -963,34 +951,26 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
                 if (input.retopo_tool == InputState::RetopoTool::DRAW)
                     retopo_select_edge(retopo, camera, win_w, win_h, click_x, click_y, input.ctrl_held, input.mirror_x);
                 else if (!input.ctrl_held) retopo.loop_edges.clear();
-                const uint32_t id = retopo_pick(retopo, camera, win_w, win_h, click_x, click_y,
-                                                input.mirror_x);
-                if (const char* msg = retopo.click_select(id, input.ctrl_held)) {
-                    std::snprintf(input.notification, sizeof(input.notification), "%s", msg);
-                    input.notification_timer = 2.0f;
-                }
             }
         }
     }
-    // Right-click on an island: its menu (sliders while it has them, Delete), for the
-    // selection if the island is in it, else for the island alone.
+    // Right-click on the quads: a menu. The strip just drawn has its sliders there, anything
+    // else can only go, with all it's joined to.
     if (retopo_on && input.mouse2_just_released && !imgui_wants_mouse
         && !input.zoom_modifier_held()
         && std::hypot((float)input.mouse_x - input.mouse2_press_x,
                       (float)input.mouse_y - input.mouse2_press_y) <= 4.0f) {
         const uint32_t id = retopo_pick(retopo, camera, win_w, win_h, input.mouse2_press_x,
                                         input.mouse2_press_y, input.mirror_x);
-        RetopoStroke* s = id ? retopo.find(id) : nullptr;
-        if (input.retopo_tool == InputState::RetopoTool::WAND) {
-            // The wand's own menu: Copy the piece under the pointer, Paste onto the lasso.
-            retopo.clip_face = retopo_face_at(retopo, camera, win_w, win_h, input.mouse2_press_x,
-                                              input.mouse2_press_y, kRetopoDrawSnapPx);
-            const RetopoStroke* c = retopo.clip_face < retopo.result.face_count()
-                                  ? retopo.find(retopo.result.face_owner[retopo.clip_face]) : nullptr;
-            if (c && !c->selected) retopo.click_select(c->id, false);   // Delete takes the selection
+        const RetopoStroke* s = id ? retopo.find(id) : nullptr;
+        const bool wand = input.retopo_tool == InputState::RetopoTool::WAND;
+        // The wand's own menu: Copy the piece under the pointer, Paste onto the lasso.
+        retopo.clip_face = retopo_face_at(retopo, camera, win_w, win_h, input.mouse2_press_x,
+                                          input.mouse2_press_y, wand ? kRetopoDrawSnapPx : 0.0f);
+        if (wand) {
             input.retopo_clip_menu_request = true;
         } else if (s) {
-            if (!s->selected) retopo.click_select(id, false);
+            retopo.select_only(s->frozen ? 0 : id);
             input.retopo_menu_request = true;
         }
     }
@@ -1307,11 +1287,12 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
         input.notification_timer = 2.5f;
     }
 
-    // Welded islands are one, once nothing is half done that holds an island's number.
+    // One mesh, one low-poly: whatever was made joins the rest, once nothing is half done that
+    // holds a row's number.
     if (input.interaction_mode == InputState::InteractionMode::RETOPO && !retopo_press && !retopo.drawing
-        && !retopo.has_pending && retopo.only_ids.empty() && !retopo.wand_open && !retopo.grid_open
+        && !retopo.has_pending && !retopo.wand_open && !retopo.grid_open
         && !retopo.paste_open && retopo.points.empty())
-        retopo_join_welded(retopo);
+        retopo_settle(retopo);
 
     // What the pointer is on, for the overlay and the next press: worked out last,
     // after this frame's edits. A delete or an undo renumbers faces, and an index

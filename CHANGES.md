@@ -2,6 +2,12 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-26 — Retopo: one mesh, one low-poly
+- Islands are gone. Everything on a mesh is one low-poly, joined up or not, and every tool works on all of it. A strip just drawn keeps its sliders until the next press on the model.
+- A line lands on whatever edge or corner is lit where you let go, in the same patch too.
+- Grab and Smooth move everything under the ring, not only the patch you pressed on.
+- Right-click quads: Delete piece takes them and all they're joined to.
+
 ## 2026-12-26 — Retopo: click an edge to pick it
 - One click in Draw picks the edge there (Ctrl adds or takes out); double-click still picks the loop. A line off one picked edge grows a strip from it.
 
@@ -17,9 +23,6 @@ Short, chronological log of notable changes. Newest on top.
 
 ## 2026-12-26 — Retopo: loops pulled into a hole stay even
 - Extruding inward takes small, equal steps and stops where the surface falls away. An eye loop used to land at the back of the socket, tangled.
-
-## 2026-12-26 — Retopo: welded islands become one
-- Islands that share corners join on their own, in older files too. A new strip keeps its sliders until you pick or draw something else.
 
 ## 2026-12-25 — Retopo: extruding a loop over a curve
 - Extrude measures the drag along the surface. Pulling a loop out of an eye socket and over the brow was refused as too short, because only the part straight out from the loop counted.
