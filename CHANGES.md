@@ -2,6 +2,13 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-26 — Retopo: shaping the inside of a mouth
+- In the mouth's flat view, drag any point inside: its twin follows, and one on x = 0 stays on it. The lips' own points only move on the model.
+- Columns: 1 (to start with) to 8 quads across each row, either side of x = 0. Dragged points keep their shape when it changes.
+- Edge loops slide: drag one between its points, or by its orange handle on the mouth middle, in or out between its neighbours. Past the first, a new one starts out halfway to the centre of the mouth.
+- The mouth middle and x = 0 run through every loop, unbroken from lip to lip.
+- Ctrl+Z covers the mouth middle, loops, columns and drags. Still only in the view, and not saved yet.
+
 ## 2026-12-26 — Retopo: edge loops inside a mouth
 - Add edge loop, in the mouth's flat view: a loop all the way round inside the lips, as far in as the lip points are apart, so the first strip is close to squares. Each next one goes in from the last by the same.
 - The rows across then start from the innermost loop. Remove loop takes it off again.

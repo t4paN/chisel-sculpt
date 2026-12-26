@@ -1,5 +1,6 @@
 #include "retopo.h"
 #include "uv_unwrap.h"
+#include <map>
 #include <algorithm>
 #include <iterator>
 #include <chrono>
@@ -59,7 +60,8 @@ bool RetopoState::finish_live(int rings, float density) {
 size_t RetopoSnapshot::bytes() const {
     size_t b = result.v.size() * (2 * sizeof(Vec3) + 3 * sizeof(uint32_t) + 3)
              + (result.faces.size() + result.face_off.size()) * sizeof(uint32_t) * 2
-             + result.edges.size() * sizeof(uint32_t) * 3 + (result.seams.size() + result.marks.size() + result.mouth.size()) * sizeof(uint32_t);
+             + result.edges.size() * sizeof(uint32_t) * 3 + (result.seams.size() + result.marks.size() + result.mouth.size()) * sizeof(uint32_t)
+             + result.mouth_work.moves.size() * sizeof(MouthWork::Move);
     for (const RetopoStroke& k : strokes) b += k.pts.size() * (2 * sizeof(Vec3) + sizeof(float)) + 128;
     b += uv.uv.size() * sizeof(float) + uv.face_chart.size() * sizeof(uint32_t);
     return b;
@@ -1289,6 +1291,22 @@ void add_tip(RetopoMesh& rm, uint32_t u, uint32_t a, uint32_t f, uint32_t owner)
 // Copy into dst the faces whose owner passes keep(), the vertices they use, and the
 // kept owners' edges between those vertices.
 constexpr std::vector<uint32_t> RetopoMesh::* kEdgeLists[] = {&RetopoMesh::seams, &RetopoMesh::marks, &RetopoMesh::mouth};
+
+// The work inside a mouth, its vertices renumbered by to(v), ~0u = gone.
+template <typename Fn>
+MouthWork remap_mouth_work(const MouthWork& w, Fn to) {
+    MouthWork out = w;
+    out.at = w.at == ~0u ? ~0u : to(w.at);
+    out.middle = w.middle == ~0u ? ~0u : to(w.middle);
+    out.moves.clear();
+    for (MouthWork::Move m : w.moves) {
+        m.v = to(m.v);
+        const bool twice = std::any_of(out.moves.begin(), out.moves.end(), [&](const MouthWork::Move& o) { return o.v == m.v && o.row == m.row; });
+        if (m.v != ~0u && !twice) out.moves.push_back(m);
+    }
+    return out;
+}
+
 template <typename Keep>
 void extract(const RetopoMesh& src, RetopoMesh& dst, Keep keep) {
     dst.clear();
@@ -1325,6 +1343,7 @@ void extract(const RetopoMesh& src, RetopoMesh& dst, Keep keep) {
         sk.erase(std::unique(sk.begin(), sk.end()), sk.end());
         for (uint64_t k : sk) { to.push_back((uint32_t)(k >> 32)); to.push_back((uint32_t)k); }
     }
+    dst.mouth_work = remap_mouth_work(src.mouth_work, [&](uint32_t v) { return v < remap.size() ? remap[v] : ~0u; });
     for (size_t e = 0; e < src.edge_owner.size(); e++) {
         const uint32_t a = remap[src.edges[e * 2]], b = remap[src.edges[e * 2 + 1]];
         if (a == ~0u || b == ~0u || !keep(src.edge_owner[e])) continue;
@@ -1663,6 +1682,7 @@ struct MouthGuard {
 // duplicates go, seams follow. a is left behind unreferenced (export skips it).
 void weld(RetopoMesh& rm, uint32_t a, uint32_t b) {
     remap_edge_lists(rm, [&](uint32_t x, uint32_t y, auto&& add) { add(x == a ? b : x, y == a ? b : y); });
+    rm.mouth_work = remap_mouth_work(rm.mouth_work, [&](uint32_t v) { return v == a ? b : v; });
     for (uint32_t& q : rm.faces) if (q == a) q = b;
     for (uint32_t& e : rm.edges) if (e == a) e = b;
     dedupe_edges(rm);
@@ -6593,6 +6613,7 @@ const char* retopo_lasso_cleanup(RetopoState& st, const Camera& cam, int win_w, 
     }
     out.swap_into(rm);
     remap_edge_lists(rm, [&](uint32_t x, uint32_t y, auto&& add) { add(in[x] ? root(x) : x, in[y] ? root(y) : y); });
+    rm.mouth_work = remap_mouth_work(rm.mouth_work, [&](uint32_t v) { return v < nv && in[v] ? root(v) : v; });
     rebuild_edges(rm);
 
     // Small holes the welds left (3 or 4 sides, every corner in the lasso): one face.
@@ -7084,6 +7105,14 @@ const char* retopo_symmetrize(RetopoState& st, const Mesh& m, int keep, int& fac
         live_edges(out, all, out.*list);
     }
 
+    // The work inside a mouth is the same both sides: it goes with the vertices at -X.
+    out.mouth_work = remap_mouth_work(rm.mouth_work, [&](uint32_t v) {
+        if (v >= nv) return ~0u;
+        if (side[v] >= 0 && ik[v] != ~0u) return ik[v];
+        const uint32_t w = rm.mirror[v];
+        return w < nv && side[w] >= 0 && ik[w] != ~0u ? out.mirror[ik[w]] : ~0u;
+    });
+
     // Islands: one that lost every face goes (it was all on the far side, its reflection
     // came from the kept one), the rest are geometry now.
     std::vector<uint32_t> before(rm.face_owner), after(out.face_owner);
@@ -7342,6 +7371,7 @@ bool retopo_absorb(RetopoState& into, RetopoState& from) {
         for (uint32_t v : b.seams) a.seams.push_back(v + v_off);   // still sorted after a's
         for (uint32_t v : b.marks) a.marks.push_back(v + v_off);
         for (uint32_t v : b.mouth) a.mouth.push_back(v + v_off);
+        if (a.mouth_work.at == ~0u) a.mouth_work = remap_mouth_work(b.mouth_work, [&](uint32_t v) { return v + v_off; });
         rebuild_edges(a);
         into.built = true;
         // Only one side ever had faces: its layout still fits, renumbered (ids moved
@@ -7823,10 +7853,7 @@ const char* retopo_mouth_lips(const RetopoMesh& rm, uint32_t v, uint32_t side, M
 const char* retopo_mouth_open(RetopoState& st, uint32_t v) {
     MouthLips lips;
     if (const char* why = retopo_mouth_lips(st.result, v, st.mouth_side, lips)) return why;
-    if (!lips.picked) {   // picked on another mouth, or never
-        if (st.mouth_side != ~0u) st.mouth_loops = 0;
-        st.mouth_side = st.mouth_middle = ~0u;
-    }
+    if (!lips.picked) st.mouth_side = retopo_mouth_work(st.result, v).middle;   // picked on another mouth, or never
     st.mouth_open = v;
     std::printf("[retopo] mouth open: %zu points on the top lip, %zu on the bottom\n", lips.top.size(), lips.bottom.size());
     return nullptr;
@@ -7859,9 +7886,11 @@ uint32_t retopo_mouth_point_at(const RetopoState& st, const Camera& cam, int win
     return best;
 }
 
-// The next loop in from half a loop (u <= 0, from x = 0 at the top to x = 0 at the bottom, v always
-// falling): d inside it everywhere, one point for each of its own. False = no room.
-static bool mouth_loop_in(const std::vector<float>& half, float d, std::vector<float>& out) {
+// A mouth's loops, as their -X halves: u, v pairs from x = 0 at the top by the side to x = 0 at the
+// bottom, v never rising.
+
+// The gums: the curve d inside `half` everywhere. False = no room.
+static bool mouth_inset(const std::vector<float>& half, float d, std::vector<float>& curve) {
     const size_t h = half.size() / 2 - 1;
     const float vt = half[1], vb = half[h * 2 + 1];
     const int M = 800;
@@ -7895,54 +7924,166 @@ static bool mouth_loop_in(const std::vector<float>& half, float d, std::vector<f
         j = k;
     }
     if (dv * (float)(to - from) < d || best < d * d) return false;
-    std::vector<float> c, len;   // the new half loop, and how far along each point is
-    auto put = [&](float u, float v) {
-        len.push_back(c.empty() ? 0.0f : len.back() + std::hypot(u - c[c.size() - 2], v - c.back()));
-        c.push_back(u);
-        c.push_back(v);
-    };
-    put(0.0f, vt - dv * (float)from);
-    for (int j = from; j <= to; j++) put(-e[j], vt - dv * (float)j);
-    put(0.0f, vt - dv * (float)to);
-    // Each point straight in from its own, but never crowded: where they'd bunch up they spread
-    // out to at least half the even spacing (least squares, in order).
-    const float L = len.back(), gap = 0.5f * L / (float)h;
-    struct Block { float sum; int n; };
-    std::vector<Block> bl;
-    for (size_t i = 1; i < h; i++) {
-        float bd = 1e30f, t = 0.0f;
-        for (size_t k = 0; k < len.size(); k++) {
-            const float q = std::hypot(c[k * 2] - half[i * 2], c[k * 2 + 1] - half[i * 2 + 1]);
-            if (q < bd) { bd = q; t = len[k]; }
-        }
-        bl.push_back({t - gap * (float)i, 1});
-        while (bl.size() > 1 && bl[bl.size() - 2].sum * (float)bl.back().n >= bl.back().sum * (float)bl[bl.size() - 2].n) {
-            bl[bl.size() - 2].sum += bl.back().sum;
-            bl[bl.size() - 2].n += bl.back().n;
-            bl.pop_back();
-        }
-    }
-    out.assign({0.0f, c[1]});
-    size_t i = 1, k = 0;
-    for (const Block& b : bl)
-        for (int q = 0; q < b.n; q++, i++) {
-            const float t = std::clamp(b.sum / (float)b.n, 0.0f, L - gap * (float)h) + gap * (float)i;
-            while (k + 2 < len.size() && len[k + 1] < t) k++;
-            const float f = std::clamp((t - len[k]) / std::max(1e-9f, len[k + 1] - len[k]), 0.0f, 1.0f);
-            for (int a = 0; a < 2; a++) out.push_back(c[k * 2 + a] + f * (c[k * 2 + 2 + a] - c[k * 2 + a]));
-        }
-    out.push_back(0.0f);
-    out.push_back(c.back());
+    curve.assign({0.0f, vt - dv * (float)from});
+    for (int j = from; j <= to; j++) { curve.push_back(-e[j]); curve.push_back(vt - dv * (float)j); }
+    curve.push_back(0.0f);
+    curve.push_back(vt - dv * (float)to);
     return true;
 }
 
-const char* retopo_mouth_sheet(const RetopoMesh& rm, const MouthLips& lips, int loops, bool middle, MouthSheet& out) {
+// Puts a loop's points on its curve: the ends at the ends, `side` level with its target, and those
+// between as near their targets as they'll go without crowding, at least half the even spacing
+// apart (least squares, in order).
+static void mouth_spread(const std::vector<float>& c, const std::vector<float>& target, size_t side, std::vector<float>& out) {
+    const size_t hk = target.size() / 2 - 1;
+    std::vector<float> len{0.0f};   // how far along each of the curve's points is
+    for (size_t k = 1; k * 2 < c.size(); k++) len.push_back(len.back() + std::hypot(c[k * 2] - c[k * 2 - 2], c[k * 2 + 1] - c[k * 2 - 1]));
+    auto near_to = [&](const float* p, float wu) {   // how far along the curve comes nearest p
+        float bd = 1e30f, t = 0.0f;
+        for (size_t k = 0; k + 1 < len.size(); k++) {
+            const float du = wu * (c[k * 2 + 2] - c[k * 2]), dv = c[k * 2 + 3] - c[k * 2 + 1], pu = wu * (p[0] - c[k * 2]), pv = p[1] - c[k * 2 + 1];
+            const float f = std::clamp((pu * du + pv * dv) / std::max(1e-12f, du * du + dv * dv), 0.0f, 1.0f);
+            const float q = std::hypot(pu - f * du, pv - f * dv);
+            if (q < bd) { bd = q; t = len[k] + f * (len[k + 1] - len[k]); }
+        }
+        return t;
+    };
+    const auto curve_at = [&](float t) {
+        const size_t k = std::min(len.size() - 2, (size_t)std::max<ptrdiff_t>(0, std::upper_bound(len.begin(), len.end(), t) - len.begin() - 1));
+        const float f = std::clamp((t - len[k]) / std::max(1e-9f, len[k + 1] - len[k]), 0.0f, 1.0f);
+        for (int a = 0; a < 2; a++) out.push_back(c[k * 2 + a] + f * (c[k * 2 + 2 + a] - c[k * 2 + a]));
+    };
+    const float mid = near_to(&target[side * 2], 0.0f);
+    struct Block { float sum; int n; };
+    out.assign({0.0f, c[1]});
+    for (int part = 0; part < 2; part++) {
+        const size_t a = part ? side : 0, n = (part ? hk : side) - a;
+        const float t0 = part ? mid : 0.0f, t1 = part ? len.back() : mid;
+        const float gap = 0.5f * (t1 - t0) / (float)std::max<size_t>(1, n);
+        std::vector<Block> bl;
+        for (size_t i = 1; i < n; i++) {
+            bl.push_back({near_to(&target[(a + i) * 2], 1.0f) - t0 - gap * (float)i, 1});
+            while (bl.size() > 1 && bl[bl.size() - 2].sum * (float)bl.back().n >= bl.back().sum * (float)bl[bl.size() - 2].n) {
+                bl[bl.size() - 2].sum += bl.back().sum;
+                bl[bl.size() - 2].n += bl.back().n;
+                bl.pop_back();
+            }
+        }
+        size_t i = 1;
+        for (const Block& b : bl)
+            for (int q = 0; q < b.n; q++, i++)
+                curve_at(t0 + std::clamp(b.sum / (float)b.n, 0.0f, std::max(0.0f, t1 - t0 - gap * (float)n)) + gap * (float)i);
+        if (!part) curve_at(t1);
+    }
+    out.push_back(0.0f);
+    out.push_back(c.back());
+    out[side * 2 + 1] = target[side * 2 + 1];
+}
+
+MouthWork retopo_mouth_work(const RetopoMesh& rm, uint32_t v) {
+    const MouthWork& w = rm.mouth_work;
+    MouthWork none;
+    none.at = v;
+    if (w.at == ~0u) return none;
+    // Its own vertex may be gone from the seam since: then it's nobody else's either.
+    for (const std::vector<uint32_t>& L : retopo_mouth_loops(rm))
+        if (std::find(L.begin(), L.end(), w.at) != L.end() && std::find(L.begin(), L.end(), v) == L.end()) return none;
+    MouthWork out = w;
+    out.at = v;
+    return out;
+}
+
+bool retopo_mouth_add_loop(MouthWork& w) {
+    const float out = w.loops.empty() ? 1.0f : 0.5f * w.loops.back();
+    if (out < 0.05f) return false;
+    w.loops.push_back(out);
+    const int row = (int)w.loops.size();
+    for (size_t i = 0, n = w.moves.size(); i < n; i++)
+        if (row > 1 && w.moves[i].row == row - 1) {
+            MouthWork::Move m = w.moves[i];
+            m.row = row;
+            w.moves.push_back(m);
+        }
+    return true;
+}
+
+void retopo_mouth_remove_loop(MouthWork& w) {
+    if (w.loops.empty()) return;
+    const int row = (int)w.loops.size();
+    w.moves.erase(std::remove_if(w.moves.begin(), w.moves.end(), [&](const MouthWork::Move& m) { return m.row >= row; }), w.moves.end());
+    w.loops.pop_back();
+}
+
+void MouthSheet::loop_point(size_t i, float out, float& u, float& v) const {
+    float p[2];
+    for (int c = 0; c < 2; c++) {
+        const float l = lip[i * 2 + c], g = gum[i * 2 + c], e = eased[i * 2 + c];
+        p[c] = out >= 1.0f ? g + (out - 1.0f) * (l - g) : out * (e + out * (g - e));
+    }
+    u = p[0];
+    v = p[1];
+}
+
+void retopo_mouth_slide(MouthWork& w, const MouthSheet& s, const MouthSheet::Name& p, float u, float v) {
+    const size_t j = (size_t)p.row - 1, i = (size_t)(std::find(s.from.begin(), s.from.end(), p.v) - s.from.begin());
+    if (p.row < 1 || j >= w.loops.size() || i >= s.from.size()) return;
+    const float apart = 0.03f, lo = j + 1 < w.loops.size() ? w.loops[j + 1] + apart : apart, hi = j ? w.loops[j - 1] - apart : 2.0f - apart;
+    float best = 1e30f, to = w.loops[j];
+    for (int k = 0; k <= 400 && hi > lo; k++) {
+        const float t = lo + (hi - lo) * (float)k / 400.0f;
+        float pu, pv;
+        s.loop_point(i, t, pu, pv);
+        const float d = std::hypot((p.side > 0 ? -pu : pu) - u, pv - v);
+        if (d < best) { best = d; to = t; }
+    }
+    w.loops[j] = to;
+}
+
+void retopo_mouth_set_columns(MouthWork& w, int columns) {
+    columns = std::clamp(columns, 1, 8);
+    if (columns == w.columns) return;
+    // The new points take the shift of the row they're on: between the old ones either side.
+    std::vector<MouthWork::Move> keep, rows;
+    std::vector<uint32_t> vs;
+    for (const MouthWork::Move& m : w.moves) {
+        if (m.row > 0) keep.push_back(m);
+        if (m.row <= 0 || m.row == (int)w.loops.size()) { rows.push_back(m); vs.push_back(m.v); }
+    }
+    std::sort(vs.begin(), vs.end());
+    vs.erase(std::unique(vs.begin(), vs.end()), vs.end());
+    for (uint32_t v : vs) {
+        std::vector<float> du(w.columns + 1, 0.0f), dv(w.columns + 1, 0.0f);
+        for (const MouthWork::Move& m : rows) {
+            const int c = m.row == 0 ? w.columns : m.row > 0 ? 0 : -m.row;
+            if (m.v == v && c <= w.columns) { du[c] = m.du; dv[c] = m.dv; }
+        }
+        for (int c = 1; c <= columns; c++) {
+            const float f = (float)(c * w.columns) / (float)columns;
+            const int a = std::min((int)f, w.columns - 1);
+            const MouthWork::Move m{v, c == columns ? 0 : -c, du[a] + (f - (float)a) * (du[a + 1] - du[a]), dv[a] + (f - (float)a) * (dv[a + 1] - dv[a])};
+            if (m.du != 0.0f || m.dv != 0.0f) keep.push_back(m);
+        }
+    }
+    w.moves = std::move(keep);
+    w.columns = columns;
+}
+
+void retopo_mouth_move(MouthWork& w, const MouthSheet::Name& p, float du, float dv) {
+    if (p.v == ~0u) return;
+    if (p.side == 0) du = 0.0f;   // on x = 0 it stays there
+    if (p.side > 0) du = -du;
+    for (MouthWork::Move& m : w.moves) if (m.v == p.v && m.row == p.row) { m.du += du; m.dv += dv; return; }
+    w.moves.push_back({p.v, p.row, du, dv});
+}
+
+const char* retopo_mouth_sheet(const RetopoMesh& rm, const MouthLips& lips, const MouthWork& work, MouthSheet& out) {
     out = MouthSheet{};
     const uint32_t nt = (uint32_t)lips.top.size(), nb = (uint32_t)lips.bottom.size();
     auto add = [&](uint32_t id, float u, float v) {
         out.id.push_back(id);
         out.uv.push_back(u);
         out.uv.push_back(v);
+        out.name.push_back({});
         return (uint32_t)out.id.size() - 1;
     };
     const Vec3 l = rm.v[lips.top.front()], r = rm.v[lips.top.back()], c = (l + r) * 0.5f;
@@ -7965,28 +8106,56 @@ const char* retopo_mouth_sheet(const RetopoMesh& rm, const MouthLips& lips, int 
     };
     lip(lips.top, lips.top_mid, 1.0f);
     lip(lips.bottom, lips.bottom_mid, -1.0f);
-    if (!middle && loops <= 0) return nullptr;
+    const bool middle = work.middle != ~0u;
+    if (!middle && work.loops.empty()) return nullptr;
     if (lips.top_mid * 2 != nt - 1 || lips.bottom_mid * 2 != nb - 1) return "The mouth isn't the same on both sides: Symmetrize first";
     auto quad = [&](uint32_t a, uint32_t b, uint32_t c, uint32_t d) { for (uint32_t q : {a, b, c, d}) out.quads.push_back(q); };
     // The two halves of the lips, from the top one's middle point round by the side to the bottom one's.
-    const uint32_t s0 = (uint32_t)lips.top_mid, h = s0 + (uint32_t)lips.bottom_mid;
+    const uint32_t s0 = (uint32_t)lips.top_mid, h = s0 + (uint32_t)lips.bottom_mid;   // s0 = the side's place in them
     std::vector<uint32_t> A, B;
     for (uint32_t i = 0; i <= h; i++) {
         A.push_back(i <= s0 ? s0 - i : nt + i - s0);
         B.push_back(i <= s0 ? s0 + i : nt + nb - 1 - (i - s0));
     }
-    std::vector<float> half, in;
+    std::vector<float> half;
     float round = 0.0f;
     for (uint32_t i = 0; i <= h; i++) {
         for (int c = 0; c < 2; c++) half.push_back(out.uv[A[i] * 2 + c]);
         if (i) round += std::hypot(half[i * 2] - half[i * 2 - 2], half[i * 2 + 1] - half[i * 2 - 1]);
     }
+    // A point of the sheet's own, in from lip vertex i, with where it was dragged to on top. Everything
+    // is laid out from the undragged places: moving one point moves only that one.
+    for (uint32_t p : A) out.from.push_back(out.id[p]);
+    std::map<std::pair<uint32_t, int>, std::pair<float, float>> moved;
+    for (const MouthWork::Move& m : work.moves) moved[{m.v, m.row}] = {m.du, m.dv};
+    auto put = [&](uint32_t i, int row, int side, float u, float v) {
+        const auto m = moved.find({out.from[i], row});
+        if (m != moved.end()) { u += side == 0 ? 0.0f : m->second.first; v += m->second.second; }
+        const uint32_t p = add(~0u, side > 0 ? -u : u, v);
+        out.name[p] = {out.from[i], row, side};
+        return p;
+    };
     std::vector<uint32_t> sides{A[s0]}, twins{B[s0]};
-    for (; out.loops < loops && mouth_loop_in(half, round / (float)h, in); out.loops++) {
+    // Where they go: the gums (a slit too thin for those: some of the way in), and the same with
+    // the bumps eased, the side point staying on the mouth middle.
+    std::vector<float> curve;
+    out.lip = half;
+    if (mouth_inset(half, round / (float)h, curve)) mouth_spread(curve, half, s0, out.gum);
+    else for (float f : half) out.gum.push_back(0.75f * f);
+    out.eased = out.gum;
+    for (int pass = 0; pass < 20; pass++) {
+        const std::vector<float> was = out.eased;
+        for (size_t i = 1; i < h; i++)
+            for (int c = 0; c < 2 && i != s0; c++)
+                out.eased[i * 2 + c] = 0.5f * was[i * 2 + c] + 0.25f * (was[i * 2 - 2 + c] + was[i * 2 + 2 + c]);
+    }
+    for (size_t j = 0; j < work.loops.size(); j++) {
         std::vector<uint32_t> a, b;
         for (uint32_t i = 0; i <= h; i++) {
-            a.push_back(add(~0u, in[i * 2], in[i * 2 + 1]));
-            b.push_back(i == 0 || i == h ? a[i] : add(~0u, -in[i * 2], in[i * 2 + 1]));
+            const bool on0 = i == 0 || i == h;
+            out.loop_point(i, work.loops[j], half[i * 2], half[i * 2 + 1]);
+            a.push_back(put(i, (int)j + 1, on0 ? 0 : -1, half[i * 2], half[i * 2 + 1]));
+            b.push_back(on0 ? a[i] : put(i, (int)j + 1, 1, half[i * 2], half[i * 2 + 1]));
         }
         for (uint32_t i = 0; i < h; i++) {
             quad(A[i], A[i + 1], a[i + 1], a[i]);
@@ -7994,23 +8163,41 @@ const char* retopo_mouth_sheet(const RetopoMesh& rm, const MouthLips& lips, int 
         }
         A = std::move(a);
         B = std::move(b);
-        half.swap(in);
         sides.push_back(A[s0]);
         twins.push_back(B[s0]);
     }
     if (!middle) return nullptr;
-    // A row per pair of twins; at each end the last row and the middle point make one quad
-    // across x = 0.
-    std::vector<uint32_t> X(h + 1);
-    for (uint32_t i = 1; i < h; i++) X[i] = add(~0u, 0.0f, 0.5f * (out.uv[A[i] * 2 + 1] + out.uv[B[i] * 2 + 1]));
-    quad(A[1], X[1], B[1], A[0]);
-    for (uint32_t i = 1; i + 1 < h; i++) {
-        quad(A[i + 1], X[i + 1], X[i], A[i]);
-        quad(X[i + 1], B[i + 1], B[i], X[i]);
+    // A row per pair of twins, from one through x = 0 to the other. At each end the last row fans
+    // into the middle point there, two of its edges to a quad, x = 0 running on through it. That
+    // takes an even number of columns; with an odd one the pair beside the middle point has no row,
+    // and its two edges make up the number (but the mouth middle always has one).
+    const int C = std::clamp(work.columns, 1, 8);
+    const uint32_t r0 = C % 2 && s0 >= 2 ? 2 : 1, r1 = C % 2 && h - s0 >= 2 ? h - 2 : h - 1;
+    std::vector<std::vector<uint32_t>> R(h + 1);
+    for (uint32_t i = r0; i <= r1; i++) {
+        const float u = half[i * 2], v = half[i * 2 + 1];
+        R[i].push_back(A[i]);
+        for (int c = 1; c < C; c++) R[i].push_back(put(i, -c, -1, u * (1.0f - (float)c / (float)C), v));
+        R[i].push_back(put(i, 0, 0, 0.0f, v));
+        for (int c = C - 1; c > 0; c--) R[i].push_back(put(i, -c, 1, u * (1.0f - (float)c / (float)C), v));
+        R[i].push_back(B[i]);
     }
-    quad(A[h - 1], A[h], B[h - 1], X[h - 1]);
+    for (uint32_t i = r0; i < r1; i++)
+        for (int c = 0; c < 2 * C; c++) quad(R[i + 1][c], R[i + 1][c + 1], R[i][c + 1], R[i][c]);
+    for (int e = 0; e < 2; e++) {
+        const std::vector<uint32_t>& row = R[e ? r1 : r0];
+        const uint32_t tip = e ? h : 0, by = e ? h - 1 : 1;
+        std::vector<uint32_t> f;   // the end's points from side to side, the row or a step up from it
+        if (row.front() != A[by]) f.push_back(A[by]);
+        f.insert(f.end(), row.begin(), row.end());
+        if (row.front() != A[by]) f.push_back(B[by]);
+        for (size_t c = 0; c + 2 < f.size(); c += 2) {
+            if (e) quad(f[c], A[tip], f[c + 2], f[c + 1]);
+            else   quad(f[c], f[c + 1], f[c + 2], A[tip]);
+        }
+    }
     out.middle = sides;
-    out.middle.push_back(X[s0]);
+    out.middle.insert(out.middle.end(), R[s0].begin() + 1, R[s0].end() - 1);
     out.middle.insert(out.middle.end(), twins.rbegin(), twins.rend());
     return nullptr;
 }

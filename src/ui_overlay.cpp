@@ -3511,8 +3511,9 @@ void draw_retopo_overlay(const RetopoState& st, Renderer& renderer, const Camera
     // pointer here or in the flat view.
     if (st.mouth_open != ~0u) {
         const ImU32 orange = IM_COL32(255, 160, 40, 255);
+        const uint32_t middle = retopo_mouth_work(rm, st.mouth_open).middle;
         for (int dots = 0; dots < 2; dots++) {
-            const uint32_t v = dots ? st.mouth_side : st.mouth_middle;
+            const uint32_t v = dots ? st.mouth_side : middle;
             if (v >= rm.v.size() || rm.mirror[v] >= rm.v.size()) continue;
             ImVec2 p[2];
             bool on[2];

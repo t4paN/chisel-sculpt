@@ -5995,7 +5995,8 @@ bool layouts_overlap(const std::vector<const RetopoState*>& ls) {
 // The inside of the mouth as a flat sheet (retopo_mouth_sheet), the top lip over the mouth's middle,
 // the bottom lip under it, x = 0 running from one to the other. A click makes a point the side, and
 // so does the Wand on the model; Mouth middle joins it to its twin, and every other lip point to
-// its own. +X is on the right, as from the front.
+// its own. The points inside drag, their twins along; the lips' own only move on the model. +X is
+// on the right, as from the front.
 void draw_mouth_view(InputState& input, RetopoState& st, int win_w, int win_h) {
     st.mouth_lit = ~0u;
     const bool esc = input.mouth_view_esc;
@@ -6017,7 +6018,7 @@ void draw_mouth_view(InputState& input, RetopoState& st, int win_w, int win_h) {
     ImGui::SetNextWindowPos(ImVec2(std::max(kEdge + kRailW, g_rail_right) + kEdge, top), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(std::min(560.0f, 0.4f * (float)win_w), std::max(320.0f, std::min(680.0f, bottom - top))),
                              ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSizeConstraints(ImVec2(280.0f, 260.0f), ImVec2((float)win_w, (float)win_h));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(310.0f, 280.0f), ImVec2((float)win_w, (float)win_h));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 10.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 6.0f));
     ImGui::PushStyleColor(ImGuiCol_ResizeGrip, IM_COL32(0, 0, 0, 0));
@@ -6043,71 +6044,122 @@ void draw_mouth_view(InputState& input, RetopoState& st, int win_w, int win_h) {
     if (chip("Close", false)) st.mouth_open = ~0u;
     if (ImGui::IsItemHovered()) tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Below, "Esc does too, or Q with the Wand out", nullptr);
     if (st.mouth_auto_side && !lips.picked) { st.mouth_side = lips.top.front(); lips.picked = true; }
+    // The work on this mouth, as a copy: a change is one undo step, then goes back in.
+    MouthWork work = retopo_mouth_work(rm, lips.top[lips.top_mid]);
+    auto store = [&](int tag) {
+        st.checkpoint(tag);
+        st.result.mouth_work = work;
+    };
     // Laid out from the side the middle was made at; one picked since only shows.
     static MouthSheet sheet, trial;
     static MouthLips made;
     if (chip("Mouth middle", false)) {
-        const char* why = lips.picked ? retopo_mouth_sheet(rm, lips, st.mouth_loops, true, trial) : "Pick the side point first, here or on the model";
+        MouthWork w = work;
+        w.middle = st.mouth_side;
+        const char* why = lips.picked ? retopo_mouth_sheet(rm, lips, w, trial) : "Pick the side point first, here or on the model";
         if (why) say(why);
-        else st.mouth_middle = st.mouth_side;
+        else if (w.middle != work.middle) { work = w; store(0); }
     }
     if (ImGui::IsItemHovered()) tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Below, "Join the side point to its twin, and the rest follow", nullptr);
-    bool middle = st.mouth_middle != ~0u && !retopo_mouth_lips(rm, lips.top[lips.top_mid], st.mouth_middle, made) && made.picked;
-    if (middle) {
+    if (work.middle != ~0u) {
         ImGui::SameLine();
-        if (chip("Clear", false)) middle = false;
-    }
-    const bool more = chip("Add edge loop", false);
-    if (ImGui::IsItemHovered()) tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Below, "One more loop inwards, as far in as the lip points are apart", nullptr);
-    if (st.mouth_loops > 0) {
+        if (chip("Clear", false)) { work.middle = ~0u; store(0); }
+        if (ImGui::IsItemHovered()) tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Below, "Take the mouth middle and its rows off", nullptr);
         ImGui::SameLine();
-        if (chip("Remove loop", false)) st.mouth_loops = std::max(0, std::min(st.mouth_loops, sheet.loops) - 1);
+        char txt[24];
+        std::snprintf(txt, sizeof txt, "Columns: %d", work.columns);
+        float wheel;
+        const float t = retopo_slider("##mouthColumns", std::max(90.0f, std::min(180.0f, ImGui::GetContentRegionAvail().x)), 30.0f, (float)(work.columns - 1) / 7.0f, txt,
+                                      "Quads across each row, either side of x = 0 (wheel steps it)", TipSide::Below, &wheel, false);
+        int n = t >= 0.0f ? 1 + (int)std::lround(t * 7.0f) : work.columns;
+        if (wheel != 0.0f) n = std::max(1, std::min(8, n + (wheel > 0.0f ? 1 : -1)));
+        if (n != work.columns) { retopo_mouth_set_columns(work, n); store(2); }   // a whole drag is one undo step
     }
-    // Solved again only when something in it changed.
-    static std::vector<float> key, now;
-    auto solve = [&](int loops) {
-        const MouthLips& on = middle ? made : lips;
-        now.assign({middle ? 1.0f : 0.0f, (float)loops});
+    if (chip("Add edge loop", false)) {
+        MouthWork w = work;
+        const char* why = retopo_mouth_add_loop(w) ? retopo_mouth_sheet(rm, lips, w, trial) : "No room for another loop";
+        if (why) say(why);
+        else { work = std::move(w); store(0); }
+    }
+    if (ImGui::IsItemHovered()) tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Below, "The first makes the gums, each next one goes halfway to the centre. Drag a loop to slide it in or out", nullptr);
+    if (!work.loops.empty()) {
+        ImGui::SameLine();
+        if (chip("Remove loop", false)) { retopo_mouth_remove_loop(work); store(0); }
+    }
+    // Solved again only when something in it changed. A middle whose side point is gone shows as none.
+    auto solve = [&]() {
+        static std::vector<float> key, now;
+        MouthWork w = work;
+        if (w.middle != ~0u && (retopo_mouth_lips(rm, w.at, w.middle, made) || !made.picked)) w.middle = ~0u;
+        const MouthLips& on = w.middle != ~0u ? made : lips;
+        now.assign({(float)w.middle, (float)w.loops.size(), (float)w.columns});
+        now.insert(now.end(), w.loops.begin(), w.loops.end());
         for (const std::vector<uint32_t>* L : {&on.top, &on.bottom})
             for (uint32_t v : *L) for (float f : {(float)v, rm.v[v].x, rm.v[v].y, rm.v[v].z}) now.push_back(f);
-        if (now == key) return (const char*)nullptr;
-        const char* why = retopo_mouth_sheet(rm, on, loops, middle, sheet);
-        key.clear();
-        if (!why) key = now;
-        return why;
+        for (const MouthWork::Move& m : w.moves) for (float f : {(float)m.v, (float)m.row, m.du, m.dv}) now.push_back(f);
+        if (now != key) {
+            retopo_mouth_sheet(rm, on, w, sheet);   // if it can't, the lips alone
+            key = now;
+        }
+        return w.middle != ~0u;
     };
-    if (more) {
-        const char* why = solve(st.mouth_loops + 1);
-        if (!why && sheet.loops <= st.mouth_loops) why = "No room for another loop";
-        if (why) say(why);
-        else st.mouth_loops++;
-    }
-    if (solve(st.mouth_loops)) {   // the lips changed
-        middle = false;
-        st.mouth_loops = 0;
-        solve(0);
-    }
-    if (!middle) st.mouth_middle = ~0u;
-    const MouthLips& laid = middle ? made : lips;
+    bool middle = solve();
 
     const float foot = 22.0f;
     const ImVec2 c0 = ImGui::GetCursorScreenPos();
     const ImVec2 cs(w, std::max(80.0f, ImGui::GetContentRegionAvail().y - foot));
     const ImVec2 c1(c0.x + cs.x, c0.y + cs.y);
     ImGui::InvisibleButton("##mouthSheet", cs);   // a drag on the sheet doesn't move the panel
-    const bool hov = ImGui::IsItemHovered();
+    const bool hov = ImGui::IsItemHovered(), held = ImGui::IsItemActive();
     ImDrawList* dl = ImGui::GetWindowDrawList();
     dl->AddRectFilled(c0, c1, IM_COL32(0, 0, 0, 90), rad(8.0f));
 
-    // The same scale both ways, or the lips' shape is lost.
+    // The same scale both ways, or the lips' shape is lost; and from the lips alone, so a dragged
+    // point doesn't move the view under the pointer.
+    const uint32_t n_lip = (uint32_t)(lips.top.size() + lips.bottom.size());
     float half = 1.0f, lo = 0.0f, hi = 0.0f;
-    for (size_t i = 0; i < sheet.uv.size(); i += 2) {
+    for (size_t i = 0; i < n_lip * 2; i += 2) {
         half = std::max(half, std::fabs(sheet.uv[i]));
         lo = std::min(lo, sheet.uv[i + 1]);
         hi = std::max(hi, sheet.uv[i + 1]);
     }
     const float k = std::min((cs.x * 0.5f - 24.0f) / half, (cs.y - 68.0f) / std::max(1e-6f, hi - lo));
     const ImVec2 mid(std::floor((c0.x + c1.x) * 0.5f), std::floor((c0.y + c1.y) * 0.5f + 0.5f * (hi + lo) * k));
+    // A drag: the point keeps to the pointer where it was taken hold of, inside the panel and on
+    // its own side of x = 0.
+    const ImVec2 mp = ImGui::GetIO().MousePos;
+    static struct { bool on = false, moved = false, loop = false; MouthSheet::Name p; ImVec2 from, off; uint64_t rev = 0; } drag;
+    auto same = [](const MouthSheet::Name& a, const MouthSheet::Name& b) { return a.v == b.v && a.row == b.row; };
+    if (!held || (drag.moved && st.rev != drag.rev)) drag.on = false;   // let go, or an undo came in between
+    const bool pulled = drag.on && (drag.moved || std::hypot(mp.x - drag.from.x, mp.y - drag.from.y) > 3.0f);
+    if (pulled && drag.loop) {   // a whole loop, by the point it was taken hold of nearest
+        MouthWork w = work;
+        retopo_mouth_slide(w, sheet, drag.p, (mp.x + drag.off.x - mid.x) / k, (mid.y - mp.y - drag.off.y) / k);
+        if (w.loops != work.loops) {
+            if (!drag.moved) st.checkpoint();
+            drag.moved = true;
+            drag.rev = st.rev;
+            work = std::move(w);
+            st.result.mouth_work = work;
+            middle = solve();
+        }
+    } else if (pulled)
+        for (uint32_t i = n_lip; i < sheet.id.size(); i++) {
+            if (!same(sheet.name[i], drag.p) || sheet.name[i].side != drag.p.side) continue;
+            float u = (std::max(c0.x + 6.0f, std::min(c1.x - 6.0f, mp.x + drag.off.x)) - mid.x) / k;
+            const float v = (mid.y - std::max(c0.y + 6.0f, std::min(c1.y - 6.0f, mp.y + drag.off.y))) / k;
+            if (drag.p.side) u = (float)drag.p.side * std::max(0.004f, u * (float)drag.p.side);
+            const float du = u - sheet.uv[i * 2], dv = v - sheet.uv[i * 2 + 1];
+            if (du == 0.0f && dv == 0.0f) break;
+            if (!drag.moved) st.checkpoint();   // the whole drag is one undo step
+            drag.moved = true;
+            drag.rev = st.rev;
+            retopo_mouth_move(work, drag.p, du, dv);
+            st.result.mouth_work = work;
+            middle = solve();
+            break;
+        }
+    const MouthLips& laid = middle ? made : lips;
     auto at = [&](uint32_t p) { return ImVec2(mid.x + sheet.uv[p * 2] * k, mid.y - sheet.uv[p * 2 + 1] * k); };
     const ImU32 violet = IM_COL32(190, 105, 255, 255), side_col = IM_COL32(255, 160, 40, 255);
     const uint32_t nt = (uint32_t)laid.top.size(), nb = (uint32_t)laid.bottom.size();
@@ -6126,33 +6178,83 @@ void draw_mouth_view(InputState& input, RetopoState& st, int win_w, int win_h) {
         if (area <= 0.0f) dl->AddQuadFilled(at(sheet.quads[q]), at(sheet.quads[q + 1]), at(sheet.quads[q + 2]), at(sheet.quads[q + 3]), IM_COL32(230, 40, 40, 120));
         dl->AddQuad(at(sheet.quads[q]), at(sheet.quads[q + 1]), at(sheet.quads[q + 2]), at(sheet.quads[q + 3]), with_alpha(violet, 0.45f), 1.0f);
     }
+    float line_d = 8.0f;        // the loop under the pointer, by its nearest point
+    uint32_t line_p = ~0u;
+    for (size_t q = 0; q < sheet.quads.size(); q++) {   // the loops stand out from what joins them
+        const uint32_t a = sheet.quads[q], b = sheet.quads[(q & ~(size_t)3) + ((q + 1) & 3)];
+        const int row = sheet.name[a].row;
+        if (row <= 0 || sheet.name[b].row != row) continue;
+        const ImVec2 p = at(a), q1 = at(b);
+        dl->AddLine(p, q1, violet, 1.5f);
+        const float dx = q1.x - p.x, dy = q1.y - p.y;
+        const float f = std::max(0.0f, std::min(1.0f, ((mp.x - p.x) * dx + (mp.y - p.y) * dy) / std::max(1e-6f, dx * dx + dy * dy)));
+        const float d = std::hypot(mp.x - p.x - f * dx, mp.y - p.y - f * dy);
+        if (hov && d < line_d) { line_d = d; line_p = f < 0.5f ? a : b; }
+    }
     dl->AddLine(ImVec2(mid.x, mid.y - hi * k), ImVec2(mid.x, mid.y - lo * k), IM_COL32(235, 235, 245, 170), 1.5f);
     for (size_t i = 1; i < sheet.middle.size(); i++) dl->AddLine(at(sheet.middle[i - 1]), at(sheet.middle[i]), side_col, 2.5f);
     dl->AddPolyline(rim.data(), (int)rim.size(), violet, ImDrawFlags_Closed, 2.5f);
-    const ImVec2 mp = ImGui::GetIO().MousePos;
     float best = 14.0f;
     ImVec2 lit;
+    uint32_t over = ~0u;   // the point under the pointer
+    const uint32_t side_v = laid.top.front();
+    auto is_handle = [&](uint32_t i) { return sheet.name[i].row > 0 && sheet.name[i].v == side_v; };
     for (uint32_t i = 0; i < sheet.id.size(); i++) {
         const uint32_t v = sheet.id[i];
         if (i == nt || i == nt + nb - 1) continue;   // the top lip's ends again
         const ImVec2 p = at(i);
-        if (v == ~0u) { dl->AddCircleFilled(p, 2.0f, violet); continue; }
+        const float d = std::hypot(mp.x - p.x, mp.y - p.y);
+        if (hov && d < best) { best = d; st.mouth_lit = v; lit = p; over = i; }
+        if (v == ~0u) {   // a loop's points on the mouth middle are its handles
+            const bool handle = is_handle(i);
+            dl->AddCircleFilled(p, handle ? 4.5f : 2.5f, handle ? side_col : violet);
+            continue;
+        }
         const bool is_mid = i == laid.top_mid || i == nt + laid.bottom_mid;
         const bool is_side = lips.picked && (v == lips.top.front() || v == lips.top.back());
         dl->AddCircleFilled(p, is_side ? 5.5f : is_mid ? 4.5f : 3.0f, is_side ? side_col : is_mid ? IM_COL32(255, 255, 255, 255) : violet);
-        const float d = std::hypot(mp.x - p.x, mp.y - p.y);
-        if (hov && d < best) { best = d; st.mouth_lit = v; lit = p; }
         if (!hov && v == st.mouth_point) dl->AddCircle(p, 8.5f, IM_COL32(0, 255, 65, 255), 0, 2.0f);
     }
-    if (st.mouth_lit != ~0u) dl->AddCircle(lit, 8.5f, IM_COL32(0, 255, 65, 255), 0, 2.0f);
-    if (hov && st.mouth_lit != ~0u && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
-        if (const char* why = retopo_mouth_pick_side(st, st.mouth_lit)) say(why);
+    // Inside: the point held (else pointed at) and its twin, ringed. On the lips: a pick.
+    // Between a loop's points, or on its handle: the whole loop, to slide.
+    bool loop = false;
+    if (over != ~0u && is_handle(over)) loop = true;
+    else if (line_p != ~0u && best > 6.0f) { loop = true; over = line_p; st.mouth_lit = ~0u; }
+    if (hov && !drag.on && over != ~0u && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        if (loop) {
+            drag = {};
+            drag.on = drag.loop = true;
+            drag.p = sheet.name[over];
+            drag.from = mp;
+            float u = 0.0f, v = 0.0f;
+            const size_t i = (size_t)(std::find(sheet.from.begin(), sheet.from.end(), drag.p.v) - sheet.from.begin());
+            if (i < sheet.from.size()) sheet.loop_point(i, work.loops[drag.p.row - 1], u, v);
+            drag.off = ImVec2(mid.x + (drag.p.side > 0 ? -u : u) * k - mp.x, mid.y - v * k - mp.y);
+        } else if (sheet.name[over].v != ~0u) {
+            drag = {};
+            drag.on = true;
+            drag.p = sheet.name[over];
+            drag.from = mp;
+            drag.off = ImVec2(lit.x - mp.x, lit.y - mp.y);
+        } else if (const char* why = retopo_mouth_pick_side(st, st.mouth_lit)) say(why);
+    }
+    if (drag.on) st.mouth_lit = ~0u;
+    const MouthSheet::Name ring = drag.on ? drag.p : over != ~0u ? sheet.name[over] : MouthSheet::Name{};
+    if (ring.v != ~0u && (drag.on ? drag.loop : loop)) {
+        for (size_t q = 0; q < sheet.quads.size(); q++) {
+            const uint32_t a = sheet.quads[q], b = sheet.quads[(q & ~(size_t)3) + ((q + 1) & 3)];
+            if (sheet.name[a].row == ring.row && sheet.name[b].row == ring.row) dl->AddLine(at(a), at(b), IM_COL32(0, 255, 65, 255), 2.5f);
+        }
+    } else if (ring.v != ~0u) {
+        for (uint32_t i = n_lip; i < sheet.id.size(); i++)
+            if (same(sheet.name[i], ring)) dl->AddCircle(at(i), 6.5f, IM_COL32(0, 255, 65, sheet.name[i].side == ring.side ? 255 : 130), 0, 2.0f);
+    } else if (over != ~0u) dl->AddCircle(lit, 8.5f, IM_COL32(0, 255, 65, 255), 0, 2.0f);
     text_at(dl, UiFont::Sans, 12.0f, ImVec2(c0.x + 10.0f, c0.y + 8.0f), kMuted, "Top lip");
     text_at(dl, UiFont::Sans, 12.0f, ImVec2(c0.x + 10.0f, c1.y - 22.0f), kMuted, "Bottom lip");
     text_at(dl, UiFont::Mono, 11.0f, ImVec2(mid.x + 8.0f, c0.y + 8.0f), kMuted, "x = 0");
     char ro[112];
     std::snprintf(ro, sizeof ro, lips.picked ? "top %u, bottom %u, loops %d" : "top %u, bottom %u, loops %d. Click the side point, here or on the model",
-                  (uint32_t)lips.top.size(), (uint32_t)lips.bottom.size(), sheet.loops);
+                  (uint32_t)lips.top.size(), (uint32_t)lips.bottom.size(), (int)work.loops.size());
     label_item(UiFont::Mono, 12.0f, kMuted, ro, 0.0f, 16.0f);
     end_panel();
 }

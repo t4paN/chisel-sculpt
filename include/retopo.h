@@ -38,6 +38,21 @@ struct RetopoStroke {
     std::string name;
 };
 
+// What was made inside the mouth, in its flat view (retopo_mouth_sheet).
+struct MouthWork {
+    uint32_t at = ~0u;       // a vertex of the mouth seam it belongs to
+    uint32_t middle = ~0u;   // the side point the mouth middle runs from, on the -X half, ~0u = no middle
+    // Edge loops inside the lips, one after another inwards, and how far out each is: 2 = on the
+    // lips, 1 = where the gums start out, 0 = at the centre of the mouth.
+    std::vector<float> loops;
+    int columns = 1;         // quads across each row, either side of x = 0
+    // A point dragged from where the sheet put it, by (du, dv); its twin goes the mirrored way. The
+    // point: in from lip vertex v (-X half); row 1.. = that loop, 0 = on x = 0, -1.. = that many
+    // columns in from the innermost loop.
+    struct Move { uint32_t v; int row; float du, dv; };
+    std::vector<Move> moves;
+};
+
 // The low-poly result. Faces have any number of corners: Build makes quads, Cut keeps
 // to quads where it can, the eraser merges faces into bigger ones. Face f's corners are
 // faces[face_off[f] .. face_off[f + 1]), wound so its normal faces out of the sculpt.
@@ -73,6 +88,7 @@ struct RetopoMesh {
     // Its edges are UV seams too, for as long as they're in here. Two of its vertices only weld
     // if an edge of it joins them: along the lip, never the top lip to the bottom one.
     std::vector<uint32_t> mouth;
+    MouthWork mouth_work;
     // For Smooth: edge neighbours (CSR), and for a border vertex its two border
     // neighbours (pinned = a corner, or not a simple border: it never moves).
     std::vector<uint32_t> nb_off, nb;
@@ -86,7 +102,7 @@ struct RetopoMesh {
     uint32_t rim_count() const { return (uint32_t)rim_hole.size(); }
     void clear() {
         v.clear(); n.clear(); faces.clear(); face_off.assign(1, 0); edges.clear(); edge_owner.clear();
-        v_owner.clear(); face_owner.clear(); mirror.clear(); mask.clear(); seams.clear(); marks.clear(); mouth.clear();
+        v_owner.clear(); face_owner.clear(); mirror.clear(); mask.clear(); seams.clear(); marks.clear(); mouth.clear(); mouth_work = {};
         nb_off.clear(); nb.clear(); border_nb.clear(); pinned.clear();
         rim_off.assign(1, 0); rim.clear(); rim_hole.clear();
     }
@@ -249,10 +265,8 @@ struct RetopoState {
     // the one under the Wand; and the seam vertex pointed at in that view (lit on the model).
     uint32_t mouth_open = ~0u, mouth_hover = ~0u, mouth_lit = ~0u;
     uint32_t mouth_point = ~0u;       // the other way: the one the Wand is over on the model
-    // The side point of the open mouth, picked there or on the model, on the -X half, ~0u = none;
-    // and the one the mouth middle runs from, straight across to its twin.
-    uint32_t mouth_side = ~0u, mouth_middle = ~0u;
-    int mouth_loops = 0;              // edge loops inside its lips, one after another inwards
+    // The side point of the open mouth, picked there or on the model, on the -X half, ~0u = none.
+    uint32_t mouth_side = ~0u;
     bool mouth_auto_side = false;     // nothing picked: take the farthest point out (off, t4paN 2026-12-26)
     uint32_t clip_face = ~0u;         // the face a wand right-click landed on (Copy takes its piece)
     // The paste target: a wand lasso let go on bare sculpt while something's copied,
@@ -746,18 +760,37 @@ uint32_t retopo_mouth_point_at(const RetopoState& st, const Camera& cam, int win
 // v up, the sides at 0. Each lip is seen square on, so from its own direction: the line from the
 // sides to the lip's middle point is straight up (down) in it.
 // Points: the top lip, the bottom lip (its two ends unused, they're the top one's), then with
-// loops the points of those, and with `middle` the ones on x = 0. A loop runs all the way round,
-// as far in from the one before as the lips' points are apart on average, a point for each of
-// theirs. Every point of the innermost joins its twin straight across through one on x = 0.
+// loops the points of those, and with a middle the rows across. A loop runs all the way round. The
+// first, the gums, starts out as far in as the lips' points are apart on average, every one past it
+// halfway from the one before to the centre; each has a point for every one of the lips'. Every point of the innermost joins its twin straight across, `columns` quads either side
+// of x = 0. Then the points dragged by hand go where they were put.
 struct MouthSheet {
     std::vector<uint32_t> id;          // the mesh vertex, ~0u = a point that's only in the sheet
     std::vector<float> uv;             // two per point
     std::vector<uint32_t> quads;       // four points each
     std::vector<uint32_t> middle;      // the mouth middle's points, side to side
-    int loops = 0;                     // how many there was room for
+    // Where the loops can be, on the -X half from x = 0 at the top by the side to x = 0 at the
+    // bottom (u, v pairs): the lips, the gums, and those with their bumps eased for further in.
+    std::vector<float> lip, gum, eased;
+    std::vector<uint32_t> from;        // the lip vertex of each
+    // Point i of a loop that's `out` out (MouthWork::loops).
+    void loop_point(size_t i, float out, float& u, float& v) const;
+    // Which point it is, as MouthWork::Move names them; v = ~0u for the lips' own (not movable here).
+    struct Name { uint32_t v = ~0u; int row = 0; int side = 0; };   // side: -1 = -X, 1 = its twin, 0 = on x = 0
+    std::vector<Name> name;
 };
 // Else why it can't have loops or a middle (`out` is then the lips alone).
-const char* retopo_mouth_sheet(const RetopoMesh& rm, const MouthLips& lips, int loops, bool middle, MouthSheet& out);
+const char* retopo_mouth_sheet(const RetopoMesh& rm, const MouthLips& lips, const MouthWork& work, MouthSheet& out);
+// The work on the mouth vertex v is on; a fresh one if there's none.
+MouthWork retopo_mouth_work(const RetopoMesh& rm, uint32_t v);
+// Changes to it that take the dragged points along: a loop more (it starts out shaped like the one
+// before; false = no room), one less, another number of columns, one point moved by (du, dv).
+bool retopo_mouth_add_loop(MouthWork& w);
+void retopo_mouth_remove_loop(MouthWork& w);
+void retopo_mouth_set_columns(MouthWork& w, int columns);
+void retopo_mouth_move(MouthWork& w, const MouthSheet::Name& p, float du, float dv);
+// Slides a loop in or out to where its point p comes nearest (u, v), between the loops either side.
+void retopo_mouth_slide(MouthWork& w, const MouthSheet& s, const MouthSheet::Name& p, float u, float v);
 // Opens it in the flat view; else why not.
 const char* retopo_mouth_open(RetopoState& st, uint32_t v);
 // Cut (C): every marked edge becomes a seam; Weld (W): every marked seam a plain edge
