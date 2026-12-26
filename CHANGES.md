@@ -2,6 +2,12 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-26 — Retopo: the Wand fills a hole with flow
+- New first option in the Wand's list, Flow: the sculpt inside the hole laid as quads that follow your loop and the shape, with poles only where they're needed. Your own points never move.
+- A simple four-cornered hole comes out as a plain grid. A deep pocket, like an eye socket, is closed straight across instead of lined.
+- With mirror on, the twin hole gets the same. The grids are still in the list.
+- Not there for a hole with an odd count, one across x = 0 with mirror on, or one with a loop inside it.
+
 ## 2026-12-26 — Export: the type dropdown works
 - Both export windows: picking a type in the dropdown changes the file name and what's written. Before, it did nothing.
 - Export Model and Textures: the dropdown and the GLB / OBJ / STL buttons follow each other. A type typed on the name counts too.

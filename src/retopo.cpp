@@ -4710,6 +4710,8 @@ void join_round(RetopoState& st, std::vector<uint32_t>& touched) {
 
 }  // namespace
 
+bool (*retopo_flow_fn)(const Mesh& m, const std::vector<Vec3>& rim, RetopoFlow& out) = nullptr;
+
 int retopo_settle(RetopoState& st) {
     RetopoMesh& rm = st.result;
     if (!st.built) return 0;
@@ -5675,6 +5677,94 @@ bool fewest_fill(RetopoState& st, const std::vector<uint32_t>& R, bool mirror) {
     return true;
 }
 
+void reflect_new_faces(RetopoState& st, uint32_t first_v, uint32_t first_face, uint32_t tw_owner,
+                       std::vector<uint32_t>& touched, bool shared_seam = false);
+
+// Flow (retopo_flow.cpp) over rim R, its new points snapped onto the sculpt; with mirror, the twin hole gets the same
+// reflected. False = nothing done: an odd rim, one across x = 0 with mirror on, or no clean fill.
+bool flow_fill(RetopoState& st, const Mesh& m, const std::vector<uint32_t>& R, bool mirror, bool& across) {
+    RetopoMesh& rm = st.result;
+    const int N = (int)R.size();
+    if (!retopo_flow_fn || N % 2) return false;
+    bool twin = mirror && rm.mirror.size() == rm.v.size();
+    for (int k = 0; k < N && mirror; k++) {
+        const uint32_t v = R[k], w = twin ? rm.mirror[v] : ~0u;
+        if (w == v || (w != ~0u && std::find(R.begin(), R.end(), w) != R.end())) return false;
+        if (w >= rm.v.size()) twin = false;
+    }
+    for (int k = 0; k < N && twin; k++) {   // the twin gap open all round: one face along each side
+        const uint32_t a = rm.mirror[R[k]], b = rm.mirror[R[(k + 1) % N]];
+        twin = has_side(rm, a, b) != has_side(rm, b, a);
+    }
+    // Which side of the rim is outside: the faces on it wound with the sculpt's facing, or against it.
+    std::vector<uint8_t> on(rm.v.size(), 0);
+    for (uint32_t v : R) on[v] = 1;
+    float with = 0.0f;
+    for (uint32_t f = 0; f < rm.face_count(); f++) {
+        const uint32_t* q = rm.face(f);
+        const uint32_t k = rm.face_size(f);
+        int hit = 0;
+        Vec3 fn(0, 0, 0), sn(0, 0, 0);
+        for (uint32_t j = 0; j < k; j++) {
+            hit += on[q[j]];
+            sn = sn + rm.n[q[j]];
+            fn = fn + (rm.v[q[j]] - rm.v[q[0]]).cross(rm.v[q[(j + 1) % k]] - rm.v[q[0]]);
+        }
+        if (hit >= 2) with += fn.dot(sn);
+    }
+    const bool out_wound = with >= 0.0f;
+    // The hole on the loop's left: against the faces' own sides when they're wound outward.
+    std::vector<uint32_t> D = R;
+    if (has_side(rm, R[0], R[1]) == out_wound) std::reverse(D.begin(), D.end());
+    std::vector<Vec3> P;
+    for (uint32_t v : D) P.push_back(rm.v[v]);
+    RetopoFlow fl;
+    if (!retopo_flow_fn(m, P, fl)) return false;
+    across = fl.across;
+
+    // Onto the sculpt itself.
+    Vec3 lo = fl.v[0], hi = fl.v[0];
+    for (const Vec3& p : fl.v) {
+        lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
+        hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
+    }
+    float edge = 0.0f;
+    for (int k = 0; k < N; k++) edge += (P[(k + 1) % N] - P[k]).length();
+    edge /= (float)N;
+    const Vec3 pad(edge, edge, edge);
+    lo = lo - pad; hi = hi + pad;
+    SnapGrid g;
+    g.build(m, lo, hi, std::max(edge * 0.5f, std::max({hi.x - lo.x, hi.y - lo.y, hi.z - lo.z}) / 96.0f));
+    std::vector<Vec3> vn(fl.v.size(), Vec3(0, 0, 0));
+    for (size_t i = 0; i < fl.quads.size(); i += 4) {
+        const uint32_t* q = &fl.quads[i];
+        const Vec3 c = (fl.v[q[2]] - fl.v[q[0]]).cross(fl.v[q[3]] - fl.v[q[1]]);
+        for (int k = 0; k < 4; k++) vn[q[k]] = vn[q[k]] + c;
+    }
+    const uint32_t v0 = (uint32_t)rm.v.size(), f0 = rm.face_count(), owner = rm.v_owner[R[0]];
+    const bool pairs = rm.mirror.size() == rm.v.size();
+    for (size_t i = N; i < fl.v.size(); i++) {
+        Vec3 q, nn;
+        if (across || !g.closest(fl.v[i], q, nn, 4) || nn.dot(vn[i]) <= 0.0f) { q = fl.v[i]; nn = vn[i].normalized(); }   // the back of a thin part
+        rm.v.push_back(q);
+        rm.n.push_back(nn);
+        rm.v_owner.push_back(owner);
+        if (pairs) rm.mirror.push_back(~0u);
+    }
+    for (size_t i = 0; i < fl.quads.size(); i += 4) {
+        uint32_t q[4];
+        for (int k = 0; k < 4; k++) q[k] = fl.quads[i + k] < (uint32_t)N ? D[fl.quads[i + k]] : v0 + fl.quads[i + k] - (uint32_t)N;
+        if (!out_wound) std::reverse(q, q + 4);
+        rm.add_face(q, 4, owner);
+    }
+    std::vector<uint32_t> touched;
+    for (uint32_t v : R) touched.push_back(rm.v_owner[v]);
+    if (twin) reflect_new_faces(st, v0, f0, rm.v_owner[rm.mirror[R[0]]], touched);
+    join_round(st, touched);
+    rebuild_edges(rm);
+    return true;
+}
+
 // A step put back as it was: preview swaps, selection and eyes included.
 void put(RetopoState& st, const RetopoSnapshot& s) {
     st.strokes = s.strokes;
@@ -5726,7 +5816,7 @@ std::vector<uint32_t> notch_rim(RetopoState& st, const Notch& nt) {
 // `shared_seam`, a new vertex already its own twin (on x = 0) stays one vertex, so the
 // two halves meet on it instead of side by side.
 void reflect_new_faces(RetopoState& st, uint32_t first_v, uint32_t first_face, uint32_t tw_owner,
-                       std::vector<uint32_t>& touched, bool shared_seam = false) {
+                       std::vector<uint32_t>& touched, bool shared_seam) {
     RetopoMesh& rm = st.result;
     auto refl = [](Vec3 v) { v.x = -v.x; return v; };
     const uint32_t end = (uint32_t)rm.v.size();
@@ -5825,6 +5915,11 @@ const char* wand_menu(RetopoState& st, const Mesh& m, int r, bool mirror, const 
             st.wand_base = RetopoSnapshot{};
             return spine_why ? spine_why : "That line doesn't make a spine here";
         }
+    }
+    if (!sl && !nt) {
+        bool across = false;
+        attempt("Flow", [&] { return fill([&](const std::vector<uint32_t>& R) { return flow_fill(st, m, R, mirror, across); }); });
+        if (across && !st.wand_opts.empty()) std::snprintf(st.wand_opts[0].label, sizeof st.wand_opts[0].label, "Flow, straight across");
     }
     attempt("Fewest faces", [&] { return fill([&](const std::vector<uint32_t>& R) { return fewest_fill(st, R, mirror); }); });
     if (mirror) {

@@ -589,10 +589,22 @@ uint32_t retopo_loop_point(const RetopoState& st, const Camera& cam, int win_w, 
 const char* retopo_extrude(RetopoState& st, const Mesh& m, const Camera& cam, int win_w, int win_h,
                            bool mirror);
 
+// The Wand's Flow fill (retopo_flow.cpp): the sculpt inside a hole's loop laid as quads that follow the loop and the
+// shape, poles where they're needed, the loop itself held point for point. `rim`: the loop, the hole on its left seen
+// from outside, an even count. False = no clean fill there. out.v starts with the loop's own points, as given; the
+// rest are on the coarsened sculpt, not snapped yet. Quads wound like the sculpt's triangles.
+// retopo.cpp only calls it through retopo_flow_fn, which the app sets: null (the windowless tests) = no Flow option.
+// across: the sculpt inside is a deep pocket (an eye socket), so the fill closes the opening and stays off the sculpt.
+struct RetopoFlow { std::vector<Vec3> v; std::vector<uint32_t> quads; bool across = false; };
+constexpr float kRetopoFlowDeep = 2.5f;     // a pocket: this many times the opening's own area
+constexpr float kRetopoFlowDetail = 0.6f;   // the surface it's laid on: its edges, in mean loop sides
+bool retopo_flow_lay(const Mesh& m, const std::vector<Vec3>& rim, RetopoFlow& out);
+extern bool (*retopo_flow_fn)(const Mesh& m, const std::vector<Vec3>& rim, RetopoFlow& out);
+
 // Wand (Q in mode 0): the hole under screen point (x, y) (the nearest one whose rim,
 // as seen, contains the point), and every way it can be filled, each applied to a copy
 // and kept whole in st.wand_opts, so hovering one is a swap, not a rebuild. Even rims
-// get Fill's grid; with mirror, a hole across x = 0 also gets ladders, which add no
+// get Flow first (off x = 0 only, when it can lay the hole) and Fill's grid; with mirror, a hole across x = 0 also gets ladders, which add no
 // vertices, only edges between the rim's own:
 //   Columns: the rim's two seam points joined, then pairs outward along both halves
 //            (top i with bottom i) until they meet at the sides: a triangle there when

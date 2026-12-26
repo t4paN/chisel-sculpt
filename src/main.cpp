@@ -853,6 +853,7 @@ int main(int argc, char* argv[]) {
     // each use so a mid-frame selection change targets the right stack.
     AppState app_state = AppState::IDLE;
     InsertController insert_ctrl(scene, renderer);
+    retopo_flow_fn = retopo_flow_lay;   // the Wand's Flow fill (retopo_flow.cpp)
     // Retopo lives on each mesh (MeshEntity::retopo); this is scene.retopo_rev() as of
     // the last save or load.
     uint64_t clean_retopo_rev = 0;

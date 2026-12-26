@@ -286,6 +286,7 @@ add_executable(chisel
     src/app_render.cpp
     src/app_idle.cpp
     src/retopo.cpp
+    src/retopo_flow.cpp
     src/retopo_input.cpp
     src/uv_unwrap.cpp
     src/bake.cpp
