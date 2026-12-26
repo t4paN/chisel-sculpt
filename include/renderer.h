@@ -223,7 +223,8 @@ struct Renderer {
     // max_spread guards the interpolation: across a depth discontinuity (a
     // silhouette, or the far wall of an existing groove) a blend of the 2x2 lands on
     // NEITHER surface, so if the tap spread exceeds it we return the nearest tap
-    // instead. Pass the dab's world radius scaled small; <= 0 disables the guard.
+    // instead. Pass the dab's world radius scaled small; <= 0 guards only
+    // against the empty background.
     bool sample_depth_bilinear(float fx, float fy, float* out, float max_spread);
     bool sample_normal(int x, int y, float out[3]);   // attachment 1, raw normal texel
     bool sample_triid(int x, int y, uint32_t* out);   // attachment 2

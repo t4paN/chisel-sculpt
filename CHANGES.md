@@ -2,6 +2,10 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-26 — Retopo: a line over the model's outline stays on the model
+- A line drawn across the outline (Draw, Contours, a lasso) could get a point far behind the model: a strip hundreds of units long, and over a minute's freeze while it was built. The outline's pixels now take the model's own depth, never a mix with the empty background.
+- A point off the model can't slow a strip's build down any more either.
+
 ## 2026-12-26 — Retopo: Flow fills odd holes too
 - A hole with an odd count of sides gets Flow as well: quads, and one triangle touching your loop. The loop itself stays as you made it.
 

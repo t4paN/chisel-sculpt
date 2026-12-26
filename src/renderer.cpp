@@ -2909,14 +2909,15 @@ bool Renderer::sample_depth_bilinear(float fx, float fy, float* out, float max_s
 
     // Discontinuity guard: if the quad straddles two surfaces, interpolating lands
     // between them (on neither). Fall back to the nearest tap, which is at least a
-    // real point on a real surface.
-    if (max_spread > 0.0f) {
+    // real point on a real surface. Always so with the empty background (cleared to 1000)
+    // in the quad: at the outline a blend put a Draw line's point 300 units behind the model.
+    {
         float dmin = d[0], dmax = d[0];
         for (int i = 1; i < 4; ++i) {
             if (d[i] < dmin) dmin = d[i];
             if (d[i] > dmax) dmax = d[i];
         }
-        if (dmax - dmin > max_spread) {
+        if (dmax >= 500.0f || (max_spread > 0.0f && dmax - dmin > max_spread)) {
             int nx = (tx < 0.5f) ? 0 : 1;
             int ny = (ty < 0.5f) ? 0 : 1;
             *out = d[ny * 2 + nx];

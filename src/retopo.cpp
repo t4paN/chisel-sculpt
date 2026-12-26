@@ -392,6 +392,22 @@ struct SnapGrid {
     }
 };
 
+// The sculpt's own box, for keeping a snap grid to it: a drawn line's point far off the model
+// stretched the grid until the whole sculpt sat in a few cells, and each snap searched it all.
+struct SculptBox {
+    Vec3 lo{1e30f, 1e30f, 1e30f}, hi{-1e30f, -1e30f, -1e30f};
+    explicit SculptBox(const Mesh& m) {
+        for (uint32_t i = 0; i < m.vertex_count(); i++) {
+            lo = {std::min(lo.x, m.pos_x[i]), std::min(lo.y, m.pos_y[i]), std::min(lo.z, m.pos_z[i])};
+            hi = {std::max(hi.x, m.pos_x[i]), std::max(hi.y, m.pos_y[i]), std::max(hi.z, m.pos_z[i])};
+        }
+    }
+    Vec3 clamp(Vec3 p) const {
+        if (lo.x > hi.x) return p;   // no sculpt
+        return {std::clamp(p.x, lo.x, hi.x), std::clamp(p.y, lo.y, hi.y), std::clamp(p.z, lo.z, hi.z)};
+    }
+};
+
 Vec3 project_tangent(Vec3 v, Vec3 n) { return (v - n * v.dot(n)).normalized(); }
 
 // Even arc-length resample of a polyline (closed: the wrap segment counts too).
@@ -1402,9 +1418,10 @@ double retopo_build(RetopoState& st, const Mesh& m, bool mirror) {
     // A cell about one ring step wide (the finest stroke's): small enough that a query
     // touches few triangles, big enough that the region stays a few hundred thousand cells.
     float max_w = 0.0f, cell = 1e30f;
+    const SculptBox box(m);
     for (const Todo& t : todo)
         for (size_t i = 0; i < t.s.pts.size(); i++) {
-            const Vec3& p = t.s.pts[i];
+            const Vec3 p = box.clamp(t.s.pts[i]);
             lo = {std::min(lo.x, t.twin ? -std::abs(p.x) : p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
             hi = {std::max(hi.x, t.twin ? std::abs(p.x) : p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
             max_w = std::max(max_w, t.s.half_w[i]);
@@ -4050,7 +4067,8 @@ const char* retopo_bridge(RetopoState& st, const Mesh& m, const Camera& cam, int
             lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
             hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
         };
-        for (const Vec3& p : line) grow(p);
+        const SculptBox box(m);
+        for (const Vec3& p : line) grow(box.clamp(p));
         const float pad = std::max(wA, wB) * 2.0f + q;
         lo = lo - Vec3(pad, pad, pad);
         hi = hi + Vec3(pad, pad, pad);
