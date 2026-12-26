@@ -58,6 +58,16 @@ static bool display_file_dialog(IGFD::FileDialog* fd, const char* key) {
     }
     return fd->Display(key, ImGuiWindowFlags_NoCollapse, ImVec2(760, 440));
 }
+
+// (Re)opens a save dialog with `ext` picked in its type dropdown. The dialog keeps whatever type
+// was picked last, in any window, if the new list has it: opened with ext alone first.
+static void open_dialog_as(IGFD::FileDialog* fd, const char* key, const char* title, const char* types,
+                           const std::string& ext, const IGFD::FileDialogConfig& cfg) {
+    fd->Close();
+    fd->OpenDialog(key, title, ext.c_str(), cfg);
+    fd->Close();
+    fd->OpenDialog(key, title, types, cfg);
+}
 #endif
 
 // A name as part of a file name: anything odd becomes _.
@@ -1540,18 +1550,24 @@ void app_files_frame(App& a) {
     // Every dialog starts where the last file went to or came from (file_browser.cpp).
     auto start_dir = [&]() { return file_browser_start_dir(input.browse_default_dir, default_browse_path); };
 
-    if (exp_mesh && !fd->IsOpened("ExportKey")) {
+    // Picking a type in the dropdown puts it on the name, which is what gets written.
+    static std::string export_ext;
+    auto open_export = [&](const std::string& dir, const std::string& stem) {
         IGFD::FileDialogConfig cfg;
-        cfg.path = start_dir();
+        cfg.path = dir;
         cfg.flags = ImGuiFileDialogFlags_ConfirmOverwrite | ImGuiFileDialogFlags_DontShowHiddenFiles;
-        fill_export_picks();
-        cfg.fileName = export_default_name() + ".obj";
+        cfg.fileName = stem + export_ext;
         // Nothing to choose with one mesh and no low: no side pane.
         if (g_export_picks.size() > 1) {
             cfg.sidePaneWidth = 230.0f;
             cfg.sidePane = [](const char*, IGFD::UserDatas, bool*) { draw_export_picks(); };
         }
-        fd->OpenDialog("ExportKey", "Export Mesh", ".obj,.stl,.ply", cfg);
+        open_dialog_as(fd, "ExportKey", "Export Mesh", ".obj,.stl,.ply", export_ext, cfg);
+    };
+    if (exp_mesh && !fd->IsOpened("ExportKey")) {
+        fill_export_picks();
+        export_ext = ".obj";
+        open_export(start_dir(), export_default_name());
     }
     if (input.import_dialog_active && !fd->IsOpened("ImportKey")) {
         IGFD::FileDialogConfig cfg;
@@ -1607,6 +1623,9 @@ void app_files_frame(App& a) {
         }
         fd->Close();
         input.export_dialog_active = false;
+    } else if (exp_mesh && fd->GetCurrentFilter() != export_ext) {
+        export_ext = fd->GetCurrentFilter();
+        open_export(fd->GetCurrentPath(), strip_ext(fd->GetCurrentFileName(IGFD_ResultMode_KeepInputFile)));
     }
     if (!exp_mesh && fd->IsOpened("ExportKey"))
         fd->Close();
@@ -1635,23 +1654,46 @@ void app_files_frame(App& a) {
     if (!exp_uvmap && fd->IsOpened("UvMapKey"))
         fd->Close();
 
-    if (exp_uvx && !fd->IsOpened("UvAssetsKey")) {
-        fill_uvx_avail();
+    // The format buttons and the type dropdown are one choice: either moves the other and the name.
+    static std::string uvx_shown;
+    auto uvx_type = [&]() { return std::string(input.uvx_model ? uvx_ext() : ".png"); };
+    auto uvx_take = [&](const std::string& ext) {
+        const int f = ext == ".glb" ? 2 : ext == ".stl" ? 1 : ext == ".obj" ? 0 : -1;
+        if (f >= 0 && input.uvx_model) input.uvx_format = f;
+    };
+    auto open_uvx = [&](const std::string& dir, const std::string& stem) {
+        uvx_shown = uvx_type();
         IGFD::FileDialogConfig cfg;
-        cfg.path = start_dir();
+        cfg.path = dir;
         cfg.flags = ImGuiFileDialogFlags_ConfirmOverwrite | ImGuiFileDialogFlags_DontShowHiddenFiles;
-        cfg.fileName = active_part_name() + uvx_ext();
+        cfg.fileName = stem + uvx_ext();
         cfg.sidePaneWidth = 250.0f;
         cfg.sidePane = [inp](const char*, IGFD::UserDatas, bool*) { draw_uvx_options(*inp); };
-        fd->OpenDialog("UvAssetsKey", "Export Model and Textures", ".glb,.obj,.stl,.png", cfg);
+        open_dialog_as(fd, "UvAssetsKey", "Export Model and Textures", input.uvx_model ? ".glb,.obj,.stl" : ".png", uvx_shown, cfg);
+    };
+    if (exp_uvx && !fd->IsOpened("UvAssetsKey")) {
+        fill_uvx_avail();
+        open_uvx(start_dir(), active_part_name());
     }
     if (display_file_dialog(fd, "UvAssetsKey")) {
         if (fd->IsOk()) {
-            file_browser_note(fd->GetFilePathName());
-            export_uv_assets(fd->GetFilePathName());
+            const std::string path = fd->GetFilePathName(), stem = strip_ext(path);
+            std::string ext = path.substr(stem.size());
+            for (char& ch : ext) ch = (char)std::tolower((unsigned char)ch);
+            uvx_take(ext);   // typed by hand: that's the one meant
+            file_browser_note(path);
+            export_uv_assets(path);
         }
         fd->Close();
         input.export_dialog_active = false;
+    } else if (exp_uvx) {
+        if (fd->GetCurrentFilter() != uvx_shown) uvx_take(fd->GetCurrentFilter());
+        if (uvx_type() != uvx_shown) {
+            std::string stem = fd->GetCurrentFileName(IGFD_ResultMode_KeepInputFile);
+            for (const char* e : {".glb", ".obj", ".stl", ".png"})
+                if (stem.size() > 4 && stem.compare(stem.size() - 4, 4, e) == 0) { stem.resize(stem.size() - 4); break; }
+            open_uvx(fd->GetCurrentPath(), stem);
+        }
     }
     if (!exp_uvx && fd->IsOpened("UvAssetsKey"))
         fd->Close();

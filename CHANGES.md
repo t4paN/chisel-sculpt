@@ -2,6 +2,10 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-26 — Export: the type dropdown works
+- Both export windows: picking a type in the dropdown changes the file name and what's written. Before, it did nothing.
+- Export Model and Textures: the dropdown and the GLB / OBJ / STL buttons follow each other. A type typed on the name counts too.
+
 ## 2026-12-26 — Retopo: the inside of a mouth on the model
 - With a mouth middle or a loop made, the inside shows on the model as a violet pocket behind the lips: a roof, a floor and a throat. It follows the flat view and the lips as they change.
 - It only hangs on the lips' points. It never sticks to the sculpt, and no tool outside the flat view can take hold of it.
