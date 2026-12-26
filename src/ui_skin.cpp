@@ -5992,6 +5992,145 @@ bool layouts_overlap(const std::vector<const RetopoState*>& ls) {
 
 }  // namespace
 
+// The inside of the mouth as a flat sheet (retopo_mouth_sheet), the top lip over the mouth's middle,
+// the bottom lip under it, x = 0 running from one to the other. A click makes a point the side, and
+// so does the Wand on the model; Mouth middle joins it to its twin, and every other lip point to
+// its own. +X is on the right, as from the front.
+void draw_mouth_view(InputState& input, RetopoState& st, int win_w, int win_h) {
+    st.mouth_lit = ~0u;
+    const bool esc = input.mouth_view_esc;
+    input.mouth_view_esc = false;
+    if (st.mouth_open == ~0u) return;
+    static MouthLips lips;
+    if (esc || input.uv_mode || !st.built || retopo_mouth_lips(st.result, st.mouth_open, st.mouth_side, lips)) {
+        st.mouth_open = ~0u;   // closed, or an undo took the seam away
+        return;
+    }
+    input.mouth_view_frame = ImGui::GetFrameCount();
+    const RetopoMesh& rm = st.result;
+    const float top = g_cmd_bottom + 12.0f;
+    const float bottom = (g_status_top > top ? g_status_top : (float)win_h - kEdge) - 12.0f;
+    const ImGuiWindowFlags flags =
+        ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
+        ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse |
+        ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBringToFrontOnFocus;
+    ImGui::SetNextWindowPos(ImVec2(std::max(kEdge + kRailW, g_rail_right) + kEdge, top), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(std::min(560.0f, 0.4f * (float)win_w), std::max(320.0f, std::min(680.0f, bottom - top))),
+                             ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(280.0f, 260.0f), ImVec2((float)win_w, (float)win_h));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 10.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 6.0f));
+    ImGui::PushStyleColor(ImGuiCol_ResizeGrip, IM_COL32(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_ResizeGripHovered, with_alpha(kAccent, 0.6f));
+    ImGui::PushStyleColor(ImGuiCol_ResizeGripActive, kAccent);
+    const bool shown = ImGui::Begin("##MouthView", nullptr, flags);
+    ImGui::PopStyleColor(3);
+    if (!shown) { end_panel(); return; }
+    window_panel(14.0f);
+    {   // A shrinking app window must not strand it off screen.
+        const ImVec2 p = ImGui::GetWindowPos(), sz = ImGui::GetWindowSize();
+        const ImVec2 c(std::max(0.0f, std::min(p.x, (float)win_w - sz.x)), std::max(0.0f, std::min(p.y, (float)win_h - sz.y)));
+        if (c.x != p.x || c.y != p.y) ImGui::SetWindowPos(c);
+    }
+    const float w = ImGui::GetContentRegionAvail().x, x0 = ImGui::GetCursorPosX();
+    auto say = [&](const char* why) {
+        std::snprintf(input.notification, sizeof(input.notification), "%s", why);
+        input.notification_timer = 3.0f;
+    };
+    label_item(UiFont::SansSemibold, 14.0f, kText, "Mouth", 0.0f, 30.0f);
+    ImGui::SameLine();
+    ImGui::SetCursorPosX(x0 + w - text_size(UiFont::Sans, 13.0f, "Close").x - 24.0f);
+    if (chip("Close", false)) st.mouth_open = ~0u;
+    if (ImGui::IsItemHovered()) tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Below, "Esc does too, or Q with the Wand out", nullptr);
+    if (st.mouth_auto_side && !lips.picked) { st.mouth_side = lips.top.front(); lips.picked = true; }
+    // Laid out from the side the middle was made at; one picked since only shows.
+    static MouthSheet sheet;
+    static MouthLips made;
+    if (chip("Mouth middle", false)) {
+        const char* why = lips.picked ? retopo_mouth_sheet(rm, lips, true, sheet) : "Pick the side point first, here or on the model";
+        if (why) say(why);
+        else st.mouth_middle = st.mouth_side;
+    }
+    if (ImGui::IsItemHovered()) tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Below, "Join the side point to its twin, and the rest follow", nullptr);
+    bool middle = st.mouth_middle != ~0u && !retopo_mouth_lips(rm, lips.top[lips.top_mid], st.mouth_middle, made) && made.picked;
+    if (middle) {
+        ImGui::SameLine();
+        if (chip("Clear", false)) middle = false;
+    }
+    middle = middle && !retopo_mouth_sheet(rm, made, true, sheet);   // else the lips changed
+    if (!middle) {
+        st.mouth_middle = ~0u;
+        retopo_mouth_sheet(rm, lips, false, sheet);
+    }
+    const MouthLips& laid = middle ? made : lips;
+
+    const float foot = 22.0f;
+    const ImVec2 c0 = ImGui::GetCursorScreenPos();
+    const ImVec2 cs(w, std::max(80.0f, ImGui::GetContentRegionAvail().y - foot));
+    const ImVec2 c1(c0.x + cs.x, c0.y + cs.y);
+    ImGui::InvisibleButton("##mouthSheet", cs);   // a drag on the sheet doesn't move the panel
+    const bool hov = ImGui::IsItemHovered();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(c0, c1, IM_COL32(0, 0, 0, 90), rad(8.0f));
+
+    // The same scale both ways, or the lips' shape is lost.
+    float half = 1.0f, lo = 0.0f, hi = 0.0f;
+    for (size_t i = 0; i < sheet.uv.size(); i += 2) {
+        half = std::max(half, std::fabs(sheet.uv[i]));
+        lo = std::min(lo, sheet.uv[i + 1]);
+        hi = std::max(hi, sheet.uv[i + 1]);
+    }
+    const float k = std::min((cs.x * 0.5f - 24.0f) / half, (cs.y - 68.0f) / std::max(1e-6f, hi - lo));
+    const ImVec2 mid(std::floor((c0.x + c1.x) * 0.5f), std::floor((c0.y + c1.y) * 0.5f + 0.5f * (hi + lo) * k));
+    auto at = [&](uint32_t p) { return ImVec2(mid.x + sheet.uv[p * 2] * k, mid.y - sheet.uv[p * 2 + 1] * k); };
+    const ImU32 violet = IM_COL32(190, 105, 255, 255), side_col = IM_COL32(255, 160, 40, 255);
+    const uint32_t nt = (uint32_t)laid.top.size(), nb = (uint32_t)laid.bottom.size();
+    // The outline: over the top lip to +X, down that side, back under the bottom lip, up the other.
+    static std::vector<ImVec2> rim;
+    rim.clear();
+    for (uint32_t i = 0; i < nt; i++) rim.push_back(at(i));
+    for (uint32_t i = nb; i-- > 0;) if (i > 0 && i + 1 < nb) rim.push_back(at(nt + i));
+    dl->AddConcavePolyFilled(rim.data(), (int)rim.size(), with_alpha(violet, 0.10f));
+    for (size_t q = 0; q < sheet.quads.size(); q += 4) {
+        float area = 0.0f;   // flipped, where a lip curls back under itself: red
+        for (int c = 0; c < 4; c++) {
+            const float *a = &sheet.uv[sheet.quads[q + c] * 2], *b = &sheet.uv[sheet.quads[q + (c + 1) % 4] * 2];
+            area += a[0] * b[1] - a[1] * b[0];
+        }
+        if (area <= 0.0f) dl->AddQuadFilled(at(sheet.quads[q]), at(sheet.quads[q + 1]), at(sheet.quads[q + 2]), at(sheet.quads[q + 3]), IM_COL32(230, 40, 40, 120));
+        dl->AddQuad(at(sheet.quads[q]), at(sheet.quads[q + 1]), at(sheet.quads[q + 2]), at(sheet.quads[q + 3]), with_alpha(violet, 0.45f), 1.0f);
+    }
+    dl->AddLine(ImVec2(mid.x, mid.y - hi * k), ImVec2(mid.x, mid.y - lo * k), IM_COL32(235, 235, 245, 170), 1.5f);
+    if (middle) dl->AddLine(at(0), at(nt - 1), side_col, 2.5f);
+    dl->AddPolyline(rim.data(), (int)rim.size(), violet, ImDrawFlags_Closed, 2.5f);
+    const ImVec2 mp = ImGui::GetIO().MousePos;
+    float best = 14.0f;
+    ImVec2 lit;
+    for (uint32_t i = 0; i < sheet.id.size(); i++) {
+        const uint32_t v = sheet.id[i];
+        if (i == nt || i == nt + nb - 1) continue;   // the top lip's ends again
+        const ImVec2 p = at(i);
+        if (v == ~0u) { dl->AddCircleFilled(p, 2.0f, violet); continue; }
+        const bool is_mid = i == laid.top_mid || i == nt + laid.bottom_mid;
+        const bool is_side = lips.picked && (v == lips.top.front() || v == lips.top.back());
+        dl->AddCircleFilled(p, is_side ? 5.5f : is_mid ? 4.5f : 3.0f, is_side ? side_col : is_mid ? IM_COL32(255, 255, 255, 255) : violet);
+        const float d = std::hypot(mp.x - p.x, mp.y - p.y);
+        if (hov && d < best) { best = d; st.mouth_lit = v; lit = p; }
+        if (!hov && v == st.mouth_point) dl->AddCircle(p, 8.5f, IM_COL32(0, 255, 65, 255), 0, 2.0f);
+    }
+    if (st.mouth_lit != ~0u) dl->AddCircle(lit, 8.5f, IM_COL32(0, 255, 65, 255), 0, 2.0f);
+    if (hov && st.mouth_lit != ~0u && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+        if (const char* why = retopo_mouth_pick_side(st, st.mouth_lit)) say(why);
+    text_at(dl, UiFont::Sans, 12.0f, ImVec2(c0.x + 10.0f, c0.y + 8.0f), kMuted, "Top lip");
+    text_at(dl, UiFont::Sans, 12.0f, ImVec2(c0.x + 10.0f, c1.y - 22.0f), kMuted, "Bottom lip");
+    text_at(dl, UiFont::Mono, 11.0f, ImVec2(mid.x + 8.0f, c0.y + 8.0f), kMuted, "x = 0");
+    char ro[112];
+    std::snprintf(ro, sizeof ro, lips.picked ? "top %u, bottom %u" : "top %u, bottom %u. Click the side point, here or on the model",
+                  (uint32_t)lips.top.size(), (uint32_t)lips.bottom.size());
+    label_item(UiFont::Mono, 12.0f, kMuted, ro, 0.0f, 16.0f);
+    end_panel();
+}
+
 // UV mode's dock, in the retopo dock's spot and with its window manners (only one of the
 // two is ever up): the layout in a square (double-click it for the big view, below), its
 // readout and buttons, the meshes, then Bake. The square shows the active mesh's islands

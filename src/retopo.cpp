@@ -4767,6 +4767,17 @@ int retopo_delete_piece(RetopoState& st, uint32_t f, bool mirror) {
 }
 
 namespace {
+// Rim r is a mouth: every edge of it mouth seam. It fills in the flat view, not here.
+bool rim_is_mouth(const RetopoMesh& rm, uint32_t r) {
+    if (rm.mouth.empty()) return false;
+    std::vector<uint32_t> e;
+    for (uint32_t k0 = rm.rim_off[r], n = rm.rim_off[r + 1] - k0, k = 0; k < n; k++) {
+        e.push_back(rm.rim[k0 + k]);
+        e.push_back(rm.rim[k0 + (k + 1) % n]);
+    }
+    return retopo_is_mouth(rm, e);
+}
+
 // Fill's work. only_rim >= 0: that rim alone (the wand), picks ignored; record = false:
 // no undo step (the wand works on a copy and takes its own step when one is kept).
 int fill_rims(RetopoState& st, const Mesh& m, bool mirror, int& rims, int& odd, int only_rim, bool record,
@@ -4804,6 +4815,7 @@ int fill_rims(RetopoState& st, const Mesh& m, bool mirror, int& rims, int& odd, 
     for (uint32_t r = 0; r < nr; r++)
         for (uint32_t k = 0; k < rim_n(r) && want[r]; k++)
             if (st.hidden(rm.v_owner[rim_v(r, k)])) want[r] = 0;
+    for (uint32_t r = 0; r < nr; r++) if (want[r] && rim_is_mouth(rm, r)) want[r] = 0;
 
     // Mirror: each rim's twin (its vertices' twins, all in one rim of the same size).
     // A rim that is its own twin straddles x = 0.
@@ -5728,6 +5740,7 @@ void reflect_new_faces(RetopoState& st, uint32_t first_v, uint32_t first_face, u
 // changed).
 const char* wand_menu(RetopoState& st, const Mesh& m, int r, bool mirror, const SpineLine* sl,
                       const Notch* nt = nullptr) {
+    if (!nt && rim_is_mouth(st.result, (uint32_t)r)) return "That's the mouth: the Wand (Q) and a click inside opens it";
     st.loop_edges.clear();
     st.wand_base = snapshot_of(st);
     const RetopoMesh& base = st.wand_base.result;
@@ -5826,7 +5839,7 @@ const char* retopo_wand_open(RetopoState& st, const Mesh& m, const Camera& cam, 
     if (!st.built) return "Nothing built yet: Build first (Space)";
     retopo_mark_mouths(st, m);
     const int r = hole_under(st, cam, win_w, win_h, x, y);
-    if (r < 0) return "Click inside a hole (the green or amber wash)";
+    if (r < 0) return "Click inside a shaded hole";
     return wand_menu(st, m, r, mirror, nullptr);
 }
 
@@ -7652,6 +7665,12 @@ int retopo_mouth_seam(RetopoState& st, const std::vector<uint32_t>& edges, bool 
     return changed;
 }
 
+// Where v is on screen, past the window's edge too (zoomed in on a mouth, its corners are out
+// there); false only behind the eye.
+static bool lip_on_screen(const Camera& cam, Vec3 p, int win_w, int win_h, float& x, float& y) {
+    return cam.world_to_screen(p, win_w, win_h, x, y) || !cam.perspective || cam.view_depth(p) > 1e-4f;
+}
+
 std::vector<uint32_t> retopo_mouth_at(const RetopoState& st, const Camera& cam, int win_w, int win_h, float x, float y) {
     const RetopoMesh& rm = st.result;
     std::vector<uint32_t> live, out;
@@ -7661,7 +7680,7 @@ std::vector<uint32_t> retopo_mouth_at(const RetopoState& st, const Camera& cam, 
     // it does for the overlay that draws it.
     auto seen = [&](uint32_t i, float& sx, float& sy) {
         const Vec3 to_eye = cam.perspective ? cam.get_position() - rm.v[i] : cam.get_view_direction() * -1.0f;
-        return !st.hidden(rm.v_owner[i]) && rm.n[i].dot(to_eye.normalized()) > -0.15f && cam.world_to_screen(rm.v[i], win_w, win_h, sx, sy);
+        return !st.hidden(rm.v_owner[i]) && rm.n[i].dot(to_eye.normalized()) > -0.15f && lip_on_screen(cam, rm.v[i], win_w, win_h, sx, sy);
     };
     float best = kSnapPx;
     size_t hit = ~(size_t)0;
@@ -7687,6 +7706,203 @@ std::vector<uint32_t> retopo_mouth_at(const RetopoState& st, const Camera& cam, 
         }
     }
     return out;
+}
+
+std::vector<std::vector<uint32_t>> retopo_mouth_loops(const RetopoMesh& rm) {
+    std::vector<std::vector<uint32_t>> loops;
+    if (rm.mouth.empty()) return loops;
+    std::vector<uint32_t> live;
+    retopo_mouth_edges(rm, live);
+    // Two seam neighbours each, or it isn't a loop there.
+    std::vector<uint32_t> nb(rm.v.size() * 2, ~0u);
+    std::vector<uint8_t> n(rm.v.size(), 0), done(rm.v.size(), 0);
+    for (size_t i = 0; i < live.size(); i++) {
+        const uint32_t a = live[i], b = live[i ^ 1];
+        if (n[a] < 2) nb[a * 2 + n[a]] = b;
+        if (n[a] < 3) n[a]++;
+    }
+    for (uint32_t s : live) {
+        if (done[s]) continue;
+        std::vector<uint32_t> L;
+        uint32_t at = s, from = ~0u;
+        bool closed = false;
+        while (n[at] == 2 && !done[at]) {
+            done[at] = 1;
+            L.push_back(at);
+            const uint32_t next = nb[at * 2] != from ? nb[at * 2] : nb[at * 2 + 1];
+            from = at;
+            at = next;
+            if (at == s) { closed = true; break; }
+        }
+        done[s] = 1;
+        if (closed && L.size() >= 4) loops.push_back(std::move(L));
+    }
+    return loops;
+}
+
+uint32_t retopo_mouth_under(const RetopoState& st, const Camera& cam, int win_w, int win_h, float x, float y) {
+    const RetopoMesh& rm = st.result;
+    uint32_t best = ~0u;
+    float best_d = 1e30f;
+    if (!st.built) return best;
+    std::vector<float> sx, sy;
+    for (const std::vector<uint32_t>& L : retopo_mouth_loops(rm)) {
+        const size_t n = L.size();
+        sx.resize(n); sy.resize(n);
+        bool ok = true;
+        Vec3 cen, ns;
+        for (size_t i = 0; i < n && ok; i++) {
+            ok = !st.hidden(rm.v_owner[L[i]]) && lip_on_screen(cam, rm.v[L[i]], win_w, win_h, sx[i], sy[i]);
+            cen += rm.v[L[i]];
+            ns += rm.n[L[i]];
+        }
+        if (!ok) continue;
+        cen = cen * (1.0f / (float)n);
+        // From behind the head it isn't there, as for the other holes (hole_under).
+        const Vec3 to_eye = cam.perspective ? cam.get_position() - cen : cam.get_view_direction() * -1.0f;
+        if (ns.length() > 0.3f * (float)n && ns.dot(to_eye) <= 0.0f) continue;
+        bool in = false;
+        for (size_t i = 0, j = n - 1; i < n; j = i++)
+            if ((sy[i] > y) != (sy[j] > y) && x < sx[j] + (sx[i] - sx[j]) * (y - sy[j]) / (sy[i] - sy[j])) in = !in;
+        const float d = cam.view_depth(cen);
+        if (in && d < best_d) { best_d = d; best = L[0]; }
+    }
+    // Lips nearly shut leave only a sliver to hit: on the seam itself counts too.
+    if (best == ~0u) {
+        const std::vector<uint32_t> e = retopo_mouth_at(st, cam, win_w, win_h, x, y);
+        if (!e.empty()) best = e[0];
+    }
+    return best;
+}
+
+const char* retopo_mouth_lips(const RetopoMesh& rm, uint32_t v, uint32_t side, MouthLips& out) {
+    out = MouthLips{};
+    std::vector<uint32_t> L;
+    for (std::vector<uint32_t>& k : retopo_mouth_loops(rm))
+        if (std::find(k.begin(), k.end(), v) != k.end()) L = std::move(k);
+    if (L.empty()) return "The mouth seam isn't one closed loop";
+    const size_t n = L.size();
+    float len = 0.0f;
+    for (size_t i = 0; i < n; i++) len += (rm.v[L[(i + 1) % n]] - rm.v[L[i]]).length();
+    const float eps = 1e-3f * len / (float)n;
+    size_t mid[2] = {0, 0}, mids = 0, l = 0, r = 0;
+    for (size_t i = 0; i < n; i++) {
+        const Vec3& p = rm.v[L[i]];
+        if (rm.mirror[L[i]] == L[i] || std::fabs(p.x) < eps) { if (mids < 2) mid[mids] = i; mids++; }
+        if (p.x < rm.v[L[l]].x) l = i;
+        if (p.x > rm.v[L[r]].x) r = i;
+    }
+    if (mids != 2) return "The mouth seam needs one point on the middle (x = 0) in each lip";
+    const size_t top = rm.v[L[mid[0]]].y >= rm.v[L[mid[1]]].y ? mid[0] : mid[1], bot = top == mid[0] ? mid[1] : mid[0];
+    // The loop's two halves, each from the top lip's middle to the bottom lip's.
+    std::vector<uint32_t> A, B;
+    for (size_t i = top;; i = (i + 1) % n)     { A.push_back(L[i]); if (i == bot) break; }
+    for (size_t i = top;; i = (i + n - 1) % n) { B.push_back(L[i]); if (i == bot) break; }
+    auto in = [](const std::vector<uint32_t>& h, uint32_t x) {   // 0 = not there, or a middle
+        const auto it = std::find(h.begin(), h.end(), x);
+        return it == h.end() || it + 1 == h.end() ? (size_t)0 : (size_t)(it - h.begin());
+    };
+    if (!in(A, L[l])) std::swap(A, B);
+    // The side: as picked, else the farthest out; and its twin.
+    size_t a = in(A, L[l]), b = in(B, rm.mirror[L[l]]);
+    if (!b) b = in(B, L[r]);
+    if (side != ~0u) {
+        const size_t p = in(A, side), q = p ? in(B, rm.mirror[side]) : 0;
+        if (q) { a = p; b = q; out.picked = true; }
+    }
+    if (!a || !b) return "The mouth seam doesn't have a top and a bottom lip";
+    out.top.assign(A.rend() - a - 1, A.rend());
+    out.top_mid = a;
+    out.top.insert(out.top.end(), B.begin() + 1, B.begin() + b + 1);
+    out.bottom.assign(A.begin() + a, A.end());
+    out.bottom_mid = out.bottom.size() - 1;
+    out.bottom.insert(out.bottom.end(), B.rbegin() + 1, B.rend() - b);
+    return nullptr;
+}
+
+const char* retopo_mouth_open(RetopoState& st, uint32_t v) {
+    MouthLips lips;
+    if (const char* why = retopo_mouth_lips(st.result, v, st.mouth_side, lips)) return why;
+    if (!lips.picked) st.mouth_side = st.mouth_middle = ~0u;   // picked on another mouth
+    st.mouth_open = v;
+    std::printf("[retopo] mouth open: %zu points on the top lip, %zu on the bottom\n", lips.top.size(), lips.bottom.size());
+    return nullptr;
+}
+
+const char* retopo_mouth_pick_side(RetopoState& st, uint32_t v) {
+    MouthLips lips;
+    if (const char* why = retopo_mouth_lips(st.result, st.mouth_open, ~0u, lips)) return why;
+    if (v == lips.top[lips.top_mid] || v == lips.bottom[lips.bottom_mid]) return "That's the middle of the lip: pick a point to one side of it";
+    for (uint32_t side : {v, st.result.mirror[v]})
+        if (!retopo_mouth_lips(st.result, st.mouth_open, side, lips) && lips.picked) { st.mouth_side = side; return nullptr; }
+    return "That point has no twin across the middle: Symmetrize first";
+}
+
+uint32_t retopo_mouth_point_at(const RetopoState& st, const Camera& cam, int win_w, int win_h, float x, float y) {
+    const RetopoMesh& rm = st.result;
+    uint32_t best = ~0u;
+    float best_d = 14.0f;
+    if (!st.built || st.mouth_open == ~0u) return best;
+    for (const std::vector<uint32_t>& L : retopo_mouth_loops(rm)) {
+        if (std::find(L.begin(), L.end(), st.mouth_open) == L.end()) continue;
+        for (uint32_t v : L) {
+            const Vec3 to_eye = cam.perspective ? cam.get_position() - rm.v[v] : cam.get_view_direction() * -1.0f;
+            float sx, sy;
+            if (st.hidden(rm.v_owner[v]) || rm.n[v].dot(to_eye.normalized()) <= -0.15f || !lip_on_screen(cam, rm.v[v], win_w, win_h, sx, sy)) continue;
+            const float d = std::hypot(sx - x, sy - y);
+            if (d < best_d) { best_d = d; best = v; }
+        }
+    }
+    return best;
+}
+
+const char* retopo_mouth_sheet(const RetopoMesh& rm, const MouthLips& lips, bool middle, MouthSheet& out) {
+    out = MouthSheet{};
+    const uint32_t nt = (uint32_t)lips.top.size(), nb = (uint32_t)lips.bottom.size();
+    auto add = [&](uint32_t id, float u, float v) {
+        out.id.push_back(id);
+        out.uv.push_back(u);
+        out.uv.push_back(v);
+        return (uint32_t)out.id.size() - 1;
+    };
+    const Vec3 l = rm.v[lips.top.front()], r = rm.v[lips.top.back()], c = (l + r) * 0.5f;
+    const float s = 2.0f / std::max(1e-9f, r.x - l.x);
+    auto lip = [&](const std::vector<uint32_t>& L, size_t mid, float dir) {
+        Vec3 up = rm.v[L[mid]] - c;
+        up.x = 0.0f;
+        up = up.length() * s > 1e-3f ? up.normalized() : Vec3(0, dir, 0);
+        std::vector<float> v(L.size(), 0.0f);
+        // Away from the middle at every point, or the rows would cross; a lip that dips back
+        // is evened out there.
+        for (int half = 0; half < 2; half++) {
+            const size_t n = half ? L.size() - 1 - mid : mid;
+            for (size_t i = 1; i <= n; i++) {
+                const size_t at = half ? L.size() - 1 - i : i, from = half ? at + 1 : at - 1;
+                v[at] = std::max(at == mid ? v[mid] : 0.0f, std::max((rm.v[L[at]] - c).dot(up) * s, v[from] + 0.3f / (float)n));
+            }
+        }
+        for (size_t i = 0; i < L.size(); i++) add(L[i], i == mid ? 0.0f : i == 0 ? -1.0f : i + 1 == L.size() ? 1.0f : (rm.v[L[i]].x - c.x) * s, dir * v[i]);
+    };
+    lip(lips.top, lips.top_mid, 1.0f);
+    lip(lips.bottom, lips.bottom_mid, -1.0f);
+    if (!middle) return nullptr;
+    if (lips.top_mid * 2 != nt - 1 || lips.bottom_mid * 2 != nb - 1) return "The mouth isn't the same on both sides: Symmetrize first";
+    auto quad = [&](uint32_t a, uint32_t b, uint32_t c, uint32_t d) { for (uint32_t q : {a, b, c, d}) out.quads.push_back(q); };
+    const uint32_t centre = add(~0u, 0.0f, 0.0f);
+    // From the mouth middle to each lip, a row per pair of twins; the last row and the lip's
+    // middle point make one quad across x = 0.
+    for (int side = 0; side < 2; side++) {
+        const uint32_t from = side ? nt : 0, n = side ? nb : nt, mid = n / 2;
+        uint32_t a = 0, x = centre, b = nt - 1;
+        for (uint32_t i = 1; i < mid; i++) {
+            const uint32_t a2 = from + i, b2 = from + n - 1 - i, x2 = add(~0u, 0.0f, 0.5f * (out.uv[a2 * 2 + 1] + out.uv[b2 * 2 + 1]));
+            if (side) { quad(a2, x2, x, a); quad(x2, b2, b, x); }
+            else      { quad(a, x, x2, a2); quad(x, b, b2, x2); }
+            a = a2; x = x2; b = b2;
+        }
+        if (side) quad(a, from + mid, b, x); else quad(a, x, b, from + mid);
+    }
+    return nullptr;
 }
 
 // ---- Copy / paste ------------------------------------------------------------------

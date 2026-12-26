@@ -2066,6 +2066,9 @@ static void run_key_action(GLFWwindow* w, KeyAction a, bool repeat) {
         case KeyAction::RETOPO_CONTOUR:
         case KeyAction::RETOPO_POINTS:
             if (repeat) break;
+            // Q with the Wand already out puts the mouth's flat view away.
+            if (a == KeyAction::RETOPO_WAND && in.retopo_tool == InputState::RetopoTool::WAND
+                && ImGui::GetFrameCount() - in.mouth_view_frame <= 1) { in.mouth_view_esc = true; break; }
             in.clear_smooth_lock();
             in.retopo_tool = a == KeyAction::RETOPO_GRAB  ? InputState::RetopoTool::GRAB
                            : a == KeyAction::RETOPO_CUT   ? InputState::RetopoTool::CUT
@@ -2545,6 +2548,11 @@ static void key_callback(GLFWwindow* w, int key, int scancode, int action, int m
     if (ImGui::GetIO().WantTextInput && action != GLFW_RELEASE) return;
     if (g_input->brush_props_open) {
         if (action == GLFW_PRESS && key == GLFW_KEY_ESCAPE) g_input->brush_props_esc = true;
+        return;
+    }
+    if (action == GLFW_PRESS && key == GLFW_KEY_ESCAPE
+        && ImGui::GetFrameCount() - g_input->mouth_view_frame <= 1) {
+        g_input->mouth_view_esc = true;
         return;
     }
     if (ImGui::GetFrameCount() - g_input->uv_preview_frame <= 1) {

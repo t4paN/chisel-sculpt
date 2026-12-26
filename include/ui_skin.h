@@ -116,6 +116,8 @@ void ui_skin_push_dropdown_bg();
 struct RetopoState;
 struct UvMeshRow;
 void draw_retopo_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int n, int win_w, int win_h);
+// The open mouth (RetopoState::mouth_open) laid flat, in a panel beside the model.
+void draw_mouth_view(InputState& input, RetopoState& st, int win_w, int win_h);
 // Sculpt / Select modes' "Meshes" dock: the scene's meshes as layers. The caller fills
 // one row per mesh from the scene; the dock edits name and eye in place (and sets
 // input.mesh_layers_changed), and asks for picks and deletes through input.mesh_layer_*.

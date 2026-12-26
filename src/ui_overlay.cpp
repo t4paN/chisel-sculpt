@@ -3342,8 +3342,32 @@ void draw_retopo_overlay(const RetopoState& st, Renderer& renderer, const Camera
         const ImDrawListFlags keep_flags = dl->Flags;
         dl->Flags &= ~ImDrawListFlags_AntiAliasedFill;
         static std::vector<ImVec2> poly;
+        // A mouth: violet as its seam, brighter with the Wand over it or while it's open. Lips
+        // hide part of each other from most sides, so half of them in plain sight will do.
+        const std::vector<std::vector<uint32_t>> mouths = retopo_mouth_loops(rm);
+        static std::vector<uint8_t> on_mouth;
+        on_mouth.assign(mouths.empty() ? 0 : rm.v.size(), 0);
+        for (const std::vector<uint32_t>& L : mouths) {
+            poly.clear();
+            bool ok = true, lit = false;
+            size_t seen = 0;
+            for (uint32_t v : L) {
+                on_mouth[v] = 1;
+                ok &= fac[v] != 0 && !st.hidden(rm.v_owner[v]);
+                seen += vis[v] == 2;
+                lit |= v == st.mouth_hover || v == st.mouth_open;
+                poly.push_back(at[v]);
+            }
+            if (ok && seen * 2 >= L.size())
+                dl->AddConcavePolyFilled(poly.data(), (int)poly.size(), IM_COL32(190, 105, 255, lit ? 120 : 60));
+        }
         for (uint32_t r = 0; r < rm.rim_count(); r++) {
             if (!rm.rim_hole[r]) continue;
+            if (!mouths.empty()) {   // drawn above
+                bool lip = true;
+                for (uint32_t k = rm.rim_off[r]; k < rm.rim_off[r + 1] && lip; k++) lip = on_mouth[rm.rim[k]] != 0;
+                if (lip) continue;
+            }
             poly.clear();
             bool ok = true;
             for (uint32_t k = rm.rim_off[r]; k < rm.rim_off[r + 1] && ok; k++) {
@@ -3482,6 +3506,24 @@ void draw_retopo_overlay(const RetopoState& st, Renderer& renderer, const Camera
         dl->AddCircleFilled(p, 4.0f, IM_COL32(255, 238, 150, 255), 16);
         if (st.seam_v < rm.v.size() && vis[st.seam_v] == 2 && st.seam_v != st.seam_anchor)
             dl->AddLine(p, at[st.seam_v], IM_COL32(255, 238, 150, 110), 1.5f);
+    }
+    // The open mouth: its side points, the line its middle runs along, and the point under the
+    // pointer here or in the flat view.
+    if (st.mouth_open != ~0u) {
+        const ImU32 orange = IM_COL32(255, 160, 40, 255);
+        for (int dots = 0; dots < 2; dots++) {
+            const uint32_t v = dots ? st.mouth_side : st.mouth_middle;
+            if (v >= rm.v.size() || rm.mirror[v] >= rm.v.size()) continue;
+            ImVec2 p[2];
+            bool on[2];
+            for (int e = 0; e < 2; e++) on[e] = cam.world_to_screen(rm.v[e ? rm.mirror[v] : v], win_w, win_h, p[e].x, p[e].y);
+            if (!dots && on[0] && on[1]) dl->AddLine(p[0], p[1], orange, 2.0f);
+            for (int e = 0; e < 2 && dots; e++) if (on[e]) {
+                dl->AddCircleFilled(p[e], 7.0f, IM_COL32(20, 10, 0, 200));
+                dl->AddCircleFilled(p[e], 5.5f, orange);
+            }
+        }
+        mark(st.mouth_lit != ~0u ? st.mouth_lit : st.mouth_point, false);
     }
     if (st.cutting) mark(st.cut_from_v, true);
     if (st.snap_v != st.cut_from_v || !st.cutting) mark(st.snap_v, false);

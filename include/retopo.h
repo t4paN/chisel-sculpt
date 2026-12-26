@@ -245,6 +245,14 @@ struct RetopoState {
     // under the pointer; and whether they're one already (the row then takes it off).
     std::vector<uint32_t> menu_edges;
     bool menu_mouth = false;
+    // The mouth, each named by a vertex of its seam, ~0u = none: the one open in the flat view,
+    // the one under the Wand; and the seam vertex pointed at in that view (lit on the model).
+    uint32_t mouth_open = ~0u, mouth_hover = ~0u, mouth_lit = ~0u;
+    uint32_t mouth_point = ~0u;       // the other way: the one the Wand is over on the model
+    // The side point of the open mouth, picked there or on the model, on the -X half, ~0u = none;
+    // and the one the mouth middle runs from, straight across to its twin.
+    uint32_t mouth_side = ~0u, mouth_middle = ~0u;
+    bool mouth_auto_side = false;     // nothing picked: take the farthest point out (off, t4paN 2026-12-26)
     uint32_t clip_face = ~0u;         // the face a wand right-click landed on (Copy takes its piece)
     // The paste target: a wand lasso let go on bare sculpt while something's copied,
     // measured at release. Its outline draws only while the view is where it was drawn
@@ -716,6 +724,37 @@ int retopo_mouth_seam(RetopoState& st, const std::vector<uint32_t>& edges, bool 
 bool retopo_is_mouth(const RetopoMesh& rm, const std::vector<uint32_t>& edges);
 // The mouth seam under screen point (x, y), every edge joined to that one. Empty = none there.
 std::vector<uint32_t> retopo_mouth_at(const RetopoState& st, const Camera& cam, int win_w, int win_h, float x, float y);
+// Each mouth seam that is one closed loop, its vertices in order.
+std::vector<std::vector<uint32_t>> retopo_mouth_loops(const RetopoMesh& rm);
+// The mouth under screen point (x, y), inside it or on its seam, as a vertex of that; ~0u = none.
+uint32_t retopo_mouth_under(const RetopoState& st, const Camera& cam, int win_w, int win_h, float x, float y);
+// A mouth's two lips, each from one side point (-X) to its twin (+X); those are in both.
+struct MouthLips {
+    std::vector<uint32_t> top, bottom;
+    size_t top_mid = 0, bottom_mid = 0;   // where each lip crosses x = 0
+    bool picked = false;                  // the side is the one asked for, not the farthest out
+};
+// Fills `out` for the mouth vertex v is on; else why not. `side`: RetopoState::mouth_side (one that
+// isn't on this mouth any more counts as not picked).
+const char* retopo_mouth_lips(const RetopoMesh& rm, uint32_t v, uint32_t side, MouthLips& out);
+// Makes v (and its twin) the open mouth's side; else why not.
+const char* retopo_mouth_pick_side(RetopoState& st, uint32_t v);
+// The open mouth's seam vertex nearest screen point (x, y); ~0u = none close by.
+uint32_t retopo_mouth_point_at(const RetopoState& st, const Camera& cam, int win_w, int win_h, float x, float y);
+// The mouth laid flat, opened out around its middle: u across (x = 0 at 0, the sides at -1 and 1),
+// v up, the sides at 0. Each lip is seen square on, so from its own direction: the line from the
+// sides to the lip's middle point is straight up (down) in it.
+// Points: the top lip, the bottom lip (its two ends unused, they're the top one's), then with
+// `middle` the ones on x = 0. Every lip point joins its twin straight across through one of those.
+struct MouthSheet {
+    std::vector<uint32_t> id;          // the mesh vertex, ~0u = a point that's only in the sheet
+    std::vector<float> uv;             // two per point
+    std::vector<uint32_t> quads;       // four points each
+};
+// Else why it can't have a middle (`out` is then the lips alone).
+const char* retopo_mouth_sheet(const RetopoMesh& rm, const MouthLips& lips, bool middle, MouthSheet& out);
+// Opens it in the flat view; else why not.
+const char* retopo_mouth_open(RetopoState& st, uint32_t v);
 // Cut (C): every marked edge becomes a seam; Weld (W): every marked seam a plain edge
 // again. The marks go either way (one undo step). Return how many edges changed, -1 = no
 // marks.

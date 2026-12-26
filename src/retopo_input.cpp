@@ -931,7 +931,17 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
             last_click_y = click_y;
             if (input.retopo_tool == InputState::RetopoTool::WAND) {
                 scene.materialize_active_cpu();   // the grid option snaps onto mesh.pos
-                if (const char* why = retopo_wand_open(retopo, mesh, camera, win_w, win_h,
+                const uint32_t mouth = retopo_mouth_under(retopo, camera, win_w, win_h, click_x, click_y);
+                const uint32_t point = retopo_mouth_point_at(retopo, camera, win_w, win_h, click_x, click_y);
+                if (mouth != ~0u || point != ~0u) {
+                    retopo_wand_close(retopo, -1);
+                    // The open mouth's points pick its side, as in the flat view; else it opens.
+                    const char* why = point != ~0u ? retopo_mouth_pick_side(retopo, point) : retopo_mouth_open(retopo, mouth);
+                    if (why) {
+                        std::snprintf(input.notification, sizeof(input.notification), "%s", why);
+                        input.notification_timer = 3.0f;
+                    }
+                } else if (const char* why = retopo_wand_open(retopo, mesh, camera, win_w, win_h,
                                                        click_x, click_y, input.mirror_x)) {
                     std::snprintf(input.notification, sizeof(input.notification), "%s", why);
                     input.notification_timer = 2.5f;
@@ -1679,6 +1689,13 @@ void draw_retopo_ui(InputState& input, RetopoState& retopo, UvMeshRow* uv_rows, 
     // the same frame (background list, so it still draws under the dock).
     if (input.uv_mode) draw_uv_dock(input, retopo, uv_rows, uv_n, win_w, win_h);
     else               draw_retopo_dock(input, retopo, uv_rows, uv_n, win_w, win_h);
+    // The mouth's flat view beside the model, and the mouth the Wand would open.
+    const bool wand_over = !input.uv_mode && input.retopo_tool == InputState::RetopoTool::WAND && !input.is_smooth_active()
+                        && !cam_moving && !ImGui::GetIO().WantCaptureMouse;
+    const float mx = (float)input.mouse_x, my = (float)input.mouse_y;
+    retopo.mouth_point = wand_over ? retopo_mouth_point_at(retopo, camera, win_w, win_h, mx, my) : ~0u;
+    draw_mouth_view(input, retopo, win_w, win_h);
+    retopo.mouth_hover = wand_over ? retopo_mouth_under(retopo, camera, win_w, win_h, mx, my) : ~0u;
     if (retopo.rev != audited_rev) { audited_rev = retopo.rev; retopo_audit(retopo); }
     uint32_t act_id = 0;
     for (int i = 0; i < uv_n; i++) if (uv_rows[i].active) act_id = uv_rows[i].id;

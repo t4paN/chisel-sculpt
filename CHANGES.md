@@ -2,6 +2,14 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-26 — Retopo: a mouth opens in a flat view
+- A mouth seam's inside is shaded violet. The Wand (Q) and a click there, or on the seam, open it laid flat beside the model: top lip, bottom lip, and x = 0 between them.
+- Pointing at a lip point there lights it on the model. Esc, or Q again, closes it.
+- Fill and the Wand's fills leave a mouth alone.
+- Click a point to make it the mouth's side, in that view or on the model with the Wand: it shows in both.
+- Mouth middle joins the side to its twin, straight across x = 0, and every other lip point follows with a row of its own. Only in the view so far: no quads on the model yet.
+- Each lip lies flat as seen square on to it, so the mouth opens out around its middle.
+
 ## 2026-12-26 — Retopo: mouth seam
 - Pick a loop, right-click, Make mouth seam: it turns violet and becomes a UV seam. Right-click it again to remove it.
 - The top lip never welds to the bottom one there. Grab still joins a point to the next one along the lip.
