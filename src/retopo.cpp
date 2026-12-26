@@ -3604,6 +3604,78 @@ bool bridge_corner(RetopoState& st, const std::vector<Vec3>& pts, const std::vec
 
 // ---- Bridge (Draw from an edited island) ------------------------------------------
 
+namespace {
+// The mean side of the faces on edge a-b: how long a quad grown out of it comes out.
+float edge_quad_size(const RetopoMesh& rm, uint32_t a, uint32_t b) {
+    float sum = 0.0f;
+    int n = 0;
+    std::vector<uint32_t> c;
+    for (size_t f = 0; f < rm.face_count(); f++) {
+        const int k = face_corners(rm, f, c);
+        bool has = false;
+        for (int i = 0; i < k; i++)
+            has |= (c[i] == a && c[(i + 1) % k] == b) || (c[i] == b && c[(i + 1) % k] == a);
+        if (!has) continue;
+        for (int i = 0; i < k; i++) { sum += (rm.v[c[(i + 1) % k]] - rm.v[c[i]]).length(); n++; }
+    }
+    return n ? sum / (float)n : (rm.v[a] - rm.v[b]).length();
+}
+}  // namespace
+
+bool retopo_line_plan(const RetopoState& st, const Camera& cam, int win_w, int win_h, RetopoLinePlan& plan) {
+    const RetopoMesh& rm = st.result;
+    const std::vector<Vec3>& pts = st.live.pts;
+    const size_t np = pts.size();
+    if (!st.built || !st.bridge_from || np < 2 || st.live.nrm.size() != np || rm.border_nb.size() != rm.v.size() * 2) return false;
+    // The outline on screen, then the line's first crossing of it.
+    struct Seg { uint32_t a, b; float x, y, rx, ry; };
+    static std::vector<Seg> segs;
+    segs.clear();
+    for (size_t e = 0; e + 1 < rm.edges.size(); e += 2) {
+        const uint32_t a = rm.edges[e], b = rm.edges[e + 1];
+        if (rm.edge_owner[e / 2] != st.bridge_from || (rm.border_nb[a * 2] != b && rm.border_nb[a * 2 + 1] != b)) continue;
+        float ax, ay, bx, by;
+        if (cam.world_to_screen(rm.v[a], win_w, win_h, ax, ay) && cam.world_to_screen(rm.v[b], win_w, win_h, bx, by))
+            segs.push_back({a, b, ax, ay, bx - ax, by - ay});
+    }
+    const Seg* out = nullptr;
+    size_t past = 0;
+    float x0, y0, x1, y1;
+    if (!cam.world_to_screen(pts[0], win_w, win_h, x0, y0)) return false;
+    for (size_t i = 0; i + 1 < np && !out; i++, x0 = x1, y0 = y1) {
+        if (!cam.world_to_screen(pts[i + 1], win_w, win_h, x1, y1)) return false;
+        const float qx = x1 - x0, qy = y1 - y0;
+        float first = 1e30f;
+        for (const Seg& s : segs) {
+            const float den = s.rx * qy - s.ry * qx;
+            if (std::fabs(den) < 1e-9f) continue;
+            const float wx = x0 - s.x, wy = y0 - s.y;
+            const float t = (wx * qy - wy * qx) / den, u = (wx * s.ry - wy * s.rx) / den;
+            constexpr float e = 1e-3f;   // retopo_bridge's slack
+            if (t < -e || t > 1.0f + e || u < -e || u > 1.0f + e || u >= first) continue;
+            first = u;
+            out = &s;
+            past = i + 1;
+        }
+    }
+    if (!out) return false;
+    plan.pts.assign(1, (rm.v[out->a] + rm.v[out->b]) * 0.5f);
+    plan.nrm.assign(1, (rm.n[out->a] + rm.n[out->b]).normalized());
+    plan.pts.insert(plan.pts.end(), pts.begin() + past, pts.end());
+    plan.nrm.insert(plan.nrm.end(), st.live.nrm.begin() + past, st.live.nrm.end());
+    plan.w0 = plan.w1 = (rm.v[out->a] - rm.v[out->b]).length();
+    plan.step = edge_quad_size(rm, out->a, out->b);
+    const uint32_t la = st.draw_ea, lb = st.draw_eb;
+    if (la < rm.v.size() && lb < rm.v.size() && edge_key(la, lb) != edge_key(out->a, out->b)
+        && (rm.border_nb[la * 2] == lb || rm.border_nb[la * 2 + 1] == lb)) {
+        plan.pts.back() = (rm.v[la] + rm.v[lb]) * 0.5f;
+        plan.nrm.back() = (rm.n[la] + rm.n[lb]).normalized();
+        plan.w1 = (rm.v[la] - rm.v[lb]).length();
+        plan.step = 0.5f * (plan.step + edge_quad_size(rm, la, lb));
+    }
+    return true;
+}
+
 const char* retopo_bridge(RetopoState& st, const Mesh& m, const Camera& cam, int win_w, int win_h,
                           uint32_t& to_id, bool mirror) {
     RetopoMesh& rm = st.result;
@@ -3775,22 +3847,8 @@ const char* retopo_bridge(RetopoState& st, const Mesh& m, const Camera& cam, int
     };
 
     // Steps the size of the quads it joins: the mean side of the faces on those edges.
-    std::vector<uint32_t> c, fs;
-    auto face_size_at = [&](uint32_t a, uint32_t b) {
-        float sum = 0.0f;
-        int n = 0;
-        for (size_t f = 0; f < rm.face_count(); f++) {
-            const int k = face_corners(rm, f, c);
-            bool has = false;
-            for (int i = 0; i < k; i++)
-                has |= (c[i] == a && c[(i + 1) % k] == b) || (c[i] == b && c[(i + 1) % k] == a);
-            if (!has) continue;
-            for (int i = 0; i < k; i++) { sum += (rm.v[c[(i + 1) % k]] - rm.v[c[i]]).length(); n++; }
-        }
-        return n ? sum / (float)n : (rm.v[a] - rm.v[b]).length();
-    };
-    float q = face_size_at(out->a, out->b);
-    if (in) q = 0.5f * (q + face_size_at(in->a, in->b));
+    float q = edge_quad_size(rm, out->a, out->b);
+    if (in) q = 0.5f * (q + edge_quad_size(rm, in->a, in->b));
     int n = std::max(1, (int)std::lround(len / std::max(q, 1e-6f)));
 
     // Which end vertex is on the line's left: the side = normal x heading.

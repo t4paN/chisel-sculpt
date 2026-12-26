@@ -2,9 +2,8 @@
 
 Short, chronological log of notable changes. Newest on top.
 
-## 2026-12-26 — Retopo: Draw shows the quad it would lay
-- The ring is now a quad on the surface at your brush size, turned the way your hand moves, with a short trail behind it. While you draw a strip, you see it cut into quads.
-- Against a loop, the quad sits on the edge and points out into open space.
+## 2026-12-26 — Retopo: Draw shows the quads as you draw
+- A strip shows as the quads it will be while you draw it, in place of the shaded line. Off an existing edge too, at that edge's width.
 - Hovering lights only edges a strip can start from, and edges facing you win over ones seen from the side.
 
 ## 2026-12-26 — Retopo: bridges and strips join up

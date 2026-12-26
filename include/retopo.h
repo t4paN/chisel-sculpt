@@ -148,6 +148,8 @@ struct RetopoState {
     bool drawing = false;
     // Draw started on an edited island (its id): the live stroke is a bridge, not a band.
     uint32_t bridge_from = 0;
+    // The live stroke shows as squares this frame, so the overlay leaves its line out.
+    bool live_squares = false;
     // Draw started on a picked outline loop: the live stroke extrudes it (a bare line).
     bool extruding = false;
     // Draw started on a hole's rim vertex (its id, ~0u = not): if the line runs through
@@ -514,6 +516,13 @@ int retopo_erase_face_dab(RetopoState& st, const Camera& cam, int win_w, int win
 // of it. The live line is then slid off the island, its band's near edge onto the
 // island's, to be kept as a plain strip that Build zips on (join_side). False = a bridge.
 bool retopo_alongside(RetopoState& st, bool mirror);
+
+// The strip the live line would grow out of the edge it crosses first, for the preview: its
+// centreline from that edge's middle to the line's end (the middle of the lit edge, if one
+// is), the width at both ends and a quad's length, by retopo_bridge's own rules. False until
+// it has crossed one.
+struct RetopoLinePlan { std::vector<Vec3> pts, nrm; float w0 = 0.0f, w1 = 0.0f, step = 0.0f; };
+bool retopo_line_plan(const RetopoState& st, const Camera& cam, int win_w, int win_h, RetopoLinePlan& plan);
 
 const char* retopo_bridge(RetopoState& st, const Mesh& m, const Camera& cam, int win_w, int win_h,
                           uint32_t& to_id, bool mirror);

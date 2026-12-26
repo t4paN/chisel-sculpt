@@ -1515,7 +1515,7 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
     }
 }
 
-// ---- Quad cursor (Draw) -------------------------------------------------------------
+// ---- Live strip (Draw) --------------------------------------------------------------
 
 namespace {
 // The surface under screen point (x, y), as retopo_frame's own: point, normal, world per pixel.
@@ -1533,243 +1533,79 @@ bool cursor_surface(Renderer& renderer, const Camera& cam, int win_w, int win_h,
     return true;
 }
 
-// What a line out of an edited island lays: the width of the edge nearest p (its outline's,
-// owner's) and the length of its quads, as retopo_bridge works them out.
-bool cursor_join(const RetopoMesh& rm, uint32_t owner, Vec3 p, float& width, float& step) {
-    if (rm.border_nb.size() != rm.v.size() * 2) return false;
-    float best = 1e30f;
-    uint32_t ea = ~0u, eb = ~0u;
-    for (size_t e = 0; e + 1 < rm.edges.size(); e += 2) {
-        const uint32_t a = rm.edges[e], b = rm.edges[e + 1];
-        if (rm.edge_owner[e / 2] != owner || (rm.border_nb[a * 2] != b && rm.border_nb[a * 2 + 1] != b)) continue;
-        const Vec3 ab = rm.v[b] - rm.v[a];
-        const float t = std::max(0.0f, std::min(1.0f, (p - rm.v[a]).dot(ab) / std::max(1e-12f, ab.dot(ab))));
-        const float d = (p - (rm.v[a] + ab * t)).length();
-        if (d < best) { best = d; ea = a; eb = b; }
-    }
-    if (ea == ~0u) return false;
-    width = step = (rm.v[ea] - rm.v[eb]).length();
-    for (uint32_t f = 0; f < rm.face_count(); f++) {
-        const uint32_t* q = rm.face(f);
-        const uint32_t k = rm.face_size(f);
-        bool on = false;
-        float sum = 0.0f;
-        for (uint32_t i = 0; i < k; i++) {
-            const uint32_t a = q[i], b = q[(i + 1) % k];
-            on |= (a == ea && b == eb) || (a == eb && b == ea);
-            sum += (rm.v[a] - rm.v[b]).length();
-        }
-        if (on) { step = sum / (float)k; break; }
-    }
-    return width > 1e-9f && step > 1e-9f;
-}
-
-// The outline within `reach` of p on this side of the surface: the nearest point on it and the
-// way out of its island there, into open space. The way is averaged at each corner and turns
-// evenly along the edge, so the quad doesn't jump as it slides round a loop. The lit edge (or
-// corner) is the one, when there is one; else edges seen side-on are left alone: a quad out of
-// one would be a sliver.
-bool cursor_dock(const RetopoState& st, const Camera& cam, Vec3 p, Vec3 n, float reach, Vec3& at, Vec3& out) {
-    const RetopoMesh& rm = st.result;
-    if (!st.built || rm.border_nb.size() != rm.v.size() * 2) return false;
-    static std::vector<Vec3> way;
-    way.assign(rm.v.size(), Vec3(0, 0, 0));
-    auto outer = [&](uint32_t a, uint32_t b) { return rm.border_nb[a * 2] == b || rm.border_nb[a * 2 + 1] == b; };
-    auto each = [&](auto&& fn) {
-        for (uint32_t f = 0; f < rm.face_count(); f++) {
-            if (st.hidden(rm.face_owner[f])) continue;
-            const uint32_t* q = rm.face(f);
-            const uint32_t k = rm.face_size(f);
-            for (uint32_t i = 0; i < k; i++)
-                if (q[i] != q[(i + 1) % k] && outer(q[i], q[(i + 1) % k])) fn(f, q[i], q[(i + 1) % k]);
-        }
-    };
-    each([&](uint32_t f, uint32_t a, uint32_t b) {
-        Vec3 c(0, 0, 0);
-        for (uint32_t i = 0; i < rm.face_size(f); i++) c = c + rm.v[rm.face(f)[i]];
-        const Vec3 ab = (rm.v[b] - rm.v[a]).normalized();
-        Vec3 o = (rm.v[a] + rm.v[b]) * 0.5f - c * (1.0f / (float)rm.face_size(f));
-        o = (o - ab * o.dot(ab)).normalized();
-        way[a] = way[a] + o;
-        way[b] = way[b] + o;
-    });
-    constexpr float kFacing = 0.4f;
-    const bool lit = st.draw_v < rm.v.size() || st.draw_ea < rm.v.size();
-    float best = lit ? 1e30f : reach;
-    each([&](uint32_t, uint32_t a, uint32_t b) {
-        if (lit && (st.draw_v < rm.v.size() ? a != st.draw_v && b != st.draw_v
-                    : !(a == st.draw_ea && b == st.draw_eb) && !(a == st.draw_eb && b == st.draw_ea))) return;
-        const Vec3 ab = rm.v[b] - rm.v[a];
-        const float t = std::max(0.0f, std::min(1.0f, (p - rm.v[a]).dot(ab) / std::max(1e-12f, ab.dot(ab))));
-        const Vec3 q = rm.v[a] + ab * t;
-        const float d = (p - q).length();
-        const Vec3 to_eye = cam.perspective ? (cam.get_position() - q).normalized() : cam.get_view_direction() * -1.0f;
-        const Vec3 en = (rm.n[a] + rm.n[b]).normalized();
-        if (d >= best || (!lit && (en.dot(n) <= 0.0f || en.dot(to_eye) < kFacing))) return;
-        Vec3 o = way[a].normalized() * (1.0f - t) + way[b].normalized() * t;
-        o = o - n * o.dot(n);
-        if (o.length() < 1e-4f) return;
-        best = d;
-        at = q;
-        out = o.normalized();
-    });
-    return best < (lit ? 1e30f : reach);
-}
-
-// Draw's cursor: the quad a stroke would lay here, lying on the surface at its real size and
-// turned the way the hand moves, and the last few it passed over fading behind it. It follows
-// lazily: the quad is towed at arm's length, so a jitter doesn't spin it. While a strip
-// draws, the trail is the whole strip as it will be cut. Against a loop it sits on the loop's
-// edge and points out of it. Always the brush's size while it hovers; blue where a line would
-// leave an edited island, and that line, once drawing, takes the width of the edge it leaves.
-// False off the model: the caller draws the ring.
-bool draw_quad_cursor(Renderer& renderer, const Camera& cam, const InputState& input, const RetopoState& st,
-                      float cx, float cy, int win_w, int win_h) {
-    static Vec3 tow(0, 0, 0), way(0, 0, 0);    // the towed end, the heading
-    static std::vector<Vec3> path;             // hovered, oldest first
-    static float shown = 1.0f;                 // the trail's strength: it goes when the hand rests
-    static bool have = false, was_drawing = false, blue = false;
-    static float join_w = 0.0f, join_q = 0.0f;
-    Vec3 p, n;
-    float wpp;
-    if (!cursor_surface(renderer, cam, win_w, win_h, cx, cy, p, n, wpp)) {
-        have = false;
-        path.clear();
-        return false;
-    }
-    // The size it would come out at.
-    const RetopoMesh& rm = st.result;
-    if (!st.drawing || !was_drawing) {
-        const uint32_t v = st.draw_v < rm.v.size() ? st.draw_v : st.draw_ea;
-        const uint32_t from = st.drawing ? st.bridge_from : st.built && v < rm.v.size() ? rm.v_owner[v] : 0;
-        blue = from && cursor_join(rm, from, p, join_w, join_q);
-    }
-    was_drawing = st.drawing;
-    float width = 2.0f * input.brush_size * wpp;
-    if (st.drawing && !blue && !st.live.half_w.empty()) {
-        float sum = 0.0f;
-        for (float w : st.live.half_w) sum += w;
-        width = 2.0f * sum / (float)st.live.half_w.size();   // Build takes the stroke's mean
-    }
-    const bool joined = blue && st.drawing;
-    const int across = joined ? 1 : std::max(1, input.retopo_rings);
-    float len = joined ? join_q : width / (float)across / std::max(0.1f, input.retopo_density);
-    if (joined) width = join_w;
-    if (width < 1e-9f || len < 1e-9f) return false;
-
-    // Towed: the heading is where the hand is from the end it drags.
-    const float arm = std::max(0.5f * len, 12.0f * wpp);
-    if (!have || (p - (path.empty() ? p : path.back())).length() > std::max(2.0f * width, 60.0f * wpp)) {
-        path.clear();   // onto the model, or onto something behind: start over, same heading
-        const Vec3 fwd = cam.get_view_direction();
-        if (way.length() < 0.5f) way = fwd.cross(Vec3(0, 1, 0));
-        tow = p - way.normalized() * arm;
-        have = true;
-    }
-    // Against a loop the hand's way says nothing (it comes up to it from outside): the quad
-    // sits on the edge and points out. Towed from there, it leaves the way it points.
-    Vec3 dock, out;
-    const bool docked = (!st.drawing || st.live.pts.size() < 2)
-                     && cursor_dock(st, cam, p, n, std::max(0.5f * len, 10.0f * wpp), dock, out);
-    Vec3 h = p - tow;
-    h = h - n * h.dot(n);
-    if (docked) way = out;
-    else if (h.length() > 1e-9f) way = h.normalized();
-    tow = p - way * arm;
-    if (path.empty() || (p - path.back()).length() > 2.0f * wpp) {
-        path.push_back(p);
-        shown = 1.0f;
+// The strip being drawn, as the quads it will be: cut as Build cuts it (or a bridge, off an
+// edge), into even pieces of about a quad, lying on the surface. With mirror on its twin too,
+// dimmer (Build's rule: only a line that keeps to one side gets one). False = nothing to show
+// yet: the overlay draws the line itself.
+bool draw_live_strip(Renderer& renderer, const Camera& cam, const InputState& input, const RetopoState& st,
+                     int win_w, int win_h) {
+    if (!st.drawing || st.extruding || st.spine_from != ~0u || st.live.half_w.empty()) return false;
+    static RetopoLinePlan plan;
+    float width, width1, len;
+    int across = 1;
+    if (st.bridge_from) {
+        if (!retopo_line_plan(st, cam, win_w, win_h, plan)) return false;
+        width = plan.w0; width1 = plan.w1; len = plan.step;
     } else {
-        shown = std::max(0.0f, shown - ImGui::GetIO().DeltaTime * 2.5f);
+        plan.pts = st.live.pts;
+        plan.nrm = st.live.nrm;
+        width = 0.0f;
+        for (float w : st.live.half_w) width += w;
+        width1 = width *= 2.0f / (float)st.live.half_w.size();   // Build takes the stroke's mean
+        across = std::max(1, input.retopo_rings);
+        len = width / (float)across / std::max(0.1f, input.retopo_density);
     }
-    if (path.size() > 512) path.erase(path.begin(), path.begin() + 256);
+    const std::vector<Vec3>& L = plan.pts;
+    if (L.size() < 2 || plan.nrm.size() != L.size()) return false;
+    std::vector<float> arc(L.size(), 0.0f);
+    for (size_t i = 1; i < L.size(); i++) arc[i] = arc[i - 1] + (L[i] - L[i - 1]).length();
+    const float total = arc.back();
+    if (width < 1e-9f || len < 1e-9f || total < 1e-9f) return false;
+    const int rows = std::max(1, std::min(200, (int)std::lround(total / len)));
+    auto at = [&](float d, Vec3& n) {
+        d = std::max(0.0f, std::min(total, d));
+        size_t i = 1;
+        while (i + 1 < L.size() && arc[i] < d) i++;
+        n = plan.nrm[i];
+        return L[i - 1] + (L[i] - L[i - 1]) * ((d - arc[i - 1]) / std::max(1e-9f, arc[i] - arc[i - 1]));
+    };
+    bool pos = false, neg = false;
+    for (const Vec3& p : L) { pos |= p.x > 1e-4f; neg |= p.x < -1e-4f; }
 
-    // A corner: out from the middle, then onto the surface seen there if that's near.
-    auto corner = [&](Vec3 at, ImVec2& s) {
-        float x, y, w2;
-        if (!cam.world_to_screen(at, win_w, win_h, x, y)) return false;
-        Vec3 q, qn;
-        if (cursor_surface(renderer, cam, win_w, win_h, x, y, q, qn, w2) && (q - at).length() < 0.35f * width) {
-            q = at + n * (q - at).dot(n);
-            if (!cam.world_to_screen(q, win_w, win_h, x, y)) return false;
-        }
-        s = ImVec2(x, y);
-        return true;
-    };
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
-    const int cr = blue ? 120 : 0, cg = blue ? 210 : 255, cb = blue ? 255 : 65;
-    // One row of quads, between two spokes.
-    auto row = [&](Vec3 a, Vec3 as, Vec3 b, Vec3 bs, float k, bool front) {
-        for (int j = 0; j < across; j++) {
-            const float u0 = width * ((float)j / (float)across - 0.5f), u1 = width * ((float)(j + 1) / (float)across - 0.5f);
-            ImVec2 c[4];
-            if (!corner(a + as * u0, c[0]) || !corner(b + bs * u0, c[1])
-                || !corner(b + bs * u1, c[2]) || !corner(a + as * u1, c[3])) continue;
-            dl->AddQuadFilled(c[0], c[1], c[2], c[3], IM_COL32(cr, cg, cb, (int)((front ? 46.0f : 30.0f) * k)));
-            dl->AddPolyline(c, 4, IM_COL32(5, 20, 12, (int)(170.0f * k)), ImDrawFlags_Closed, front ? 4.0f : 3.0f);
-            dl->AddPolyline(c, 4, IM_COL32(cr, cg, cb, (int)((front ? 255.0f : 190.0f) * k)), ImDrawFlags_Closed, front ? 2.0f : 1.25f);
-        }
-    };
-    const Vec3 side = n.cross(way).normalized();
-    const bool strip = st.drawing && !st.extruding && st.live.pts.size() >= 2;
-    if (strip) {
-        // The stroke so far, cut as Build cuts it: even pieces of about a quad.
-        const std::vector<Vec3>& L = st.live.pts;
-        std::vector<float> arc(L.size(), 0.0f);
-        for (size_t i = 1; i < L.size(); i++) arc[i] = arc[i - 1] + (L[i] - L[i - 1]).length();
-        const float total = arc.back();
-        const int rows = std::max(1, std::min(200, (int)std::lround(total / len)));
-        auto at = [&](float d, Vec3& nn) {
-            d = std::max(0.0f, std::min(total, d));
-            size_t i = 1;
-            while (i + 1 < L.size() && arc[i] < d) i++;
-            const float t = (d - arc[i - 1]) / std::max(1e-9f, arc[i] - arc[i - 1]);
-            nn = i < st.live.nrm.size() ? st.live.nrm[i] : n;
-            return L[i - 1] + (L[i] - L[i - 1]) * t;
-        };
-        Vec3 pa, sa;
+    std::vector<ImVec2> now(across + 1), last(across + 1);
+    std::vector<uint8_t> now_ok(across + 1), last_ok(across + 1);
+    for (int twin = 0; twin < (input.mirror_x && pos != neg ? 2 : 1); twin++) {
+        const float k = twin ? 0.4f : 1.0f;
         for (int i = 0; i <= rows; i++) {
             const float d = total * (float)i / (float)rows;
-            Vec3 nn, no;
-            const Vec3 c = at(d, nn), t = at(d + 0.5f * len, no) - at(d - 0.5f * len, no);
-            const Vec3 s = nn.cross(t).normalized();
-            if (i) row(pa, sa, c, s, 1.0f, i == rows);
-            pa = c;
-            sa = s;
-        }
-        return true;
-    }
-    if (docked) { p = dock + way * (0.5f * len); path.clear(); }
-    // Hovering: the trail, a few quads back along the way it came, then the quad itself.
-    if (shown > 0.0f && !st.extruding && !docked) {
-        constexpr int kTrail = 4;
-        Vec3 pb = p - way * (0.5f * len), sb = side;
-        float need = 0.5f * len + len, run = 0.0f;
-        int made = 0;
-        Vec3 last = p;
-        for (size_t i = path.size(); i-- > 0 && made < kTrail;) {
-            float seg = (path[i] - last).length();
-            while (seg > 1e-9f && run + seg >= need && made < kTrail) {
-                const Vec3 c = last + (path[i] - last) * ((need - run) / seg);
-                Vec3 s = n.cross(pb - c).normalized();
-                if (s.dot(sb) < 0.0f) break;   // doubled back on itself: the trail ends there
-                row(c, s, pb, sb, shown * (0.62f - 0.14f * (float)made), false);
-                pb = c;
-                sb = s;
-                made++;
-                need += len;
+            const float w = width + (width1 - width) * d / total;
+            Vec3 n, no;
+            Vec3 c = at(d, n);
+            Vec3 s = n.cross(at(d + 0.5f * len, no) - at(d - 0.5f * len, no)).normalized();
+            if (twin) { c.x = -c.x; n.x = -n.x; s.x = -s.x; }
+            const Vec3 to_eye = cam.perspective ? cam.get_position() - c : cam.get_view_direction() * -1.0f;
+            for (int j = 0; j <= across; j++) {
+                // Out from the middle, then onto the surface seen there if that's near.
+                const Vec3 p = c + s * (w * ((float)j / (float)across - 0.5f));
+                float x, y, wpp;
+                bool ok = n.dot(to_eye) > 0.0f && cam.world_to_screen(p, win_w, win_h, x, y);
+                Vec3 q, qn;
+                if (ok && cursor_surface(renderer, cam, win_w, win_h, x, y, q, qn, wpp) && (q - p).length() < 0.35f * w)
+                    ok = cam.world_to_screen(p + n * (q - p).dot(n), win_w, win_h, x, y);
+                now_ok[j] = ok;
+                if (ok) now[j] = ImVec2(x, y);
             }
-            run += seg;
-            last = path[i];
+            for (int j = 0; i && j < across; j++) {
+                if (!now_ok[j] || !now_ok[j + 1] || !last_ok[j] || !last_ok[j + 1]) continue;
+                const ImVec2 q[4] = {last[j], now[j], now[j + 1], last[j + 1]};
+                dl->AddQuadFilled(q[0], q[1], q[2], q[3], IM_COL32(0, 255, 65, (int)(40.0f * k)));
+                dl->AddPolyline(q, 4, IM_COL32(5, 20, 12, (int)(170.0f * k)), ImDrawFlags_Closed, 3.5f);
+                dl->AddPolyline(q, 4, IM_COL32(0, 255, 65, (int)(230.0f * k)), ImDrawFlags_Closed, 1.5f);
+            }
+            now.swap(last);
+            now_ok.swap(last_ok);
         }
-    }
-    row(p - way * (0.5f * len), side, p + way * (0.5f * len), side, 1.0f, true);
-    // An arrowhead's worth of heading: which way is along.
-    ImVec2 a, b, c;
-    if (corner(p + way * (0.32f * len), a) && corner(p + way * (0.14f * len) + side * (0.10f * width), b)
-        && corner(p + way * (0.14f * len) - side * (0.10f * width), c)) {
-        const ImVec2 t[3] = {b, a, c};
-        dl->AddPolyline(t, 3, IM_COL32(cr, cg, cb, 230), 0, 2.0f);
     }
     return true;
 }
@@ -1806,8 +1642,6 @@ void draw_retopo_cursor(Renderer& renderer, const Camera& camera, const InputSta
         }
         return;
     }
-    if (input.retopo_tool == InputState::RetopoTool::DRAW && !input.is_smooth_active() && input.on_model
-        && draw_quad_cursor(renderer, camera, input, retopo, cursor_x, cursor_y, win_w, win_h)) return;
     // Their dot faces the screen, even all round: tipped with the surface, a 6 px ring's
     // thick front swung about with every pixel's normal (and a pen's hover jitter), so
     // it flickered between a dot, a sliver and a blob. It says nothing about the surface.
@@ -1833,6 +1667,7 @@ void draw_retopo_ui(InputState& input, RetopoState& retopo, UvMeshRow* uv_rows, 
     if (retopo.rev != audited_rev) { audited_rev = retopo.rev; retopo_audit(retopo); }
     uint32_t act_id = 0;
     for (int i = 0; i < uv_n; i++) if (uv_rows[i].active) act_id = uv_rows[i].id;
+    retopo.live_squares = draw_live_strip(renderer, camera, input, retopo, win_w, win_h);
     draw_retopo_overlay(retopo, renderer, camera, win_w, win_h,
                         !cam_moving && !screen_buffers_dirty, input.mirror_x, input.uv_on(), act_id);
     // Viewfinder brackets: UV mode marks every mesh the square shows (outline too); retopo
