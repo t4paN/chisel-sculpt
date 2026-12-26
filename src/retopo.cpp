@@ -7231,11 +7231,12 @@ const char* retopo_symmetrize(RetopoState& st, const Mesh& m, int keep, int& fac
 }
 
 void retopo_load(RetopoState& st, RetopoSnapshot&& s) {
-    const bool show_result = st.show_result, show_strokes = st.show_strokes;
+    const bool show_result = st.show_result, show_strokes = st.show_strokes, mouth_tint = st.mouth_tint;
     const uint64_t rev = st.rev + 1;
     st = RetopoState{};
     st.show_result = show_result;
     st.show_strokes = show_strokes;
+    st.mouth_tint = mouth_tint;
     st.rev = rev;
     st.strokes = std::move(s.strokes);
     st.result = std::move(s.result);

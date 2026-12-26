@@ -241,6 +241,7 @@ struct RetopoState {
     bool wand_keep_shown = false;   // opened by a spine: closing it keeps what's shown
     bool show_result = true;
     bool show_strokes = true;
+    bool mouth_tint = true;         // the mouth in violet; off = it looks like the rest, but for while it's worked on
     // Where the last press of any retopo tool landed on the sculpt: F frames the piece
     // nearest it (the island being worked on, not its mirror twin).
     Vec3 work_pos;

@@ -3335,6 +3335,7 @@ void draw_retopo_overlay(const RetopoState& st, Renderer& renderer, const Camera
             }
         }
     }
+    const bool violet = st.mouth_tint || st.mouth_open != ~0u;   // the mouth in its own colour (the dock's Mouth tint)
     // Holes (outlines that aren't a piece's outer edge): a wash over the gap, green when
     // its count of sides is even (Fill makes it quads), amber when odd, rim drawn the same.
     // Only when the whole rim is in view: a half-seen rim would fill the wrong shape.
@@ -3358,7 +3359,7 @@ void draw_retopo_overlay(const RetopoState& st, Renderer& renderer, const Camera
                 lit |= v == st.mouth_hover || v == st.mouth_open;
                 poly.push_back(at[v]);
             }
-            if (ok && seen * 2 >= L.size())
+            if (ok && (violet || lit) && seen * 2 >= L.size())
                 dl->AddConcavePolyFilled(poly.data(), (int)poly.size(), IM_COL32(190, 105, 255, lit ? 120 : 60));
         }
         for (uint32_t r = 0; r < rm.rim_count(); r++) {
@@ -3404,19 +3405,27 @@ void draw_retopo_overlay(const RetopoState& st, Renderer& renderer, const Camera
             else renderer.overlay_line(pa, pb, on ? sel_col : lite, on ? 2.0f : 1.5f, pull, false);
         }
     // The inside of a mouth: a pocket behind the lips, violet. The sculpt mostly hides it, so
-    // that part shows through dim, brighter while the mouth is open in its panel.
+    // that part shows through dim, brighter while the mouth is open in its panel. Without the
+    // tint, in the wire's own colours.
     if (const MouthPocket& in = retopo_mouth_pocket(rm); !baked && !in.quads.empty() && !st.hidden(rm.v_owner[in.sheet.id[0]])) {
         const bool open = st.mouth_open != ~0u;
         for (size_t q = 0; q < in.quads.size(); q += 4) {
             const Vec3 &a = in.v[in.quads[q]], &b = in.v[in.quads[q + 1]], &c = in.v[in.quads[q + 2]], &d = in.v[in.quads[q + 3]];
-            renderer.overlay_tri(a, b, c, IM_COL32(190, 105, 255, 40), 0.0f);
-            renderer.overlay_tri(a, c, d, IM_COL32(190, 105, 255, 40), 0.0f);
+            const ImU32 fill = violet ? IM_COL32(190, 105, 255, 40) : IM_COL32(205, 245, 255, 36);
+            renderer.overlay_tri(a, b, c, fill, 0.0f);
+            renderer.overlay_tri(a, c, d, fill, 0.0f);
         }
-        for (size_t e = 0; e < in.edges.size(); e += 2) {
+        for (int layer = violet ? 2 : 0; layer < 3; layer++) for (size_t e = 0; e < in.edges.size(); e += 2) {
             const uint32_t i = in.edges[e], j = in.edges[e + 1];
             if (in.sheet.id[i] != ~0u && in.sheet.id[j] != ~0u) continue;   // the lips' own
             if (cam.perspective && ((in.v[i] - cam.get_position()).dot(cam.get_view_direction()) <= 0.0f
                                     || (in.v[j] - cam.get_position()).dot(cam.get_view_direction()) <= 0.0f)) continue;   // behind the eye
+            if (!violet) {
+                if (layer == 0)      renderer.overlay_line(in.v[i], in.v[j], IM_COL32(70, 110, 130, 150), 1.0f, 0.0f, true);
+                else if (layer == 1) renderer.overlay_line(in.v[i], in.v[j], dark, 3.0f, 0.0f, false);
+                else                 renderer.overlay_line(in.v[i], in.v[j], lite, 1.5f, 0.0f, false);
+                continue;
+            }
             renderer.overlay_line(in.v[i], in.v[j], IM_COL32(190, 105, 255, open ? 170 : 70), 1.0f, 0.0f, true);
             renderer.overlay_line(in.v[i], in.v[j], IM_COL32(215, 160, 255, 255), 1.5f, 0.0f, false);
         }
@@ -3435,15 +3444,21 @@ void draw_retopo_overlay(const RetopoState& st, Renderer& renderer, const Camera
     if (!baked || st.seam_painting) {
         static std::vector<uint32_t> seams;
         retopo_seam_edges(rm, seams);
+        static std::vector<uint32_t> lips;
+        retopo_mouth_edges(rm, lips);
+        static std::vector<uint64_t> plain;   // the mouth's own seam without the tint: no red either, but in UV mode
+        plain.clear();
+        for (size_t e = 0; e + 1 < lips.size() && !violet && !uv; e += 2)
+            plain.push_back(((uint64_t)std::min(lips[e], lips[e + 1]) << 32) | std::max(lips[e], lips[e + 1]));
+        std::sort(plain.begin(), plain.end());
         for (size_t e = 0; e + 1 < seams.size(); e += 2) {
             const uint32_t a = seams[e], b = seams[e + 1];
+            if (std::binary_search(plain.begin(), plain.end(), ((uint64_t)std::min(a, b) << 32) | std::max(a, b))) continue;
             if (!fac[a] || !fac[b] || st.hidden(rm.v_owner[a])) continue;
             marked(a, b, IM_COL32(30, 0, 0, 220), IM_COL32(255, 50, 40, 255), IM_COL32(220, 40, 30, 150));
         }
         // The mouth seam: violet over its red.
-        static std::vector<uint32_t> lips;
-        retopo_mouth_edges(rm, lips);
-        for (size_t e = 0; e + 1 < lips.size(); e += 2) {
+        for (size_t e = 0; e + 1 < lips.size() && violet; e += 2) {
             const uint32_t a = lips[e], b = lips[e + 1];
             if (!fac[a] || !fac[b] || st.hidden(rm.v_owner[a])) continue;
             marked(a, b, IM_COL32(24, 0, 40, 230), IM_COL32(190, 105, 255, 255), IM_COL32(165, 90, 225, 170));

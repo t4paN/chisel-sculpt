@@ -5510,6 +5510,16 @@ void draw_retopo_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int n
     if (ImGui::IsItemHovered())
         tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Left,
                 st.built ? "Keep one half, rebuild the other as its mirror image" : "Build first", nullptr);
+    if (!st.result.mouth.empty()) {   // beside Symmetrize while it clears the Export button, else a row of its own
+        ImGui::SameLine(0.0f, 4.0f);
+        if (ImGui::GetCursorPosX() + text_size(UiFont::Sans, 13.0f, "Mouth tint").x + 24.0f > x0 + w - kExportBtn * g_k - 4.0f)
+            ImGui::NewLine();
+        if (chip("Mouth tint", st.mouth_tint, bh)) st.mouth_tint = !st.mouth_tint;
+        if (ImGui::IsItemHovered())
+            tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Left,
+                    st.mouth_tint ? "Take the violet off the mouth: just its quads, like the rest. It's back while you work on the mouth"
+                                  : "Show the mouth in violet", nullptr);
+    }
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 8.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 6.0f));
     if (ImGui::BeginPopup("##retopoSym", ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings)) {

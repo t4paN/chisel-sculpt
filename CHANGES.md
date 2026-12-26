@@ -2,6 +2,10 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-26 — Retopo: the mouth's violet can go off
+- Mouth tint, in the retopo dock once there's a mouth: off, the mouth's inside and its seam look like the rest of the low-poly. The violet is back while the mouth is open in its flat view, and its opening still lights up under the Wand.
+- The seam is still a UV seam, and UV mode shows it red.
+
 ## 2026-12-26 — Retopo: the Wand fills a hole with flow
 - New first option in the Wand's list, Flow: the sculpt inside the hole laid as quads that follow your loop and the shape, with poles only where they're needed. Your own points never move.
 - A simple four-cornered hole comes out as a plain grid. A deep pocket, like an eye socket, is closed straight across instead of lined.
