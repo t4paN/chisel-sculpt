@@ -5681,11 +5681,11 @@ void reflect_new_faces(RetopoState& st, uint32_t first_v, uint32_t first_face, u
                        std::vector<uint32_t>& touched, bool shared_seam = false);
 
 // Flow (retopo_flow.cpp) over rim R, its new points snapped onto the sculpt; with mirror, the twin hole gets the same
-// reflected. False = nothing done: an odd rim, one across x = 0 with mirror on, or no clean fill.
+// reflected. False = nothing done: a rim across x = 0 with mirror on, or no clean fill.
 bool flow_fill(RetopoState& st, const Mesh& m, const std::vector<uint32_t>& R, bool mirror, bool& across) {
     RetopoMesh& rm = st.result;
     const int N = (int)R.size();
-    if (!retopo_flow_fn || N % 2) return false;
+    if (!retopo_flow_fn) return false;
     bool twin = mirror && rm.mirror.size() == rm.v.size();
     for (int k = 0; k < N && mirror; k++) {
         const uint32_t v = R[k], w = twin ? rm.mirror[v] : ~0u;
@@ -5751,11 +5751,17 @@ bool flow_fill(RetopoState& st, const Mesh& m, const std::vector<uint32_t>& R, b
         rm.v_owner.push_back(owner);
         if (pairs) rm.mirror.push_back(~0u);
     }
+    auto id = [&](uint32_t g) { return g < (uint32_t)N ? D[g] : v0 + g - (uint32_t)N; };
     for (size_t i = 0; i < fl.quads.size(); i += 4) {
         uint32_t q[4];
-        for (int k = 0; k < 4; k++) q[k] = fl.quads[i + k] < (uint32_t)N ? D[fl.quads[i + k]] : v0 + fl.quads[i + k] - (uint32_t)N;
+        for (int k = 0; k < 4; k++) q[k] = id(fl.quads[i + k]);
         if (!out_wound) std::reverse(q, q + 4);
         rm.add_face(q, 4, owner);
+    }
+    for (size_t i = 0; i < fl.tris.size(); i += 3) {
+        uint32_t q[3] = {id(fl.tris[i]), id(fl.tris[i + 1]), id(fl.tris[i + 2])};
+        if (!out_wound) std::reverse(q, q + 3);
+        rm.add_face(q, 3, owner);
     }
     std::vector<uint32_t> touched;
     for (uint32_t v : R) touched.push_back(rm.v_owner[v]);

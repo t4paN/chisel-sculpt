@@ -6,7 +6,8 @@
 //   2. that piece coarsened to about the loop's spacing (the lay meets a border at the border's own size);
 //   3. the lay. On the GPU stages (native GL) the piece is traced along a direction field that follows the loop and
 //      the shape, poles only where they're needed; without them it is one grid behind a ring of quads.
-// Never a guess: anything that doesn't come out as a clean all-quad disc on the same loop is no fill at all.
+// An odd loop can't be all quads: it gets one triangle, touching the loop.
+// Never a guess: anything that doesn't come out clean on the same loop is no fill at all.
 #include "retopo.h"
 #include "mesh.h"
 #include "patch_layout.h"
@@ -465,16 +466,97 @@ float badness(const RetopoFlow& f, uint32_t N, float wanted) {
         const double as = std::log((l[0] + l[2]) / (l[1] + l[3]));
         sum += worst * worst + 0.5 * as * as + (bent ? 5.0 : 0.0);
     }
+    for (size_t i = 0; i < f.tris.size(); i += 3) {
+        const uint32_t* q = &f.tris[i];
+        double worst = 0;
+        for (int k = 0; k < 3; k++) {
+            const Vec3 a = (f.v[q[(k + 1) % 3]] - f.v[q[k]]).normalized(), b = (f.v[q[(k + 2) % 3]] - f.v[q[k]]).normalized();
+            worst = std::max(worst, std::fabs((double)a.dot(b) - 0.5));   // cos: 0.5 at 60 degrees
+            val[q[k]]++;
+        }
+        const Vec3 n = (f.v[q[1]] - f.v[q[0]]).cross(f.v[q[2]] - f.v[q[0]]);
+        sum += 2.0 * worst * worst + (n.dot(vn[q[0]] + vn[q[1]] + vn[q[2]]) <= 0.0f ? 5.0 : 0.0);
+    }
     int poles = 0;
     for (size_t i = N; i < f.v.size(); i++) poles += val[i] != 4;
     const double over = std::max(0.0, std::log((double)nq / std::max(1.0f, wanted)));
     return (float)(sum / (double)std::max<size_t>(1, nq) + 0.5 * poles / std::sqrt((double)std::max<size_t>(1, nq)) * 0.3 + 0.15 * over);
 }
 
+// The piece with one more border point, halfway along its side k -> k + 1: the border is 0 .. N in order again.
+Piece with_point(const Piece& p, uint32_t N, uint32_t k) {
+    Piece o;
+    const uint32_t l = (k + 1) % N, M = k + 1;
+    auto id = [&](uint32_t g) { return g <= k ? g : g + 1; };
+    o.v.assign(p.v.begin(), p.v.begin() + M);
+    o.v.push_back((p.v[k] + p.v[l]) * 0.5f);
+    o.v.insert(o.v.end(), p.v.begin() + M, p.v.end());
+    for (size_t i = 0; i < p.t.size(); i += 3) {
+        const uint32_t* c = &p.t[i];
+        int at = -1;
+        for (int j = 0; j < 3; j++) if (c[j] == k && c[(j + 1) % 3] == l) at = j;
+        if (at < 0) { for (int j = 0; j < 3; j++) o.t.push_back(id(c[j])); continue; }
+        const uint32_t far = id(c[(at + 2) % 3]);
+        for (uint32_t x : {id(k), M, far, M, id(l), far}) o.t.push_back(x);
+    }
+    return o;
+}
+
+// The fill without its border point m again, slid into its neighbour on the border (`into`): the quad between them
+// becomes a triangle, the others on it stay quads, and the points round it settle. False = it would break something.
+bool without_point(const RetopoFlow& f, uint32_t N1, uint32_t m, uint32_t into, RetopoFlow& o) {
+    auto id = [&](uint32_t g) { if (g == m) g = into; return g < m ? g : g - 1; };
+    o = RetopoFlow{};
+    for (uint32_t i = 0; i < f.v.size(); i++) if (i != m) o.v.push_back(f.v[i]);
+    for (size_t i = 0; i < f.quads.size(); i += 4) {
+        uint32_t q[4];
+        for (int k = 0; k < 4; k++) q[k] = id(f.quads[i + k]);
+        if (q[0] == q[2] || q[1] == q[3]) return false;
+        int twice = -1;
+        for (int k = 0; k < 4; k++) if (q[k] == q[(k + 1) % 4]) twice = k;
+        if (twice < 0) { o.quads.insert(o.quads.end(), q, q + 4); continue; }
+        for (int k = 1; k < 4; k++) o.tris.push_back(q[(twice + k) % 4]);
+    }
+    if (o.tris.size() != 3) return false;
+    const uint32_t N = N1 - 1;
+    std::vector<std::vector<uint32_t>> nb(o.v.size());
+    std::vector<Vec3> n(o.v.size(), Vec3(0, 0, 0));
+    std::unordered_set<uint64_t> once;
+    bool ok = true;
+    auto face = [&](const uint32_t* q, int k) {
+        const Vec3 c = (o.v[q[2]] - o.v[q[0]]).cross(o.v[q[k - 1]] - o.v[q[1]]);
+        for (int j = 0; j < k; j++) {
+            const uint32_t a = q[j], b = q[(j + 1) % k];
+            ok &= once.insert(dkey(a, b)).second;
+            nb[a].push_back(b); nb[b].push_back(a);
+            n[a] = n[a] + (k == 3 ? (o.v[q[1]] - o.v[q[0]]).cross(o.v[q[2]] - o.v[q[0]]) : c);
+        }
+    };
+    for (size_t i = 0; i < o.quads.size(); i += 4) face(&o.quads[i], 4);
+    face(&o.tris[0], 3);
+    if (!ok) return false;
+    // Two rings round the triangle even out along the surface; the loop holds.
+    std::vector<uint32_t> near(o.tris.begin(), o.tris.end());
+    for (int ring = 0; ring < 2; ring++)
+        for (size_t i = 0, e = near.size(); i < e; i++) near.insert(near.end(), nb[near[i]].begin(), nb[near[i]].end());
+    std::sort(near.begin(), near.end());
+    near.erase(std::unique(near.begin(), near.end()), near.end());
+    for (int pass = 0; pass < 6; pass++)
+        for (uint32_t v : near) {
+            if (v < N) continue;
+            Vec3 c(0, 0, 0);
+            for (uint32_t w : nb[v]) c = c + o.v[w];
+            Vec3 d = c * (1.0f / (float)nb[v].size()) - o.v[v];
+            const Vec3 nn = n[v].normalized();
+            o.v[v] = o.v[v] + (d - nn * d.dot(nn)) * 0.5f;
+        }
+    return true;
+}
+
 bool flow(const Mesh& m, const std::vector<Vec3>& rim, bool gpu, RetopoFlow& out) {
     const auto t0 = std::chrono::steady_clock::now();
     const uint32_t N = (uint32_t)rim.size();
-    if (N < 6 || N % 2) return false;
+    if (N < 5) return false;
     Vec3 cen(0, 0, 0);
     float h = 0.0f, rad = 0.0f;
     for (uint32_t k = 0; k < N; k++) { cen = cen + rim[k]; h += (rim[(k + 1) % N] - rim[k]).length(); }
@@ -525,37 +607,63 @@ bool flow(const Mesh& m, const std::vector<Vec3>& rim, bool gpu, RetopoFlow& out
     const uint32_t cut = p.tris();
     out.across = !why && deep > kRetopoFlowDeep;
     if (out.across) p = skin;
-    // Laid each way, the best kept: traced (or a grid in a ring), and one plain grid from corner to corner.
+    // Laid each way, the best kept: traced (or a grid in a ring), and one plain grid from corner to corner. An odd
+    // loop is laid with one more point, halfway along one of its two longest sides, which then goes again: that
+    // leaves one triangle, touching the loop.
     std::string note;
     if (!why) {
-        coarsen(p, N, kRetopoFlowDetail * h);
         const float wanted = area_of(p) / (h * h);
         float best = 1e30f;
         const bool is_across = out.across;
         const char* last = nullptr;
-        for (bool ring : {true, false}) {
-            RetopoFlow f;
-            std::string nt;
-            last = lay(p, N, h, gpu && ring, ring, f, nt);
-            const float b = last ? 1e30f : badness(f, N, wanted);
-            std::printf("[retopo] flow: %s: %s, %zu quads for %.0f wanted, badness %.2f\n", ring ? "traced / ring" : "plain grid",
-                        last ? last : nt.c_str(), f.quads.size() / 4, wanted, last ? 0.0f : b);
-            // the plain grid is much like the menu's own: only when it's clearly better
-            if (last || b * (ring ? 1.0f : 1.4f) >= best) {
-                if (note.empty()) note = nt;
-                continue;
+        std::vector<uint32_t> sides{0};
+        if (N % 2) {
+            sides.resize(N);
+            for (uint32_t k = 0; k < N; k++) sides[k] = k;
+            auto len = [&](uint32_t k) { return (rim[(k + 1) % N] - rim[k]).length(); };
+            std::stable_sort(sides.begin(), sides.end(), [&](uint32_t a, uint32_t b) { return len(a) > len(b); });
+            sides.resize(2);
+        }
+        for (uint32_t side : sides) {
+            Piece q = N % 2 ? with_point(p, N, side) : p;
+            const uint32_t Q = N + N % 2;
+            coarsen(q, Q, kRetopoFlowDetail * h);
+            for (bool ring : {true, false}) {
+                RetopoFlow f;
+                std::string nt;
+                last = lay(q, Q, h, gpu && ring, ring, f, nt);
+                float b = 1e30f;
+                if (!last && N % 2) {   // into the point at either end of its side
+                    RetopoFlow keep;
+                    for (uint32_t into : {side, (side + 2) % Q}) {
+                        RetopoFlow g;
+                        if (!without_point(f, Q, side + 1, into, g)) continue;
+                        const float c = badness(g, N, wanted);
+                        if (c < b) { b = c; keep = std::move(g); }
+                    }
+                    f = std::move(keep);
+                    if (b >= 1e30f) last = "no single triangle takes the odd side";
+                } else if (!last) b = badness(f, N, wanted);
+                std::printf("[retopo] flow: %s: %s, %zu quads and %zu tri for %.0f wanted, badness %.2f\n", ring ? "traced / ring" : "plain grid",
+                            last ? last : nt.c_str(), f.quads.size() / 4, f.tris.size() / 3, wanted, last ? 0.0f : b);
+                // an even loop's plain grid is much like the menu's own: only when it's clearly better
+                if (!last && !ring && N % 2 == 0) b *= 1.4f;
+                if (last || b >= best) {
+                    if (note.empty()) note = nt;
+                    continue;
+                }
+                best = b;
+                note = nt;
+                out = std::move(f);
             }
-            best = b;
-            note = nt;
-            out = std::move(f);
         }
         out.across = is_across;
-        if (best >= 1e30f) why = last;
+        why = best >= 1e30f ? last : nullptr;
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (why) std::printf("[retopo] flow: no fill for the rim of %u sides: %s%s%s (%.0f ms)\n", N, why, note.empty() ? "" : ": ", note.c_str(), ms);
-    else std::printf("[retopo] flow: rim of %u sides, %u sculpt triangles inside (%.1fx the opening%s), laid on %u -> %zu quads, %s (%.0f ms)\n",
-                     N, cut, deep, out.across ? ": straight across" : "", p.tris(), out.quads.size() / 4, note.c_str(), ms);
+    else std::printf("[retopo] flow: rim of %u sides, %u sculpt triangles inside (%.1fx the opening%s) -> %zu quads, %zu tri, %s (%.0f ms)\n",
+                     N, cut, deep, out.across ? ": straight across" : "", out.quads.size() / 4, out.tris.size() / 3, note.c_str(), ms);
     return !why;
 }
 }  // namespace

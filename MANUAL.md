@@ -523,9 +523,9 @@ closes with a quad. Starting on a picked loop **extrudes** it as far as the line
 go on another island, bridges to it. Letting go close to an edge counts as landing on it.
 
 **Wand (Q).** Click a hole: every way to fill it is listed, hovering one shows it on the
-model, a click keeps it. **Flow** comes first when the hole has an even count: quads that
-follow your loop and the sculpt's shape, poles where they're needed (a deep pocket is closed
-straight across). Below it, the grids. Drag a lasso: cleanup inside it (near-miss vertices weld,
+model, a click keeps it. **Flow** comes first: quads that follow your loop
+and the sculpt's shape, poles where they're needed (a deep pocket is closed straight across),
+and one triangle when the hole's count is odd. Below it, the grids, for even holes. Drag a lasso: cleanup inside it (near-miss vertices weld,
 slivers and second copies go, tiny holes close). A lasso round **bare sculpt** (no retopo
 inside) fills it with a new island of quads, a ring along the outline and a grid inside;
 the **wheel** makes it denser or sparser until the next click. With mirror on, the twin

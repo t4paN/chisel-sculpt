@@ -2,6 +2,9 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-26 — Retopo: Flow fills odd holes too
+- A hole with an odd count of sides gets Flow as well: quads, and one triangle touching your loop. The loop itself stays as you made it.
+
 ## 2026-12-26 — Retopo: the mouth's violet can go off
 - Mouth tint, in the retopo dock once there's a mouth: off, the mouth's inside and its seam look like the rest of the low-poly. The violet is back while the mouth is open in its flat view, and its opening still lights up under the Wand.
 - The seam is still a UV seam, and UV mode shows it red.
