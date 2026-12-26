@@ -69,6 +69,10 @@ struct RetopoMesh {
     // makes them plain edges again. It may hold edges that are already seams (picked to
     // weld); a click off the model drops it.
     std::vector<uint32_t> marks;
+    // Mouth seam: the loop between the outer lips and the inside of the mouth, the same layout.
+    // Its edges are UV seams too, for as long as they're in here. Two of its vertices only weld
+    // if an edge of it joins them: along the lip, never the top lip to the bottom one.
+    std::vector<uint32_t> mouth;
     // For Smooth: edge neighbours (CSR), and for a border vertex its two border
     // neighbours (pinned = a corner, or not a simple border: it never moves).
     std::vector<uint32_t> nb_off, nb;
@@ -82,7 +86,7 @@ struct RetopoMesh {
     uint32_t rim_count() const { return (uint32_t)rim_hole.size(); }
     void clear() {
         v.clear(); n.clear(); faces.clear(); face_off.assign(1, 0); edges.clear(); edge_owner.clear();
-        v_owner.clear(); face_owner.clear(); mirror.clear(); mask.clear(); seams.clear(); marks.clear();
+        v_owner.clear(); face_owner.clear(); mirror.clear(); mask.clear(); seams.clear(); marks.clear(); mouth.clear();
         nb_off.clear(); nb.clear(); border_nb.clear(); pinned.clear();
         rim_off.assign(1, 0); rim.clear(); rim_hole.clear();
     }
@@ -237,6 +241,10 @@ struct RetopoState {
         bool closed = false;
     } clip;
     bool has_clip() const { return !clip.v.empty(); }
+    // The edges the right-click menu's mouth seam row works on: the pick, else the mouth seam
+    // under the pointer; and whether they're one already (the row then takes it off).
+    std::vector<uint32_t> menu_edges;
+    bool menu_mouth = false;
     uint32_t clip_face = ~0u;         // the face a wand right-click landed on (Copy takes its piece)
     // The paste target: a wand lasso let go on bare sculpt while something's copied,
     // measured at release. Its outline draws only while the view is where it was drawn
@@ -700,6 +708,14 @@ int retopo_seam_mark_edges(RetopoState& st, const std::vector<uint32_t>& edges, 
 // overlay draws. retopo_mark_edges: the same for the marks.
 void retopo_seam_edges(const RetopoMesh& rm, std::vector<uint32_t>& out);
 void retopo_mark_edges(const RetopoMesh& rm, std::vector<uint32_t>& out);
+void retopo_mouth_edges(const RetopoMesh& rm, std::vector<uint32_t>& out);
+// Edges (2 ids each) into the mouth seam and the UV seams, or out of both. One undo step.
+// Returns how many changed.
+int retopo_mouth_seam(RetopoState& st, const std::vector<uint32_t>& edges, bool on);
+// Whether every one of them is mouth seam already.
+bool retopo_is_mouth(const RetopoMesh& rm, const std::vector<uint32_t>& edges);
+// The mouth seam under screen point (x, y), every edge joined to that one. Empty = none there.
+std::vector<uint32_t> retopo_mouth_at(const RetopoState& st, const Camera& cam, int win_w, int win_h, float x, float y);
 // Cut (C): every marked edge becomes a seam; Weld (W): every marked seam a plain edge
 // again. The marks go either way (one undo step). Return how many edges changed, -1 = no
 // marks.

@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-26 — Retopo: mouth seam
+- Pick a loop, right-click, Make mouth seam: it turns violet and becomes a UV seam. Right-click it again to remove it.
+- The top lip never welds to the bottom one there. Grab still joins a point to the next one along the lip.
+- Seams follow through cuts, welds and erased points. They used to break there.
+
 ## 2026-12-26 — Retopo: the eraser leaves no stray points
 - Erasing an edge also takes out its ends when nothing else meets there, on a curve too. They used to stay unless the line was nearly straight.
 

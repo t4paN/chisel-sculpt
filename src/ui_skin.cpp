@@ -5567,13 +5567,28 @@ void draw_retopo_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int n
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 6.0f));
     if (ImGui::BeginPopup("##retopoMenu", ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings)) {
         window_panel(12.0f);
+        const bool loop = st.built && !st.menu_edges.empty();
+        if (loop) {
+            if (chip(st.menu_mouth ? "Remove mouth seam" : "Make mouth seam", false, bh)) {
+                const int n = retopo_mouth_seam(st, st.menu_edges, !st.menu_mouth);
+                std::snprintf(input.notification, sizeof(input.notification),
+                              st.menu_mouth ? "Mouth seam off: %d edges" : "Mouth seam: %d edges, a UV seam too", n);
+                input.notification_timer = 2.0f;
+                st.menu_edges.clear();
+                ImGui::CloseCurrentPopup();
+            }
+            if (ImGui::IsItemHovered())
+                tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Left,
+                        st.menu_mouth ? "Plain edges again, and no UV seam"
+                                      : "Where the lips meet the inside of the mouth: a UV seam, and the top lip never welds to the bottom one", nullptr);
+        }
         if (const RetopoStroke* k = st.first_selected()) {
             label_item(UiFont::SansSemibold, 13.0f, k->closed ? donut_col : strip_col, k->name.c_str(), 0.0f, 20.0f);
             retopo_sliders(input, st, sh, sgap, 150.0f, TipSide::Below);
             if (chip("Delete strip", false, bh)) { st.delete_selected(); ImGui::CloseCurrentPopup(); }
         } else if (st.built && st.clip_face < st.result.face_count()) {
             delete_piece_chip();
-        } else {
+        } else if (!loop) {
             ImGui::CloseCurrentPopup();   // it went away
         }
         ImGui::EndPopup();

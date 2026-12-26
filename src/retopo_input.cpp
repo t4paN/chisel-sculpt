@@ -955,7 +955,8 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
         }
     }
     // Right-click on the quads: a menu. The strip just drawn has its sliders there, anything
-    // else can only go, with all it's joined to.
+    // else can go, with all it's joined to. With a loop picked, wherever the click lands, or on
+    // a mouth seam: make it one, or take it off.
     if (retopo_on && input.mouse2_just_released && !imgui_wants_mouse
         && !input.zoom_modifier_held()
         && std::hypot((float)input.mouse_x - input.mouse2_press_x,
@@ -969,9 +970,12 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
                                           input.mouse2_press_y, wand ? kRetopoDrawSnapPx : 0.0f);
         if (wand) {
             input.retopo_clip_menu_request = true;
-        } else if (s) {
-            retopo.select_only(s->frozen ? 0 : id);
-            input.retopo_menu_request = true;
+        } else {
+            retopo.menu_edges = !retopo.loop_edges.empty() ? retopo.loop_edges
+                              : retopo_mouth_at(retopo, camera, win_w, win_h, input.mouse2_press_x, input.mouse2_press_y);
+            retopo.menu_mouth = retopo_is_mouth(retopo.result, retopo.menu_edges);
+            if (s) retopo.select_only(s->frozen ? 0 : id);
+            input.retopo_menu_request = s || !retopo.menu_edges.empty();
         }
     }
     // Ctrl+Z / Ctrl+Shift+Z walk the stroke list here, never the sculpt's

@@ -3398,6 +3398,14 @@ void draw_retopo_overlay(const RetopoState& st, Renderer& renderer, const Camera
             if (!fac[a] || !fac[b] || st.hidden(rm.v_owner[a])) continue;
             marked(a, b, IM_COL32(30, 0, 0, 220), IM_COL32(255, 50, 40, 255), IM_COL32(220, 40, 30, 150));
         }
+        // The mouth seam: violet over its red.
+        static std::vector<uint32_t> lips;
+        retopo_mouth_edges(rm, lips);
+        for (size_t e = 0; e + 1 < lips.size(); e += 2) {
+            const uint32_t a = lips[e], b = lips[e + 1];
+            if (!fac[a] || !fac[b] || st.hidden(rm.v_owner[a])) continue;
+            marked(a, b, IM_COL32(24, 0, 40, 230), IM_COL32(190, 105, 255, 255), IM_COL32(165, 90, 225, 170));
+        }
         // Marked: chalk, pale yellow over the seams. A marked seam keeps a red rim, so a
         // selection about to be welded reads apart from one about to be cut.
         static std::vector<uint32_t> marks;

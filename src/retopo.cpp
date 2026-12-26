@@ -59,7 +59,7 @@ bool RetopoState::finish_live(int rings, float density) {
 size_t RetopoSnapshot::bytes() const {
     size_t b = result.v.size() * (2 * sizeof(Vec3) + 3 * sizeof(uint32_t) + 3)
              + (result.faces.size() + result.face_off.size()) * sizeof(uint32_t) * 2
-             + result.edges.size() * sizeof(uint32_t) * 3 + (result.seams.size() + result.marks.size()) * sizeof(uint32_t);
+             + result.edges.size() * sizeof(uint32_t) * 3 + (result.seams.size() + result.marks.size() + result.mouth.size()) * sizeof(uint32_t);
     for (const RetopoStroke& k : strokes) b += k.pts.size() * (2 * sizeof(Vec3) + sizeof(float)) + 128;
     b += uv.uv.size() * sizeof(float) + uv.face_chart.size() * sizeof(uint32_t);
     return b;
@@ -163,7 +163,7 @@ void RetopoState::end_edit() {
     has_pending = false;
     const RetopoMesh& a = pending.result;
     const bool same = a.faces == result.faces && a.face_off == result.face_off && a.v.size() == result.v.size()
-                   && a.mask == result.mask && a.seams == result.seams && a.marks == result.marks
+                   && a.mask == result.mask && a.seams == result.seams && a.marks == result.marks && a.mouth == result.mouth
                    && std::equal(a.v.begin(), a.v.end(), result.v.begin(),
                                  [](const Vec3& l, const Vec3& r) { return l.x == r.x && l.y == r.y && l.z == r.z; });
     if (!same) {
@@ -1288,6 +1288,7 @@ void add_tip(RetopoMesh& rm, uint32_t u, uint32_t a, uint32_t f, uint32_t owner)
 
 // Copy into dst the faces whose owner passes keep(), the vertices they use, and the
 // kept owners' edges between those vertices.
+constexpr std::vector<uint32_t> RetopoMesh::* kEdgeLists[] = {&RetopoMesh::seams, &RetopoMesh::marks, &RetopoMesh::mouth};
 template <typename Keep>
 void extract(const RetopoMesh& src, RetopoMesh& dst, Keep keep) {
     dst.clear();
@@ -1312,9 +1313,9 @@ void extract(const RetopoMesh& src, RetopoMesh& dst, Keep keep) {
     for (uint32_t& m : dst.mirror) m = m == ~0u ? ~0u : remap[m];
     // Seams and marks follow their vertices' new numbers (re-sorted: the order was by the
     // old ones).
-    for (int which = 0; which < 2; which++) {
-        const std::vector<uint32_t>& from = which ? src.marks : src.seams;
-        std::vector<uint32_t>& to = which ? dst.marks : dst.seams;
+    for (auto list : kEdgeLists) {
+        const std::vector<uint32_t>& from = src.*list;
+        std::vector<uint32_t>& to = dst.*list;
         std::vector<uint64_t> sk;
         for (size_t i = 0; i + 1 < from.size(); i += 2) {
             const uint32_t a = remap[from[i]], b = remap[from[i + 1]];
@@ -1601,9 +1602,67 @@ bool near_in_topology(const RetopoMesh& rm, uint32_t a, uint32_t b) {
     return false;
 }
 
+uint64_t edge_key(uint32_t a, uint32_t b);
+
+// The lists of edges kept by their vertices (seams, marks, mouth seam), changed one pair at a
+// time: `fn` gets each pair and adds what it becomes.
+template <typename Fn>
+void remap_edge_lists(RetopoMesh& rm, Fn fn) {
+    for (auto list : kEdgeLists) {
+        std::vector<uint32_t>& L = rm.*list;
+        if (L.empty()) continue;
+        std::vector<uint64_t> k;
+        for (size_t i = 0; i + 1 < L.size(); i += 2)
+            fn(L[i], L[i + 1], [&](uint32_t a, uint32_t b) { if (a != b) k.push_back(edge_key(a, b)); });
+        std::sort(k.begin(), k.end());
+        k.erase(std::unique(k.begin(), k.end()), k.end());
+        L.clear();
+        for (uint64_t e : k) { L.push_back((uint32_t)(e >> 32)); L.push_back((uint32_t)e); }
+    }
+}
+
+// Vertex v is about to dissolve out of the line n0 - v - n1: a seam along it runs on, n0 - n1.
+void dissolve_in_lists(RetopoMesh& rm, uint32_t v) {
+    for (auto list : kEdgeLists) {
+        std::vector<uint32_t>& L = rm.*list;
+        uint32_t nb[2];
+        int n = 0;
+        for (size_t i = 0; i + 1 < L.size(); i += 2)
+            if (L[i] == v || L[i + 1] == v) { if (n < 2) nb[n] = L[i] == v ? L[i + 1] : L[i]; n++; }
+        if (!n) continue;
+        std::vector<uint64_t> k;
+        for (size_t i = 0; i + 1 < L.size(); i += 2)
+            if (L[i] != v && L[i + 1] != v) k.push_back(edge_key(L[i], L[i + 1]));
+        if (n == 2 && nb[0] != nb[1]) k.push_back(edge_key(nb[0], nb[1]));
+        std::sort(k.begin(), k.end());
+        k.erase(std::unique(k.begin(), k.end()), k.end());
+        L.clear();
+        for (uint64_t e : k) { L.push_back((uint32_t)(e >> 32)); L.push_back((uint32_t)e); }
+    }
+}
+
+// Which welds the mouth seam forbids: two of its vertices no edge of it joins (one lip and the
+// other, or further along the same one).
+struct MouthGuard {
+    std::vector<uint64_t> keys;
+    std::vector<uint32_t> on;
+    explicit MouthGuard(const RetopoMesh& rm) {
+        std::vector<uint32_t> live;
+        retopo_mouth_edges(rm, live);
+        for (size_t i = 0; i + 1 < live.size(); i += 2) keys.push_back(edge_key(live[i], live[i + 1]));
+        on = live;
+        std::sort(keys.begin(), keys.end());
+        std::sort(on.begin(), on.end());
+    }
+    bool has(uint32_t v) const { return std::binary_search(on.begin(), on.end(), v); }
+    bool joined(uint32_t a, uint32_t b) const { return std::binary_search(keys.begin(), keys.end(), edge_key(a, b)); }
+    bool apart(uint32_t a, uint32_t b) const { return !keys.empty() && has(a) && has(b) && !joined(a, b); }
+};
+
 // Fold vertex a into b: every quad and edge that used a now uses b, edges that became
-// duplicates go. a is left behind unreferenced (export skips it).
+// duplicates go, seams follow. a is left behind unreferenced (export skips it).
 void weld(RetopoMesh& rm, uint32_t a, uint32_t b) {
+    remap_edge_lists(rm, [&](uint32_t x, uint32_t y, auto&& add) { add(x == a ? b : x, y == a ? b : y); });
     for (uint32_t& q : rm.faces) if (q == a) q = b;
     for (uint32_t& e : rm.edges) if (e == a) e = b;
     dedupe_edges(rm);
@@ -1623,6 +1682,7 @@ void after_edit(RetopoState& st, const std::vector<uint32_t>& moved, bool mirror
     for (uint32_t i = 0; i < (uint32_t)rm.v.size(); i++)
         if (alive(rm, i) && on_border(rm, i)) border.push_back(i);
     int welds = 0;
+    MouthGuard mouth(rm);
     for (uint32_t a : moved) {
         if (a >= rm.v.size() || !alive(rm, a) || !on_border(rm, a)) continue;
         float emin = 1e30f;
@@ -1636,7 +1696,7 @@ void after_edit(RetopoState& st, const std::vector<uint32_t>& moved, bool mirror
             if (b == a || !alive(rm, b) || !on_border(rm, b) || st.hidden(rm.v_owner[b])) continue;
             const Vec3 d = rm.v[b] - rm.v[a];
             const float d2 = d.dot(d);
-            if (d2 >= best_d2 || near_in_topology(rm, a, b)) continue;
+            if (d2 >= best_d2 || mouth.apart(a, b) || near_in_topology(rm, a, b)) continue;
             best_d2 = d2;
             best = b;
         }
@@ -1654,6 +1714,7 @@ void after_edit(RetopoState& st, const std::vector<uint32_t>& moved, bool mirror
             weld(rm, pa, pb);   // the twins weld too, so the sides stay alike
             welds++;
         }
+        mouth = MouthGuard(rm);
     }
     freeze_touched(st, touched);
     if (welds) std::printf("[retopo] welded %d vertex pair(s)\n", welds);
@@ -1698,6 +1759,7 @@ std::vector<uint32_t> g_grab_idx;
 std::vector<float>    g_grab_w;
 std::vector<Vec3>     g_grab_start;
 std::vector<uint8_t>  g_grab_in;      // per vertex: taken by the press
+std::vector<Vec3>     g_grab_rest;    // every vertex at the press
 bool g_grab_mirror = false;
 // Per vertex, its side of x = 0 at pen-down (+1 / -1, 0 = a seam vertex). With mirror,
 // Grab and Smooth never carry a vertex across: it stops on x = 0 (user's rule,
@@ -1871,6 +1933,7 @@ int retopo_grab_begin(RetopoState& st, const Camera& cam, int win_w, int win_h,
     const RetopoMesh& rm = st.result;
     g_grab_idx.clear(); g_grab_w.clear(); g_grab_start.clear();
     g_grab_in.assign(rm.v.size(), 0);
+    g_grab_rest = rm.v;
     g_grab_mirror = mirror;
     if (!st.built || g_smooth_grid.m == nullptr) return 0;
     const float r2 = radius_px * radius_px;
@@ -1885,6 +1948,48 @@ int retopo_grab_begin(RetopoState& st, const Camera& cam, int win_w, int win_h,
     }
     return (int)g_grab_idx.size();
 }
+
+namespace {
+void collapse_repeats(RetopoMesh& rm);
+
+// Grab along the mouth seam: a vertex pushed up against its neighbour on the lip becomes one
+// with it, the only weld that seam allows. Up against = the edge between them down to
+// kEditWeldFrac of what it was at the press, and within kEditWeldPx. One vertex of the pair
+// stays: the one on x = 0, else the one that moved less.
+int slide_welds(RetopoState& st, bool mirror, const Camera& cam, int win_h) {
+    RetopoMesh& rm = st.result;
+    int welds = 0;
+    for (bool again = true; again;) {
+        again = false;
+        std::vector<uint32_t> live;
+        retopo_mouth_edges(rm, live);
+        for (size_t i = 0; i + 1 < live.size() && !again; i += 2) {
+            uint32_t k = live[i], d = live[i + 1];
+            if (k >= g_grab_rest.size() || d >= g_grab_rest.size() || (!g_grab_in[k] && !g_grab_in[d])) continue;
+            const float was = (g_grab_rest[k] - g_grab_rest[d]).length(), is = (rm.v[k] - rm.v[d]).length();
+            const float wpp = 2.0f * cam.half_height_at(cam.view_depth(rm.v[k])) / (float)std::max(1, win_h);
+            if (is >= std::min(kEditWeldFrac * was, kEditWeldPx * wpp)) continue;
+            const bool pairs = mirror && rm.mirror.size() == rm.v.size();
+            const bool k_mid = pairs && rm.mirror[k] == k, d_mid = pairs && rm.mirror[d] == d;
+            if (d_mid != k_mid ? d_mid : (rm.v[d] - g_grab_rest[d]).length() < (rm.v[k] - g_grab_rest[k]).length()) std::swap(k, d);
+            const uint32_t tk = pairs ? rm.mirror[k] : ~0u, td = pairs ? rm.mirror[d] : ~0u;
+            weld(rm, d, k);
+            welds++;
+            if (td == k) {
+                rm.v[k].x = 0.0f;   // it met its own twin: on the middle now
+                rm.mirror[k] = k;
+            } else if (td < rm.v.size() && td != d && tk < rm.v.size() && td != tk && alive(rm, td) && alive(rm, tk)) {
+                weld(rm, td, tk);
+                welds++;
+            }
+            collapse_repeats(rm);
+            again = true;
+        }
+    }
+    if (welds) std::printf("[retopo] welded %d pair(s) along the mouth seam\n", welds);
+    return welds;
+}
+}  // namespace
 
 void retopo_grab_drag(RetopoState& st, const Camera& cam, int win_w, int win_h,
                       float dx_px, float dy_px,
@@ -1926,6 +2031,7 @@ void retopo_grab_drag(RetopoState& st, const Camera& cam, int win_w, int win_h,
     if (g_grab_in.size() != rm.v.size()) g_grab_in.resize(rm.v.size(), 0);   // a weld can't add, but be safe
     static std::vector<uint32_t> both;
     if (g_grab_mirror) mirror_pairs(rm, g_grab_idx, g_grab_in, both);
+    if (!rm.mouth.empty()) slide_welds(st, g_grab_mirror, cam, win_h);
     after_edit(st, g_grab_mirror ? both : g_grab_idx, g_grab_mirror, cam, win_h);
 }
 
@@ -2103,6 +2209,18 @@ void rebuild_edges(RetopoMesh& rm) {
     }
     dedupe_edges(rm);
     build_topology(rm);
+}
+
+// Two neighbouring corners became one vertex: a quad there is a triangle now, a triangle gone.
+void collapse_repeats(RetopoMesh& rm) {
+    FaceList out;
+    std::vector<uint32_t> c;
+    for (size_t f = 0; f < rm.face_count(); f++) {
+        const int n = face_corners(rm, f, c);
+        if (n >= 3) out.add(c.data(), n, rm.face_owner[f]);
+    }
+    out.swap_into(rm);
+    rebuild_edges(rm);
 }
 
 }  // namespace
@@ -2701,6 +2819,12 @@ int retopo_cut(RetopoState& st, const Mesh& m, const Camera& cam, int win_w, int
         w.vid = add_vertex(refl(p), refl(n), rm.v_owner[w.a]);
         rm.mirror[c.vid] = w.vid; rm.mirror[w.vid] = c.vid;
     }
+    // A seam cut across runs on through the new vertex.
+    remap_edge_lists(rm, [&](uint32_t x, uint32_t y, auto&& add) {
+        for (const Cross& c : cx)
+            if (c.vid != ~0u && edge_key(c.a, c.b) == edge_key(x, y)) { add(x, c.vid); add(c.vid, y); return; }
+        add(x, y);
+    });
 
     // Split every face with a cut side. Its outline (corners and cut points, in its own
     // winding) is cut between consecutive cut points: two of them split it straight
@@ -2922,6 +3046,7 @@ bool erase_edge(RetopoMesh& rm, uint32_t a, uint32_t b, std::vector<uint32_t>& t
         out.add(rm.face(f), (int)rm.face_size(f), rm.face_owner[f]);
     }
     out.swap_into(rm);
+    remap_edge_lists(rm, [&](uint32_t x, uint32_t y, auto&& add) { if (edge_key(x, y) != edge_key(a, b)) add(x, y); });
 
     std::vector<uint32_t> nb, c;
     for (uint32_t v : {a, b}) {
@@ -2941,6 +3066,7 @@ bool erase_edge(RetopoMesh& rm, uint32_t a, uint32_t b, std::vector<uint32_t>& t
             keep.add(c.data(), (int)c.size(), rm.face_owner[f]);
         }
         keep.swap_into(rm);
+        dissolve_in_lists(rm, v);
     }
     return true;
 }
@@ -3226,6 +3352,8 @@ const char* retopo_dissolve(RetopoState& st, bool mirror, int& dissolved) {
 
     st.checkpoint();   // one Ctrl+Z brings the row back
     fin.swap_into(rm);
+    remap_edge_lists(rm, [&](uint32_t x, uint32_t y, auto&& add) { if (!picked(x, y)) add(x, y); });
+    for (uint32_t i = 0; i < nv; i++) if (cand[i] && deg[i] == 2) dissolve_in_lists(rm, i);
     // The dropped vertices stay behind unreferenced, like an erase's.
     rebuild_edges(rm);
     freeze_touched(st, touched);
@@ -3406,6 +3534,7 @@ bool bridge_corner(RetopoState& st, const std::vector<Vec3>& pts, const std::vec
     const Vec3 E = pts.back();
     uint32_t c0 = ~0u, o0 = ~0u, c1 = ~0u, o1 = ~0u;
     float best = 1e30f;
+    const MouthGuard mouth(rm);
     const uint64_t out_key = edge_key(ea, eb);
     for (const auto& [key, n] : uses) {
         if (n != 1 || key == out_key || (land && key != land)) continue;
@@ -3417,7 +3546,7 @@ bool bridge_corner(RetopoState& st, const std::vector<Vec3>& pts, const std::vec
             for (int k = 0; k < 2; k++) {
                 const uint32_t b = k ? y : x, ob = k ? x : y;
                 if (ob == oa || ob == a || b == oa) continue;
-                if (b != a && ((rm.v[b] - rm.v[a]).length() > kLassoMergeFrac * me || adjacent(a, b))) continue;
+                if (b != a && ((rm.v[b] - rm.v[a]).length() > kLassoMergeFrac * me || adjacent(a, b) || mouth.apart(a, b))) continue;
                 const float d = seg_dist(E, rm.v[b], rm.v[ob]);
                 if (!land && d > 0.5f * (rm.v[ob] - rm.v[b]).length()) continue;
                 if (d < best) { best = d; c0 = a; o0 = oa; c1 = b; o1 = ob; }
@@ -6358,6 +6487,15 @@ const char* retopo_lasso_cleanup(RetopoState& st, const Camera& cam, int win_w, 
     std::vector<uint32_t> up(nv);
     for (uint32_t v = 0; v < nv; v++) up[v] = v;
     auto root = [&](uint32_t x) { while (up[x] != x) x = up[x] = up[up[x]]; return x; };
+    // Two groups with mouth seam vertices only become one if the seam joins them edge to edge.
+    const MouthGuard mouth(rm);
+    std::vector<std::vector<uint32_t>> lip(mouth.on.empty() ? 0 : nv);
+    for (uint32_t v : S) if (!lip.empty() && mouth.has(v)) lip[v] = {v};
+    auto may_join = [&](uint32_t ra, uint32_t rb) {
+        if (lip.empty() || lip[ra].empty() || lip[rb].empty()) return true;
+        for (uint32_t x : lip[ra]) for (uint32_t y : lip[rb]) if (mouth.joined(x, y)) return true;
+        return false;
+    };
     for (size_t i = 0; i < S.size(); i++)
         for (size_t j = i + 1; j < S.size(); j++) {
             const uint32_t a = S[i], b = S[j];
@@ -6365,7 +6503,10 @@ const char* retopo_lasso_cleanup(RetopoState& st, const Camera& cam, int win_w, 
             const Vec3 d = rm.v[a] - rm.v[b];
             if (d.dot(d) < r * r) {
                 const uint32_t ra = root(a), rb = root(b);
-                if (ra != rb) up[std::max(ra, rb)] = std::min(ra, rb);
+                if (ra == rb || !may_join(ra, rb)) continue;
+                const uint32_t lo = std::min(ra, rb), hi = std::max(ra, rb);
+                up[hi] = lo;
+                if (!lip.empty()) lip[lo].insert(lip[lo].end(), lip[hi].begin(), lip[hi].end());
             }
         }
     // Each group to its lowest index, at the group's middle; a group on the seam (a seam
@@ -6438,6 +6579,7 @@ const char* retopo_lasso_cleanup(RetopoState& st, const Camera& cam, int win_w, 
         }
     }
     out.swap_into(rm);
+    remap_edge_lists(rm, [&](uint32_t x, uint32_t y, auto&& add) { add(in[x] ? root(x) : x, in[y] ? root(y) : y); });
     rebuild_edges(rm);
 
     // Small holes the welds left (3 or 4 sides, every corner in the lasso): one face.
@@ -6905,8 +7047,8 @@ const char* retopo_symmetrize(RetopoState& st, const Mesh& m, int keep, int& fac
 
     // UV seams and marks: the kept side's, and their reflections. One across the middle runs
     // on to its partner, or stops at x = 0 where the piece was cut.
-    for (int which = 0; which < 2; which++) {
-        const std::vector<uint32_t>& from = which ? rm.marks : rm.seams;
+    for (auto list : kEdgeLists) {
+        const std::vector<uint32_t>& from = rm.*list;
         std::vector<uint64_t> keys;
         for (size_t i = 0; i + 1 < from.size(); i += 2) {
             uint32_t a = from[i], b = from[i + 1];
@@ -6926,7 +7068,7 @@ const char* retopo_symmetrize(RetopoState& st, const Mesh& m, int keep, int& fac
         keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
         std::vector<uint32_t> all;
         store_keys(all, keys);
-        live_edges(out, all, which ? out.marks : out.seams);
+        live_edges(out, all, out.*list);
     }
 
     // Islands: one that lost every face goes (it was all on the far side, its reflection
@@ -7186,6 +7328,7 @@ bool retopo_absorb(RetopoState& into, RetopoState& from) {
         }
         for (uint32_t v : b.seams) a.seams.push_back(v + v_off);   // still sorted after a's
         for (uint32_t v : b.marks) a.marks.push_back(v + v_off);
+        for (uint32_t v : b.mouth) a.mouth.push_back(v + v_off);
         rebuild_edges(a);
         into.built = true;
         // Only one side ever had faces: its layout still fits, renumbered (ids moved
@@ -7347,6 +7490,7 @@ static void live_edges(const RetopoMesh& rm, const std::vector<uint32_t>& list, 
 }
 void retopo_seam_edges(const RetopoMesh& rm, std::vector<uint32_t>& out) { live_edges(rm, rm.seams, out); }
 void retopo_mark_edges(const RetopoMesh& rm, std::vector<uint32_t>& out) { live_edges(rm, rm.marks, out); }
+void retopo_mouth_edges(const RetopoMesh& rm, std::vector<uint32_t>& out) { live_edges(rm, rm.mouth, out); }
 
 static std::vector<uint64_t> edge_keys(const std::vector<uint32_t>& list) {
     std::vector<uint64_t> k;
@@ -7446,7 +7590,10 @@ int retopo_seams_weld(RetopoState& st) {
     st.checkpoint();
     std::vector<uint64_t> cut = edge_keys(rm.seams), mk = edge_keys(rm.marks);
     std::vector<uint64_t> left;
-    std::set_difference(cut.begin(), cut.end(), mk.begin(), mk.end(), std::back_inserter(left));
+    // The mouth seam stays a seam: it comes off in retopo mode, whole.
+    std::vector<uint64_t> lip = edge_keys(rm.mouth), off;
+    std::set_difference(mk.begin(), mk.end(), lip.begin(), lip.end(), std::back_inserter(off));
+    std::set_difference(cut.begin(), cut.end(), off.begin(), off.end(), std::back_inserter(left));
     store_keys(rm.seams, left);
     rm.marks.clear();
     return (int)(cut.size() - left.size());
@@ -7460,11 +7607,86 @@ bool retopo_marks_clear(RetopoState& st) {
 }
 
 bool retopo_seams_clear(RetopoState& st) {
-    if (st.result.seams.empty() && st.result.marks.empty()) return false;
+    if (st.result.seams == st.result.mouth && st.result.marks.empty()) return false;
     st.checkpoint();
-    st.result.seams.clear();
+    st.result.seams = st.result.mouth;   // that one stays: it comes off in retopo mode
     st.result.marks.clear();
     return true;
+}
+
+// ---- Mouth seam --------------------------------------------------------------------
+
+bool retopo_is_mouth(const RetopoMesh& rm, const std::vector<uint32_t>& edges) {
+    const std::vector<uint64_t> have = edge_keys(rm.mouth);
+    for (size_t i = 0; i + 1 < edges.size(); i += 2)
+        if (!std::binary_search(have.begin(), have.end(), edge_key(edges[i], edges[i + 1]))) return false;
+    return edges.size() >= 2;
+}
+
+int retopo_mouth_seam(RetopoState& st, const std::vector<uint32_t>& edges, bool on) {
+    RetopoMesh& rm = st.result;
+    const uint32_t nv = (uint32_t)rm.v.size();
+    std::vector<uint64_t> keys;
+    std::vector<uint32_t> touched;
+    for (size_t i = 0; i + 1 < edges.size(); i += 2) {
+        const uint32_t a = edges[i], b = edges[i + 1];
+        if (a >= nv || b >= nv || a == b) continue;
+        keys.push_back(edge_key(a, b));
+        touched.push_back(rm.v_owner[a]);
+    }
+    std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+    if (!st.built || keys.empty()) return 0;
+    st.checkpoint();
+    const size_t was = rm.mouth.size() / 2;
+    for (std::vector<uint32_t>* list : {&rm.mouth, &rm.seams}) {
+        const std::vector<uint64_t> have = edge_keys(*list);
+        std::vector<uint64_t> now;
+        if (on) std::set_union(have.begin(), have.end(), keys.begin(), keys.end(), std::back_inserter(now));
+        else    std::set_difference(have.begin(), have.end(), keys.begin(), keys.end(), std::back_inserter(now));
+        store_keys(*list, now);
+    }
+    freeze_touched(st, touched);
+    const int changed = std::abs((int)(rm.mouth.size() / 2) - (int)was);
+    std::printf("[retopo] mouth seam: %d edge(s) %s, %zu in all\n", changed, on ? "in" : "out", rm.mouth.size() / 2);
+    return changed;
+}
+
+std::vector<uint32_t> retopo_mouth_at(const RetopoState& st, const Camera& cam, int win_w, int win_h, float x, float y) {
+    const RetopoMesh& rm = st.result;
+    std::vector<uint32_t> live, out;
+    if (!st.built) return out;
+    retopo_mouth_edges(rm, live);
+    // Lips turn away from the eye sooner than most: an edge just past side-on still counts, as
+    // it does for the overlay that draws it.
+    auto seen = [&](uint32_t i, float& sx, float& sy) {
+        const Vec3 to_eye = cam.perspective ? cam.get_position() - rm.v[i] : cam.get_view_direction() * -1.0f;
+        return !st.hidden(rm.v_owner[i]) && rm.n[i].dot(to_eye.normalized()) > -0.15f && cam.world_to_screen(rm.v[i], win_w, win_h, sx, sy);
+    };
+    float best = kSnapPx;
+    size_t hit = ~(size_t)0;
+    for (size_t i = 0; i + 1 < live.size(); i += 2) {
+        float ax, ay, bx, by;
+        if (!seen(live[i], ax, ay) || !seen(live[i + 1], bx, by)) continue;
+        const float ex = bx - ax, ey = by - ay, l2 = ex * ex + ey * ey;
+        const float t = l2 > 0.0f ? std::max(0.0f, std::min(1.0f, ((x - ax) * ex + (y - ay) * ey) / l2)) : 0.0f;
+        const float d = std::hypot(x - (ax + ex * t), y - (ay + ey * t));
+        if (d < best) { best = d; hit = i; }
+    }
+    if (hit == ~(size_t)0) return out;
+    std::vector<uint8_t> in(rm.v.size(), 0), used(live.size() / 2, 0);
+    in[live[hit]] = 1;
+    for (bool more = true; more;) {
+        more = false;
+        for (size_t i = 0; i + 1 < live.size(); i += 2) {
+            if (used[i / 2] || (!in[live[i]] && !in[live[i + 1]])) continue;
+            used[i / 2] = in[live[i]] = in[live[i + 1]] = 1;
+            out.push_back(live[i]);
+            out.push_back(live[i + 1]);
+            more = true;
+        }
+    }
+    return out;
 }
 
 // ---- Copy / paste ------------------------------------------------------------------
