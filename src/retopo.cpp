@@ -2829,9 +2829,6 @@ int retopo_cut(RetopoState& st, const Mesh& m, const Camera& cam, int win_w, int
 
 namespace {
 
-// A vertex left on a straight run of two edges is just a point on a line: it goes.
-// Straight = the two edges within ~30 degrees of opposite.
-constexpr float kDissolveStraight = -0.85f;
 
 // Every face that uses the side a-b, either way round (one for an outer edge, two for
 // an inner one).
@@ -2905,8 +2902,8 @@ void side_neighbours(const RetopoMesh& rm, uint32_t v, std::vector<uint32_t>& ou
     }
 }
 
-// Take out the inner edge a-b: its two faces become one. Then an end left as a point on
-// a straight line dissolves out of every face it's in, as long as each keeps three
+// Take out the inner edge a-b: its two faces become one. Then an end left with only two
+// edges dissolves out of every face it's in, as Dissolve does, as long as each keeps three
 // corners. False when a-b isn't an inner edge. Owners of what changed go in `touched`.
 bool erase_edge(RetopoMesh& rm, uint32_t a, uint32_t b, std::vector<uint32_t>& touched) {
     std::vector<uint32_t> fs;
@@ -2930,8 +2927,6 @@ bool erase_edge(RetopoMesh& rm, uint32_t a, uint32_t b, std::vector<uint32_t>& t
     for (uint32_t v : {a, b}) {
         side_neighbours(rm, v, nb);
         if (nb.size() != 2) continue;
-        const Vec3 d0 = (rm.v[nb[0]] - rm.v[v]).normalized(), d1 = (rm.v[nb[1]] - rm.v[v]).normalized();
-        if (d0.dot(d1) > kDissolveStraight) continue;
         bool ok = true;
         for (size_t f = 0; f < rm.face_count() && ok; f++) {
             const int n = face_corners(rm, f, c);

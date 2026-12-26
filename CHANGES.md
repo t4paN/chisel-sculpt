@@ -2,6 +2,9 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-26 — Retopo: the eraser leaves no stray points
+- Erasing an edge also takes out its ends when nothing else meets there, on a curve too. They used to stay unless the line was nearly straight.
+
 ## 2026-12-26 — Retopo: one mesh, one low-poly
 - Islands are gone. Everything on a mesh is one low-poly, joined up or not, and every tool works on all of it. A strip just drawn keeps its sliders until the next press on the model.
 - A line lands on whatever edge or corner is lit where you let go, in the same patch too.
