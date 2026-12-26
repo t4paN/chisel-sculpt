@@ -3403,6 +3403,24 @@ void draw_retopo_overlay(const RetopoState& st, Renderer& renderer, const Camera
             else if (layer == 2) renderer.overlay_line(pa, pb, dark, on ? 4.0f : 3.0f, pull, false);
             else renderer.overlay_line(pa, pb, on ? sel_col : lite, on ? 2.0f : 1.5f, pull, false);
         }
+    // The inside of a mouth: a pocket behind the lips, violet. The sculpt mostly hides it, so
+    // that part shows through dim, brighter while the mouth is open in its panel.
+    if (const MouthPocket& in = retopo_mouth_pocket(rm); !baked && !in.quads.empty() && !st.hidden(rm.v_owner[in.sheet.id[0]])) {
+        const bool open = st.mouth_open != ~0u;
+        for (size_t q = 0; q < in.quads.size(); q += 4) {
+            const Vec3 &a = in.v[in.quads[q]], &b = in.v[in.quads[q + 1]], &c = in.v[in.quads[q + 2]], &d = in.v[in.quads[q + 3]];
+            renderer.overlay_tri(a, b, c, IM_COL32(190, 105, 255, 40), 0.0f);
+            renderer.overlay_tri(a, c, d, IM_COL32(190, 105, 255, 40), 0.0f);
+        }
+        for (size_t e = 0; e < in.edges.size(); e += 2) {
+            const uint32_t i = in.edges[e], j = in.edges[e + 1];
+            if (in.sheet.id[i] != ~0u && in.sheet.id[j] != ~0u) continue;   // the lips' own
+            if (cam.perspective && ((in.v[i] - cam.get_position()).dot(cam.get_view_direction()) <= 0.0f
+                                    || (in.v[j] - cam.get_position()).dot(cam.get_view_direction()) <= 0.0f)) continue;   // behind the eye
+            renderer.overlay_line(in.v[i], in.v[j], IM_COL32(190, 105, 255, open ? 170 : 70), 1.0f, 0.0f, true);
+            renderer.overlay_line(in.v[i], in.v[j], IM_COL32(215, 160, 255, 255), 1.5f, 0.0f, false);
+        }
+    }
     // UV seams and double-clicked edge loops, the same way over the wire: bold where seen,
     // thin x-ray where the sculpt is in front, thin from `reach` nearer where facing away.
     auto marked = [&](uint32_t a, uint32_t b, ImU32 under, ImU32 bold, ImU32 thin) {

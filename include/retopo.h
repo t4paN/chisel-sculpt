@@ -46,6 +46,7 @@ struct MouthWork {
     // lips, 1 = where the gums start out, 0 = at the centre of the mouth.
     std::vector<float> loops;
     int columns = 1;         // quads across each row, either side of x = 0
+    float depth = 1.0f;      // how far the pocket opens up behind the lips, 0 = flat between them
     // A point dragged from where the sheet put it, by (du, dv); its twin goes the mirrored way. The
     // point: in from lip vertex v (-X half); row 1.. = that loop, 0 = on x = 0, -1.. = that many
     // columns in from the innermost loop.
@@ -773,6 +774,10 @@ struct MouthSheet {
     // bottom (u, v pairs): the lips, the gums, and those with their bumps eased for further in.
     std::vector<float> lip, gum, eased;
     std::vector<uint32_t> from;        // the lip vertex of each
+    // How it sits on the model: the point between the sides, the size of 1 in u and v there, and
+    // which way "up" is for the top lip (first) and "down" for the bottom one.
+    Vec3 centre, up[2];
+    float scale = 1.0f;
     // Point i of a loop that's `out` out (MouthWork::loops).
     void loop_point(size_t i, float out, float& u, float& v) const;
     // Which point it is, as MouthWork::Move names them; v = ~0u for the lips' own (not movable here).
@@ -781,6 +786,21 @@ struct MouthSheet {
 };
 // Else why it can't have loops or a middle (`out` is then the lips alone).
 const char* retopo_mouth_sheet(const RetopoMesh& rm, const MouthLips& lips, const MouthWork& work, MouthSheet& out);
+// The inside of the mouth on the model: the sheet folded back along the mouth middle, a pocket
+// behind the lips with a roof, a floor and a throat. It hangs on the lips and takes its shape from
+// the sheet; it's never part of RetopoMesh, so no tool can move, weld or snap a point of it.
+struct MouthPocket {
+    MouthSheet sheet;                  // quads point into v; a lip's point is the mesh's own vertex
+    std::vector<Vec3> v;               // one per point of the sheet
+    std::vector<uint32_t> quads;       // the sheet's, wound to carry on from the faces round the lips
+    std::vector<uint32_t> edges;       // two points each, once
+    bool closed = false;               // it has a middle: no hole left in it
+};
+// Kept until something in it changes. No quads = nothing made in a mouth.
+const MouthPocket& retopo_mouth_pocket(const RetopoMesh& rm);
+// rm with its mouth's inside as faces of its own, for export; rm as it is if there's none, or a
+// hole left in it. The faces added come last.
+RetopoMesh retopo_with_mouth(const RetopoMesh& rm);
 // The work on the mouth vertex v is on; a fresh one if there's none.
 MouthWork retopo_mouth_work(const RetopoMesh& rm, uint32_t v);
 // Changes to it that take the dragged points along: a loop more (it starts out shaped like the one

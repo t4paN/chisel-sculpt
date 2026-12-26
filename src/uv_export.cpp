@@ -148,11 +148,15 @@ bool glb_write_lows(const char* path, const std::vector<UvExportPart>& parts,
 
     int written = 0;
     for (const UvExportPart& p : parts) {
-        const RetopoMesh& rm = *p.rm;
-        if (rm.faces.empty()) continue;
-        const UvLayout* L = p.uv && p.uv->fits(rm) ? p.uv : nullptr;
-        std::vector<Vec3> vn;
+        const RetopoMesh& low = *p.rm;
+        if (low.faces.empty()) continue;
+        const UvLayout* L = p.uv && p.uv->fits(low) ? p.uv : nullptr;
+        // The inside of the mouth: last, its UVs all 0. The lips' normals stay the ones it was baked with.
+        const RetopoMesh rm = retopo_with_mouth(low);
+        std::vector<Vec3> vn, baked;
         retopo_smooth_normals(rm, vn);
+        retopo_smooth_normals(low, baked);
+        std::copy(baked.begin(), baked.end(), vn.begin());
         // One glTF vertex per (vertex, UV) pair: a seam vertex sits in two islands.
         std::map<std::tuple<uint32_t, uint32_t, uint32_t>, uint32_t> at;
         std::vector<float> pos, nrm, tex;
@@ -160,7 +164,8 @@ bool glb_write_lows(const char* path, const std::vector<UvExportPart>& parts,
         auto corner = [&](uint32_t k) {
             const uint32_t v = rm.faces[k];
             uint32_t bu = 0, bv = 0;
-            if (L) {
+            const bool has = L && k < low.faces.size();
+            if (has) {
                 std::memcpy(&bu, &L->uv[2 * k], 4);
                 std::memcpy(&bv, &L->uv[2 * k + 1], 4);
             }
@@ -171,7 +176,7 @@ bool glb_write_lows(const char* path, const std::vector<UvExportPart>& parts,
             at.emplace(key, i);
             pos.insert(pos.end(), {rm.v[v].x, rm.v[v].y, rm.v[v].z});
             nrm.insert(nrm.end(), {vn[v].x, vn[v].y, vn[v].z});
-            if (L) tex.insert(tex.end(), {L->uv[2 * k], 1.0f - L->uv[2 * k + 1]});   // glTF's v runs down
+            if (L) tex.insert(tex.end(), {has ? L->uv[2 * k] : 0.0f, has ? 1.0f - L->uv[2 * k + 1] : 1.0f});   // glTF's v runs down
             return i;
         };
         for (uint32_t f = 0; f < rm.face_count(); f++) {

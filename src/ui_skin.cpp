@@ -6074,6 +6074,13 @@ void draw_mouth_view(InputState& input, RetopoState& st, int win_w, int win_h) {
         int n = t >= 0.0f ? 1 + (int)std::lround(t * 7.0f) : work.columns;
         if (wheel != 0.0f) n = std::max(1, std::min(8, n + (wheel > 0.0f ? 1 : -1)));
         if (n != work.columns) { retopo_mouth_set_columns(work, n); store(2); }   // a whole drag is one undo step
+        ImGui::SameLine();
+        std::snprintf(txt, sizeof txt, "Depth: %d%%", (int)std::lround(work.depth * 100.0f));
+        const float t2 = retopo_slider("##mouthDepth", std::max(90.0f, std::min(180.0f, ImGui::GetContentRegionAvail().x)), 30.0f, work.depth / 2.0f, txt,
+                                       "How far the mouth opens up behind the lips on the model (wheel steps it)", TipSide::Below, &wheel, false);
+        float dp = t2 >= 0.0f ? std::round(t2 * 40.0f) / 20.0f : work.depth;
+        if (wheel != 0.0f) dp = std::max(0.0f, std::min(2.0f, dp + (wheel > 0.0f ? 0.05f : -0.05f)));
+        if (dp != work.depth) { work.depth = dp; store(3); }
     }
     if (chip("Add edge loop", false)) {
         MouthWork w = work;

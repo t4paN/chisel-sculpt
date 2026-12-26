@@ -63,6 +63,8 @@ static constexpr uint8_t  RTSM_FORMAT = 1;
 // The seams marked but not cut yet (2026-11-03) ride in an RTMK chunk of the same layout,
 // so an older build, which skips it, keeps the cut seams and just loses the chalk.
 // The mouth seam (2026-12-26) rides in RTMO, again the same: an older build keeps it as a UV seam.
+// What's made inside the mouth (2026-12-26) is in RTMW after it: older builds skip that.
+static constexpr uint8_t  RTMW_FORMAT = 1;
 // Mesh layers (2026-10-29), no VERSION bump either. MLYR after an entity's ENTY carries
 // its name and eye. Retopo moved from the project to each mesh: an RTOW chunk (u32
 // entity id) heads each mesh's RTPO / RTSM / RTUV group. A file without RTOW (older)
@@ -411,6 +413,29 @@ static void write_rtsm_chunk(std::ofstream& f, const char* tag, const std::vecto
     write_chunk_end(f, sp);
 }
 
+// RTMW: u8 format, u32 at, u32 middle, u32 columns, f32 depth, u32 loop count + f32 each, u32 move
+// count, then per move u32 vertex, i32 row, f32 du, f32 dv (MouthWork; vertices in RTPO's numbering).
+static void write_rtmw_chunk(std::ofstream& f, const MouthWork& w) {
+    if (w.middle == ~0u && w.loops.empty()) return;
+    std::streampos sp;
+    write_chunk_begin(f, "RTMW", sp);
+    write_u8(f, RTMW_FORMAT);
+    write_u32(f, w.at);
+    write_u32(f, w.middle);
+    write_u32(f, (uint32_t)w.columns);
+    write_raw(f, &w.depth, 4);
+    write_u32(f, (uint32_t)w.loops.size());
+    write_floats(f, w.loops.data(), w.loops.size());
+    write_u32(f, (uint32_t)w.moves.size());
+    for (const MouthWork::Move& m : w.moves) {
+        write_u32(f, m.v);
+        write_i32(f, m.row);
+        write_raw(f, &m.du, 4);
+        write_raw(f, &m.dv, 4);
+    }
+    write_chunk_end(f, sp);
+}
+
 // MTEX: u32 entity id, u8 format, u32 name length + bytes, u32 image byte count + bytes,
 // u32 UV float count (2 per index of the base mesh) + floats, then the panel's Texture
 // row: u8 visible, f32 opacity.
@@ -531,6 +556,7 @@ SaveResult save_project(const char* path, const ProjectData& data) {
         if (r.result.face_count() > 0 && !r.result.seams.empty()) write_rtsm_chunk(f, "RTSM", r.result.seams);
         if (r.result.face_count() > 0 && !r.result.marks.empty()) write_rtsm_chunk(f, "RTMK", r.result.marks);
         if (r.result.face_count() > 0 && !r.result.mouth.empty()) write_rtsm_chunk(f, "RTMO", r.result.mouth);
+        if (r.result.face_count() > 0 && !r.result.mouth.empty()) write_rtmw_chunk(f, r.result.mouth_work);
         if (!r.uv.empty() && r.uv.fits(r.result)) write_rtuv_chunk(f, r);
     };
     for (const EntityRecord& e : data.entities) if (e.id != data.active_id) write_retopo(e);
@@ -954,6 +980,29 @@ static bool read_rtsm_chunk(ChunkReader& r, const RetopoSnapshot& out, std::vect
     return true;
 }
 
+// RTMW (see write_rtmw_chunk). Read after RTPO: every vertex must be one of its.
+static bool read_rtmw_chunk(ChunkReader& r, RetopoMesh& rm) {
+    uint8_t format;
+    uint32_t columns, n;
+    MouthWork w;
+    const size_t nv = rm.v.size();
+    if (!r.read_u8(format) || format == 0 || format > RTMW_FORMAT || !r.read_u32(w.at) || !r.read_u32(w.middle)
+        || !r.read_u32(columns) || !r.read_raw(&w.depth, 4) || !r.read_u32(n) || n > 64 || !r.read_float_vec(w.loops, n)) return false;
+    if (w.at >= nv || (w.middle != ~0u && w.middle >= nv) || columns < 1 || columns > 8 || !(w.depth >= 0.0f && w.depth <= 4.0f)) return false;
+    w.columns = (int)columns;
+    float out = 2.0f;   // each loop inside the one before
+    for (float l : w.loops) { if (!(l > 0.0f && l < out)) return false; out = l; }
+    if (!r.read_u32(n) || n > r.remaining() / 16) return false;
+    for (uint32_t i = 0; i < n; i++) {
+        MouthWork::Move m;
+        if (!r.read_u32(m.v) || !r.read_i32(m.row) || !r.read_raw(&m.du, 4) || !r.read_raw(&m.dv, 4)) return false;
+        if (m.v >= nv || !std::isfinite(m.du) || !std::isfinite(m.dv)) return false;
+        w.moves.push_back(m);
+    }
+    rm.mouth_work = std::move(w);
+    return true;
+}
+
 // MLYR (see write_mlyr_chunk). Off = the mesh just keeps no name and stays shown.
 static bool read_mlyr_chunk(ChunkReader& r, ProjectData& data) {
     uint32_t eid, len;
@@ -1128,6 +1177,11 @@ static LoadResult load_project_v2(std::ifstream& f, std::streamoff file_size,
             if (rt_target && !read_rtsm_chunk(cr, *rt_target, rt_target->result.mouth, "mouth seam")) {
                 rt_target->result.mouth.clear();
                 std::printf("[load] the mouth seam didn't read back: it loads as a plain UV seam\n");
+            }
+        } else if (std::memcmp(hdr.tag, "RTMW", 4) == 0) {
+            if (rt_target && !read_rtmw_chunk(cr, rt_target->result)) {
+                rt_target->result.mouth_work = {};
+                std::printf("[load] the inside of the mouth didn't read back: the project loads without it\n");
             }
         } else if (std::memcmp(hdr.tag, "RTUV", 4) == 0) {
             if (rt_target && !read_rtuv_chunk(cr, *rt_target)) {

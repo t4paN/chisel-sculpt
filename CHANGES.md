@@ -2,12 +2,19 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-26 — Retopo: the inside of a mouth on the model
+- With a mouth middle or a loop made, the inside shows on the model as a violet pocket behind the lips: a roof, a floor and a throat. It follows the flat view and the lips as they change.
+- It only hangs on the lips' points. It never sticks to the sculpt, and no tool outside the flat view can take hold of it.
+- Depth: how far it opens up, 0 to 200%.
+- Saved with the project: the middle, loops, columns, depth and drags. Older versions open the file without the inside.
+- OBJ, PLY, STL and GLB exports of the retopo have the inside in them once there's a mouth middle. It has no UVs yet and isn't baked.
+
 ## 2026-12-26 — Retopo: shaping the inside of a mouth
 - In the mouth's flat view, drag any point inside: its twin follows, and one on x = 0 stays on it. The lips' own points only move on the model.
 - Columns: 1 (to start with) to 8 quads across each row, either side of x = 0. Dragged points keep their shape when it changes.
 - Edge loops slide: drag one between its points, or by its orange handle on the mouth middle, in or out between its neighbours. Past the first, a new one starts out halfway to the centre of the mouth.
 - The mouth middle and x = 0 run through every loop, unbroken from lip to lip.
-- Ctrl+Z covers the mouth middle, loops, columns and drags. Still only in the view, and not saved yet.
+- Ctrl+Z covers the mouth middle, loops, columns and drags.
 
 ## 2026-12-26 — Retopo: edge loops inside a mouth
 - Add edge loop, in the mouth's flat view: a loop all the way round inside the lips, as far in as the lip points are apart, so the first strip is close to squares. Each next one goes in from the last by the same.
