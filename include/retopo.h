@@ -252,6 +252,7 @@ struct RetopoState {
     // The side point of the open mouth, picked there or on the model, on the -X half, ~0u = none;
     // and the one the mouth middle runs from, straight across to its twin.
     uint32_t mouth_side = ~0u, mouth_middle = ~0u;
+    int mouth_loops = 0;              // edge loops inside its lips, one after another inwards
     bool mouth_auto_side = false;     // nothing picked: take the farthest point out (off, t4paN 2026-12-26)
     uint32_t clip_face = ~0u;         // the face a wand right-click landed on (Copy takes its piece)
     // The paste target: a wand lasso let go on bare sculpt while something's copied,
@@ -745,14 +746,18 @@ uint32_t retopo_mouth_point_at(const RetopoState& st, const Camera& cam, int win
 // v up, the sides at 0. Each lip is seen square on, so from its own direction: the line from the
 // sides to the lip's middle point is straight up (down) in it.
 // Points: the top lip, the bottom lip (its two ends unused, they're the top one's), then with
-// `middle` the ones on x = 0. Every lip point joins its twin straight across through one of those.
+// loops the points of those, and with `middle` the ones on x = 0. A loop runs all the way round,
+// as far in from the one before as the lips' points are apart on average, a point for each of
+// theirs. Every point of the innermost joins its twin straight across through one on x = 0.
 struct MouthSheet {
     std::vector<uint32_t> id;          // the mesh vertex, ~0u = a point that's only in the sheet
     std::vector<float> uv;             // two per point
     std::vector<uint32_t> quads;       // four points each
+    std::vector<uint32_t> middle;      // the mouth middle's points, side to side
+    int loops = 0;                     // how many there was room for
 };
-// Else why it can't have a middle (`out` is then the lips alone).
-const char* retopo_mouth_sheet(const RetopoMesh& rm, const MouthLips& lips, bool middle, MouthSheet& out);
+// Else why it can't have loops or a middle (`out` is then the lips alone).
+const char* retopo_mouth_sheet(const RetopoMesh& rm, const MouthLips& lips, int loops, bool middle, MouthSheet& out);
 // Opens it in the flat view; else why not.
 const char* retopo_mouth_open(RetopoState& st, uint32_t v);
 // Cut (C): every marked edge becomes a seam; Weld (W): every marked seam a plain edge

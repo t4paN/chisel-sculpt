@@ -7823,7 +7823,10 @@ const char* retopo_mouth_lips(const RetopoMesh& rm, uint32_t v, uint32_t side, M
 const char* retopo_mouth_open(RetopoState& st, uint32_t v) {
     MouthLips lips;
     if (const char* why = retopo_mouth_lips(st.result, v, st.mouth_side, lips)) return why;
-    if (!lips.picked) st.mouth_side = st.mouth_middle = ~0u;   // picked on another mouth
+    if (!lips.picked) {   // picked on another mouth, or never
+        if (st.mouth_side != ~0u) st.mouth_loops = 0;
+        st.mouth_side = st.mouth_middle = ~0u;
+    }
     st.mouth_open = v;
     std::printf("[retopo] mouth open: %zu points on the top lip, %zu on the bottom\n", lips.top.size(), lips.bottom.size());
     return nullptr;
@@ -7856,7 +7859,84 @@ uint32_t retopo_mouth_point_at(const RetopoState& st, const Camera& cam, int win
     return best;
 }
 
-const char* retopo_mouth_sheet(const RetopoMesh& rm, const MouthLips& lips, bool middle, MouthSheet& out) {
+// The next loop in from half a loop (u <= 0, from x = 0 at the top to x = 0 at the bottom, v always
+// falling): d inside it everywhere, one point for each of its own. False = no room.
+static bool mouth_loop_in(const std::vector<float>& half, float d, std::vector<float>& out) {
+    const size_t h = half.size() / 2 - 1;
+    const float vt = half[1], vb = half[h * 2 + 1];
+    const int M = 800;
+    const float dv = (vt - vb) / (float)M;
+    if (!(dv > 0.0f) || vt - vb < 3.0f * d) return false;
+    // How wide it is at each height; then that less a disc of radius d rolled round the inside.
+    std::vector<float> w(M + 1), e(M + 1, -1.0f);
+    for (size_t j = 0, i = 0; j <= (size_t)M; j++) {
+        const float v = vt - dv * (float)j;
+        while (i + 1 < h && half[(i + 1) * 2 + 1] > v) i++;
+        const float v0 = half[i * 2 + 1], v1 = half[i * 2 + 3], t = std::clamp((v0 - v) / std::max(1e-9f, v0 - v1), 0.0f, 1.0f);
+        w[j] = -(half[i * 2] + t * (half[i * 2 + 2] - half[i * 2]));
+    }
+    const int R = (int)std::ceil(d / dv);
+    for (int j = R; j + R <= M; j++) {
+        e[j] = 1e30f;
+        for (int k = -R; k <= R; k++) {
+            const float y = dv * (float)k;
+            if (y * y <= d * d) e[j] = std::min(e[j], w[j + k] - std::sqrt(d * d - y * y));
+        }
+    }
+    // Pinched in two at a narrow place: the bigger part.
+    int from = 0, to = -1;
+    float best = 0.0f;
+    for (int j = 0; j <= M; j++) {
+        if (e[j] <= 0.0f) continue;
+        int k = j;
+        float area = 0.0f;
+        for (; k <= M && e[k] > 0.0f; k++) area += e[k] * dv;
+        if (area > best) { best = area; from = j; to = k - 1; }
+        j = k;
+    }
+    if (dv * (float)(to - from) < d || best < d * d) return false;
+    std::vector<float> c, len;   // the new half loop, and how far along each point is
+    auto put = [&](float u, float v) {
+        len.push_back(c.empty() ? 0.0f : len.back() + std::hypot(u - c[c.size() - 2], v - c.back()));
+        c.push_back(u);
+        c.push_back(v);
+    };
+    put(0.0f, vt - dv * (float)from);
+    for (int j = from; j <= to; j++) put(-e[j], vt - dv * (float)j);
+    put(0.0f, vt - dv * (float)to);
+    // Each point straight in from its own, but never crowded: where they'd bunch up they spread
+    // out to at least half the even spacing (least squares, in order).
+    const float L = len.back(), gap = 0.5f * L / (float)h;
+    struct Block { float sum; int n; };
+    std::vector<Block> bl;
+    for (size_t i = 1; i < h; i++) {
+        float bd = 1e30f, t = 0.0f;
+        for (size_t k = 0; k < len.size(); k++) {
+            const float q = std::hypot(c[k * 2] - half[i * 2], c[k * 2 + 1] - half[i * 2 + 1]);
+            if (q < bd) { bd = q; t = len[k]; }
+        }
+        bl.push_back({t - gap * (float)i, 1});
+        while (bl.size() > 1 && bl[bl.size() - 2].sum * (float)bl.back().n >= bl.back().sum * (float)bl[bl.size() - 2].n) {
+            bl[bl.size() - 2].sum += bl.back().sum;
+            bl[bl.size() - 2].n += bl.back().n;
+            bl.pop_back();
+        }
+    }
+    out.assign({0.0f, c[1]});
+    size_t i = 1, k = 0;
+    for (const Block& b : bl)
+        for (int q = 0; q < b.n; q++, i++) {
+            const float t = std::clamp(b.sum / (float)b.n, 0.0f, L - gap * (float)h) + gap * (float)i;
+            while (k + 2 < len.size() && len[k + 1] < t) k++;
+            const float f = std::clamp((t - len[k]) / std::max(1e-9f, len[k + 1] - len[k]), 0.0f, 1.0f);
+            for (int a = 0; a < 2; a++) out.push_back(c[k * 2 + a] + f * (c[k * 2 + 2 + a] - c[k * 2 + a]));
+        }
+    out.push_back(0.0f);
+    out.push_back(c.back());
+    return true;
+}
+
+const char* retopo_mouth_sheet(const RetopoMesh& rm, const MouthLips& lips, int loops, bool middle, MouthSheet& out) {
     out = MouthSheet{};
     const uint32_t nt = (uint32_t)lips.top.size(), nb = (uint32_t)lips.bottom.size();
     auto add = [&](uint32_t id, float u, float v) {
@@ -7885,23 +7965,53 @@ const char* retopo_mouth_sheet(const RetopoMesh& rm, const MouthLips& lips, bool
     };
     lip(lips.top, lips.top_mid, 1.0f);
     lip(lips.bottom, lips.bottom_mid, -1.0f);
-    if (!middle) return nullptr;
+    if (!middle && loops <= 0) return nullptr;
     if (lips.top_mid * 2 != nt - 1 || lips.bottom_mid * 2 != nb - 1) return "The mouth isn't the same on both sides: Symmetrize first";
     auto quad = [&](uint32_t a, uint32_t b, uint32_t c, uint32_t d) { for (uint32_t q : {a, b, c, d}) out.quads.push_back(q); };
-    const uint32_t centre = add(~0u, 0.0f, 0.0f);
-    // From the mouth middle to each lip, a row per pair of twins; the last row and the lip's
-    // middle point make one quad across x = 0.
-    for (int side = 0; side < 2; side++) {
-        const uint32_t from = side ? nt : 0, n = side ? nb : nt, mid = n / 2;
-        uint32_t a = 0, x = centre, b = nt - 1;
-        for (uint32_t i = 1; i < mid; i++) {
-            const uint32_t a2 = from + i, b2 = from + n - 1 - i, x2 = add(~0u, 0.0f, 0.5f * (out.uv[a2 * 2 + 1] + out.uv[b2 * 2 + 1]));
-            if (side) { quad(a2, x2, x, a); quad(x2, b2, b, x); }
-            else      { quad(a, x, x2, a2); quad(x, b, b2, x2); }
-            a = a2; x = x2; b = b2;
-        }
-        if (side) quad(a, from + mid, b, x); else quad(a, x, b, from + mid);
+    // The two halves of the lips, from the top one's middle point round by the side to the bottom one's.
+    const uint32_t s0 = (uint32_t)lips.top_mid, h = s0 + (uint32_t)lips.bottom_mid;
+    std::vector<uint32_t> A, B;
+    for (uint32_t i = 0; i <= h; i++) {
+        A.push_back(i <= s0 ? s0 - i : nt + i - s0);
+        B.push_back(i <= s0 ? s0 + i : nt + nb - 1 - (i - s0));
     }
+    std::vector<float> half, in;
+    float round = 0.0f;
+    for (uint32_t i = 0; i <= h; i++) {
+        for (int c = 0; c < 2; c++) half.push_back(out.uv[A[i] * 2 + c]);
+        if (i) round += std::hypot(half[i * 2] - half[i * 2 - 2], half[i * 2 + 1] - half[i * 2 - 1]);
+    }
+    std::vector<uint32_t> sides{A[s0]}, twins{B[s0]};
+    for (; out.loops < loops && mouth_loop_in(half, round / (float)h, in); out.loops++) {
+        std::vector<uint32_t> a, b;
+        for (uint32_t i = 0; i <= h; i++) {
+            a.push_back(add(~0u, in[i * 2], in[i * 2 + 1]));
+            b.push_back(i == 0 || i == h ? a[i] : add(~0u, -in[i * 2], in[i * 2 + 1]));
+        }
+        for (uint32_t i = 0; i < h; i++) {
+            quad(A[i], A[i + 1], a[i + 1], a[i]);
+            quad(b[i], b[i + 1], B[i + 1], B[i]);
+        }
+        A = std::move(a);
+        B = std::move(b);
+        half.swap(in);
+        sides.push_back(A[s0]);
+        twins.push_back(B[s0]);
+    }
+    if (!middle) return nullptr;
+    // A row per pair of twins; at each end the last row and the middle point make one quad
+    // across x = 0.
+    std::vector<uint32_t> X(h + 1);
+    for (uint32_t i = 1; i < h; i++) X[i] = add(~0u, 0.0f, 0.5f * (out.uv[A[i] * 2 + 1] + out.uv[B[i] * 2 + 1]));
+    quad(A[1], X[1], B[1], A[0]);
+    for (uint32_t i = 1; i + 1 < h; i++) {
+        quad(A[i + 1], X[i + 1], X[i], A[i]);
+        quad(X[i + 1], B[i + 1], B[i], X[i]);
+    }
+    quad(A[h - 1], A[h], B[h - 1], X[h - 1]);
+    out.middle = sides;
+    out.middle.push_back(X[s0]);
+    out.middle.insert(out.middle.end(), twins.rbegin(), twins.rend());
     return nullptr;
 }
 

@@ -2,6 +2,10 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-26 — Retopo: edge loops inside a mouth
+- Add edge loop, in the mouth's flat view: a loop all the way round inside the lips, as far in as the lip points are apart, so the first strip is close to squares. Each next one goes in from the last by the same.
+- The rows across then start from the innermost loop. Remove loop takes it off again.
+
 ## 2026-12-26 — Retopo: a mouth opens in a flat view
 - A mouth seam's inside is shaded violet. The Wand (Q) and a click there, or on the seam, open it laid flat beside the model: top lip, bottom lip, and x = 0 between them.
 - Pointing at a lip point there lights it on the model. Esc, or Q again, closes it.

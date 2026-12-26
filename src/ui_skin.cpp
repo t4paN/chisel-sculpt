@@ -6044,10 +6044,10 @@ void draw_mouth_view(InputState& input, RetopoState& st, int win_w, int win_h) {
     if (ImGui::IsItemHovered()) tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Below, "Esc does too, or Q with the Wand out", nullptr);
     if (st.mouth_auto_side && !lips.picked) { st.mouth_side = lips.top.front(); lips.picked = true; }
     // Laid out from the side the middle was made at; one picked since only shows.
-    static MouthSheet sheet;
+    static MouthSheet sheet, trial;
     static MouthLips made;
     if (chip("Mouth middle", false)) {
-        const char* why = lips.picked ? retopo_mouth_sheet(rm, lips, true, sheet) : "Pick the side point first, here or on the model";
+        const char* why = lips.picked ? retopo_mouth_sheet(rm, lips, st.mouth_loops, true, trial) : "Pick the side point first, here or on the model";
         if (why) say(why);
         else st.mouth_middle = st.mouth_side;
     }
@@ -6057,11 +6057,37 @@ void draw_mouth_view(InputState& input, RetopoState& st, int win_w, int win_h) {
         ImGui::SameLine();
         if (chip("Clear", false)) middle = false;
     }
-    middle = middle && !retopo_mouth_sheet(rm, made, true, sheet);   // else the lips changed
-    if (!middle) {
-        st.mouth_middle = ~0u;
-        retopo_mouth_sheet(rm, lips, false, sheet);
+    const bool more = chip("Add edge loop", false);
+    if (ImGui::IsItemHovered()) tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Below, "One more loop inwards, as far in as the lip points are apart", nullptr);
+    if (st.mouth_loops > 0) {
+        ImGui::SameLine();
+        if (chip("Remove loop", false)) st.mouth_loops = std::max(0, std::min(st.mouth_loops, sheet.loops) - 1);
     }
+    // Solved again only when something in it changed.
+    static std::vector<float> key, now;
+    auto solve = [&](int loops) {
+        const MouthLips& on = middle ? made : lips;
+        now.assign({middle ? 1.0f : 0.0f, (float)loops});
+        for (const std::vector<uint32_t>* L : {&on.top, &on.bottom})
+            for (uint32_t v : *L) for (float f : {(float)v, rm.v[v].x, rm.v[v].y, rm.v[v].z}) now.push_back(f);
+        if (now == key) return (const char*)nullptr;
+        const char* why = retopo_mouth_sheet(rm, on, loops, middle, sheet);
+        key.clear();
+        if (!why) key = now;
+        return why;
+    };
+    if (more) {
+        const char* why = solve(st.mouth_loops + 1);
+        if (!why && sheet.loops <= st.mouth_loops) why = "No room for another loop";
+        if (why) say(why);
+        else st.mouth_loops++;
+    }
+    if (solve(st.mouth_loops)) {   // the lips changed
+        middle = false;
+        st.mouth_loops = 0;
+        solve(0);
+    }
+    if (!middle) st.mouth_middle = ~0u;
     const MouthLips& laid = middle ? made : lips;
 
     const float foot = 22.0f;
@@ -6101,7 +6127,7 @@ void draw_mouth_view(InputState& input, RetopoState& st, int win_w, int win_h) {
         dl->AddQuad(at(sheet.quads[q]), at(sheet.quads[q + 1]), at(sheet.quads[q + 2]), at(sheet.quads[q + 3]), with_alpha(violet, 0.45f), 1.0f);
     }
     dl->AddLine(ImVec2(mid.x, mid.y - hi * k), ImVec2(mid.x, mid.y - lo * k), IM_COL32(235, 235, 245, 170), 1.5f);
-    if (middle) dl->AddLine(at(0), at(nt - 1), side_col, 2.5f);
+    for (size_t i = 1; i < sheet.middle.size(); i++) dl->AddLine(at(sheet.middle[i - 1]), at(sheet.middle[i]), side_col, 2.5f);
     dl->AddPolyline(rim.data(), (int)rim.size(), violet, ImDrawFlags_Closed, 2.5f);
     const ImVec2 mp = ImGui::GetIO().MousePos;
     float best = 14.0f;
@@ -6125,8 +6151,8 @@ void draw_mouth_view(InputState& input, RetopoState& st, int win_w, int win_h) {
     text_at(dl, UiFont::Sans, 12.0f, ImVec2(c0.x + 10.0f, c1.y - 22.0f), kMuted, "Bottom lip");
     text_at(dl, UiFont::Mono, 11.0f, ImVec2(mid.x + 8.0f, c0.y + 8.0f), kMuted, "x = 0");
     char ro[112];
-    std::snprintf(ro, sizeof ro, lips.picked ? "top %u, bottom %u" : "top %u, bottom %u. Click the side point, here or on the model",
-                  (uint32_t)lips.top.size(), (uint32_t)lips.bottom.size());
+    std::snprintf(ro, sizeof ro, lips.picked ? "top %u, bottom %u, loops %d" : "top %u, bottom %u, loops %d. Click the side point, here or on the model",
+                  (uint32_t)lips.top.size(), (uint32_t)lips.bottom.size(), sheet.loops);
     label_item(UiFont::Mono, 12.0f, kMuted, ro, 0.0f, 16.0f);
     end_panel();
 }
