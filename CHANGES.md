@@ -2,6 +2,9 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-26 — Quitting no longer crashes
+- Desktop: Chisel crashed at the very end of every quit, after everything was saved, and left a crash report each time. The window now closes last, after the graphics are cleaned up.
+
 ## 2026-12-26 — Retopo: a line over the model's outline stays on the model
 - A line drawn across the outline (Draw, Contours, a lasso) could get a point far behind the model: a strip hundreds of units long, and over a minute's freeze while it was built. The outline's pixels now take the model's own depth, never a mix with the empty background.
 - A point off the model can't slow a strip's build down any more either.

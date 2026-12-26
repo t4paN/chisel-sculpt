@@ -519,6 +519,15 @@ int main(int argc, char* argv[]) {
         glfwTerminate();
         return 1;
     }
+#ifndef __EMSCRIPTEN__
+    // Closes the window when main returns, after everything declared below: the renderer and
+    // the text overlay free their GL objects as they go, and with the window (its context)
+    // already gone that crashed on every quit.
+    struct WindowCloser {
+        GLFWwindow* w;
+        ~WindowCloser() { glfwDestroyWindow(w); glfwTerminate(); }
+    } window_closer{window};
+#endif
     set_window_icon(window);
     recorder::window_created(window);
 
@@ -3328,7 +3337,5 @@ int main(int argc, char* argv[]) {
     tablet.shutdown();
     bench::shutdown();
     debug_console::shutdown();
-    glfwDestroyWindow(window);
-    glfwTerminate();
-    return 0;
+    return 0;   // window_closer closes the window, last
 }
