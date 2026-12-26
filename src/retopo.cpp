@@ -2217,6 +2217,41 @@ bool edge_under(const RetopoState& st, const Camera& cam, int win_w, int win_h, 
 }
 }  // namespace
 
+bool retopo_select_edge(RetopoState& st, const Camera& cam, int win_w, int win_h,
+                        float x, float y, bool add, bool mirror) {
+    const RetopoMesh& rm = st.result;
+    uint32_t a = ~0u, b = ~0u;
+    const bool hit = st.built && edge_under(st, cam, win_w, win_h, x, y, a, b);
+    if (!add) { st.loop_edges.clear(); st.path_a = st.path_b = ~0u; }
+    if (!hit) return false;
+    std::vector<uint32_t> pick{a, b};
+    if (mirror && rm.mirror.size() == rm.v.size()) {
+        const uint32_t ma = rm.mirror[a], mb = rm.mirror[b];
+        if (ma < rm.v.size() && mb < rm.v.size() && edge_key(ma, mb) != edge_key(a, b)) pick.insert(pick.end(), {ma, mb});
+    }
+    bool had = false;
+    std::vector<uint32_t> keep;
+    for (size_t i = 0; i + 1 < st.loop_edges.size(); i += 2) {
+        const uint64_t k = edge_key(st.loop_edges[i], st.loop_edges[i + 1]);
+        had |= k == edge_key(a, b);
+        if (k == edge_key(a, b) || (pick.size() == 4 && k == edge_key(pick[2], pick[3]))) continue;
+        keep.push_back(st.loop_edges[i]); keep.push_back(st.loop_edges[i + 1]);
+    }
+    if (!had) keep.insert(keep.end(), pick.begin(), pick.end());
+    st.path_a = had ? ~0u : a;   // a Shift+Ctrl+click runs on from here
+    st.path_b = had ? ~0u : b;
+    st.loop_edges.swap(keep);
+    std::printf("[retopo] edge: %s, %zu picked in all\n", had ? "dropped" : "picked", st.loop_edges.size() / 2);
+    return true;
+}
+
+bool retopo_one_edge_picked(const RetopoState& st) {
+    const std::vector<uint32_t>& L = st.loop_edges;
+    const std::vector<uint32_t>& M = st.result.mirror;
+    if (L.size() == 2) return true;
+    return L.size() == 4 && L[0] < M.size() && L[1] < M.size() && edge_key(M[L[0]], M[L[1]]) == edge_key(L[2], L[3]);
+}
+
 int retopo_select_loop(RetopoState& st, const Camera& cam, int win_w, int win_h,
                        float x, float y, bool add, bool mirror) {
     if (!add) { st.loop_edges.clear(); st.path_a = st.path_b = ~0u; }   // a Ctrl miss changes nothing

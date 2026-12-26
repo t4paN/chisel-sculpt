@@ -663,7 +663,24 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
             // Starting on a picked loop: this stroke extrudes it. Else, starting on
             // an edited island: a bridge out of it.
             const float px = retopo_press_x, py = retopo_press_y;
-            retopo.extruding = retopo.built && retopo_on_loop(retopo, camera, win_w, win_h, px, py);
+            // One picked edge is no loop: the line grows a strip out of it, a bridge.
+            const bool on_pick = retopo.built && retopo_on_loop(retopo, camera, win_w, win_h, px, py);
+            const bool one = on_pick && retopo_one_edge_picked(retopo);
+            Vec3 pick_p, pick_n;
+            uint32_t pick_id = one ? retopo_loop_point(retopo, camera, win_w, win_h, px, py, pick_p, pick_n) : 0;
+            uint32_t pick_a = ~0u, pick_b = ~0u;   // it, or its twin: the one pressed on
+            if (pick_id) {
+                const RetopoMesh& rm = retopo.result;
+                float best = 1e30f;
+                for (size_t i = 0; i + 1 < retopo.loop_edges.size(); i += 2) {
+                    const uint32_t a = retopo.loop_edges[i], b = retopo.loop_edges[i + 1];
+                    const float d = ((rm.v[a] + rm.v[b]) * 0.5f - pick_p).length();
+                    if (d < best) { best = d; pick_a = a; pick_b = b; }
+                }
+                // An edge between two faces: nothing grows out of it, the press is a plain one.
+                if (rm.border_nb[pick_a * 2] != pick_b && rm.border_nb[pick_a * 2 + 1] != pick_b) pick_id = 0;
+            }
+            retopo.extruding = on_pick && !one;
             const uint32_t id = retopo.built && !retopo.extruding
                               ? retopo_pick(retopo, camera, win_w, win_h, px, py, input.mirror_x) : 0;
             const RetopoStroke* on = id ? retopo.find(id) : nullptr;
@@ -676,7 +693,15 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
             // even where the press itself falls just off its faces.
             retopo_snap_first = false;
             retopo.line_from_v = retopo.line_from_ea = retopo.line_from_eb = ~0u;
-            if (retopo.built && !retopo.extruding) {
+            if (pick_id) {
+                retopo.bridge_from = pick_id;
+                retopo.spine_from = ~0u;
+                retopo_snap_first = true;
+                retopo.line_from_ea = pick_a;
+                retopo.line_from_eb = pick_b;
+                retopo_snap_p = pick_p;
+                retopo_snap_n = pick_n;
+            } else if (retopo.built && !retopo.extruding) {
                 retopo_draw_snap(retopo, camera, win_w, win_h, px, py, false);
                 Vec3 sp, sn;
                 if (retopo_draw_snap_point(retopo, sp, sn)) {
@@ -898,6 +923,7 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
     // loop there instead (the first click already picked its island).
     static double last_click_t = -1.0;
     static float last_click_x = 0.0f, last_click_y = 0.0f;
+    static std::vector<uint32_t> before_click;   // the pick as a double-click's first click found it
     if (click_armed && input.mouse1_just_released) {
         click_armed = false;
         if (retopo_on && click_path) {
@@ -925,6 +951,7 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
                     input.retopo_wand_request = true;
                 }
             } else if (dbl) {
+                if (input.ctrl_held) retopo.loop_edges = before_click;   // the first click took one edge in or out
                 if (!retopo_select_loop(retopo, camera, win_w, win_h, click_x, click_y,
                                         input.ctrl_held, input.mirror_x) && retopo.built) {
                     std::snprintf(input.notification, sizeof(input.notification),
@@ -932,7 +959,10 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
                     input.notification_timer = 2.0f;
                 }
             } else {
-                if (!input.ctrl_held) retopo.loop_edges.clear();
+                before_click = retopo.loop_edges;
+                if (input.retopo_tool == InputState::RetopoTool::DRAW)
+                    retopo_select_edge(retopo, camera, win_w, win_h, click_x, click_y, input.ctrl_held, input.mirror_x);
+                else if (!input.ctrl_held) retopo.loop_edges.clear();
                 const uint32_t id = retopo_pick(retopo, camera, win_w, win_h, click_x, click_y,
                                                 input.mirror_x);
                 if (const char* msg = retopo.click_select(id, input.ctrl_held)) {

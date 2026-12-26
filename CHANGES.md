@@ -2,6 +2,9 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-26 — Retopo: click an edge to pick it
+- One click in Draw picks the edge there (Ctrl adds or takes out); double-click still picks the loop. A line off one picked edge grows a strip from it.
+
 ## 2026-12-26 — Retopo: Draw shows the quads as you draw
 - A strip shows as the quads it will be while you draw it, in place of the shaded line. Off an existing edge too, at that edge's width.
 - Hovering lights only edges a strip can start from, and edges facing you win over ones seen from the side.

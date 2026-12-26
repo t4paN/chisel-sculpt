@@ -456,6 +456,13 @@ void retopo_draw_snap(RetopoState& st, const Camera& cam, int win_w, int win_h,
                       float x, float y, bool any);
 bool retopo_draw_snap_point(const RetopoState& st, Vec3& p, Vec3& n);
 
+// Click (Draw): the edge under (x, y), and with mirror its twin, is the pick; add (Ctrl) puts
+// it in or takes it out. Nothing there clears the pick, unless add. False = no edge there.
+bool retopo_select_edge(RetopoState& st, const Camera& cam, int win_w, int win_h,
+                        float x, float y, bool add, bool mirror);
+// The pick is one edge (and its mirror twin): a line off it is a bridge, not an extrude.
+bool retopo_one_edge_picked(const RetopoState& st);
+
 // Double-click in Draw: the edge loop through the built edge nearest screen point
 // (x, y) into st.loop_edges. An inner edge runs straight on through every vertex with
 // four quads round it and stops at anything else (a pole, a triangle, the outline); an
