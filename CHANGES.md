@@ -2,6 +2,9 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-27 — Retopo: undo keeps the picked loop
+- Undoing an extrude dropped the loop it was drawn from, so trying again meant picking it again. The pick is now part of every undo step, and comes back with it. The same for a Fill, a wand or a grid that is undone, cancelled or refused.
+
 ## 2026-12-27 — Retopo: hide a mesh and its low-poly apart
 - Every row in Polygon Layers has an eye for the mesh itself, the active one included, so a low-poly can be looked at alone, or a part in the way put out of sight. The active row has a second button for its low-poly.
 - Clicking a hidden mesh's row shows it and picks it.

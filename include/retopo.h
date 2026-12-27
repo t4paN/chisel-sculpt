@@ -151,12 +151,14 @@ struct UvLayout {
 
 // One step of retopo history: everything an edit can change. Retopo is small (a few
 // thousand vertices), so a whole copy per step costs ~100 KB and can't drift the way a
-// diff can. Eyes and selection aren't history: undo leaves them as they are.
+// diff can. Eyes and selection aren't history: undo leaves them as they are. The picked
+// loop is: after an extrude or a line gone wrong, undo hands it back to try again.
 struct RetopoSnapshot {
     std::vector<RetopoStroke> strokes;
     RetopoMesh result;
     bool built = false;
     uint32_t next_id = 1;
+    std::vector<uint32_t> loop_edges;   // the pick, by `result`'s vertices (RetopoState::loop_edges)
     // History steps carry it too: islands moved, turned, scaled or re-packed by hand are
     // edits, and an undo of a mesh edit brings back the layout that went with that mesh.
     UvLayout uv;
@@ -207,8 +209,8 @@ struct RetopoState {
     // Ctrl + Erase: the face that would go, outlined red while Ctrl is held (~0u = none).
     uint32_t face_hover = ~0u;
     // Edge loops picked by double-click (Draw): 2 vertex ids per edge, mirror twins
-    // included. They index `result`, so whatever renumbers it (Build, undo, prune, any
-    // checkpointed change) drops them; an edge that stops existing (a weld, Erase) just
+    // included. They index `result`, so whatever renumbers it (Build, prune, any
+    // checkpointed change) drops them, and undo / redo bring back that step's; an edge that stops existing (a weld, Erase) just
     // stops drawing.
     std::vector<uint32_t> loop_edges;
     // The edge a Shift+Ctrl+click path starts from: the last one clicked to pick. Only

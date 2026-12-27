@@ -63,7 +63,7 @@ size_t RetopoSnapshot::bytes() const {
              + result.edges.size() * sizeof(uint32_t) * 3 + (result.seams.size() + result.marks.size() + result.mouth.size()) * sizeof(uint32_t)
              + result.mouth_work.moves.size() * sizeof(MouthWork::Move);
     for (const RetopoStroke& k : strokes) b += k.pts.size() * (2 * sizeof(Vec3) + sizeof(float)) + 128;
-    b += uv.uv.size() * sizeof(float) + uv.face_chart.size() * sizeof(uint32_t);
+    b += uv.uv.size() * sizeof(float) + (uv.face_chart.size() + loop_edges.size()) * sizeof(uint32_t);
     return b;
 }
 
@@ -122,6 +122,7 @@ RetopoSnapshot snapshot_of(const RetopoState& st) {
     s.result = st.result;
     s.built = st.built;
     s.next_id = st.next_id;
+    s.loop_edges = st.loop_edges;
     s.uv = st.uv;
     return s;
 }
@@ -145,6 +146,8 @@ void restore(RetopoState& st, RetopoSnapshot&& s) {
     st.result = std::move(s.result);
     st.built = s.built;
     st.next_id = std::max(st.next_id, s.next_id);   // ids are never reused
+    st.loop_edges = std::move(s.loop_edges);
+    st.path_a = st.path_b = ~0u;   // it may be another mesh's vertices
     st.uv = std::move(s.uv);
 }
 }  // namespace
@@ -152,9 +155,9 @@ void restore(RetopoState& st, RetopoSnapshot&& s) {
 void RetopoState::checkpoint(int tag) {
     if (tag != 0 && tag == last_tag) return;
     last_tag = tag;
-    loop_edges.clear();
     rev++;
     push_capped(undo_stack, snapshot_of(*this));
+    loop_edges.clear();
     redo_stack.clear();
 }
 
@@ -183,7 +186,6 @@ void RetopoState::end_edit() {
 bool RetopoState::undo() {
     if (undo_stack.empty()) return false;
     last_tag = 0;
-    loop_edges.clear();
     rev++;
     push_capped(redo_stack, snapshot_of(*this));
     restore(*this, std::move(undo_stack.back()));
@@ -194,7 +196,6 @@ bool RetopoState::undo() {
 bool RetopoState::redo() {
     if (redo_stack.empty()) return false;
     last_tag = 0;
-    loop_edges.clear();
     rev++;
     push_capped(undo_stack, snapshot_of(*this));
     restore(*this, std::move(redo_stack.back()));
@@ -6119,8 +6120,8 @@ void reflect_new_faces(RetopoState& st, uint32_t first_v, uint32_t first_face, u
 const char* wand_menu(RetopoState& st, const Mesh& m, int r, bool mirror, const SpineLine* sl,
                       const Notch* nt = nullptr) {
     if (!nt && rim_is_mouth(st.result, (uint32_t)r)) return "That's the mouth: the Wand (Q) and a click inside opens it";
-    st.loop_edges.clear();
     st.wand_base = snapshot_of(st);
+    st.loop_edges.clear();
     const RetopoMesh& base = st.wand_base.result;
     const uint32_t N = nt ? (uint32_t)(nt->run.size() + nt->mouth.size()) : base.rim_off[r + 1] - base.rim_off[r];
     const uint32_t fc0 = base.face_count();
@@ -6180,6 +6181,7 @@ const char* wand_menu(RetopoState& st, const Mesh& m, int r, bool mirror, const 
         });
         if (st.wand_opts.empty()) {
             put(st, st.wand_base);
+            st.loop_edges = st.wand_base.loop_edges;
             st.wand_base = RetopoSnapshot{};
             return spine_why ? spine_why : "That line doesn't make a spine here";
         }
@@ -6201,6 +6203,7 @@ const char* wand_menu(RetopoState& st, const Mesh& m, int r, bool mirror, const 
     }
     put(st, st.wand_base);
     if (st.wand_opts.empty()) {
+        st.loop_edges = st.wand_base.loop_edges;
         st.wand_base = RetopoSnapshot{};
         return mirror ? "Nothing fits this hole yet: odd count of sides, and not across the mirror line"
                       : "Odd count of sides: turn mirror on for a hole across x = 0, or cut a loop into the rim";
@@ -6235,6 +6238,7 @@ void retopo_wand_show(RetopoState& st, int k) {
 void retopo_wand_close(RetopoState& st, int keep) {
     if (!st.wand_open) return;
     put(st, st.wand_base);
+    st.loop_edges = st.wand_base.loop_edges;   // a fill that's kept takes it into its undo step
     if (keep >= 0 && keep < (int)st.wand_opts.size()) {
         st.checkpoint();
         put(st, st.wand_opts[keep].after);
@@ -6808,8 +6812,8 @@ const char* retopo_wand_open_edge_vertex(RetopoState& st, const Camera& cam, int
     retopo_wand_close(st, -1);
     std::vector<EdgeVertex> ev;
     if (const char* why = edge_vertex_find(st, cam, win_w, win_h, ev)) return why;
-    st.loop_edges.clear();
     st.wand_base = snapshot_of(st);
+    st.loop_edges.clear();
     // The vertex brings both its outline neighbours (user's rule): three vertices to the
     // edge's two, a quad on one side of it and a triangle on the other. The quad with the
     // better rungs first, then the other way round, then the quad alone.
@@ -6826,7 +6830,11 @@ const char* retopo_wand_open_edge_vertex(RetopoState& st, const Camera& cam, int
     if (ev.size() > 1) option(ev[1], true, "Both neighbours, flipped");
     option(ev[0], false, "One quad");
     put(st, st.wand_base);
-    if (st.wand_opts.empty()) { st.wand_base = RetopoSnapshot{}; return "No quad fits there"; }
+    if (st.wand_opts.empty()) {
+        st.loop_edges = st.wand_base.loop_edges;
+        st.wand_base = RetopoSnapshot{};
+        return "No quad fits there";
+    }
     st.wand_open = true;
     st.wand_keep_shown = false;
     st.wand_shown = -1;
@@ -9716,6 +9724,7 @@ bool retopo_grid_live(const RetopoState& st) { return st.grid_open && st.grid_se
 static const char* grid_first(RetopoState& st, const char* why) {
     if (why) {
         put(st, st.grid_base);
+        st.loop_edges = st.grid_base.loop_edges;
         st.rev++;
         retopo_grid_close(st);
         return why;
@@ -9730,8 +9739,8 @@ static const char* grid_first(RetopoState& st, const char* why) {
 const char* retopo_contour(RetopoState& st, const Mesh& m, const std::vector<Vec3>& pts,
                            const std::vector<uint32_t>& tris, float edge, bool mirror) {
     if (pts.size() < 2 || pts.size() != tris.size()) return "Draw the line along the limb, on the model";
-    st.loop_edges.clear();
     st.grid_base = snapshot_of(st);
+    st.loop_edges.clear();
     st.grid_id = st.next_id++;
     st.grid_pts = pts;
     st.grid_nrm.clear();
@@ -9750,8 +9759,8 @@ const char* retopo_contour(RetopoState& st, const Mesh& m, const std::vector<Vec
 const char* retopo_grid(RetopoState& st, const Mesh& m, const std::vector<Vec3>& pts,
                         const std::vector<Vec3>& nrm, int sides, bool mirror) {
     if (pts.size() < 3 || pts.size() != nrm.size()) return "No surface under that lasso";
-    st.loop_edges.clear();
     st.grid_base = snapshot_of(st);
+    st.loop_edges.clear();
     st.grid_id = st.next_id++;
     st.grid_pts = pts;
     st.grid_nrm = nrm;
@@ -9789,6 +9798,7 @@ void retopo_grid_close(RetopoState& st) {
 void retopo_grid_cancel(RetopoState& st) {
     if (!st.grid_open) return;
     put(st, st.grid_base);
+    st.loop_edges = st.grid_base.loop_edges;
     if (!st.undo_stack.empty()) st.undo_stack.pop_back();   // the grid's own checkpoint
     st.rev++;
     retopo_grid_close(st);
