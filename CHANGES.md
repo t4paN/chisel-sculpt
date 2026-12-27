@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-27 — Retopo: Density doesn't change what a strip welds to
+- How far a strip's side and ends reach for the quads beside them was measured on its own quads, so dragging Density made it let go of some points and take others. Now Density has no say: the path and Size decide, and Density only divides what's left free, and along a welded side the neighbour's own points set the rows.
+- Along its sides Rings has no say either: a strip of several rings reaches as far as a one-ring strip of the same Size, further than it did.
+- Next to a weld, and where a mirrored strip ends at an angle on the middle, the rows follow in a soft curve instead of folding over.
+
 ## 2026-12-27 — Retopo: a new strip doesn't stick to the mouth seam
 - A strip drawn beside a mouth seam zipped onto it, so a bottom lip couldn't be laid under a finished top one. Now nothing new welds to a seam point with seam on both sides, nor to what lies behind it on a thin lip.
 - The seam's last point, at the mouth's corner, still takes a weld: a strip that starts or ends by it joins there.

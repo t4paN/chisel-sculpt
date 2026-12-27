@@ -88,9 +88,12 @@ constexpr float kEditWeldPx = 10.0f;
 //   that missed its weld (hand merges, zips a hair off): the user's slivers sat at ~0.15.
 constexpr float kLassoMergeFrac = 0.35f;
 //   Build, side zip: a strip's side vertex takes an island outline vertex within this
-//   share of the strip's own quad there (across or along, whichever is bigger).
+//   share of the strip's width there. Its quads' length has no say: Density would change
+//   what it joins.
 constexpr float kZipReach = 0.75f;
-//   Build, end join: an island outline run within this many quad sizes of a strip's end.
+//   Spokes per band width while a strip's joins are looked for, whatever its Density.
+constexpr int kJoinSpokes = 4;
+//   Build, end join: an island outline run within this many quad sizes of a strip's end (at Density 1).
 constexpr float kEndJoinReach = 2.0f;
 //   Two directions count as running alongside within ~45 degrees (|cos| above this):
 //   an end join refuses a run that parallel to the strip, alongside wants one.
@@ -1006,12 +1009,12 @@ bool join_end(RetopoMesh& rm, const Grid& G, int end, uint32_t owner, int& i0, i
     const int was0 = i0, was1 = i1;
     const int W = G.W, dir = end == 0 ? 1 : -1;
     int ie = end == 0 ? i0 : i1;
-    const float along = (G.centre(ie + dir) - G.centre(ie)).length();
-    // Overlapping = the spoke's centre lies on another island's quads. 0.3 of a step
+    const float width = (G.v[(size_t)ie * W + W - 1] - G.v[(size_t)ie * W]).length();
+    // Overlapping = the spoke's centre lies on another island's quads. 0.3 of the width
     // allows for flat quads on a curved surface.
-    const float eps = std::max(1e-6f, 0.3f * along);
+    const float eps = std::max(1e-6f, 0.3f * width);
     uint32_t target = 0;
-    while (i1 - i0 >= 2) {                        // keep a row of quads, at least
+    while (i1 - i0 > kJoinSpokes / 2) {           // keep half a width, at least
         uint32_t who = 0;
         if (dist_to_others(rm, owner, G.centre(ie), who) >= eps) break;
         target = who;
@@ -1021,7 +1024,8 @@ bool join_end(RetopoMesh& rm, const Grid& G, int end, uint32_t owner, int& i0, i
     const Vec3 c = G.centre(ie);
     const float half = 0.5f * (G.v[(size_t)ie * W + W - 1] - G.v[(size_t)ie * W]).length();
     // Overlapped: that island's edge. Not: any island's edge within reach of the end.
-    const float reach = std::max(half, along) * 1.5f;
+    const float quad = std::max(half, width / (float)(W - 1));   // as wide, and as long at Density 1
+    const float reach = quad * 1.5f;
     uint32_t b0 = ~0u;
     float bd = target ? 1e30f : reach * reach;
     for (uint32_t v = 0; v < (uint32_t)rm.v.size(); v++) {
@@ -1078,7 +1082,7 @@ bool join_end(RetopoMesh& rm, const Grid& G, int end, uint32_t owner, int& i0, i
     }
     if (best_s < 0) return false;
     // A run far off the strip's end means the edge there doesn't face it: leave it be.
-    const float lim = kEndJoinReach * std::max(half, along);
+    const float lim = kEndJoinReach * quad;
     if (best > (float)W * lim * lim) return false;
     // So does one that runs along the strip rather than across its end (a strip drawn
     // beside an island starts next to it): that's join_side's, and taking it here laid
@@ -1114,51 +1118,135 @@ bool join_end(RetopoMesh& rm, const Grid& G, int end, uint32_t owner, int& i0, i
     return true;
 }
 
-// After a strip's ends joined (or a side zipped): its rows were laid evenly along the
-// line as drawn, then the joined rows jumped to the islands' edges, so the quads next
-// to them stretched while the middle stayed tight (user's screenshot, 2026-10-26). Per
-// column, the free vertices are spaced evenly by length along that column's own path,
-// between the pinned ones (joined/zipped vertices, the end rows), then snapped back
-// onto the sculpt. One pass, so slider drags stay live. seam_j = a rail on x = 0.
-void even_out_rows(const RetopoMesh& rm, const SnapGrid& g, Grid& G, int i0, int i1,
-                   const std::vector<uint32_t>& idx, int seam_j) {
+// Spoke `from` was moved onto an outline, column j by shift[j]: the ones after it (dir) follow, less
+// and less, back onto the strip's own path. Without it the next one stepped back sideways and folded
+// the quads there. Over a width, or three times the shift; it stops short of another joined spoke.
+void ease(const SnapGrid& g, Grid& G, const std::vector<uint32_t>& idx, int i0, int i1, int from, int dir,
+          const std::vector<Vec3>& shift, float width) {
     const int W = G.W;
-    if (i1 - i0 < 2) return;
-    std::vector<Vec3> P;
-    std::vector<float> L;
-    for (int j = 0; j < W; j++) {
-        auto at = [&](int i) {
-            const uint32_t k = idx[(size_t)i * W + j];
-            return k != ~0u ? rm.v[k] : G.v[(size_t)i * W + j];
-        };
-        P.clear(); L.clear();
-        for (int i = i0; i <= i1; i++) {
-            P.push_back(at(i));
-            L.push_back(L.empty() ? 0.0f : L.back() + (P.back() - P[P.size() - 2]).length());
-        }
-        // Point at arc length t along P (the path as it stood, not as it's being moved).
-        auto along = [&](float t) {
-            size_t k = 1;
-            while (k + 1 < L.size() && L[k] < t) k++;
-            const float seg = L[k] - L[k - 1];
-            const float u = seg > 1e-12f ? std::clamp((t - L[k - 1]) / seg, 0.0f, 1.0f) : 0.0f;
-            return P[k - 1] + (P[k] - P[k - 1]) * u;
-        };
-        int a = i0;
-        for (int b = i0 + 1; b <= i1; b++) {
-            if (b < i1 && idx[(size_t)b * W + j] == ~0u) continue;
-            // a and b pinned: the rows between them evenly spaced.
-            for (int i = a + 1; i < b; i++) {
-                const float t = L[a - i0] + (L[b - i0] - L[a - i0]) * (float)(i - a) / (float)(b - a);
-                Vec3 q, qn;
-                if (!g.closest(along(t), q, qn)) continue;
-                if (j == seam_j) { q.x = 0.0f; qn.x = 0.0f; if (qn.length() > 1e-6f) qn = qn.normalized(); }
-                G.v[(size_t)i * W + j] = q;
-                G.nrm[(size_t)i * W + j] = qn;
-            }
-            a = b;
+    float far = 0.0f;
+    for (const Vec3& d : shift) far = std::max(far, d.length());
+    if (far < 1e-6f) return;
+    std::vector<float> at;   // how far on from it, the free ones
+    float reach = std::max(width, 3.0f * far), run = 0.0f;
+    Vec3 prev = G.centre(from) - (shift[0] + shift[W - 1]) * 0.5f;
+    for (int i = from + dir; i >= i0 && i <= i1 && run < reach; i += dir) {
+        run += (G.centre(i) - prev).length();
+        prev = G.centre(i);
+        bool held = false;
+        for (int j = 0; j < W; j++) held |= idx[(size_t)i * W + j] != ~0u;
+        if (held) { reach = std::min(reach, run); break; }
+        at.push_back(run);
+    }
+    for (size_t k = 0; k < at.size(); k++) {
+        const float u = 1.0f - at[k] / reach, w = u * u * (3.0f - 2.0f * u);
+        if (u <= 0.0f) break;
+        for (int j = 0; j < W; j++) {
+            const size_t c = (size_t)(from + dir * ((int)k + 1)) * W + j;
+            Vec3 q, qn;
+            if (g.closest(G.v[c] + shift[j] * w, q, qn)) { G.v[c] = q; G.nrm[c] = qn; }
         }
     }
+}
+
+// Where a side zipped: rows a..b of column s, and the outline's vertices at both ends of the run.
+struct Zip { int a = -1, b = -1, s = 0; uint32_t first = ~0u, second = ~0u, last = ~0u, before_last = ~0u; };
+
+// A strip that joined something, from the close-set spokes its joins were found on to the rows it
+// gets: Density divides only what's free. A row holding a joined vertex stays, and so do both ends;
+// between two of those, as many rows as fit `step`, none where the outline itself runs from one to
+// the next. Then, per column, the free vertices go where the rows are along the strip (the zipped
+// side's own spacing beside a zip), on that column's path, and back onto the sculpt.
+// seam_j = a rail on x = 0; loose = that end may be cut back.
+void respace(const RetopoMesh& rm, const SnapGrid& g, Grid& G, int& i0, int& i1, std::vector<uint32_t>& idx,
+             float step, int seam_j, bool loose0, bool loose1, Zip& zip) {
+    const int W = G.W;
+    auto at = [&](int i, int j) {
+        const uint32_t k = idx[(size_t)i * W + j];
+        return k != ~0u ? rm.v[k] : G.v[(size_t)i * W + j];
+    };
+    auto held = [&](int i) {
+        for (int j = 0; j < W; j++) if (idx[(size_t)i * W + j] != ~0u) return true;
+        return false;
+    };
+    // How long the strip is at each spoke: the mean of its columns.
+    std::vector<float> len(G.n, 0.0f);
+    for (int i = i0 + 1; i <= i1; i++) {
+        float d = 0.0f;
+        for (int j = 0; j < W; j++) d += (at(i, j) - at(i - 1, j)).length();
+        len[i] = len[i - 1] + d / (float)W;
+    }
+    std::vector<int> keep;
+    for (int i = i0; i <= i1; i++) if (i == i0 || i == i1 || held(i)) keep.push_back(i);
+    // A stub past the first or last join, too short for a quad.
+    if (loose0 && keep.size() > 2 && !held(i0) && len[keep[1]] - len[i0] < 0.5f * step) keep.erase(keep.begin());
+    if (loose1 && keep.size() > 2 && !held(i1) && len[i1] - len[keep[keep.size() - 2]] < 0.5f * step) keep.pop_back();
+
+    // The new rows: the old spoke each one is, or how far along it lies between two.
+    struct Row { int old; float t; };
+    std::vector<Row> rows{{keep[0], len[keep[0]]}};
+    for (size_t k = 1; k < keep.size(); k++) {
+        const int a = keep[k - 1], b = keep[k];
+        bool next = false;
+        for (int j = 0; j < W; j++) {
+            const uint32_t x = idx[(size_t)a * W + j], y = idx[(size_t)b * W + j];
+            next |= x != ~0u && y != ~0u && (rm.border_nb[x * 2] == y || rm.border_nb[x * 2 + 1] == y);
+        }
+        const int n = next ? 1 : std::max(1, (int)std::lround((len[b] - len[a]) / step));
+        for (int i = 1; i < n; i++) rows.push_back({-1, len[a] + (len[b] - len[a]) * (float)i / (float)n});
+        rows.push_back({b, len[b]});
+    }
+    // Rows along the strip as the eye takes them: beside a zip, the outline's own steps.
+    std::vector<float> pos(rows.size(), 0.0f);
+    for (size_t r = 1; r < rows.size(); r++) {
+        float d = rows[r].t - rows[r - 1].t;
+        if (zip.a >= 0 && rows[r].old >= 0 && rows[r - 1].old >= 0) {
+            const uint32_t x = idx[(size_t)rows[r - 1].old * W + zip.s], y = idx[(size_t)rows[r].old * W + zip.s];
+            if (x != ~0u && y != ~0u) d = (rm.v[y] - rm.v[x]).length();
+        }
+        pos[r] = pos[r - 1] + d;
+    }
+    Grid N;
+    N.n = (int)rows.size(); N.W = W; N.flip = G.flip;
+    N.v.resize(rows.size() * W);
+    N.nrm.resize(rows.size() * W);
+    std::vector<uint32_t> ni(rows.size() * W, ~0u);
+    for (int j = 0; j < W; j++) {
+        std::vector<size_t> pin;
+        for (size_t r = 0; r < rows.size(); r++) {
+            const int o = rows[r].old;
+            if (o < 0 || !(r == 0 || r + 1 == rows.size() || idx[(size_t)o * W + j] != ~0u)) continue;
+            pin.push_back(r);
+            N.v[r * W + j] = at(o, j);
+            N.nrm[r * W + j] = G.nrm[(size_t)o * W + j];
+            ni[r * W + j] = idx[(size_t)o * W + j];
+        }
+        for (size_t q = 1; q < pin.size(); q++) {
+            const size_t ra = pin[q - 1], rb = pin[q];
+            const int a = rows[ra].old, b = rows[rb].old;
+            std::vector<float> L(b - a + 1, 0.0f);
+            for (int i = a + 1; i <= b; i++) L[i - a] = L[i - a - 1] + (at(i, j) - at(i - 1, j)).length();
+            int i = a + 1;
+            for (size_t r = ra + 1; r < rb; r++) {
+                const float t = L.back() * (pos[r] - pos[ra]) / std::max(1e-9f, pos[rb] - pos[ra]);
+                while (i < b && L[i - a] < t) i++;
+                const float seg = L[i - a] - L[i - a - 1];
+                const float u = seg > 1e-12f ? std::clamp((t - L[i - a - 1]) / seg, 0.0f, 1.0f) : 0.0f;
+                Vec3 p = at(i - 1, j) + (at(i, j) - at(i - 1, j)) * u, q3, qn = G.nrm[(size_t)i * W + j];
+                if (g.closest(p, q3, qn)) p = q3;
+                if (j == seam_j) { p.x = 0.0f; qn.x = 0.0f; if (qn.length() > 1e-6f) qn = qn.normalized(); }
+                N.v[r * W + j] = p;
+                N.nrm[r * W + j] = qn;
+            }
+        }
+    }
+    if (zip.a >= 0)
+        for (int* z : {&zip.a, &zip.b})
+            for (size_t r = 0; r < rows.size(); r++) if (rows[r].old == *z) { *z = (int)r; break; }
+    i0 = 0;
+    i1 = N.n - 1;
+    G = std::move(N);
+    idx = std::move(ni);
 }
 
 // Sides. A strip drawn alongside an island built before it (its band's edge on or near
@@ -1169,26 +1257,25 @@ void even_out_rows(const RetopoMesh& rm, const SnapGrid& g, Grid& G, int i0, int
 // (the user's "parallel strips magnetise", 2026-10-24). One side per strip: zipping
 // both would need the two islands' vertex counts to agree. Returns the island vertices
 // taken; rm's topology must be current.
-struct Zip { int a = -1, b = -1, s = 0; uint32_t first = ~0u, second = ~0u, last = ~0u, before_last = ~0u; };
-int join_side(RetopoMesh& rm, const SnapGrid& g, Grid& G, uint32_t owner, int i0, int& i1,
+int join_side(RetopoMesh& rm, const SnapGrid& g, Grid& G, uint32_t owner, int& i0, int& i1,
               std::vector<uint32_t>& idx, bool pin0, bool pin1, Zip& zip, const MouthGuard& mouth) {
     const int W = G.W, Q = W - 1;
     if (G.closed || Q < 1 || i1 - i0 < 1) return 0;
     std::vector<uint32_t> border;
     for (uint32_t v = 0; v < (uint32_t)rm.v.size(); v++)
-        if (alive(rm, v) && on_border(rm, v) && rm.v_owner[v] != owner && rm.border_nb[v * 2] != ~0u && !mouth.inside(v))
+        if (alive(rm, v) && on_border(rm, v) && rm.v_owner[v] != owner && rm.border_nb[v * 2] != ~0u && !mouth.inside(v)
+            && std::find(idx.begin(), idx.end(), v) == idx.end())
             border.push_back(v);
     if (border.empty()) return 0;
 
     // Per side, each spoke's side vertex: the island edge vertex within reach (3/4 of
-    // the strip's own quad there, across or along, whichever is bigger), if any, or the
+    // the strip's width there; not one an end took), if any, or the
     // nearer end of an edge within reach that the side runs along: measured to vertices
     // alone, a side half-way down a long edge let go of it at one density and not the next. The
     // longest unbroken run on one island wins, either side.
     int best_s = -1, best_a = 0, best_b = -1;
     std::vector<uint32_t> near((size_t)G.n), best_near;
     for (int s : {0, Q}) {
-        const int sn = s == 0 ? 1 : Q - 1;
         for (int i = i0; i <= i1; i++) {
             near[i] = ~0u;
             if (idx[(size_t)i * W + s] != ~0u) continue;   // a joined end spoke's corner
@@ -1196,9 +1283,7 @@ int join_side(RetopoMesh& rm, const SnapGrid& g, Grid& G, uint32_t owner, int i0
             // halves): it may only take the island's own vertex on the seam.
             const bool pinned = (pin0 && i == 0) || (pin1 && i == G.n - 1);
             const Vec3 p = G.v[(size_t)i * W + s];
-            const int in = i < i1 ? i + 1 : i - 1;
-            const float r = kZipReach * std::max((G.v[(size_t)i * W + sn] - p).length(),
-                                             (G.v[(size_t)in * W + s] - p).length());
+            const float r = kZipReach * (G.v[(size_t)i * W + Q - s] - p).length();
             float bd = r * r;
             for (uint32_t b : border) {
                 if (pinned && !(rm.mirror.size() == rm.v.size() ? rm.mirror[b] == b : std::fabs(rm.v[b].x) < 1e-5f))
@@ -1229,7 +1314,7 @@ int join_side(RetopoMesh& rm, const SnapGrid& g, Grid& G, uint32_t owner, int i0
             if (near[a] == ~0u) { a++; continue; }
             int b = a;
             while (b + 1 <= i1 && near[b + 1] != ~0u && rm.v_owner[near[b + 1]] == rm.v_owner[near[a]]) b++;
-            if (b > a && near[b] != near[a] && b - a > best_b - best_a) {
+            if (b - a >= kJoinSpokes && near[b] != near[a] && b - a > best_b - best_a) {   // a width's worth, at least
                 best_s = s; best_a = a; best_b = b; best_near = near;
             }
             a = b + 1;
@@ -1239,7 +1324,22 @@ int join_side(RetopoMesh& rm, const SnapGrid& g, Grid& G, uint32_t owner, int i0
         std::printf("[retopo] zip: no stretch of either side within reach of an island's edge\n");
         return 0;
     }
-    const int s = best_s, ra = best_a, rb = best_b;
+    // The run starts and ends at the spokes its first and last vertex lie straight beside, not the
+    // first and last that reach them. A strip's end within reach is that spoke: the bit past it goes.
+    const int s = best_s;
+    int ra = best_a, rb = best_b;
+    auto beside = [&](int from, int dir) {
+        const Vec3 p = rm.v[best_near[from]];
+        int best = from;
+        float bd = 1e30f;
+        for (int i = from; i >= best_a && i <= best_b && best_near[i] == best_near[from]; i += dir) {
+            const Vec3 d = G.v[(size_t)i * W + s] - p;
+            if (d.dot(d) < bd) { bd = d.dot(d); best = i; }
+        }
+        return best;
+    };
+    if (!(pin0 && ra == 0)) { ra = beside(best_a, 1); if (best_a == i0) i0 = ra; }
+    if (!(pin1 && rb == G.n - 1)) { rb = beside(best_b, -1); if (best_b == i1) i1 = rb; }
 
     // The island's edge from the run's first vertex to its last, the short way.
     const uint32_t bA = best_near[ra], bB = best_near[rb];
@@ -1284,6 +1384,7 @@ int join_side(RetopoMesh& rm, const SnapGrid& g, Grid& G, uint32_t owner, int i0
     // The new spokes, spliced in for ra..rb.
     std::vector<Vec3> nv, nn;
     std::vector<uint32_t> ni;
+    std::vector<Vec3> first(W), last(W);   // how far the run's end spokes moved
     for (int i = 0; i < ra; i++)
         for (int j = 0; j < W; j++) {
             nv.push_back(G.v[(size_t)i * W + j]); nn.push_back(G.nrm[(size_t)i * W + j]);
@@ -1294,6 +1395,8 @@ int join_side(RetopoMesh& rm, const SnapGrid& g, Grid& G, uint32_t owner, int i0
         const float u = t[k] - (float)a;
         auto row = [&](int j) { return G.v[(size_t)a * W + j] * (1.0f - u) + G.v[(size_t)(a + 1) * W + j] * u; };
         const Vec3 shift = rm.v[chain[k]] - row(s);
+        for (int j = 0; j < W; j++)
+            if (k == 0 || k == m - 1) (k ? last : first)[j] = shift * (1.0f - (float)std::abs(j - s) / (float)Q);
         for (int j = 0; j < W; j++) {
             if (j == s) {
                 nv.push_back(rm.v[chain[k]]); nn.push_back(rm.n[chain[k]]); ni.push_back(chain[k]);
@@ -1317,6 +1420,9 @@ int join_side(RetopoMesh& rm, const SnapGrid& g, Grid& G, uint32_t owner, int i0
     std::printf("[retopo] zip: side %d, spokes %d..%d of %d onto %d island vertices\n", s, ra, rb, G.n, m);
     G.n += m - (rb - ra + 1);
     i1 += m - (rb - ra + 1);
+    const float width = (G.v[(size_t)ra * W + Q] - G.v[(size_t)ra * W]).length();
+    ease(g, G, idx, i0, i1, ra, -1, first, width);
+    ease(g, G, idx, i0, i1, ra + m - 1, 1, last, width);
     zip = {ra, ra + m - 1, s, chain[0], chain[1], chain[m - 1], chain[m - 2]};
     return m;
 }
@@ -1354,7 +1460,7 @@ uint32_t corner_tip(const RetopoMesh& rm, const Grid& G, const Zip& z, int end, 
 // where the bottom lip meets the top one. Within the reach a side zips at.
 bool join_corner(const RetopoMesh& rm, const Grid& G, int end, uint32_t owner, int i0, int i1,
                  std::vector<uint32_t>& idx, const MouthGuard& mouth) {
-    const int W = G.W, ie = end == 0 ? i0 : i1, in = end == 0 ? ie + 1 : ie - 1;
+    const int W = G.W, ie = end == 0 ? i0 : i1;
     if (mouth.keys.empty() || G.closed || i1 - i0 < 1) return false;
     for (int j = 0; j < W; j++) if (idx[(size_t)ie * W + j] != ~0u) return false;
     uint32_t best = ~0u;
@@ -1362,8 +1468,7 @@ bool join_corner(const RetopoMesh& rm, const Grid& G, int end, uint32_t owner, i
     float bd = 1e30f;
     for (int s : {0, W - 1}) {
         const Vec3 p = G.v[(size_t)ie * W + s];
-        const float r = kZipReach * std::max((G.v[(size_t)ie * W + (s ? s - 1 : 1)] - p).length(),
-                                             (G.v[(size_t)in * W + s] - p).length());
+        const float r = kZipReach * (G.v[(size_t)ie * W + W - 1 - s] - p).length();
         for (uint32_t v : mouth.on) {
             if (!mouth.last(v) || !on_border(rm, v) || rm.v_owner[v] == owner
                 || std::find(idx.begin(), idx.end(), v) != idx.end()) continue;
@@ -1517,11 +1622,49 @@ double retopo_build(RetopoState& st, const Mesh& m, bool mirror) {
 
     SnapGrid g;
     g.build(m, lo, hi, cell);
+    // The close-set spokes of the last build: dragging Density asks for the same ones every step,
+    // and they're the slow part. Good while the sculpt under them and the strip's path and Size are.
+    struct Laid { std::vector<Vec3> pts; std::vector<float> half_w; int rings; Grid G; };
+    static std::vector<Laid> laid;
+    static uint64_t laid_on = 0;
+    uint64_t on = 1469598103934665603ull;
+    auto mix = [&](const void* p, size_t bytes) {
+        for (size_t i = 0; i + 4 <= bytes; i += 4) {
+            uint32_t w;
+            std::memcpy(&w, (const char*)p + i, 4);
+            on = (on ^ w) * 1099511628211ull;
+        }
+    };
+    mix(&g.lo, sizeof g.lo);
+    mix(&g.cell, sizeof g.cell);
+    for (uint64_t k : g.keys) {
+        mix(&k, sizeof k);
+        for (int j = 0; j < 3; j++) {
+            const Vec3 p = g.P(m.indices[(size_t)(uint32_t)k * 3 + j]);
+            mix(&p, sizeof p);
+        }
+    }
+    if (on != laid_on) laid.clear();
+    laid_on = on;
+    std::vector<Laid> now;
+    auto same_pts = [](const std::vector<Vec3>& a, const std::vector<Vec3>& b) {
+        return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(Vec3)) == 0;
+    };
     RetopoMesh& rm = st.result;
     int joins = 0, zips = 0;
     for (const Todo& t : todo) {
+        // What a strip joins comes from its path and its Size alone: looked for on spokes set
+        // close, the same at every Density. Nothing joined: laid afresh at its own.
+        const bool look = !t.s.closed && !rm.faces.empty();
         Grid G;
-        if (!stroke_grid(t.s, g, G)) continue;
+        RetopoStroke close = t.s;
+        if (look) {
+            close.density = (float)kJoinSpokes / (float)std::max(1, t.s.rings);
+            for (const Laid& l : laid)
+                if (l.rings == t.s.rings && l.half_w == t.s.half_w && same_pts(l.pts, t.s.pts)) { G = l.G; break; }
+        }
+        if (G.n == 0 && !stroke_grid(close, g, G)) continue;
+        if (look) now.push_back({t.s.pts, t.s.half_w, t.s.rings, G});
         std::vector<uint32_t> idx((size_t)G.n * G.W, ~0u);
         int i0 = 0, i1 = G.n - 1;
         // A seam strip's rail: the outer column nearer x = 0, laid flat on it.
@@ -1535,29 +1678,36 @@ double retopo_build(RetopoState& st, const Mesh& m, bool mirror) {
                 if (nn.length() > 1e-6f) nn = nn.normalized();
             }
         };
-        if (t.rail) {
-            float x0 = 0.0f, x1 = 0.0f;
-            for (int i = 0; i < G.n; i++) {
-                x0 += std::fabs(G.v[(size_t)i * G.W].x);
-                x1 += std::fabs(G.v[(size_t)i * G.W + G.W - 1].x);
+        auto flat_seam = [&]() {
+            if (t.rail) {
+                float x0 = 0.0f, x1 = 0.0f;
+                for (int i = 0; i < G.n; i++) {
+                    x0 += std::fabs(G.v[(size_t)i * G.W].x);
+                    x1 += std::fabs(G.v[(size_t)i * G.W + G.W - 1].x);
+                }
+                seam_j = x0 <= x1 ? 0 : G.W - 1;
+                flat_rail();
             }
-            seam_j = x0 <= x1 ? 0 : G.W - 1;
-            flat_rail();
-        }
-        // A half-mouth's seam spokes go flat onto x = 0 (the snap can drift a hair).
-        for (int e = 0; e < 2; e++) {
-            if (!(e ? t.seam1 : t.seam0)) continue;
-            const int i = e ? G.n - 1 : 0;
-            for (int j = 0; j < G.W; j++) {
-                G.v[(size_t)i * G.W + j].x = 0.0f;
-                Vec3& nn = G.nrm[(size_t)i * G.W + j];
-                nn.x = 0.0f;
-                if (nn.length() > 1e-6f) nn = nn.normalized();
+            // A half-mouth's seam spokes go flat onto x = 0 (the snap can drift a hair).
+            for (int e = 0; e < 2; e++) {
+                if (!(e ? t.seam1 : t.seam0)) continue;
+                const int i = e ? G.n - 1 : 0;
+                std::vector<Vec3> shift(G.W, Vec3(0.0f, 0.0f, 0.0f));
+                for (int j = 0; j < G.W; j++) {
+                    shift[j].x = -G.v[(size_t)i * G.W + j].x;
+                    G.v[(size_t)i * G.W + j].x = 0.0f;
+                    Vec3& nn = G.nrm[(size_t)i * G.W + j];
+                    nn.x = 0.0f;
+                    if (nn.length() > 1e-6f) nn = nn.normalized();
+                }
+                // Ending at an angle, its rail had crossed the middle already: the rows behind follow.
+                ease(g, G, idx, i0, i1, i, e ? -1 : 1, shift, (G.v[(size_t)i * G.W + G.W - 1] - G.v[(size_t)i * G.W]).length());
             }
-        }
+        };
+        flat_seam();
         Zip zip;
         uint32_t tip[2] = {~0u, ~0u};
-        if (!G.closed && !rm.faces.empty()) {
+        if (look) {
             dedupe_edges(rm);
             build_topology(rm);
             const MouthGuard mouth(rm);
@@ -1567,6 +1717,18 @@ double retopo_build(RetopoState& st, const Mesh& m, bool mirror) {
             const bool end0 = !t.seam0 && join_end(rm, G, 0, t.s.id, i0, i1, idx, back0, mouth);
             const bool end1 = !t.seam1 && join_end(rm, G, 1, t.s.id, i0, i1, idx, back1, mouth);
             joins += (int)end0 + (int)end1;
+            for (int e = 0; e < 2; e++) {   // the end's row is on the outline now: the ones behind it follow
+                if (!(e ? end1 : end0)) continue;
+                const int row = e ? i1 : i0;
+                std::vector<Vec3> shift(G.W);
+                for (int j = 0; j < G.W; j++) {
+                    Vec3& p = G.v[(size_t)row * G.W + j];
+                    const Vec3 to = rm.v[idx[(size_t)row * G.W + j]];
+                    shift[j] = to - p;
+                    p = to;
+                }
+                ease(g, G, idx, i0, i1, row, e ? -1 : 1, shift, (G.v[(size_t)row * G.W + G.W - 1] - G.v[(size_t)row * G.W]).length());
+            }
             // A half-mouth zips too (a strip across the seam drawn beside an island);
             // its seam spoke only onto the island's seam vertex, then flat on x = 0 again.
             zips += join_side(rm, g, G, t.s.id, i0, i1, idx, t.seam0, t.seam1, zip, mouth) > 0;
@@ -1577,7 +1739,17 @@ double retopo_build(RetopoState& st, const Mesh& m, bool mirror) {
             if (!end1 && !t.seam1 && zip.b == i1) tip[1] = corner_tip(rm, G, zip, 1, t.s.pts.back(), idx, mouth);
             if (!end0 && !t.seam0) joins += join_corner(rm, G, 0, t.s.id, i0, i1, idx, mouth);
             if (!end1 && !t.seam1) joins += join_corner(rm, G, 1, t.s.id, i0, i1, idx, mouth);
-            if (joins != joins0 || zips != zips0) even_out_rows(rm, g, G, i0, i1, idx, seam_j);
+            if (joins != joins0 || zips != zips0 || i0 > 0 || i1 < G.n - 1) {
+                float w = 0.0f;
+                for (float h : t.s.half_w) w += h;
+                const float step = 2.0f * w / (float)t.s.half_w.size() / (float)std::max(1, t.s.rings) / std::max(0.1f, t.s.density);
+                respace(rm, g, G, i0, i1, idx, step, seam_j, !t.seam0, !t.seam1, zip);
+            } else {
+                if (!stroke_grid(t.s, g, G)) continue;
+                idx.assign((size_t)G.n * G.W, ~0u);
+                i1 = G.n - 1;
+                flat_seam();
+            }
             for (int e = 0; e < 2; e++) {
                 if (!(e ? t.seam1 : t.seam0)) continue;
                 const int i = e ? G.n - 1 : 0;
@@ -1599,6 +1771,7 @@ double retopo_build(RetopoState& st, const Mesh& m, bool mirror) {
             std::printf("[retopo] corner: a triangle closes the strip's %s%s\n", e ? "end" : "start", twin ? ", twin too" : "");
         }
     }
+    laid = std::move(now);
     dedupe_edges(rm);
     st.built = !rm.faces.empty();
     if (st.built) build_topology(rm);
