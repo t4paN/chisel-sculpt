@@ -110,6 +110,12 @@ enum class InputDevice {
 // default, the old MOUSE_STRENGTH_SCALE before that). With max effect at 100% both
 // devices feel as they did with the separate profiles' defaults.
 constexpr float MOUSE_EFFECT_HOLDBACK = 0.6f;
+// Speed falloff (InputState::speed_gain): 1 / (1 + gain * speed / REF), speed in screen px/s
+// smoothed over TAU. Brush strength follows it (main.cpp), and the quad size of a line drawn
+// in Retopo (retopo_input.cpp), which never goes under QUAD_FLOOR of the ring.
+constexpr float SPEED_REF        = 400.0f;
+constexpr float SPEED_TAU        = 0.08f;
+constexpr float SPEED_QUAD_FLOOR = 0.35f;
 
 // Rebindable keyboard shortcuts (burger menu -> Key bindings). One entry per thing a
 // key can do outside a dialog; key_callback looks the pressed key up here instead of
@@ -787,7 +793,7 @@ struct InputState {
 
     // Speed falloff: how much a fast stroke lightens itself, 0..1 (0 = off, the default).
     // Applies only where there is no real pressure (mouse, finger), as a stand-in for the
-    // lighter touch a fast pen stroke has. Global: it describes the hand, not the brush.
+    // lighter touch a fast pen stroke has. Retopo's quad size takes it from the pen too. Global: it describes the hand, not the brush.
     float speed_gain;
 
     // Max brush effect: the strength multiplier at FULL input — a mouse dab, or a pen

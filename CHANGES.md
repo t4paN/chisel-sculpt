@@ -2,6 +2,9 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-27 — Retopo: quad size follows the drawing speed
+- A fast line lays smaller quads, a slow one keeps the brush size, and the squares shown while drawing follow along. It goes by the same "speed falloff" as the sculpt brushes, so at 0% nothing changes. The pen does it too, on top of its pressure.
+
 ## 2026-12-27 — Retopo: Grab moves a picked loop
 - Press on a picked loop with Grab and all of it moves by the same amount along the surface, the far side of a limb too; the quads beside it stretch to follow and masked points hold still. With Mirror the twin copies it. Pressed anywhere else, or with a single edge picked, Grab is as it was.
 

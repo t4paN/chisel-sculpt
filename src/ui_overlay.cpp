@@ -1562,7 +1562,7 @@ void draw_settings_menu_items(InputState& input, MultiresInfo mres, bool sync_ta
                                  "Default 100%%.");
 
             // Speed falloff (InputState::speed_gain). Sits with max effect because the
-            // two are tuned together. The pen has real pressure and never uses it.
+            // two are tuned together. The pen has real pressure and uses it only in Retopo.
             float speed_pct = input.speed_gain * 100.0f;
             ImGui::SetNextItemWidth(mw);
             if (ImGui::SliderFloat("##speedGain", &speed_pct, 0.0f, 100.0f, "speed falloff %.0f%%"))
@@ -1572,7 +1572,11 @@ void draw_settings_menu_items(InputState& input, MultiresInfo mres, bool sync_ta
                                  "the lighter the stroke, and a little softer\n"
                                  "and thinner. Slow strokes keep full strength\n"
                                  "and size.\n\n"
-                                 "0%% = off. A pen uses its real pressure instead.");
+                                 "Retopo: a fast line lays smaller quads, a slow\n"
+                                 "one keeps the brush size. The pen does it too,\n"
+                                 "on top of its pressure.\n\n"
+                                 "0%% = off. Elsewhere a pen uses its real\n"
+                                 "pressure instead.");
 
             // How fast the drag sliders (S, W, A, ...) move their value (apply_slider_delta).
             ImGui::SetNextItemWidth(mw);

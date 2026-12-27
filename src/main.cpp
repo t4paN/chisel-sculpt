@@ -105,9 +105,7 @@ static constexpr float PRESSURE_GAMMA      = 1.0f;
 // Speed falloff (InputState::speed_gain): strength x 1 / (1 + gain * speed / REF), so at
 // full gain a stroke at SPEED_REF px/s lands at half strength. Speed is screen px/s,
 // smoothed over SPEED_TAU so one jerky frame doesn't pulse the stroke; the floor keeps a
-// flick from vanishing outright.
-static constexpr float SPEED_REF   = 400.0f;
-static constexpr float SPEED_TAU   = 0.08f;
+// flick from vanishing outright. SPEED_REF and SPEED_TAU are in input.h: Retopo draws by them too.
 static constexpr float SPEED_FLOOR = 0.10f;
 static constexpr float SPEED_SIZE_FLOOR = 0.80f;   // a fast stroke thins, never by more than a fifth
 struct StrokeSpeed { float px_s = 0.0f; float x = 0.0f; float y = 0.0f; double t = 0.0; };

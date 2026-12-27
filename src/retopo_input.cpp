@@ -722,9 +722,26 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
             const bool pen = tablet.available()
                           && input.active_device == InputDevice::TABLET;
             const float pr = pen ? std::max(0.2f, tablet.pressure()) : 1.0f;
+            // Speed falloff (InputState::speed_gain), the sculpt brushes' rule for strength put
+            // on the width: a slow line keeps the ring's size, a fast one lays smaller quads.
+            // The pen gets it too, on top of its pressure. ImGui's clock, not glfwGetTime: an
+            // extra call there would shift the times an older recording replays.
+            static float  speed = 0.0f;
+            static double speed_t = 0.0;
+            const double now = ImGui::GetTime();
+            float sp = 1.0f;
+            if (!retopo.live.pts.empty()) {
+                const float dt = std::max(1e-3f, (float)(now - speed_t));
+                const float v = std::hypot(mx - retopo.last_sx, my - retopo.last_sy) / dt;
+                const bool first = retopo.live.pts.size() == 1;
+                speed = first ? v : speed + (v - speed) * (1.0f - std::exp(-dt / SPEED_TAU));
+                sp = std::max(SPEED_QUAD_FLOOR, 1.0f / (1.0f + input.speed_gain * speed / SPEED_REF));
+                if (first) retopo.live.half_w[0] *= sp;   // the press had no speed to go by yet
+            }
+            speed_t = now;
             retopo.live.pts.push_back(p);
             retopo.live.nrm.push_back(n);
-            retopo.live.half_w.push_back(input.brush_size * world_per_px * pr);
+            retopo.live.half_w.push_back(input.brush_size * world_per_px * pr * sp);
             retopo.last_sx = mx;
             retopo.last_sy = my;
             if (retopo_snap_first && retopo.live.pts.size() == 1) {
