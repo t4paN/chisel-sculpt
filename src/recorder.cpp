@@ -1000,6 +1000,7 @@ std::string result(const char*, bool& replayed) { replayed = false; return std::
 void frame_state(long, long, int, long) {}
 bool replay_just_finished(std::string&, bool&) { return false; }
 int  video_frames_due() { return 0; }
+bool show_frame() { return true; }
 void video_write(const unsigned char*, int, int, int) {}
 void emit_cursor_pos(GLFWwindow*, double, double) {}
 void emit_cursor_enter(GLFWwindow*, int) {}
