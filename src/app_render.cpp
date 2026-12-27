@@ -178,10 +178,12 @@ void app_render_frame(App& a, int win_w, int win_h, bool imgui_wants_mouse) {
     // Background gradient
     renderer.draw_background(win_w, win_h);
 
-    // Paint stays visible while the paint brush is active regardless of the
-    // toggle, so you can always see what you're laying down.
-    renderer.paint_visible =
-        (input.paint_visible || input.current_brush == BrushType::PAINT) ? 1.0f : 0.0f;
+    // Paint stays visible while painting regardless of the toggle, so you can always
+    // see what you're laying down. Retopo, UV and Object keep the brush: there the
+    // toggle decides.
+    const bool painting = input.interaction_mode == InputState::InteractionMode::EDIT
+                       && input.current_brush == BrushType::PAINT;
+    renderer.paint_visible = (input.paint_visible || painting) ? 1.0f : 0.0f;
     renderer.matcap_contrast = input.matcap_contrast;
     renderer.flat_shading = input.flat_shading ? 1.0f : 0.0f;
     for (int i = 0; i < 3; i++) renderer.unselected_tint[i] = input.unselected_tint[i];

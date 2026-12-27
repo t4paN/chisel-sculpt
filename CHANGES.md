@@ -2,6 +2,9 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-27 — Hide paint works after painting too
+- Going from Paint to Retopo, UV or Object kept the colour on the model with the paint toggle off: paint always shows while painting, and those modes still counted as that. Now it only does in Paint mode; everywhere else the toggle decides.
+
 ## 2026-12-27 — Retopo: Density doesn't change what a strip welds to
 - How far a strip's side and ends reach for the quads beside them was measured on its own quads, so dragging Density made it let go of some points and take others. Now Density has no say: the path and Size decide, and Density only divides what's left free, and along a welded side the neighbour's own points set the rows.
 - Along its sides Rings has no say either: a strip of several rings reaches as far as a one-ring strip of the same Size, further than it did.
