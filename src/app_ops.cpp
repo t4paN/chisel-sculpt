@@ -4448,7 +4448,10 @@ static std::shared_ptr<QdtRun> g_qdt_job;
 // idle (past its 1 s tail, nothing moving) waited for the next mouse move. Running jobs don't count: a redraw
 // every vsync would take the GPU from the layout's own work; the idle wait (0.1 s) looks again.
 bool app_background_job_ready() {
-    return (g_local && g_local->done.load()) || (g_tri_run && g_tri_run->done.load()) || (g_partial && g_partial->done.load()) || (g_qdt_job && g_qdt_job->done.load());
+    return (g_local && recorder::job_ready("local_remesh", g_local->done))
+        || (g_tri_run && recorder::job_ready("tri_remesh", g_tri_run->done))
+        || (g_partial && recorder::job_ready("partial_retopo", g_partial->done))
+        || (g_qdt_job && recorder::job_ready("quad_dyntopo", g_qdt_job->done));
 }
 
 static void qdt_report(QdtRun& r, Mesh& m);

@@ -18,6 +18,7 @@
 // scene when it ends; CHISEL_REPLAY_QUIT=1: then quit. The scene's vertex / triangle count after every change
 // is checked against the recording: the first difference is printed as "[replay] DIVERGED".
 // CHISEL_REPLAY_VIDEO=<file.mp4> (GL build, needs ffmpeg): the frames from Record on, as a video
+// CHISEL_REPLAY_VIDEO_PRESSES=<s>: of those, only the ones around a held mouse button or pen, <s> seconds either side
 // (CHISEL_REPLAY_VIDEO_ALL=1: from launch, for a session saved by pressing Record and Stop at its end).
 #include <atomic>
 #include <string>
@@ -57,6 +58,9 @@ void   strings(const char* name, std::vector<std::string>& v);
 // recording did, and on the poll that saw it finish waits for the job (replays run faster than real time, so the
 // job would otherwise land on a later frame, under different input).
 bool job_done(const char* name, const std::atomic<bool>& done);
+// The idle skip's look at the same job (it wakes a sleeping window for a finished one). A replay wakes on the frame
+// the recording did, finished or not: a slower machine slept through that frame, and the job landed much later.
+bool job_ready(const char* name, const std::atomic<bool>& done);
 // A result the app can't compute twice the same (an SDF remesh: its GPU passes and the layout thread race, so a
 // replay's vertex count came out different and every stroke after it landed elsewhere). Call it once per result,
 // recording and replaying alike, whatever the caller then does. Recording: a path to write the result to (it goes
@@ -73,6 +77,9 @@ bool replay_just_finished(std::string& save_path, bool& quit);
 // CHISEL_REPLAY_VIDEO=<file.mp4> (GL build): the finished frame, before the swap, goes to ffmpeg. video_frames_due()
 // says how many copies the video wants of this one (0 = don't read it back); video_write() takes the RGBA pixels.
 int  video_frames_due();
+// A replay as fast as it goes: false = this frame needn't be drawn (ten a second are, to watch it go by). True
+// whenever nothing replays, or at recorded speed.
+bool show_frame();
 void video_write(const unsigned char* rgba, int w, int h, int copies);
 
 // The native-Wayland pen's events, which tablet.cpp hands straight to the window callbacks: through here.

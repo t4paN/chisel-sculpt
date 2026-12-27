@@ -172,6 +172,9 @@ std::string g_save_path; bool g_quit = false;
 std::string g_vid_path; FILE* g_vid = nullptr; double g_vid_next = -1; int g_vid_w = 0, g_vid_h = 0;
 long g_vid_frames = 0; bool g_vid_failed = false;
 bool g_vid_all = false;   // CHISEL_REPLAY_VIDEO_ALL=1: from launch, not from the Record mark (Record pressed only to save)
+// CHISEL_REPLAY_VIDEO_PRESSES=<s>: only the time around a held mouse button or pen, this much either side
+double g_vid_pad = -1;
+std::vector<std::pair<double, double>> g_vid_spans; size_t g_vid_span = 0;
 // fallback state when a read runs past what was recorded
 double g_last_t = 0;
 double g_cx = 0, g_cy = 0;
@@ -250,6 +253,18 @@ bool load(const std::string& dir) {
         else if (k == "I") { std::string rest; std::getline(s, rest); g_ini = unesc(rest.size() ? rest.substr(1) : rest); g_have_ini = true; }
     }
     if (!g_end_iv) g_end_iv = iv;
+    if (g_vid_pad >= 0) {
+        std::map<int, double> held;
+        for (const Ev& e : g_evs) {
+            if (e.kind != 'b' || size_t(e.iv) >= g_iv_time.size()) continue;
+            const double t = g_iv_time[size_t(e.iv)];
+            if (e.i1 != GLFW_RELEASE) held.emplace(e.i0, t);
+            else if (auto h = held.find(e.i0); h != held.end()) { g_vid_spans.push_back({ h->second - g_vid_pad, t + g_vid_pad }); held.erase(h); }
+        }
+        std::sort(g_vid_spans.begin(), g_vid_spans.end());
+        for (size_t i = 1; i < g_vid_spans.size(); ++i)   // one that lasts past the next: that one ends no sooner
+            g_vid_spans[i].second = std::max(g_vid_spans[i].second, g_vid_spans[i - 1].second);
+    }
     std::printf("[replay] %s: %ld frames (Record pressed at %ld), %zu events, %zu files opened, %zu scene changes to check\n",
                 dir.c_str(), g_end_iv, g_mark_iv, g_evs.size(), g_rfiles.size(), g_z.size());
     return true;
@@ -390,6 +405,7 @@ void init(int& argc, char**& argv) {
     if (rp && *rp) {
         g_rdir = rp;
         while (g_rdir.size() > 1 && g_rdir.back() == '/') g_rdir.pop_back();
+        if (const char* pr = std::getenv("CHISEL_REPLAY_VIDEO_PRESSES")) g_vid_pad = std::max(0.0, std::atof(pr));   // load() uses it
         if (load(g_rdir)) {
             g_replay = g_replay_proc = true;
             g_rout = g_rdir + "/replay-out";
@@ -698,7 +714,9 @@ bool job_done(const char* name, const std::atomic<bool>& done) {
     if (!on_main()) return done.load();
     if (g_replay) {
         double r;
-        if (!take(g_vq[name], r)) return done.load();
+        Queue& q = g_vq[name];
+        // A frame the session slept through: not yet, if the recording still has it finishing later.
+        if (!take(q, r)) return q.pos >= q.v.size() && done.load();
         if (r == 0.0) return false;
         const double t0 = __real_glfwGetTime();
         double said = t0;
@@ -712,6 +730,14 @@ bool job_done(const char* name, const std::atomic<bool>& done) {
     const bool d = done.load();
     if (cap()) L("v %s %d", name, d ? 1 : 0);
     return d;
+}
+
+bool job_ready(const char* name, const std::atomic<bool>& done) {
+    if (!g_replay || !on_main()) return done.load();
+    Queue& q = g_vq[name];
+    while (q.pos < q.v.size() && q.iv[q.pos] < g_iv) ++q.pos;
+    if (q.pos >= q.v.size()) return done.load();
+    return q.iv[q.pos] == g_iv && q.v[q.pos] != 0.0;
 }
 
 std::string result(const char* name, bool& replayed) {
@@ -768,6 +794,11 @@ void frame_state(long verts, long tris, int level, long edits) {
 // How many copies of this frame the video wants: it runs on the recorded clock, so a slow replayed frame is one
 // frame and a recorded pause repeats the last one (pauses held to 2 s: an idle minute isn't worth watching).
 int video_frames_due() {
+    if (g_vid_pad >= 0 && g_replay && size_t(g_iv) < g_iv_time.size()) {   // between presses: no frames, the clock starts over
+        const double t = g_iv_time[size_t(g_iv)];
+        while (g_vid_span < g_vid_spans.size() && g_vid_spans[g_vid_span].second < t) ++g_vid_span;
+        if (g_vid_span >= g_vid_spans.size() || t < g_vid_spans[g_vid_span].first) { g_vid_next = -1; return 0; }
+    }
     if (!g_replay || g_vid_path.empty() || g_vid_failed || !on_main()) return 0;
     if (g_mark_iv >= 0 && g_iv < g_mark_iv && !g_vid_all) return 0;   // before Record: not part of the recording
     if (g_iv < 0 || size_t(g_iv) >= g_iv_time.size()) return 0;
@@ -777,6 +808,15 @@ int video_frames_due() {
     while (g_vid_next <= t && n < 60) { g_vid_next += 1.0 / 30; ++n; }
     if (g_vid_next <= t) g_vid_next = t + 1.0 / 30;
     return n;
+}
+
+bool show_frame() {
+    if (!g_replay || g_pace) return true;
+    static double last = -1;
+    const double now = __real_glfwGetTime();
+    if (last >= 0 && now - last < 0.1) return false;
+    last = now;
+    return true;
 }
 
 void video_write(const unsigned char* rgba, int w, int h, int copies) {
@@ -955,6 +995,7 @@ bool file_seen(const std::string&) { return true; }
 double value(const char*, double v) { return v; }
 void strings(const char*, std::vector<std::string>&) {}
 bool job_done(const char*, const std::atomic<bool>& done) { return done.load(); }
+bool job_ready(const char*, const std::atomic<bool>& done) { return done.load(); }
 std::string result(const char*, bool& replayed) { replayed = false; return std::string(); }
 void frame_state(long, long, int, long) {}
 bool replay_just_finished(std::string&, bool&) { return false; }

@@ -1356,6 +1356,8 @@ void process_events(Device& dev) {
     }
 }
 
+void set_tickets_wait(bool) {}   // replays are made for the GL build
+
 bool ticket_ready(Device&, ReadTicket t) {
     if (t == 0) return true;                 // invalid ticket: "ready", take() fails
     auto it = g_tickets.find(t);

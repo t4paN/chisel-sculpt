@@ -175,6 +175,13 @@ void app_render_frame(App& a, int win_w, int win_h, bool imgui_wants_mouse) {
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 #endif
 
+#ifndef CHISEL_BACKEND_WEBGPU
+    const int  video_copies = recorder::video_frames_due();   // a replay making a video wants this frame
+    const bool undrawn = !recorder::show_frame() && !video_copies;
+#else
+    const bool undrawn = false;
+#endif
+
     // Background gradient
     renderer.draw_background(win_w, win_h);
 
@@ -212,12 +219,12 @@ void app_render_frame(App& a, int win_w, int win_h, bool imgui_wants_mouse) {
     // A merge over a big scene: don't redraw it every frame. The merge only advances
     // between frames, and a 62.9M-tri redraw (~650 ms on the B570) stretched one from
     // ~1 min to 22 (2026-11-25). Small scenes stay on screen; the progress bar shows.
-    bool hide_for_merge = false;
+    bool hide_for_merge = undrawn;
     if (input.voxel_merge_in_progress) {
         uint64_t tris = 0;
         for (auto& up : scene.entities())
             if (up && up->alive) tris += up->mesh.tri_count();
-        hide_for_merge = tris >= 8000000ull;
+        hide_for_merge |= tris >= 8000000ull;
     }
     if (!hide_for_merge) {
         const std::vector<uint32_t>& sel = scene.selected_ids();
@@ -709,17 +716,33 @@ void app_render_frame(App& a, int win_w, int win_h, bool imgui_wants_mouse) {
     if (frameView && !spare_frame) wgpuTextureViewRelease(frameView);
     if (surfTex.texture) wgpuTextureRelease(surfTex.texture);
 #else
+    if (undrawn) return;
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
 
-    if (const int copies = recorder::video_frames_due()) {   // a replay making a video: this frame, read back
+    if (video_copies) {   // this frame, read back
         int fw = 0, fh = 0; glfwGetFramebufferSize(window, &fw, &fh);
-        static std::vector<unsigned char> px;
-        px.resize(size_t(fw) * fh * 4);
+        // Collected three video frames later: waiting for this one left the GPU idle most of the time, and slow
+        // to clock up. The last three of a replay are never written, a tenth of a second.
+        struct Slot { GLuint pbo = 0; int w = 0, h = 0, copies = 0; };
+        static Slot ring[3];
+        static int at = 0;
+        Slot& s = ring[at];
+        at = (at + 1) % 3;
+        if (!s.pbo) glGenBuffers(1, &s.pbo);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, s.pbo);
+        if (s.copies) {
+            if (const void* px = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)s.w * s.h * 4, GL_MAP_READ_BIT)) {
+                recorder::video_write((const unsigned char*)px, s.w, s.h, s.copies);
+                glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+            }
+        }
+        if (s.w != fw || s.h != fh) glBufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)fw * fh * 4, nullptr, GL_STREAM_READ);
+        s.w = fw; s.h = fh; s.copies = video_copies;
         glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
         glReadBuffer(GL_BACK);
         glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        glReadPixels(0, 0, fw, fh, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
-        recorder::video_write(px.data(), fw, fh, copies);
+        glReadPixels(0, 0, fw, fh, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     }
     glfwSwapBuffers(window);
 #endif

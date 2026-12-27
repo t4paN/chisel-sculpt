@@ -607,6 +607,9 @@ void process_events(Device&);                        // pump map callbacks (once
 // jobs, so it is a no-op there.
 void flush(Device&);
 bool ticket_ready(Device&, ReadTicket);              // data landed (or failed)?
+// A replay (recorder.h) turns this on: ticket_ready then waits for the data. Its frames outrun the GPU, and strokes
+// ended dozens of frames late, under later input. Never on while someone sculpts. GL only; WebGPU keeps polling.
+void set_tickets_wait(bool wait);
 // Copy the result into out (out_size must equal the request size) and release the
 // ticket. Returns false if the read failed (out is zero-filled). Consumes the ticket.
 bool ticket_take(Device&, ReadTicket, void* out, uint64_t out_size);

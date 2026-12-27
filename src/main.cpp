@@ -1086,6 +1086,7 @@ int main(int argc, char* argv[]) {
         else
 #endif
         glfwPollEvents();
+        gpu::set_tickets_wait(recorder::replaying());
         // Toasts go to the log too: a refused tool otherwise leaves no trace there (a test report's
         // "it did nothing" can't be told from a missed press).
         {

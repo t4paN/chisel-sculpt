@@ -2,6 +2,12 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-28 — Replays: strokes-only videos, fast forward, no more drift
+- For recordings made with File > Record (still behind `CHISEL_SPECIAL=1`). `CHISEL_REPLAY_VIDEO_PRESSES=<seconds>` keeps only the time around mouse and pen presses in a replay's video, so the hovering in between is gone.
+- A replay that isn't at recorded speed draws only the frames its video needs, or ten a second to watch it go by. Making a video no longer waits for every frame to come back from the GPU.
+- A masked partial retopo or a dyntopo pen-up that finished while the window sat idle could land much later in a replay, and everything after it went onto the wrong mesh. The replay now wakes on the frame the session did.
+- Strokes could end many frames late, because a replay runs ahead of the GPU. It now waits for the GPU's answers (GL build); normal sculpting never does.
+
 ## 2026-12-27 — Retopo: quad size follows the drawing speed
 - A fast line lays smaller quads, a slow one keeps the brush size, and the squares shown while drawing follow along. It goes by the same "speed falloff" as the sculpt brushes, so at 0% nothing changes. The pen does it too, on top of its pressure.
 

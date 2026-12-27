@@ -961,13 +961,17 @@ void process_events(Device&) {}
 
 void flush(Device&) { glFlush(); }
 
+static bool g_tickets_wait = false;
+void set_tickets_wait(bool wait) { g_tickets_wait = wait; }
+
 bool ticket_ready(Device&, ReadTicket t) {
     if (t == 0) return true;                        // invalid tickets are "ready" (failed)
     auto it = g_gl_tickets.find(t);
     if (it == g_gl_tickets.end()) return true;      // unknown: ready, and take will fail
     GlTicket& tk = it->second;
     if (!tk.fence) return true;
-    GLenum r = glClientWaitSync(tk.fence, 0, 0);    // poll, never wait
+    GLenum r = g_tickets_wait ? glClientWaitSync(tk.fence, GL_SYNC_FLUSH_COMMANDS_BIT, 5000000000ull)
+                              : glClientWaitSync(tk.fence, 0, 0);    // poll, never wait
     return r == GL_ALREADY_SIGNALED || r == GL_CONDITION_SATISFIED;
 }
 
