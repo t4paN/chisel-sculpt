@@ -5346,8 +5346,9 @@ void draw_pose_menu(InputState& input) {
 static const float kExportBtn = 40.0f, kExportIcon = 25.0f;
 
 // Retopo mode's "Polygon Layers" dock, the Meshes dock's sibling: one row per mesh, newest
-// on top, saying what its low-poly has. A click works on that mesh; the one being worked on
-// is outlined and has the eye, for all its islands at once. Islands have no rows: they're
+// on top, saying what its low-poly has, with the mesh's own eye (the Meshes dock's). A click
+// works on that mesh; the one being worked on is outlined and has a second button at the
+// right end, for its whole low-poly. Islands have no rows: they're
 // picked, set (Size / Rings / Density) and deleted on the model. The next stroke's settings
 // are in the tool dock. Build, undo, view toggles, Export and the readout close it. Built from
 // the skin's own parts, so it wears the live skin.
@@ -5411,24 +5412,34 @@ void draw_retopo_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int n
         ImGui::PushID((int)m.id);
         const ImVec2 r0 = ImGui::GetCursorScreenPos(), r1(r0.x + row_w, r0.y + row_h);
         const float lx = ImGui::GetCursorPosX(), ly = ImGui::GetCursorPosY();
-        // The eye: the mesh's whole low-poly, and the active mesh's only (no other mesh's is
-        // drawn). An older file can bring hidden parts: they count as hidden, so one click
-        // shows them all.
+        // The eye: the mesh itself, the active one too. Its low-poly stays.
+        const bool eye = !m.visible || *m.visible;
+        ImGui::SetCursorPos(ImVec2(lx + kIn, ly + ioff));
+        o.on = false;
+        o.tip = m.active ? (eye ? "Hide the mesh, its low-poly stays" : "Show the mesh")
+                         : (eye ? "Hide it" : "Show it");
+        o.icol = eye ? 0 : kMuted;
+        if (icon_button("mesh", eye ? Icon::ViewPaintShow : Icon::ViewPaintHide, bh, o) && m.visible) {
+            *m.visible = !eye;
+            input.mesh_layers_changed = true;
+        }
+        o.icol = 0;
+        // The low-poly's own, on the active mesh only (no other mesh's is drawn). An older
+        // file can bring hidden parts: they count as hidden, so one click shows them all.
         if (m.active) {
             bool shown_all = true;
             for (const RetopoStroke& k : t.strokes) shown_all = shown_all && k.visible;
-            ImGui::SetCursorPos(ImVec2(lx + kIn, ly + ioff));
-            o.on = false;
+            ImGui::SetCursorPos(ImVec2(lx + row_w - kIn - bh, ly + ioff));
             o.enabled = !t.strokes.empty();
             o.tip = shown_all ? "Hide its low-poly on the model" : "Show its low-poly on the model";
             o.icol = shown_all ? 0 : kMuted;
-            if (icon_button("vis", shown_all ? Icon::ViewPaintShow : Icon::ViewPaintHide, bh, o)) {
+            if (icon_button("vis", Icon::ModeRetopo, bh, o)) {
                 for (RetopoStroke& k : t.strokes) k.visible = !shown_all;
                 t.refresh_hidden();
             }
             o.icol = 0; o.enabled = true;
         }
-        const float name_x = kIn + bh + 4.0f, name_w = row_w - name_x - kIn;
+        const float name_x = kIn + bh + 4.0f, name_w = row_w - name_x - kIn - (m.active ? bh + 4.0f : 0.0f);
         ImGui::SetCursorPos(ImVec2(lx + name_x, ly));
         const ImVec2 p = ImGui::GetCursorScreenPos();
         ImGui::InvisibleButton("##name", ImVec2(name_w, row_h));
@@ -5444,12 +5455,16 @@ void draw_retopo_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int n
         const ImVec2 ts = text_size(nf, 13.0f, m.shown), fs = text_size(UiFont::Mono, 12.0f, foot);
         const float name_y = p.y + (row_h - ts.y - 5.0f - fs.y) * 0.5f;
         dl->PushClipRect(p, ImVec2(p.x + name_w, p.y + row_h), true);
-        text_at(dl, nf, 13.0f, ImVec2(p.x + 6.0f, name_y), kText, m.shown);
+        text_at(dl, nf, 13.0f, ImVec2(p.x + 6.0f, name_y), eye ? kText : kMuted, m.shown);
         text_at(dl, UiFont::Mono, 12.0f, ImVec2(p.x + 6.0f, name_y + ts.y + 5.0f), kMuted, foot);
         dl->PopClipRect();
         if (ImGui::IsItemClicked(ImGuiMouseButton_Left) && (!m.active || ImGui::GetIO().KeyCtrl)) {
             input.mesh_layer_pick = m.id;
             input.mesh_layer_pick_add = ImGui::GetIO().KeyCtrl;
+            if (!input.mesh_layer_pick_add && !eye) {   // picking a hidden one shows it, as in the Meshes dock
+                *m.visible = true;
+                input.mesh_layers_changed = true;
+            }
         }
         if (hov)
             tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Left,

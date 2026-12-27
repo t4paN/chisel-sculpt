@@ -144,6 +144,7 @@ struct UvMeshRow {
     const char*  shown = nullptr;    // the mesh's name, or "Mesh <id>"
     RetopoState* st = nullptr;       // its retopo (its layout lives there)
     bool         active = false, selected = false;
+    bool*        visible = nullptr;  // the sculpt's eye, the Meshes dock's one
     bool         has_color_id = false;   // its sculpt has a "ColorID" paint layer (bake_color_id_layer)
 };
 void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int n, int win_w, int win_h);

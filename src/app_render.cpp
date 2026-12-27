@@ -224,7 +224,9 @@ void app_render_frame(App& a, int win_w, int win_h, bool imgui_wants_mouse) {
         uint32_t active_id = scene.active_mesh_id();
         for (auto& up : scene.entities()) {
             if (!up || !up->alive) continue;
-            if (!up->visible && up->id != active_id) continue;   // its eye is off (mesh layers)
+            // Its eye is off (mesh layers). The active one always shows, but in Retopo: there
+            // it can go too, to see the low-poly by itself.
+            if (!up->visible && (up->id != active_id || retopo_mode)) continue;
             // An entity is tinted (deselected) unless it's in the selection set.
             // An empty set is a real, reachable state (the user deselected
             // everything) → every entity tinted: a fully-deselected scene.
@@ -646,6 +648,7 @@ void app_render_frame(App& a, int win_w, int win_h, bool imgui_wants_mouse) {
                 r.id = up->id;
                 r.shown = Scene::display_name(*up, uv_names[uv_rows.size()].data(), 24);
                 r.st = &up->retopo;
+                r.visible = &up->visible;
                 r.active = up->id == scene.active_mesh_id();
                 r.selected = std::find(sel.begin(), sel.end(), up->id) != sel.end();
                 r.has_color_id = bake_color_id_layer(up->mesh.paint_layers) >= 0;
@@ -654,6 +657,7 @@ void app_render_frame(App& a, int win_w, int win_h, bool imgui_wants_mouse) {
         }
         draw_retopo_ui(input, scene.active_entity().retopo, uv_rows.data(), (int)uv_rows.size(), renderer, camera,
                        win_w, win_h, screen_buffers_dirty);
+        if (input.mesh_layers_changed) { input.mesh_layers_changed = false; scene.mark_edited(); }
     }
 
     // ---- Error popup ----

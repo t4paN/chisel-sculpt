@@ -2,6 +2,10 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-27 — Retopo: hide a mesh and its low-poly apart
+- Every row in Polygon Layers has an eye for the mesh itself, the active one included, so a low-poly can be looked at alone, or a part in the way put out of sight. The active row has a second button for its low-poly.
+- Clicking a hidden mesh's row shows it and picks it.
+
 ## 2026-12-27 — Hide paint works after painting too
 - Going from Paint to Retopo, UV or Object kept the colour on the model with the paint toggle off: paint always shows while painting, and those modes still counted as that. Now it only does in Paint mode; everywhere else the toggle decides.
 
