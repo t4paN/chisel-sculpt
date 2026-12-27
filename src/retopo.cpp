@@ -2037,6 +2037,8 @@ std::vector<float>    g_grab_w;
 std::vector<Vec3>     g_grab_start;
 std::vector<uint8_t>  g_grab_in;      // per vertex: taken by the press
 std::vector<Vec3>     g_grab_rest;    // every vertex at the press
+std::vector<uint8_t>  g_grab_away;    // a picked loop: this one faced away from the eye at the press
+float g_grab_wpp = 0.0f;              // a picked loop: world units per pixel where it was pressed (0 = no loop held)
 bool g_grab_mirror = false;
 // Per vertex, its side of x = 0 at pen-down (+1 / -1, 0 = a seam vertex). With mirror,
 // Grab and Smooth never carry a vertex across: it stops on x = 0 (user's rule,
@@ -2212,7 +2214,31 @@ int retopo_grab_begin(RetopoState& st, const Camera& cam, int win_w, int win_h,
     g_grab_in.assign(rm.v.size(), 0);
     g_grab_rest = rm.v;
     g_grab_mirror = mirror;
+    g_grab_away.clear();
+    g_grab_wpp = 0.0f;
     if (!st.built || g_smooth_grid.m == nullptr) return 0;
+    // On a picked loop: all of it, the far side too, whatever the ring covers. With mirror
+    // only the half on the pressed side follows the pointer; its twins copy it.
+    Vec3 at, an;
+    if (st.loop_edges.size() > 2 && !retopo_one_edge_picked(st) && retopo_on_loop(st, cam, win_w, win_h, cx, cy)
+        && retopo_loop_point(st, cam, win_w, win_h, cx, cy, at, an)) {
+        for (uint32_t i : st.loop_edges) {
+            if (i >= rm.v.size() || g_grab_in[i] || !alive(rm, i) || st.hidden(rm.v_owner[i])) continue;
+            const uint32_t tw = mirror && i < rm.mirror.size() ? rm.mirror[i] : ~0u;
+            if (tw < rm.v.size() && tw != i && g_side[i] * at.x < 0.0f) continue;
+            const float w = 1.0f - rm.mask_at(i);
+            if (w <= 0.0f) continue;
+            const Vec3 to_eye = cam.perspective ? cam.get_position() - rm.v[i] : cam.get_view_direction() * -1.0f;
+            g_grab_idx.push_back(i);
+            g_grab_w.push_back(w);
+            g_grab_start.push_back(rm.v[i]);
+            g_grab_away.push_back(rm.n[i].dot(to_eye) <= 0.0f);
+            g_grab_in[i] = 1;
+        }
+        g_grab_wpp = 2.0f * cam.half_height_at(cam.view_depth(at)) / (float)win_h;
+        std::printf("[retopo] grab: the picked loop, %zu vertices%s\n", g_grab_idx.size(), mirror ? ", twins follow" : "");
+        return (int)g_grab_idx.size();
+    }
     const float r2 = radius_px * radius_px;
     for (size_t i = 0; i < rm.v.size(); i++) {
         const float w = ring_weight(cam, win_w, win_h, cx, cy, r2, rm.v[i], rm.n[i])
@@ -2283,9 +2309,25 @@ void retopo_grab_drag(RetopoState& st, const Camera& cam, int win_w, int win_h,
         const Vec3 p0 = g_grab_start[k];
         // The pointer's pixels, as world distance at this vertex's own depth (the
         // foreshortening term: under perspective a far vertex needs more world per pixel).
-        const float wpp = 2.0f * cam.half_height_at(cam.view_depth(p0)) / (float)win_h;
+        // A picked loop goes by one distance, all of it: it moves as a piece.
+        const float wpp = g_grab_wpp > 0.0f ? g_grab_wpp : 2.0f * cam.half_height_at(cam.view_depth(p0)) / (float)win_h;
         const Vec3 d = (right * dx_px - up * dy_px) * (wpp * g_grab_w[k]);
         Vec3 q, qn;
+        if (g_grab_wpp > 0.0f && g_grab_away[k]) {
+            // The loop's far side: nothing of it is under the pointer's view. It walks there
+            // along the surface in a few steps, so it can't come out on the near side of a thin limb.
+            constexpr int kSteps = 4;
+            q = p0;
+            qn = rm.n[i];
+            for (int s = 0; s < kSteps; s++) {
+                Vec3 left = d - (q - p0), q2, n2;
+                left = left - fwd * left.dot(fwd);
+                if (g_smooth_grid.closest(q + left * (1.0f / (float)(kSteps - s)), q2, n2, 8)) { q = q2; qn = n2; }
+            }
+            if (g_grab_mirror) hold_side(q, i);
+            rm.v[i] = q; rm.n[i] = qn;
+            continue;
+        }
         // Where the sculpt is under the point's new screen spot (the pen-down plane cache): it follows
         // the surface down into dips and over creases. The nearest point to a slide parallel to the
         // screen hopped across them instead, to whatever rim was closest in a straight line. Off the
@@ -4521,7 +4563,7 @@ bool retopo_on_loop(const RetopoState& st, const Camera& cam, int win_w, int win
     }
     if (!st.loop_edges.empty())
         std::printf("[retopo] press %.0f px from the pick (counts within %.0f): %s\n", best, best_lim,
-                    best < best_lim ? "extrude" : "not on it");
+                    best < best_lim ? "on it" : "not on it");
     return best < best_lim;
 }
 

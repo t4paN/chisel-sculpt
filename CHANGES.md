@@ -2,6 +2,9 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-27 — Retopo: Grab moves a picked loop
+- Press on a picked loop with Grab and all of it moves by the same amount along the surface, the far side of a limb too; the quads beside it stretch to follow and masked points hold still. With Mirror the twin copies it. Pressed anywhere else, or with a single edge picked, Grab is as it was.
+
 ## 2026-12-27 — Retopo: undo keeps the picked loop
 - Undoing an extrude dropped the loop it was drawn from, so trying again meant picking it again. The pick is now part of every undo step, and comes back with it. The same for a Fill, a wand or a grid that is undone, cancelled or refused.
 

@@ -423,7 +423,8 @@ int  retopo_smooth_dab(RetopoState& st, const Camera& cam, int win_w, int win_h,
 // Grab (G in mode 0): at the press, take every vertex under the ring with a soft
 // falloff (mirror: their twins follow as reflections); while dragging, move each by the
 // pointer's screen offset since the press, carried into the world at that vertex's
-// depth, then snap onto the sculpt. Returns how many vertices it holds.
+// depth, then snap onto the sculpt. A press on a picked loop takes the loop instead, all of
+// it by the same distance, and nothing beside it. Returns how many vertices it holds.
 int  retopo_grab_begin(RetopoState& st, const Camera& cam, int win_w, int win_h,
                        float cx, float cy, float radius_px, bool mirror);
 void retopo_grab_drag(RetopoState& st, const Camera& cam, int win_w, int win_h,
