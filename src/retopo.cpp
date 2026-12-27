@@ -958,6 +958,42 @@ float dist_to_others(const RetopoMesh& rm, uint32_t owner, Vec3 p, uint32_t& who
     return std::sqrt(best);
 }
 
+uint64_t edge_key(uint32_t a, uint32_t b);
+
+// Which welds the mouth seam forbids. A vertex with seam on both sides takes nothing new, or the
+// next lip drawn beside it would stick to it. The seam's last one, at the mouth's corner, does.
+// Two vertices of the seam weld only one over along it (never one lip to the other).
+struct MouthGuard {
+    std::vector<uint64_t> keys;
+    std::vector<uint32_t> on;   // sorted, a vertex once per seam edge at it
+    explicit MouthGuard(const RetopoMesh& rm) {
+        if (rm.mouth.empty()) return;
+        std::vector<uint32_t> live;
+        retopo_mouth_edges(rm, live);
+        for (size_t i = 0; i + 1 < live.size(); i += 2) keys.push_back(edge_key(live[i], live[i + 1]));
+        on = live;
+        std::sort(keys.begin(), keys.end());
+        std::sort(on.begin(), on.end());
+    }
+    bool has(uint32_t v) const { return std::binary_search(on.begin(), on.end(), v); }
+    bool inside(uint32_t v) const { const auto r = std::equal_range(on.begin(), on.end(), v); return r.second - r.first >= 2; }
+    bool last(uint32_t v) const { return has(v) && !inside(v); }
+    bool joined(uint32_t a, uint32_t b) const { return std::binary_search(keys.begin(), keys.end(), edge_key(a, b)); }
+    bool apart(uint32_t a, uint32_t b) const {
+        if (keys.empty() || joined(a, b)) return false;
+        return (has(a) && has(b)) || inside(a) || inside(b);
+    }
+    // The seam lies nearer to p than d does: what's at d is behind it (a thin lip's far side).
+    bool before(const RetopoMesh& rm, Vec3 p, float d) const {
+        for (uint64_t k : keys) {
+            const Vec3 a = rm.v[k >> 32], e = rm.v[k & 0xFFFFFFFFu] - a;
+            const float l2 = e.dot(e), u = l2 > 0.0f ? std::max(0.0f, std::min(1.0f, (p - a).dot(e) / l2)) : 0.0f;
+            if ((a + e * u - p).length() < 0.999f * d) return true;
+        }
+        return false;
+    }
+};
+
 // Bridges. A strip end that lands on an island built before it (or stops just short
 // of one) is cut back to that island's outer edge, and its end spoke takes over the
 // island's run of edge vertices that lines up best with it: shared vertices, shared
@@ -966,7 +1002,7 @@ float dist_to_others(const RetopoMesh& rm, uint32_t owner, Vec3 p, uint32_t& who
 // rm's topology must be current. Refused because the edge there runs along the strip or faces away, the
 // rows cut are put back for join_side to use, and counted in `back`.
 bool join_end(RetopoMesh& rm, const Grid& G, int end, uint32_t owner, int& i0, int& i1,
-              std::vector<uint32_t>& idx, int& back) {
+              std::vector<uint32_t>& idx, int& back, const MouthGuard& mouth) {
     const int was0 = i0, was1 = i1;
     const int W = G.W, dir = end == 0 ? 1 : -1;
     int ie = end == 0 ? i0 : i1;
@@ -989,10 +1025,19 @@ bool join_end(RetopoMesh& rm, const Grid& G, int end, uint32_t owner, int& i0, i
     uint32_t b0 = ~0u;
     float bd = target ? 1e30f : reach * reach;
     for (uint32_t v = 0; v < (uint32_t)rm.v.size(); v++) {
-        if (!alive(rm, v) || !on_border(rm, v) || rm.v_owner[v] == owner) continue;
+        if (!alive(rm, v) || !on_border(rm, v) || rm.v_owner[v] == owner || mouth.inside(v)) continue;
         if (target && rm.v_owner[v] != target) continue;
         const Vec3 d = rm.v[v] - c;
         if (d.dot(d) < bd) { bd = d.dot(d); b0 = v; }
+    }
+    if (!mouth.keys.empty() && (b0 == ~0u || mouth.before(rm, c, std::sqrt(bd)))) {
+        // Nothing to join here. The rows cut that only lay near the lip, not on it, come back.
+        uint32_t who = 0;
+        while ((end == 0 ? i0 > was0 : i1 < was1) && dist_to_others(rm, owner, G.centre(ie - dir), who) > 0.25f * half) {
+            ie -= dir;
+            if (end == 0) i0--; else i1++;
+        }
+        return false;
     }
     if (b0 == ~0u) return false;
     // The edge both ways from b0, then the window of W in a row that sits closest to
@@ -1019,6 +1064,8 @@ bool join_end(RetopoMesh& rm, const Grid& G, int end, uint32_t owner, int& i0, i
         for (int a = 0; a < W && distinct; a++)
             for (int b = a + 1; b < W; b++)
                 if (chain[s0 + a] == chain[s0 + b]) { distinct = false; break; }
+        for (int a = 0; a < W && distinct; a++)   // nor along the mouth seam
+            distinct = !mouth.inside(chain[s0 + a]) && (a == 0 || !mouth.joined(chain[s0 + a - 1], chain[s0 + a]));
         if (!distinct) continue;
         for (int rev = 0; rev < 2; rev++) {
             float cost = 0.0f;
@@ -1124,12 +1171,12 @@ void even_out_rows(const RetopoMesh& rm, const SnapGrid& g, Grid& G, int i0, int
 // taken; rm's topology must be current.
 struct Zip { int a = -1, b = -1, s = 0; uint32_t first = ~0u, second = ~0u, last = ~0u, before_last = ~0u; };
 int join_side(RetopoMesh& rm, const SnapGrid& g, Grid& G, uint32_t owner, int i0, int& i1,
-              std::vector<uint32_t>& idx, bool pin0, bool pin1, Zip& zip) {
+              std::vector<uint32_t>& idx, bool pin0, bool pin1, Zip& zip, const MouthGuard& mouth) {
     const int W = G.W, Q = W - 1;
     if (G.closed || Q < 1 || i1 - i0 < 1) return 0;
     std::vector<uint32_t> border;
     for (uint32_t v = 0; v < (uint32_t)rm.v.size(); v++)
-        if (alive(rm, v) && on_border(rm, v) && rm.v_owner[v] != owner && rm.border_nb[v * 2] != ~0u)
+        if (alive(rm, v) && on_border(rm, v) && rm.v_owner[v] != owner && rm.border_nb[v * 2] != ~0u && !mouth.inside(v))
             border.push_back(v);
     if (border.empty()) return 0;
 
@@ -1159,12 +1206,16 @@ int join_side(RetopoMesh& rm, const SnapGrid& g, Grid& G, uint32_t owner, int i0
                 const Vec3 d = rm.v[b] - p;
                 if (d.dot(d) < bd) { bd = d.dot(d); near[i] = b; }
             }
-            if (pinned) continue;
+            if (pinned) {
+                if (near[i] != ~0u && mouth.before(rm, p, std::sqrt(bd))) near[i] = ~0u;
+                continue;
+            }
             const Vec3 way = G.v[(size_t)std::min(i1, i + 1) * W + s] - G.v[(size_t)std::max(i0, i - 1) * W + s];
             for (uint32_t b : border)
                 for (int k = 0; k < 2; k++) {
                     const uint32_t c = rm.border_nb[b * 2 + k];
                     if (c == ~0u || c < b) continue;   // each edge once
+                    if (mouth.inside(c) || mouth.joined(b, c)) continue;
                     const Vec3 e = rm.v[c] - rm.v[b];
                     const float l2 = e.dot(e);
                     if (l2 <= 0.0f || std::fabs(e.dot(way)) < kParallelCos * std::sqrt(l2) * way.length()) continue;
@@ -1172,6 +1223,7 @@ int join_side(RetopoMesh& rm, const SnapGrid& g, Grid& G, uint32_t owner, int i0
                     const Vec3 d = rm.v[b] + e * u - p;
                     if (d.dot(d) < bd) { bd = d.dot(d); near[i] = u < 0.5f ? b : c; }
                 }
+            if (near[i] != ~0u && mouth.before(rm, p, std::sqrt(bd))) near[i] = ~0u;
         }
         for (int a = i0; a <= i1;) {
             if (near[a] == ~0u) { a++; continue; }
@@ -1196,7 +1248,7 @@ int join_side(RetopoMesh& rm, const SnapGrid& g, Grid& G, uint32_t owner, int i0
     for (int dir = 0; dir < 2; dir++) {
         std::vector<uint32_t> c{bA};
         uint32_t prev = bA, cur = rm.border_nb[bA * 2 + dir];
-        while (cur != ~0u && cur != bA && c.size() <= lim) {
+        while (cur != ~0u && cur != bA && c.size() <= lim && !mouth.joined(prev, cur)) {
             c.push_back(cur);
             if (cur == bB) break;
             const uint32_t nx = rm.border_nb[cur * 2] == prev ? rm.border_nb[cur * 2 + 1] : rm.border_nb[cur * 2];
@@ -1274,13 +1326,15 @@ int join_side(RetopoMesh& rm, const SnapGrid& g, Grid& G, uint32_t owner, int i0
 // tip is the outline vertex past the zip, taken when the line was drawn past the last
 // vertex it shares and the outline turns back sharply there. The strip's far rail ends on
 // the corner's other edge vertex when that's near. Returns the tip, ~0u = no such corner.
-uint32_t corner_tip(const RetopoMesh& rm, const Grid& G, const Zip& z, int end, Vec3 drawn, std::vector<uint32_t>& idx) {
+uint32_t corner_tip(const RetopoMesh& rm, const Grid& G, const Zip& z, int end, Vec3 drawn, std::vector<uint32_t>& idx,
+                    const MouthGuard& mouth) {
     if (z.a < 0 || G.W != 2) return ~0u;
     const uint32_t a = end == 0 ? z.first : z.last, in = end == 0 ? z.second : z.before_last;
     const uint32_t u = rm.border_nb[a * 2] == in ? rm.border_nb[a * 2 + 1] : rm.border_nb[a * 2];
     if (u == ~0u || u == in) return ~0u;
     const uint32_t w = rm.border_nb[u * 2] == a ? rm.border_nb[u * 2 + 1] : rm.border_nb[u * 2];
     if (w == ~0u || w == a || w == in) return ~0u;
+    if (mouth.inside(u) || mouth.inside(w) || mouth.joined(a, u) || mouth.joined(u, w)) return ~0u;
     const Vec3 ua = rm.v[a] - rm.v[u], uw = rm.v[w] - rm.v[u];
     const float la = ua.length(), lw = uw.length();
     if (la < 1e-9f || lw < 1e-9f || ua.dot(uw) < 0.26f * la * lw) return ~0u;   // wider than ~75 degrees
@@ -1294,6 +1348,33 @@ uint32_t corner_tip(const RetopoMesh& rm, const Grid& G, const Zip& z, int end, 
     if ((G.v[f] - rm.v[w]).length() < width) idx[f] = w;
     else if (ua.cross(G.v[f] - rm.v[u]).dot(ua.cross(uw)) <= 0.0f) return ~0u;
     return u;
+}
+
+// A strip's loose end right by the mouth's corner takes the seam's last vertex, that one alone:
+// where the bottom lip meets the top one. Within the reach a side zips at.
+bool join_corner(const RetopoMesh& rm, const Grid& G, int end, uint32_t owner, int i0, int i1,
+                 std::vector<uint32_t>& idx, const MouthGuard& mouth) {
+    const int W = G.W, ie = end == 0 ? i0 : i1, in = end == 0 ? ie + 1 : ie - 1;
+    if (mouth.keys.empty() || G.closed || i1 - i0 < 1) return false;
+    for (int j = 0; j < W; j++) if (idx[(size_t)ie * W + j] != ~0u) return false;
+    uint32_t best = ~0u;
+    int side = 0;
+    float bd = 1e30f;
+    for (int s : {0, W - 1}) {
+        const Vec3 p = G.v[(size_t)ie * W + s];
+        const float r = kZipReach * std::max((G.v[(size_t)ie * W + (s ? s - 1 : 1)] - p).length(),
+                                             (G.v[(size_t)in * W + s] - p).length());
+        for (uint32_t v : mouth.on) {
+            if (!mouth.last(v) || !on_border(rm, v) || rm.v_owner[v] == owner
+                || std::find(idx.begin(), idx.end(), v) != idx.end()) continue;
+            const float d = (rm.v[v] - p).length();
+            if (d < r && d < bd) { bd = d; best = v; side = s; }
+        }
+    }
+    if (best == ~0u) return false;
+    idx[(size_t)ie * W + side] = best;
+    std::printf("[retopo] corner: the strip's %s takes the mouth seam's last vertex\n", end ? "end" : "start");
+    return true;
 }
 
 // The triangle itself, wound against the quad beside it.
@@ -1479,20 +1560,23 @@ double retopo_build(RetopoState& st, const Mesh& m, bool mirror) {
         if (!G.closed && !rm.faces.empty()) {
             dedupe_edges(rm);
             build_topology(rm);
+            const MouthGuard mouth(rm);
             // Seam ends meet their twin, not an island.
             const int joins0 = joins, zips0 = zips;
             int back0 = 0, back1 = 0;
-            const bool end0 = !t.seam0 && join_end(rm, G, 0, t.s.id, i0, i1, idx, back0);
-            const bool end1 = !t.seam1 && join_end(rm, G, 1, t.s.id, i0, i1, idx, back1);
+            const bool end0 = !t.seam0 && join_end(rm, G, 0, t.s.id, i0, i1, idx, back0, mouth);
+            const bool end1 = !t.seam1 && join_end(rm, G, 1, t.s.id, i0, i1, idx, back1, mouth);
             joins += (int)end0 + (int)end1;
             // A half-mouth zips too (a strip across the seam drawn beside an island);
             // its seam spoke only onto the island's seam vertex, then flat on x = 0 again.
-            zips += join_side(rm, g, G, t.s.id, i0, i1, idx, t.seam0, t.seam1, zip) > 0;
+            zips += join_side(rm, g, G, t.s.id, i0, i1, idx, t.seam0, t.seam1, zip, mouth) > 0;
             // Rows put back for the side that it didn't take: they lie on the island, off they go.
             if (back0 && zip.a != i0) i0 = std::min(i0 + back0, zip.a < 0 ? i1 : zip.a);
             if (back1 && zip.b != i1) i1 = std::max(i1 - back1, zip.a < 0 ? i0 : zip.b);
-            if (!end0 && !t.seam0 && zip.a == i0) tip[0] = corner_tip(rm, G, zip, 0, t.s.pts.front(), idx);
-            if (!end1 && !t.seam1 && zip.b == i1) tip[1] = corner_tip(rm, G, zip, 1, t.s.pts.back(), idx);
+            if (!end0 && !t.seam0 && zip.a == i0) tip[0] = corner_tip(rm, G, zip, 0, t.s.pts.front(), idx, mouth);
+            if (!end1 && !t.seam1 && zip.b == i1) tip[1] = corner_tip(rm, G, zip, 1, t.s.pts.back(), idx, mouth);
+            if (!end0 && !t.seam0) joins += join_corner(rm, G, 0, t.s.id, i0, i1, idx, mouth);
+            if (!end1 && !t.seam1) joins += join_corner(rm, G, 1, t.s.id, i0, i1, idx, mouth);
             if (joins != joins0 || zips != zips0) even_out_rows(rm, g, G, i0, i1, idx, seam_j);
             for (int e = 0; e < 2; e++) {
                 if (!(e ? t.seam1 : t.seam0)) continue;
@@ -1676,24 +1760,6 @@ void dissolve_in_lists(RetopoMesh& rm, uint32_t v) {
         for (uint64_t e : k) { L.push_back((uint32_t)(e >> 32)); L.push_back((uint32_t)e); }
     }
 }
-
-// Which welds the mouth seam forbids: two of its vertices no edge of it joins (one lip and the
-// other, or further along the same one).
-struct MouthGuard {
-    std::vector<uint64_t> keys;
-    std::vector<uint32_t> on;
-    explicit MouthGuard(const RetopoMesh& rm) {
-        std::vector<uint32_t> live;
-        retopo_mouth_edges(rm, live);
-        for (size_t i = 0; i + 1 < live.size(); i += 2) keys.push_back(edge_key(live[i], live[i + 1]));
-        on = live;
-        std::sort(keys.begin(), keys.end());
-        std::sort(on.begin(), on.end());
-    }
-    bool has(uint32_t v) const { return std::binary_search(on.begin(), on.end(), v); }
-    bool joined(uint32_t a, uint32_t b) const { return std::binary_search(keys.begin(), keys.end(), edge_key(a, b)); }
-    bool apart(uint32_t a, uint32_t b) const { return !keys.empty() && has(a) && has(b) && !joined(a, b); }
-};
 
 // Fold vertex a into b: every quad and edge that used a now uses b, edges that became
 // duplicates go, seams follow. a is left behind unreferenced (export skips it).
@@ -3576,6 +3642,7 @@ bool bridge_corner(RetopoState& st, const std::vector<Vec3>& pts, const std::vec
     for (const auto& [key, n] : uses) {
         if (n != 1 || key == out_key || (land && key != land)) continue;
         const uint32_t x = (uint32_t)(key >> 32), y = (uint32_t)(key & 0xFFFFFFFFu);
+        if (mouth.joined(x, y)) continue;
         const RetopoStroke* ow = st.find(rm.v_owner[x]);
         if (!ow || !ow->frozen) continue;
         for (int side = 0; side < 2; side++) {
@@ -3826,6 +3893,8 @@ const char* retopo_bridge(RetopoState& st, const Mesh& m, const Camera& cam, int
     for (size_t i = 0; i < nv; i++) vok[i] = cam.world_to_screen(rm.v[i], win_w, win_h, sx[i], sy[i]);
     struct Hit { uint32_t a, b, owner; float s; };
     std::vector<Hit> hits;
+    const MouthGuard mouth(rm);
+    bool over_lip = false;   // the line crossed the mouth seam: no edge to leave by or land on
     for (size_t e = 0; e + 1 < rm.edges.size(); e += 2) {
         const uint32_t a = rm.edges[e], b = rm.edges[e + 1], ow = rm.edge_owner[e / 2];
         if (ow != from_id && ow != to_id) continue;
@@ -3841,12 +3910,14 @@ const char* retopo_bridge(RetopoState& st, const Mesh& m, const Camera& cam, int
             // exactly on the edge's end, and rounding mustn't lose that crossing.
             constexpr float e = 1e-3f;
             if (t < -e || t > 1.0f + e || u < -e || u > 1.0f + e) continue;
+            if (mouth.joined(a, b)) { over_lip = true; continue; }
             hits.push_back({a, b, ow, (float)i + std::max(0.0f, std::min(1.0f, u))});
         }
     }
     const Hit* out = nullptr;
     for (const Hit& h : hits) if (h.owner == from_id && (!out || h.s < out->s)) out = &h;
-    if (!out) return "Draw out across an outer edge to grow a strip from it";
+    const char* lip = "Nothing joins the mouth seam but its last point, at the corner";
+    if (!out) return over_lip ? lip : "Draw out across an outer edge to grow a strip from it";
     const Hit* in = nullptr;
     if (to_id)
         for (const Hit& h : hits)
@@ -3856,13 +3927,13 @@ const char* retopo_bridge(RetopoState& st, const Mesh& m, const Camera& cam, int
     // sample falls short): the outer edge nearest the line's end. Quads joined to the ones it
     // left don't count: that line never got out from over them.
     Hit beside;
-    if (to_id && !in) {
+    if (to_id && !in && !over_lip) {
         // Measured on the surface, not the screen: an edge round the back can't win.
         const Vec3 end = pts[np - 1];
         float best = 1e30f;
         for (size_t e = 0; e + 1 < rm.edges.size(); e += 2) {
             const uint32_t a = rm.edges[e], b = rm.edges[e + 1];
-            if (rm.edge_owner[e / 2] != to_id || !(rm.border_nb[a * 2] == b || rm.border_nb[a * 2 + 1] == b)) continue;
+            if (rm.edge_owner[e / 2] != to_id || !(rm.border_nb[a * 2] == b || rm.border_nb[a * 2 + 1] == b) || mouth.joined(a, b)) continue;
             const Vec3 ab = rm.v[b] - rm.v[a];
             const float t = std::max(0.0f, std::min(1.0f, (end - rm.v[a]).dot(ab) / std::max(1e-12f, ab.dot(ab))));
             const float d = (end - (rm.v[a] + ab * t)).length();
@@ -3879,7 +3950,7 @@ const char* retopo_bridge(RetopoState& st, const Mesh& m, const Camera& cam, int
             settle();
             return nullptr;
         }
-    if (to_id && !in) return "Land the bridge on another outer edge";
+    if (to_id && !in) return over_lip ? lip : "Land the bridge on another outer edge";
 
     // The centreline: from the middle of the edge it leaves, along the line as drawn,
     // to the middle of the edge it lands on (or the line's end: a loose strip).
@@ -4019,7 +4090,7 @@ const char* retopo_bridge(RetopoState& st, const Mesh& m, const Camera& cam, int
             float off = 0.0f, run = 0.0f;
             while (ok && cur != b) {
                 const uint32_t nx = rm.border_nb[cur * 2] == prev ? rm.border_nb[cur * 2 + 1] : rm.border_nb[cur * 2];
-                ok = nx != ~0u && nx != a && nx != a2 && nx != b2 && ch.size() <= 64 && !st.hidden(rm.v_owner[nx]);
+                ok = nx != ~0u && nx != a && nx != a2 && nx != b2 && ch.size() <= 64 && !st.hidden(rm.v_owner[nx]) && !mouth.joined(cur, nx);
                 if (!ok) break;
                 run += (rm.v[nx] - rm.v[cur]).length();
                 prev = cur;
@@ -6066,7 +6137,7 @@ bool spine_ends(const RetopoState& st, const Camera& cam, int win_w, int win_h, 
 uint32_t retopo_hole_vertex(const RetopoState& st, const Camera& cam, int win_w, int win_h, float x, float y) {
     if (!st.built) return ~0u;
     const uint32_t v = retopo_snap_vertex(st, cam, win_w, win_h, x, y, kRetopoDrawSnapPx);
-    return v != ~0u && hole_rim_of(st.result, v) >= 0 ? v : ~0u;
+    return v != ~0u && hole_rim_of(st.result, v) >= 0 && !MouthGuard(st.result).inside(v) ? v : ~0u;
 }
 
 void retopo_draw_snap(RetopoState& st, const Camera& cam, int win_w, int win_h,
@@ -6074,6 +6145,7 @@ void retopo_draw_snap(RetopoState& st, const Camera& cam, int win_w, int win_h,
     st.draw_v = st.draw_ea = st.draw_eb = ~0u;
     const RetopoMesh& rm = st.result;
     if (!st.built || rm.nb_off.size() != rm.v.size() + 1) return;
+    const MouthGuard mouth(rm);   // no line joins the seam, but for its last vertex
     // A press lights only what it would draw a line from: a line leaves by the outline, so
     // nothing inside lights.
     auto starts = [&](uint32_t v) { return any || on_border(rm, v) || hole_rim_of(rm, v) >= 0; };
@@ -6091,7 +6163,7 @@ void retopo_draw_snap(RetopoState& st, const Camera& cam, int win_w, int win_h,
     for (uint32_t i = 0; i < nv; i++) {
         if (face[i] < 0.0f || !alive(rm, i) || st.hidden(rm.v_owner[i])) continue;
         const float d = std::hypot(sx[i] - x, sy[i] - y) / reach(face[i]);
-        if (d < best && starts(i)) { best = d; st.draw_v = i; }
+        if (d < best && starts(i) && !mouth.inside(i)) { best = d; st.draw_v = i; }
     }
     if (st.draw_v != ~0u) return;
     for (size_t e = 0; e + 1 < rm.edges.size(); e += 2) {
@@ -6102,6 +6174,7 @@ void retopo_draw_snap(RetopoState& st, const Camera& cam, int win_w, int win_h,
         const float d = std::hypot(x - sx[a] - ex * t, y - sy[a] - ey * t) / reach(0.5f * (face[a] + face[b]));
         if (d >= best) continue;
         if (!any && rm.border_nb[a * 2] != b && rm.border_nb[a * 2 + 1] != b) continue;
+        if (mouth.joined(a, b)) continue;
         best = d;
         st.draw_ea = a;
         st.draw_eb = b;
@@ -6643,8 +6716,15 @@ const char* retopo_lasso_cleanup(RetopoState& st, const Camera& cam, int win_w, 
     const MouthGuard mouth(rm);
     std::vector<std::vector<uint32_t>> lip(mouth.on.empty() ? 0 : nv);
     for (uint32_t v : S) if (!lip.empty() && mouth.has(v)) lip[v] = {v};
-    auto may_join = [&](uint32_t ra, uint32_t rb) {
-        if (lip.empty() || lip[ra].empty() || lip[rb].empty()) return true;
+    // Vertices off it merge into it only where an edge joins them already.
+    auto may_join = [&](uint32_t a, uint32_t b, uint32_t ra, uint32_t rb) {
+        if (lip.empty()) return true;
+        if (lip[ra].empty() || lip[rb].empty()) {
+            bool shut = false, edge = false;
+            for (uint32_t x : lip[lip[ra].empty() ? rb : ra]) shut |= mouth.inside(x);
+            for (uint32_t k = rm.nb_off[a]; k < rm.nb_off[a + 1] && !edge; k++) edge = rm.nb[k] == b;
+            return !shut || edge;
+        }
         for (uint32_t x : lip[ra]) for (uint32_t y : lip[rb]) if (mouth.joined(x, y)) return true;
         return false;
     };
@@ -6655,7 +6735,7 @@ const char* retopo_lasso_cleanup(RetopoState& st, const Camera& cam, int win_w, 
             const Vec3 d = rm.v[a] - rm.v[b];
             if (d.dot(d) < r * r) {
                 const uint32_t ra = root(a), rb = root(b);
-                if (ra == rb || !may_join(ra, rb)) continue;
+                if (ra == rb || !may_join(a, b, ra, rb)) continue;
                 const uint32_t lo = std::min(ra, rb), hi = std::max(ra, rb);
                 up[hi] = lo;
                 if (!lip.empty()) lip[lo].insert(lip[lo].end(), lip[hi].begin(), lip[hi].end());

@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-27 — Retopo: a new strip doesn't stick to the mouth seam
+- A strip drawn beside a mouth seam zipped onto it, so a bottom lip couldn't be laid under a finished top one. Now nothing new welds to a seam point with seam on both sides, nor to what lies behind it on a thin lip.
+- The seam's last point, at the mouth's corner, still takes a weld: a strip that starts or ends by it joins there.
+- Grab, Smooth, the Wand's lasso and lines drawn from or onto the seam follow the same rule, and a refused line says so.
+
 ## 2026-12-26 — Quitting no longer crashes
 - Desktop: Chisel crashed at the very end of every quit, after everything was saved, and left a crash report each time. The window now closes last, after the graphics are cleaned up.
 
