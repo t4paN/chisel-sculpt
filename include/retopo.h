@@ -5,6 +5,9 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <algorithm>
+#include <array>
+#include <memory>
 #include <vector>
 
 // Retopo mode (key 0): the user sketches fat strokes on the sculpt, Build turns each
@@ -39,7 +42,58 @@ struct RetopoStroke {
 };
 
 // What was made inside the mouth, in its flat view (retopo_mouth_sheet).
+// What's painted inside it: a picture of its flat sheet, N x N over -R..R both ways, the top row at the
+// top lip's end. The bake turns the bumps into normals; they never move the mouth itself. Kept in strips,
+// shared with every history step that has the same ones: a stroke costs the strips it touched.
+struct MouthPaint {
+    static constexpr int N = 1024;
+    template <typename T> struct Picture {
+        static constexpr size_t kStrip = 32 * N;   // pixels
+        std::array<std::shared_ptr<const std::vector<T>>, N / 32> strip;   // all there, or none
+        explicit operator bool() const { return strip[0] != nullptr; }
+        T operator[](size_t i) const { return (*strip[i / kStrip])[i % kStrip]; }
+        bool operator==(const Picture& o) const { return strip == o.strip; }   // the same strips, not just alike
+        // What `all` (N x N) holds, strips no different from `was`'s shared with it.
+        static Picture of(const std::vector<T>& all, const Picture& was) {
+            Picture p;
+            for (size_t s = 0; s < p.strip.size(); s++) {
+                const auto a = all.begin() + s * kStrip, b = a + kStrip;
+                p.strip[s] = was && std::equal(a, b, was.strip[s]->begin()) ? was.strip[s] : std::make_shared<const std::vector<T>>(a, b);
+            }
+            return p;
+        }
+        size_t bytes() const {   // its share of them
+            size_t n = 0;
+            for (const auto& s : strip) if (s) n += kStrip * sizeof(T) / (size_t)std::max(1L, (long)s.use_count());
+            return n;
+        }
+    };
+    static constexpr float R = 1.5f;
+    static constexpr float kBump = 0.5f;           // the height of a full 32767, in the sheet's units
+    static constexpr uint32_t kFlesh = 0xFF3A3478u;   // where nobody painted: (120, 52, 58)
+    Picture<int16_t>  bump;                        // none = flat
+    Picture<uint32_t> color;                       // 0xAABBGGRR, none = all kFlesh
+    uint64_t key = 0;                              // of what's in them (seal)
+    bool empty() const { return !bump && !color; }
+    void seal();
+    float height(float u, float v) const;          // at a point of the sheet, in its units
+    void  rgb(float u, float v, float out[3]) const;   // 0..255
+};
+// The same, being painted: floats, so soft strokes add up. Nothing is allocated during a stroke.
+struct MouthCanvas {
+    enum Tool { Raise, Lower, Smooth, Color, SmoothColor };
+    struct Box { int x0 = 0, y0 = 0, x1 = 0, y1 = 0; bool empty() const { return x0 >= x1; } void add(const Box& b); };
+    MouthPaint from;                               // what it was loaded from or last stored as
+    std::vector<float> h, c, tmp, col;             // height, colour (3 a pixel, 0..255), Smooth's means and sums
+    void load(const MouthPaint& p);
+    // One dab at (u, v), and with `mirror` at (-u, v), where they meet only once. Returns the pixels it changed.
+    Box dab(Tool t, float u, float v, float radius, float amount, const float rgb[3], bool mirror);
+    MouthPaint store(bool bump, bool color);       // into new pictures, the other kept as it was
+    void shade(const Box& b, uint8_t* rgba) const;    // lit, for the panel: N x N x 4, only the box written
+};
+
 struct MouthWork {
+    MouthPaint paint;
     uint32_t at = ~0u;       // a vertex of the mouth seam it belongs to
     uint32_t middle = ~0u;   // the side point the mouth middle runs from, on the -X half, ~0u = no middle
     // Edge loops inside the lips, one after another inwards, and how far out each is: 2 = on the

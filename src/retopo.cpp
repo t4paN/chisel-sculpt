@@ -62,6 +62,7 @@ size_t RetopoSnapshot::bytes() const {
              + (result.faces.size() + result.face_off.size()) * sizeof(uint32_t) * 2
              + result.edges.size() * sizeof(uint32_t) * 3 + (result.seams.size() + result.marks.size() + result.mouth.size()) * sizeof(uint32_t)
              + result.mouth_work.moves.size() * sizeof(MouthWork::Move);
+    b += result.mouth_work.paint.bump.bytes() + result.mouth_work.paint.color.bytes();
     for (const RetopoStroke& k : strokes) b += k.pts.size() * (2 * sizeof(Vec3) + sizeof(float)) + 128;
     b += uv.uv.size() * sizeof(float) + (uv.face_chart.size() + loop_edges.size()) * sizeof(uint32_t);
     return b;
@@ -8779,6 +8780,167 @@ RetopoMesh retopo_with_mouth(const RetopoMesh& rm) {
 }
 
 void retopo_rebuild_edges(RetopoMesh& rm) { rebuild_edges(rm); }
+
+// ---- Painting inside the mouth ----
+
+namespace {
+constexpr int kMN = MouthPaint::N;
+constexpr float kMPx = kMN / (2.0f * MouthPaint::R);   // pixels per unit of the sheet
+// Bilinear, the edge pixels carried on outwards: get(pixel index) weighed into `add(value, weight)`.
+template <typename Fn>
+void mouth_sample(float u, float v, Fn add) {
+    const float x = std::max(0.0f, std::min(kMN - 1.0f, (u + MouthPaint::R) * kMPx - 0.5f));
+    const float y = std::max(0.0f, std::min(kMN - 1.0f, (MouthPaint::R - v) * kMPx - 0.5f));
+    const int x0 = std::min(kMN - 2, (int)x), y0 = std::min(kMN - 2, (int)y);
+    const float fx = x - x0, fy = y - y0;
+    const size_t i = (size_t)y0 * kMN + x0;
+    add(i, (1 - fx) * (1 - fy)); add(i + 1, fx * (1 - fy)); add(i + kMN, (1 - fx) * fy); add(i + kMN + 1, fx * fy);
+}
+}  // namespace
+
+void MouthPaint::seal() {
+    key = 1469598103934665603ull;
+    if (bump) for (const auto& s : bump.strip) for (int16_t x : *s) { key ^= (uint16_t)x; key *= 1099511628211ull; }
+    key ^= bump ? 1 : 0; key *= 1099511628211ull;
+    if (color) for (const auto& s : color.strip) for (uint32_t x : *s) { key ^= x; key *= 1099511628211ull; }
+}
+
+float MouthPaint::height(float u, float v) const {
+    float h = 0.0f;
+    if (bump) mouth_sample(u, v, [&](size_t i, float w) { h += bump[i] * w; });
+    return h * (kBump / 32767.0f);
+}
+
+void MouthPaint::rgb(float u, float v, float out[3]) const {
+    for (int k = 0; k < 3; k++) out[k] = color ? 0.0f : (float)((kFlesh >> (8 * k)) & 255);
+    if (color) mouth_sample(u, v, [&](size_t i, float w) { for (int k = 0; k < 3; k++) out[k] += ((color[i] >> (8 * k)) & 255) * w; });
+}
+
+void MouthCanvas::Box::add(const Box& b) {
+    if (b.empty()) return;
+    if (empty()) { *this = b; return; }
+    x0 = std::min(x0, b.x0); y0 = std::min(y0, b.y0); x1 = std::max(x1, b.x1); y1 = std::max(y1, b.y1);
+}
+
+void MouthCanvas::load(const MouthPaint& p) {
+    from = p;
+    const size_t n = (size_t)kMN * kMN;
+    h.resize(n); c.resize(3 * n); tmp.resize(3 * n); col.resize(3 * kMN);
+    for (size_t i = 0; i < n; i++) {
+        h[i] = p.bump ? p.bump[i] * (MouthPaint::kBump / 32767.0f) : 0.0f;
+        const uint32_t q = p.color ? p.color[i] : MouthPaint::kFlesh;
+        for (int k = 0; k < 3; k++) c[3 * i + k] = (float)((q >> (8 * k)) & 255);
+    }
+}
+
+MouthCanvas::Box MouthCanvas::dab(Tool t, float u, float v, float radius, float amount, const float rgb[3], bool mirror) {
+    const float r = std::max(1.0f, radius * kMPx), cy = (MouthPaint::R - v) * kMPx - 0.5f;
+    const float cx[2] = {(u + MouthPaint::R) * kMPx - 0.5f, (MouthPaint::R - u) * kMPx - 0.5f};
+    const int nd = mirror ? 2 : 1;
+    auto box_of = [&](float x) {
+        Box b;
+        b.x0 = std::max(0, (int)std::floor(x - r)); b.x1 = std::min(kMN, (int)std::ceil(x + r) + 1);
+        b.y0 = std::max(0, (int)std::floor(cy - r)); b.y1 = std::min(kMN, (int)std::ceil(cy + r) + 1);
+        if (b.x0 >= b.x1 || b.y0 >= b.y1) b = Box{};
+        return b;
+    };
+    auto fall = [&](int x, int y, int d) {
+        const float dx = x - cx[d], dy = y - cy, q = 1.0f - (dx * dx + dy * dy) / (r * r);
+        return q > 0.0f ? q * q : 0.0f;
+    };
+    Box all;
+    const int w = std::max(1, (int)(r * 0.2f));   // Smooth looks further with a bigger brush
+    const bool smooth = t == Smooth || t == SmoothColor;
+    const int K = t == SmoothColor ? 3 : 1;
+    const float avg = 1.0f / (float)(2 * w + 1);
+    std::vector<float>& img = t == SmoothColor ? c : h;
+    auto in = [](int i) { return std::max(0, std::min(kMN - 1, i)); };
+    // Smooth goes towards the mean of ALL the pixels w around (a few spaced ones would copy a crease
+    // into a row of them). Along the rows first, for both dabs before either changes anything.
+    if (smooth) for (int d = 0; d < nd; d++) {
+        const Box b = box_of(cx[d]);
+        if (b.empty()) continue;
+        for (int y = in(b.y0 - w); y <= in(b.y1 - 1 + w); y++) for (int k = 0; k < K; k++) {
+            const float* row = &img[(size_t)y * kMN * K + k];
+            float* o = &tmp[(size_t)y * kMN * K + k];
+            float sum = 0.0f;
+            for (int x = b.x0 - w; x <= b.x0 + w; x++) sum += row[in(x) * K];
+            for (int x = b.x0; x < b.x1; x++) {
+                o[x * K] = sum * avg;
+                sum += row[in(x + w + 1) * K] - row[in(x - w) * K];
+            }
+        }
+    }
+    for (int d = 0; d < nd; d++) {
+        const Box b = box_of(cx[d]);
+        if (b.empty()) continue;
+        all.add(b);
+        // Down the columns: their sums, moved on a row at a time.
+        if (smooth) {
+            std::fill(col.begin() + b.x0 * K, col.begin() + b.x1 * K, 0.0f);
+            for (int y = b.y0 - w; y <= b.y0 + w; y++)
+                for (int i = b.x0 * K; i < b.x1 * K; i++) col[i] += tmp[(size_t)in(y) * kMN * K + i];
+        }
+        for (int y = b.y0; y < b.y1; y++) {
+          for (int x = b.x0; x < b.x1; x++) {
+            // Each pixel once: the first dab's pass takes all of that dab, the twin's only what's left.
+            // Where they overlap they run into each other without a crease on x = 0.
+            const float a = fall(x, y, 0), m = nd > 1 ? fall(x, y, 1) : 0.0f;
+            if ((d == 0) != (a > 0.0f)) continue;
+            const float f = (a + m - a * m) * amount;
+            if (f <= 0.0f) continue;
+            const size_t i = (size_t)y * kMN + x;
+            if (t == Raise || t == Lower) {
+                h[i] = std::max(-MouthPaint::kBump, std::min(MouthPaint::kBump, h[i] + (t == Raise ? f : -f) * radius));
+            } else if (t == Color) {
+                for (int k = 0; k < 3; k++) c[3 * i + k] += (rgb[k] - c[3 * i + k]) * std::min(1.0f, f);
+            } else {
+                for (int k = 0; k < K; k++) {
+                    float& o = img[i * K + k];
+                    o += (col[x * K + k] * avg - o) * std::min(1.0f, f);
+                }
+            }
+          }
+          if (smooth) {
+              const float *on = &tmp[(size_t)in(y + w + 1) * kMN * K], *off = &tmp[(size_t)in(y - w) * kMN * K];
+              for (int i = b.x0 * K; i < b.x1 * K; i++) col[i] += on[i] - off[i];
+          }
+        }
+    }
+    return all;
+}
+
+MouthPaint MouthCanvas::store(bool bump, bool color) {
+    const size_t n = (size_t)kMN * kMN;
+    if (bump) {
+        std::vector<int16_t> p(n);
+        for (size_t i = 0; i < n; i++) p[i] = (int16_t)std::lround(h[i] * (32767.0f / MouthPaint::kBump));
+        from.bump = MouthPaint::Picture<int16_t>::of(p, from.bump);
+    }
+    if (color) {
+        std::vector<uint32_t> p(n);
+        for (size_t i = 0; i < n; i++) {
+            uint32_t q = 0xFF000000u;
+            for (int k = 0; k < 3; k++) q |= (uint32_t)std::max(0.0f, std::min(255.0f, c[3 * i + k] + 0.5f)) << (8 * k);
+            p[i] = q;
+        }
+        from.color = MouthPaint::Picture<uint32_t>::of(p, from.color);
+    }
+    from.seal();
+    return from;
+}
+
+void MouthCanvas::shade(const Box& b, uint8_t* rgba) const {
+    const Vec3 l = Vec3(-0.45f, 0.55f, 0.70f).normalized();
+    for (int y = b.y0; y < b.y1; y++) for (int x = b.x0; x < b.x1; x++) {
+        const size_t i = (size_t)y * kMN + x;
+        const float dx = (h[x + 1 < kMN ? i + 1 : i] - h[x ? i - 1 : i]) * 0.5f * kMPx;
+        const float dy = (h[y ? i - kMN : i] - h[y + 1 < kMN ? i + kMN : i]) * 0.5f * kMPx;
+        const float s = 0.30f + 0.70f * std::max(0.0f, Vec3(-dx, -dy, 1.0f).normalized().dot(l)) / l.z;
+        for (int k = 0; k < 3; k++) rgba[4 * i + k] = (uint8_t)std::max(0.0f, std::min(255.0f, c[3 * i + k] * s + 0.5f));
+        rgba[4 * i + 3] = 255;
+    }
+}
 
 void retopo_with_mouth_normals(const RetopoMesh& rm, const RetopoMesh& with, std::vector<Vec3>& out) {
     retopo_smooth_normals(with, out);

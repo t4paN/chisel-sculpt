@@ -1123,6 +1123,7 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
         }
         input.notification_timer = 2.5f;
     }
+    input.mouth_pressure = tablet.available() && input.active_device == InputDevice::TABLET ? std::max(0.05f, tablet.pressure()) : 1.0f;
     // The mouth's island follows what's done to the mouth.
     uv_mouth_sync(retopo.result, retopo.uv, false);
     // Bake (bake.h): started from the UV panel, run a slice a frame while UV mode is up.

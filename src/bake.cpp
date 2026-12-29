@@ -48,6 +48,8 @@ struct WorkPart {
     uint32_t mouth0;       // from here on they're the inside of its mouth (tri1 = none)
     float reach;           // world units: its own low's mean edge x the Reach setting
     uint64_t key;
+    MouthPaint paint;      // the mouth's, and the way from the square to its sheet:
+    float to_sheet[6];     // x = t[0] u + t[1] v + t[2], y = t[3] u + t[4] v + t[5]
 };
 
 }  // namespace
@@ -399,8 +401,42 @@ Vec3 apply_high_map(const BakeWork& w, const Mesh& m, uint32_t t, const Vec3& Nh
     return (Nh + (bent - Nh) * w.hnmix).normalized();
 }
 
-// The inside of a mouth nobody painted: dark flesh.
-constexpr uint32_t kMouthColor = 0xFF3A3478u;   // (120, 52, 58)
+// A texel of the inside of a mouth, at (u, v) of the square: what's painted there (flat flesh if nothing
+// is), its bumps' slope as a normal. The island's u and v are the normal map's x and y.
+void shade_mouth(BakeWork& w, const WorkPart& p, size_t texel, float u, float v) {
+    BakeResult& r = w.out;
+    const float* t = p.to_sheet;
+    const float x = t[0] * u + t[1] * v + t[2], y = t[3] * u + t[4] * v + t[5];
+    const float tx = 1.0f / r.res;   // a texel
+    if (r.has_normal) {
+        Vec3 n(0.0f, 0.0f, 1.0f);
+        if (p.paint.bump) {
+            // Heights a texel apart (or one of the picture's pixels, if that's more), along u and along v,
+            // over the distance between them on the sheet.
+            const float len = std::sqrt(std::max(1e-20f, std::fabs(t[0] * t[4] - t[1] * t[3])));   // sheet units per unit of the square
+            const float d = std::max(0.5f * tx, 0.5f / (MouthPaint::N / (2.0f * MouthPaint::R)) / len);
+            auto at = [&](float du, float dv) { return p.paint.height(x + t[0] * du + t[1] * dv, y + t[3] * du + t[4] * dv); };
+            n = Vec3(-(at(d, 0) - at(-d, 0)) / (2.0f * d * len), -(at(0, d) - at(0, -d)) / (2.0f * d * len), 1.0f).normalized();
+        }
+        if (r.flip_green) n.y = -n.y;
+        uint32_t o = 0xFF000000u;
+        const float c[3] = {n.x, n.y, n.z};
+        for (int k = 0; k < 3; k++) o |= (uint32_t)std::lround((c[k] * 0.5f + 0.5f) * 255.0f) << (8 * k);
+        put(&r.normal_rgba[4 * texel], o);
+    }
+    if (r.has_color) {
+        float sum[3] = {0, 0, 0};   // four spots in the texel, so a small bake doesn't skip pixels
+        for (int s = 0; s < 4; s++) {
+            const float du = (s & 1 ? 0.25f : -0.25f) * tx, dv = (s & 2 ? 0.25f : -0.25f) * tx;
+            float c[3];
+            p.paint.rgb(x + t[0] * du + t[1] * dv, y + t[3] * du + t[4] * dv, c);
+            for (int k = 0; k < 3; k++) sum[k] += 0.25f * c[k];
+        }
+        uint32_t o = 0xFF000000u;
+        for (int k = 0; k < 3; k++) o |= (uint32_t)std::min(255.0f, sum[k] + 0.5f) << (8 * k);
+        put(&r.color_rgba[4 * texel], o);
+    }
+}
 
 // One row of texels: ray, then the sculpt's normal in the low's tangent frame and its
 // paint where the ray landed.
@@ -413,8 +449,7 @@ void shade_row(BakeWork& w, const Mesh& m, uint32_t py) {
         if (!own || own - 1 < w.parts[w.cur].tri0 || own - 1 >= w.parts[w.cur].tri1) continue;   // not this member's
         const uint32_t t = own - 1;
         if (t >= w.parts[w.cur].mouth0) {
-            if (r.has_normal) put(&r.normal_rgba[4 * texel], 0xFFFF8080u);
-            if (r.has_color)  put(&r.color_rgba[4 * texel], kMouthColor);
+            shade_mouth(w, w.parts[w.cur], texel, (px + 0.5f) / R, 1.0f - (py + 0.5f) / R);
             if (r.has_id)     put(&r.id_rgba[4 * texel], 0xFF000000u);
             w.filled[texel] = 1;
             continue;
@@ -600,6 +635,7 @@ uint64_t bake_key(const RetopoMesh& rm, const UvLayout& L) {
         mix(w.loops.data(), w.loops.size() * sizeof(float));
         mix(&w.columns, sizeof w.columns);
         mix(&w.depth, sizeof w.depth);
+        if (!w.paint.empty()) mix(&w.paint.key, sizeof w.paint.key);
         for (const MouthWork::Move& m : w.moves) { mix(&m.v, 4); mix(&m.row, 4); mix(&m.du, 4); mix(&m.dv, 4); }
     }
     return h;
@@ -646,6 +682,15 @@ const char* bake_start(BakeState& b, const std::vector<BakeInput>& in) {
         p.tri1 = (uint32_t)(r.pos.size() / 9);
         p.mouth0 = std::min(p.mouth0, p.tri1);
         p.key = bake_key(*x.rm, *x.L);
+        std::fill(p.to_sheet, p.to_sheet + 6, 0.0f);
+        float m[6];
+        if (uv_mouth_place(*x.L, m)) {
+            p.paint = x.rm->mouth_work.paint;
+            const float d = m[0] * m[4] - m[1] * m[3], id = std::fabs(d) > 1e-20f ? 1.0f / d : 0.0f;
+            const float a = m[4] * id, b2 = -m[1] * id, c = -m[3] * id, e = m[0] * id;
+            const float t[6] = {a, b2, -(a * m[2] + b2 * m[5]), c, e, -(c * m[2] + e * m[5])};
+            std::copy(t, t + 6, p.to_sheet);
+        }
         r.high_tris += p.high_t;
         if (p.tri1 > p.tri0) w->parts.push_back(p);
     }

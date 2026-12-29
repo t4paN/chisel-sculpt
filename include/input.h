@@ -939,6 +939,7 @@ struct InputState {
     // The mouth's flat view (retopo mode): the same frame stamp, and Esc (or Q again) for it.
     int  mouth_view_frame = -10;
     bool mouth_view_esc = false;
+    float mouth_pressure = 1.0f;   // the pen's, for painting in it (1 = a mouse)
     // What retopo mode's bar (always up in mode 0) and Space ask the main loop for.
     bool retopo_build_requested = false;
     bool retopo_fill_requested = false;    // H / the dock's Fill: quads over holes

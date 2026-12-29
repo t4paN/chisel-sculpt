@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-29 — Retopo: paint inside the mouth
+- The mouth card has a Paint side, for once the mouth middle is made: Raise, Lower, Smooth and Colour, with size, strength, Mirror, Fill and Clear. Ctrl swaps Raise and Lower, Shift smooths, the wheel over the mouth sets the size, and pen pressure counts. Each stroke is one undo step.
+- The bake turns the bumps into the normal map and copies the colour, in the Mouth island. The mesh itself never moves.
+- It is painted on the flat mouth, so changing loops, columns or Depth leaves it alone. It is saved in a part of the project file that older versions skip.
+
 ## 2026-12-29 — Retopo: the inside of the mouth has UVs and bakes
 - The mouth made in the mouth card had no UVs: it was missing from the UV window, the UV map and the bake, and came out of an export without coordinates. Unwrap and Re-pack now give it an island of its own, "Mouth", sized to match the others, to move, turn and scale like them.
 - Adding a loop, changing the columns or dragging points inside keeps the island where it is. Its place is saved in a part of the project file that older versions skip.

@@ -6033,6 +6033,104 @@ bool layouts_overlap(const std::vector<const RetopoState*>& ls) {
 
 }  // namespace
 
+namespace {
+
+// The mouth card's Paint half: bumps and colour, straight onto the sheet (MouthPaint). The canvas is the
+// picture as floats while it's worked on; a stroke goes into the mouth when it's let go, one undo step.
+struct MouthPainting {
+    bool on = false, mirror = true, loaded = false;
+    MouthCanvas::Tool tool = MouthCanvas::Raise;
+    float size = 0.12f, strength = 0.5f;           // size: the radius, of half the mouth's width
+    MouthCanvas canvas;
+    ImTextureData* tex = nullptr;
+    bool stroke = false, bumps = false;            // bumps: what this stroke is changing, else colour
+    float u = 0.0f, v = 0.0f;                      // where its last dab went
+    uint64_t rev = 0;
+} g_mouth_paint;
+
+void mouth_paint_show(MouthPainting& p, const MouthCanvas::Box& b) {
+    if (b.empty()) return;
+    if (!p.tex) {
+        p.tex = IM_NEW(ImTextureData)();
+        p.tex->Create(ImTextureFormat_RGBA32, MouthPaint::N, MouthPaint::N);
+        ImGui::RegisterUserTexture(p.tex);
+    }
+    p.canvas.shade(b, (uint8_t*)p.tex->GetPixels());
+    if (p.tex->Status != ImTextureStatus_OK && p.tex->Status != ImTextureStatus_WantUpdates) return;   // it goes up whole
+    ImTextureRect r = {(unsigned short)b.x0, (unsigned short)b.y0, (unsigned short)(b.x1 - b.x0), (unsigned short)(b.y1 - b.y0)};
+    ImTextureRect& a = p.tex->UpdateRect;
+    if (p.tex->Status == ImTextureStatus_OK) { p.tex->Updates.resize(0); a = r; }   // ImGui resets this list for its font atlas only
+    else {
+        const int x1 = std::max(a.x + a.w, r.x + r.w), y1 = std::max(a.y + a.h, r.y + r.h);
+        a.x = std::min(a.x, r.x); a.y = std::min(a.y, r.y);
+        a.w = (unsigned short)(x1 - a.x); a.h = (unsigned short)(y1 - a.y);
+    }
+    p.tex->Updates.push_back(r);
+    p.tex->SetStatus(ImTextureStatus_WantUpdates);
+}
+
+const MouthCanvas::Box kMouthAll = {0, 0, MouthPaint::N, MouthPaint::N};
+
+// The tools' two rows. True = the paint changed (Fill, Clear): canvas.from has it.
+bool mouth_paint_tools(InputState& input, MouthPainting& p) {
+    auto tip = [](const char* t) { if (ImGui::IsItemHovered()) tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Below, t, nullptr); };
+    auto tool = [&](const char* name, MouthCanvas::Tool t, const char* what) {
+        if (chip(name, p.tool == t)) p.tool = t;
+        tip(what);
+        ImGui::SameLine();
+    };
+    tool("Raise", MouthCanvas::Raise, "Bumps up, for the bake's normal map: the mesh stays as it is. Ctrl goes down, Shift smooths");
+    tool("Lower", MouthCanvas::Lower, "Grooves, for the bake's normal map. Ctrl goes up, Shift smooths");
+    tool("Smooth", MouthCanvas::Smooth, "Ease the bumps");
+    tool("Colour", MouthCanvas::Color, "Paint the colour beside it. Shift blends what's there");
+    ImGui::ColorEdit3("##mouthColour", input.paint_color, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel);
+    tip("The paint colour");
+    // Starting points: throat, flesh, gums, tongue, teeth.
+    static const uint8_t ready[5][3] = {{52, 18, 24}, {120, 52, 58}, {176, 88, 90}, {196, 102, 104}, {226, 214, 188}};
+    for (int i = 0; i < 5; i++) {
+        ImGui::SameLine(0.0f, 4.0f);
+        ImGui::PushID(i);
+        const ImVec4 c(ready[i][0] / 255.0f, ready[i][1] / 255.0f, ready[i][2] / 255.0f, 1.0f);
+        if (ImGui::ColorButton("##ready", c, ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop, ImVec2(18.0f, 18.0f))) {
+            input.paint_color[0] = c.x; input.paint_color[1] = c.y; input.paint_color[2] = c.z;
+            p.tool = MouthCanvas::Color;
+        }
+        static const char* const names[5] = {"Throat", "Flesh", "Gums", "Tongue", "Teeth"};
+        tip(names[i]);
+        ImGui::PopID();
+    }
+    const float sw = std::max(80.0f, std::min(150.0f, (ImGui::GetContentRegionAvail().x - 200.0f) * 0.5f));
+    char txt[24];
+    float wheel;
+    std::snprintf(txt, sizeof txt, "Size: %d%%", (int)std::lround(p.size * 100.0f));
+    float t = retopo_slider("##mouthSize", sw, 30.0f, std::sqrt((p.size - 0.01f) / 0.59f), txt, "The brush, of the mouth's width (the wheel over the mouth changes it too)", TipSide::Below, &wheel, false);
+    if (t >= 0.0f) p.size = 0.01f + 0.59f * t * t;
+    if (wheel != 0.0f) p.size = std::max(0.01f, std::min(0.6f, p.size * (wheel > 0.0f ? 1.1f : 1.0f / 1.1f)));
+    ImGui::SameLine();
+    std::snprintf(txt, sizeof txt, "Strength: %d%%", (int)std::lround(p.strength * 100.0f));
+    t = retopo_slider("##mouthStrength", sw, 30.0f, p.strength, txt, "How much each stroke does (the pen's pressure too)", TipSide::Below, &wheel, false);
+    if (t >= 0.0f) p.strength = std::max(0.05f, std::round(t * 20.0f) / 20.0f);
+    if (wheel != 0.0f) p.strength = std::max(0.05f, std::min(1.0f, p.strength + (wheel > 0.0f ? 0.05f : -0.05f)));
+    ImGui::SameLine();
+    if (chip("Mirror", p.mirror)) p.mirror = !p.mirror;
+    tip("Both sides at once");
+    ImGui::SameLine();
+    bool changed = false;
+    if (chip("Fill", false) && !p.stroke) {
+        for (size_t i = 0; i < p.canvas.c.size(); i++) p.canvas.c[i] = input.paint_color[i % 3] * 255.0f;
+        p.canvas.store(false, true);
+        changed = true;
+    }
+    tip("The whole mouth in the paint colour. The bumps stay");
+    ImGui::SameLine();
+    if (chip("Clear", false, 30.0f, !p.canvas.from.empty()) && !p.stroke) { p.canvas.load(MouthPaint{}); changed = true; }
+    tip("Take all the paint and bumps off");
+    if (changed) mouth_paint_show(p, kMouthAll);
+    return changed;
+}
+
+}  // namespace
+
 // The inside of the mouth as a flat sheet (retopo_mouth_sheet), the top lip over the mouth's middle,
 // the bottom lip under it, x = 0 running from one to the other. A click makes a point the side, and
 // so does the Wand on the model; Mouth middle joins it to its twin, and every other lip point to
@@ -6042,7 +6140,10 @@ void draw_mouth_view(InputState& input, RetopoState& st, int win_w, int win_h) {
     st.mouth_lit = ~0u;
     const bool esc = input.mouth_view_esc;
     input.mouth_view_esc = false;
-    if (st.mouth_open == ~0u) return;
+    if (st.mouth_open == ~0u) {
+        if (g_mouth_paint.stroke) g_mouth_paint.stroke = g_mouth_paint.loaded = false;   // closed under the pen: that stroke is off
+        return;
+    }
     static MouthLips lips;
     if (esc || input.uv_mode || !st.built || retopo_mouth_lips(st.result, st.mouth_open, st.mouth_side, lips)) {
         st.mouth_open = ~0u;   // closed, or an undo took the seam away
@@ -6084,6 +6185,18 @@ void draw_mouth_view(InputState& input, RetopoState& st, int win_w, int win_h) {
     ImGui::SetCursorPosX(x0 + w - text_size(UiFont::Sans, 13.0f, "Close").x - 24.0f);
     if (chip("Close", false)) st.mouth_open = ~0u;
     if (ImGui::IsItemHovered()) tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Below, "Esc does too, or Q with the Wand out", nullptr);
+    {   // Shape or Paint, on the title's row
+        MouthPainting& p = g_mouth_paint;
+        const bool can = retopo_mouth_work(rm, lips.top[lips.top_mid]).middle != ~0u;
+        if (!can) p.on = false;
+        ImGui::SameLine();
+        ImGui::SetCursorPosX(x0 + 60.0f);
+        if (chip("Shape", !p.on)) p.on = false;
+        ImGui::SameLine();
+        if (chip("Paint", p.on, 30.0f, can)) p.on = true;
+        if (ImGui::IsItemHovered()) tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Below,
+                                            can ? "Paint bumps and colour inside the mouth, for the bake" : "Make the mouth middle first", nullptr);
+    }
     if (st.mouth_auto_side && !lips.picked) { st.mouth_side = lips.top.front(); lips.picked = true; }
     // The work on this mouth, as a copy: a change is one undo step, then goes back in.
     MouthWork work = retopo_mouth_work(rm, lips.top[lips.top_mid]);
@@ -6094,6 +6207,18 @@ void draw_mouth_view(InputState& input, RetopoState& st, int win_w, int win_h) {
     // Laid out from the side the middle was made at; one picked since only shows.
     static MouthSheet sheet, trial;
     static MouthLips made;
+    MouthPainting& paint = g_mouth_paint;
+    if (paint.on) {
+        // Someone else changed it (undo, another mesh, a load): the canvas follows.
+        const bool other = !paint.loaded || !(paint.canvas.from.bump == work.paint.bump) || !(paint.canvas.from.color == work.paint.color);
+        if (other || (paint.stroke && st.rev != paint.rev)) {
+            paint.canvas.load(work.paint);
+            paint.loaded = true;
+            paint.stroke = false;
+            mouth_paint_show(paint, kMouthAll);
+        }
+        if (mouth_paint_tools(input, paint)) { work.paint = paint.canvas.from; store(0); }
+    } else {
     if (chip("Mouth middle", false)) {
         MouthWork w = work;
         w.middle = st.mouth_side;
@@ -6133,6 +6258,7 @@ void draw_mouth_view(InputState& input, RetopoState& st, int win_w, int win_h) {
     if (!work.loops.empty()) {
         ImGui::SameLine();
         if (chip("Remove loop", false)) { retopo_mouth_remove_loop(work); store(0); }
+    }
     }
     // Solved again only when something in it changed. A middle whose side point is gone shows as none.
     auto solve = [&]() {
@@ -6179,6 +6305,7 @@ void draw_mouth_view(InputState& input, RetopoState& st, int win_w, int win_h) {
     static struct { bool on = false, moved = false, loop = false; MouthSheet::Name p; ImVec2 from, off; uint64_t rev = 0; } drag;
     auto same = [](const MouthSheet::Name& a, const MouthSheet::Name& b) { return a.v == b.v && a.row == b.row; };
     if (!held || (drag.moved && st.rev != drag.rev)) drag.on = false;   // let go, or an undo came in between
+    if (paint.on) drag.on = false;
     const bool pulled = drag.on && (drag.moved || std::hypot(mp.x - drag.from.x, mp.y - drag.from.y) > 3.0f);
     if (pulled && drag.loop) {   // a whole loop, by the point it was taken hold of nearest
         MouthWork w = work;
@@ -6216,6 +6343,65 @@ void draw_mouth_view(InputState& input, RetopoState& st, int win_w, int win_h) {
     rim.clear();
     for (uint32_t i = 0; i < nt; i++) rim.push_back(at(i));
     for (uint32_t i = nb; i-- > 0;) if (i > 0 && i + 1 < nb) rim.push_back(at(nt + i));
+    if (paint.on) {
+        const float R = MouthPaint::R;
+        const float pu = (mp.x - mid.x) / k, pv = (mid.y - mp.y) / k;
+        if (hov && !held && ImGui::GetIO().MouseWheel != 0.0f)
+            paint.size = std::max(0.01f, std::min(0.6f, paint.size * std::pow(1.1f, ImGui::GetIO().MouseWheel)));
+        // Dabs an eighth of the brush apart, from the last one to the pointer.
+        if (ImGui::IsItemActivated()) {
+            paint.stroke = true;
+            paint.rev = st.rev;
+            paint.bumps = paint.tool != MouthCanvas::Color;
+            paint.u = pu; paint.v = pv;
+        }
+        if (paint.stroke && held) {
+            const bool shift = ImGui::GetIO().KeyShift, ctrl = ImGui::GetIO().KeyCtrl;
+            MouthCanvas::Tool t = paint.bumps ? paint.tool : shift ? MouthCanvas::SmoothColor : MouthCanvas::Color;
+            if (paint.bumps && t == MouthCanvas::Color) t = MouthCanvas::Raise;   // a tool picked mid-stroke waits for the next
+            if (paint.bumps && shift) t = MouthCanvas::Smooth;
+            else if (ctrl && t == MouthCanvas::Raise) t = MouthCanvas::Lower;
+            else if (ctrl && t == MouthCanvas::Lower) t = MouthCanvas::Raise;
+            const float base = t == MouthCanvas::Raise || t == MouthCanvas::Lower ? 0.06f : t == MouthCanvas::Color ? 0.35f : 0.6f;
+            const float amount = base * paint.strength * input.mouth_pressure;
+            const float rgb[3] = {input.paint_color[0] * 255.0f, input.paint_color[1] * 255.0f, input.paint_color[2] * 255.0f};
+            const float gap = std::max(0.003f, paint.size * 0.125f), len = std::hypot(pu - paint.u, pv - paint.v);
+            MouthCanvas::Box box;
+            if (ImGui::IsItemActivated()) box.add(paint.canvas.dab(t, pu, pv, paint.size, amount, rgb, paint.mirror));
+            const float du = len > 0.0f ? (pu - paint.u) / len * gap : 0.0f, dv = len > 0.0f ? (pv - paint.v) / len * gap : 0.0f;
+            for (int n = std::min(2000, (int)(len / gap)); n > 0; n--) {
+                paint.u += du;
+                paint.v += dv;
+                box.add(paint.canvas.dab(t, paint.u, paint.v, paint.size, amount, rgb, paint.mirror));
+            }
+            mouth_paint_show(paint, box);
+            input.wake_requested = true;
+        } else if (paint.stroke) {   // let go
+            paint.stroke = false;
+            work.paint = paint.canvas.store(paint.bumps, !paint.bumps);
+            store(0);
+        }
+        auto tuv = [&](uint32_t i) { return ImVec2((sheet.uv[i * 2] + R) / (2.0f * R), (R - sheet.uv[i * 2 + 1]) / (2.0f * R)); };
+        dl->PushClipRect(c0, c1, true);
+        if (paint.tex)
+            for (size_t q = 0; q < sheet.quads.size(); q += 4) {
+                const uint32_t* c = &sheet.quads[q];
+                dl->AddImageQuad(paint.tex->GetTexRef(), at(c[0]), at(c[1]), at(c[2]), at(c[3]), tuv(c[0]), tuv(c[1]), tuv(c[2]), tuv(c[3]));
+            }
+        for (size_t i = 1; i < sheet.middle.size(); i++) dl->AddLine(at(sheet.middle[i - 1]), at(sheet.middle[i]), with_alpha(side_col, 0.45f), 1.5f);
+        dl->AddPolyline(rim.data(), (int)rim.size(), violet, ImDrawFlags_Closed, 2.0f);
+        if (hov || held) {
+            dl->AddCircle(mp, paint.size * k, IM_COL32(0, 0, 0, 160), 0, 3.0f);
+            dl->AddCircle(mp, paint.size * k, IM_COL32(255, 255, 255, 230), 0, 1.5f);
+            if (paint.mirror) dl->AddCircle(ImVec2(2.0f * mid.x - mp.x, mp.y), paint.size * k, IM_COL32(255, 255, 255, 90), 0, 1.0f);
+        }
+        dl->PopClipRect();
+        text_at(dl, UiFont::Sans, 12.0f, ImVec2(c0.x + 10.0f, c0.y + 8.0f), kMuted, "Roof, top lip");
+        text_at(dl, UiFont::Sans, 12.0f, ImVec2(c0.x + 10.0f, c1.y - 22.0f), kMuted, "Tongue, bottom lip");
+        label_item(UiFont::Mono, 12.0f, kMuted, "Bake in UV mode puts it on the model", 0.0f, 16.0f);
+        end_panel();
+        return;
+    }
     dl->AddConcavePolyFilled(rim.data(), (int)rim.size(), with_alpha(violet, 0.10f));
     for (size_t q = 0; q < sheet.quads.size(); q += 4) {
         float area = 0.0f;   // flipped, where a lip curls back under itself: red

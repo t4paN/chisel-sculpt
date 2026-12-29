@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <memory>
+#include "stb/stb_image.h"
 #include "stb/stb_image_write.h"   // the implementation is in bake.cpp
 
 // Current on-disk format. Bump VERSION whenever the v2 layout below changes;
@@ -71,6 +72,7 @@ static constexpr uint8_t  RTMW_FORMAT = 1;
 // Its island (2026-12-29) in RTMU after RTUV: just where it lies, the quads come from RTMW. RTUV
 // holds the layout without it, so an older build still reads that.
 static constexpr uint8_t  RTMU_FORMAT = 1;
+static constexpr uint8_t  RTMP_FORMAT = 1;   // what's painted in it, after RTMW
 // Mesh layers (2026-10-29), no VERSION bump either. MLYR after an entity's ENTY carries
 // its name and eye. Retopo moved from the project to each mesh: an RTOW chunk (u32
 // entity id) heads each mesh's RTPO / RTSM / RTUV group. A file without RTOW (older)
@@ -388,6 +390,33 @@ static void write_rtpo_chunk(std::ofstream& f, const RetopoSnapshot& r) {
     write_chunk_end(f, sp);
 }
 
+// RTMP: u8 format, u32 size, then the bumps and the colours, each u32 byte count + a PNG (0 = none). The
+// bumps' 16 bits are its two channels, high byte first.
+static void write_rtmp_chunk(std::ofstream& f, const MouthPaint& p) {
+    if (p.empty()) return;
+    const int N = MouthPaint::N;
+    std::streampos sp;
+    write_chunk_begin(f, "RTMP", sp);
+    write_u8(f, RTMP_FORMAT);
+    write_u32(f, (uint32_t)N);
+    std::vector<uint8_t> px, png;
+    auto put = [&](int comp) {
+        png.clear();
+        if (!px.empty()) stbi_write_png_to_func([](void* c, void* d, int n) {
+            auto& o = *(std::vector<uint8_t>*)c;
+            o.insert(o.end(), (uint8_t*)d, (uint8_t*)d + n);
+        }, &png, N, N, comp, px.data(), N * comp);
+        write_u32(f, (uint32_t)png.size());
+        write_raw(f, png.data(), png.size());
+        px.clear();
+    };
+    if (p.bump) for (const auto& s : p.bump.strip) for (int16_t h : *s) { px.push_back((uint8_t)((uint16_t)h >> 8)); px.push_back((uint8_t)(h & 255)); }
+    put(2);
+    if (p.color) for (const auto& s : p.color.strip) for (uint32_t c : *s) for (int k = 0; k < 24; k += 8) px.push_back((uint8_t)(c >> k));
+    put(3);
+    write_chunk_end(f, sp);
+}
+
 // RTUV: u8 format, u64 topology key, u32 islands, f32 used, u32 corner count, then u,v
 // per corner (RTPO's corner order), u32 island per face, u64 seam key (v2), then u32 name
 // count and each name as u32 length + bytes (v3). Only written with an RTPO
@@ -609,7 +638,7 @@ SaveResult save_project(const char* path, const ProjectData& data) {
         if (r.result.face_count() > 0 && !r.result.seams.empty()) write_rtsm_chunk(f, "RTSM", r.result.seams);
         if (r.result.face_count() > 0 && !r.result.marks.empty()) write_rtsm_chunk(f, "RTMK", r.result.marks);
         if (r.result.face_count() > 0 && !r.result.mouth.empty()) write_rtsm_chunk(f, "RTMO", r.result.mouth);
-        if (r.result.face_count() > 0 && !r.result.mouth.empty()) write_rtmw_chunk(f, r.result.mouth_work);
+        if (r.result.face_count() > 0 && !r.result.mouth.empty()) { write_rtmw_chunk(f, r.result.mouth_work); write_rtmp_chunk(f, r.result.mouth_work.paint); }
         if (!r.uv.empty() && r.uv.fits(r.result)) { write_rtuv_chunk(f, r); write_rtmu_chunk(f, r.uv); }
     };
     for (const EntityRecord& e : data.entities) if (e.id != data.active_id) write_retopo(e);
@@ -1086,6 +1115,39 @@ static bool read_rtmw_chunk(ChunkReader& r, RetopoMesh& rm) {
     return true;
 }
 
+// RTMP (see write_rtmp_chunk).
+static bool read_rtmp_chunk(ChunkReader& r, MouthPaint& out) {
+    uint8_t format;
+    uint32_t size;
+    const size_t n = (size_t)MouthPaint::N * MouthPaint::N;
+    if (!r.read_u8(format) || format == 0 || format > RTMP_FORMAT || !r.read_u32(size) || size != (uint32_t)MouthPaint::N) return false;
+    MouthPaint p;
+    for (int comp : {2, 3}) {
+        uint32_t len;
+        if (!r.read_u32(len) || len > r.remaining()) return false;
+        if (!len) continue;
+        std::vector<uint8_t> png(len);
+        if (!r.read_raw(png.data(), len)) return false;
+        int w = 0, h = 0, c = 0;
+        stbi_uc* px = stbi_load_from_memory(png.data(), (int)len, &w, &h, &c, comp);
+        const bool ok = px && w == MouthPaint::N && h == MouthPaint::N;
+        if (ok && comp == 2) {
+            std::vector<int16_t> b(n);
+            for (size_t i = 0; i < n; i++) b[i] = (int16_t)(uint16_t)(px[2 * i] << 8 | px[2 * i + 1]);
+            p.bump = MouthPaint::Picture<int16_t>::of(b, {});
+        } else if (ok) {
+            std::vector<uint32_t> b(n);
+            for (size_t i = 0; i < n; i++) b[i] = 0xFF000000u | px[3 * i] | (uint32_t)px[3 * i + 1] << 8 | (uint32_t)px[3 * i + 2] << 16;
+            p.color = MouthPaint::Picture<uint32_t>::of(b, {});
+        }
+        if (px) stbi_image_free(px);
+        if (!ok) return false;
+    }
+    p.seal();
+    out = std::move(p);
+    return true;
+}
+
 // MLYR (see write_mlyr_chunk). Off = the mesh just keeps no name and stays shown.
 static bool read_mlyr_chunk(ChunkReader& r, ProjectData& data) {
     uint32_t eid, len;
@@ -1299,6 +1361,9 @@ static LoadResult load_project_v2(std::ifstream& f, std::streamoff file_size,
                 rt_target->result.mouth_work = {};
                 std::printf("[load] the inside of the mouth didn't read back: the project loads without it\n");
             }
+        } else if (std::memcmp(hdr.tag, "RTMP", 4) == 0) {
+            if (rt_target && !read_rtmp_chunk(cr, rt_target->result.mouth_work.paint))
+                std::printf("[load] the mouth's paint didn't read back: the project loads without it\n");
         } else if (std::memcmp(hdr.tag, "RTUV", 4) == 0) {
             if (rt_target && !read_rtuv_chunk(cr, *rt_target)) {
                 rt_target->uv.clear();
