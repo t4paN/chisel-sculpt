@@ -42,6 +42,7 @@
 #include "scene_snapshot.h"
 #include "object_xform.h"
 #include <filesystem>
+#include <map>
 
 #ifndef __EMSCRIPTEN__
 // Native file dialogs (Open, Save, Export, Load Brush Alpha) open centred on the
@@ -109,9 +110,10 @@ static void draw_export_picks() {
         ImGui::PopID();
     }
     ImGui::Spacing();
-    ImGui::TextWrapped("OBJ: one file, each mesh its own object. "
+    ImGui::TextWrapped("OBJ / GLB: one file, each mesh its own object. "
                        "PLY / STL hold one mesh: several make one file each, "
                        "<name>-<mesh>.");
+    ImGui::TextWrapped("GLB: triangles, with paint, textures and a fresh bake inside.");
 }
 
 
@@ -299,7 +301,7 @@ void app_files_frame(App& a) {
         if (dot != std::string::npos) stem.resize(dot);
         return stem.empty() ? std::string("chisel") : stem;
     };
-    // Writes the ticked meshes. OBJ holds them all, one object each; PLY and STL hold
+    // Writes the ticked meshes. OBJ and GLB hold them all, one object each; PLY and STL hold
     // one mesh, so with several ticked each gets <path minus extension>-<label>.<ext>.
     // Returns the files written; tells the user itself how it went.
     auto export_picks = [&](const std::string& path) -> std::vector<std::string> {
@@ -308,7 +310,7 @@ void app_files_frame(App& a) {
         const bool has_ext = dot != std::string::npos && (slash == std::string::npos || dot > slash);
         std::string ext = has_ext ? path.substr(dot + 1) : "";
         for (char& ch : ext) ch = (char)std::tolower((unsigned char)ch);
-        if (ext != "stl" && ext != "ply") ext = "obj";
+        if (ext != "stl" && ext != "ply" && ext != "glb") ext = "obj";
         const std::string stem = has_ext ? path.substr(0, dot) : path;
 
         std::vector<const ExportPick*> on;
@@ -337,6 +339,29 @@ void app_files_frame(App& a) {
                 }
                 if (std::fclose(f) == 0) wrote.push_back(path);
             }
+        } else if (ext == "glb") {
+            std::vector<GlbPart> parts;
+            std::map<const BakeResult*, GlbMaps> maps;   // an atlas is one bake on several lows
+            for (const ExportPick* p : on) {
+                const MeshEntity& e = *scene.find_entity(p->id);
+                GlbPart g;
+                g.name = p->label;
+                if (!p->lo) {
+                    g.sculpt = &e.mesh;
+                } else {
+                    g.low = &e.retopo.result;
+                    if (lo_uv_ok(e.retopo)) g.uv = &e.retopo.uv;
+                    const BakeState& b = e.retopo.bake;
+                    if (g.uv && b.fresh && !b.res().empty()) {
+                        auto it = maps.find(b.result.get());
+                        if (it == maps.end())
+                            it = maps.emplace(b.result.get(), GlbMaps{bake_png_bytes(b.res(), 1), bake_png_bytes(b.res(), 0)}).first;
+                        g.maps = &it->second;
+                    }
+                }
+                parts.push_back(std::move(g));
+            }
+            if (glb_write(path.c_str(), parts)) wrote.push_back(path);
         } else {
             for (const ExportPick* p : on) {
                 const MeshEntity& e = *scene.find_entity(p->id);
@@ -348,7 +373,7 @@ void app_files_frame(App& a) {
                 if (ok) wrote.push_back(out);
             }
         }
-        const size_t want = ext == "obj" ? 1 : on.size();
+        const size_t want = ext == "obj" || ext == "glb" ? 1 : on.size();
         if (wrote.size() < want) {
             error_popup_msg = wrote.empty() ? "Export failed: " + path
                             : "Exported only " + std::to_string(wrote.size()) + " of "
@@ -484,11 +509,12 @@ void app_files_frame(App& a) {
         if (model) {
             if (fmt == 2) {
                 want++;
-                std::vector<uint8_t> cp, np;
-                if (t_col) cp = bake_png_bytes(r, 1);
-                if (t_nrm) np = bake_png_bytes(r, 0);
-                if (glb_write_lows((stem + ".glb").c_str(), parts, t_col ? &cp : nullptr, t_nrm ? &np : nullptr))
-                    wrote.push_back(stem + ".glb");
+                GlbMaps maps;
+                if (t_col) maps.color_png = bake_png_bytes(r, 1);
+                if (t_nrm) maps.normal_png = bake_png_bytes(r, 0);
+                std::vector<GlbPart> gp;
+                for (const UvExportPart& p : parts) gp.push_back({p.name + "-LO", nullptr, p.rm, p.uv, &maps});
+                if (glb_write((stem + ".glb").c_str(), gp)) wrote.push_back(stem + ".glb");
             } else if (fmt == 0) {
                 want++;
                 const bool mtl = t_col || t_nrm;
@@ -1562,7 +1588,7 @@ void app_files_frame(App& a) {
             cfg.sidePaneWidth = 230.0f;
             cfg.sidePane = [](const char*, IGFD::UserDatas, bool*) { draw_export_picks(); };
         }
-        open_dialog_as(fd, "ExportKey", "Export Mesh", ".obj,.stl,.ply", export_ext, cfg);
+        open_dialog_as(fd, "ExportKey", "Export Mesh", ".obj,.glb,.stl,.ply", export_ext, cfg);
     };
     if (exp_mesh && !fd->IsOpened("ExportKey")) {
         fill_export_picks();
@@ -1961,6 +1987,8 @@ void app_files_frame(App& a) {
             ImGui::Spacing();
         }
         if (ImGui::Button(".obj")) web_export(".obj");
+        ImGui::SameLine();
+        if (ImGui::Button(".glb")) web_export(".glb");
         ImGui::SameLine();
         if (ImGui::Button(".stl")) web_export(".stl");
         ImGui::SameLine();

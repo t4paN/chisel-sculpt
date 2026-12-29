@@ -6,6 +6,7 @@
 #include "cgltf/cgltf.h"
 #include "stb/stb_image.h"   // the implementation is in window_icon.cpp
 #include "mesh.h"
+#include <cmath>
 #include <cstring>
 #include <unordered_map>
 #include <algorithm>
@@ -124,7 +125,9 @@ uint32_t pack_rgba(const float* c, int n) {
 }
 
 // One primitive into its part, through the node's world matrix.
-void add_primitive(Build& b, const cgltf_primitive& prim, const float M[16], int* skipped) {
+// `linear`: its vertex colours are linear, as glTF says. Only our own files are read that way: the
+// image-to-3D tools mostly write plain sRGB there, and those would come in washed out.
+void add_primitive(Build& b, const cgltf_primitive& prim, const float M[16], int* skipped, bool linear) {
     const cgltf_accessor *pos = nullptr, *col = nullptr, *nor = nullptr;
     const cgltf_accessor* tex[4] = {};
     for (cgltf_size i = 0; i < prim.attributes_count; i++) {
@@ -154,6 +157,9 @@ void add_primitive(Build& b, const cgltf_primitive& prim, const float M[16], int
         ncol = (int)cgltf_num_components(col->type);
         c.resize(n * ncol);
         cgltf_accessor_unpack_floats(col, c.data(), n * ncol);
+        if (linear)
+            for (size_t i = 0; i < c.size(); i++)
+                if (ncol != 4 || i % 4 != 3) c[i] = c[i] <= 0.0031308f ? c[i] * 12.92f : 1.055f * std::pow(c[i], 1.0f / 2.4f) - 0.055f;
         if (!b.has_color) { b.color.assign(b.x.size(), 0xFFFFFFFFu); b.has_color = true; }
     }
 
@@ -287,6 +293,7 @@ bool Mesh::import_glb(const char* filename, Mesh& out, std::vector<ObjPart>* par
     // becoming one part per base colour image it uses: one texture per sculpt.
     std::vector<Build> builds;
     int skipped = 0;
+    const bool ours = data->asset.generator && !std::strcmp(data->asset.generator, "Chisel");
     auto add_node = [&](const cgltf_node* node, auto& self) -> void {
         if (node->mesh) {
             float M[16];
@@ -318,7 +325,7 @@ bool Mesh::import_glb(const char* filename, Mesh& out, std::vector<ObjPart>* par
                     b->normal = nimg;
                     b->name = of_node ? std::string(nm) + "_" + std::to_string(of_node + 1) : nm;
                 }
-                add_primitive(*b, prim, M, &skipped);
+                add_primitive(*b, prim, M, &skipped, ours);
             }
         }
         for (cgltf_size i = 0; i < node->children_count; i++) self(node->children[i], self);

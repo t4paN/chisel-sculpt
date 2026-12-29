@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-29 — GLB in the main export
+- File > Export offers .glb beside OBJ, STL and PLY; before, it was only in the UV window. All the picked meshes and low-polys go into one file, with vertex paint, the textures of imported models, and the baked maps on a low-poly whose bake is up to date.
+- Paint is written as linear colour, as the format asks, so other apps show it as Chisel does. Opening a GLB that Chisel made turns it back; files from elsewhere load as before.
+- The file is written out piece by piece instead of being put together in memory first.
+
 ## 2026-12-29 — Web: Ctrl, Shift and Alt work in privacy browsers
 - Browsers with fingerprinting protection don't tell a page when a modifier key goes down, and the web build relied on hearing it: Alt+drag on the model sculpted or filled instead of orbiting, Ctrl strokes built up, and Ctrl+D or Ctrl+Z did nothing. Every click, pointer move and key press says which modifiers are held, and the web build now goes by that. Native builds are unchanged.
 

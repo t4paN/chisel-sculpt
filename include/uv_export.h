@@ -8,6 +8,7 @@
 // Every export takes the meshes the UV panel shows: the active one and the rest of the
 // selection, each with a layout made for it as it is now.
 
+struct Mesh;
 struct RetopoMesh;
 struct UvLayout;
 struct BakeResult;
@@ -27,9 +28,17 @@ std::vector<uint8_t> uv_map_rgba(const std::vector<UvExportPart>& parts, int siz
 bool uv_map_write_png(const std::vector<UvExportPart>& parts, int size, float wire_px,
                       bool fill, const char* path);
 
-// The lows as one binary glTF: one node + mesh each (named <name>-LO, so Chisel reads it
-// back as their retopos), smooth normals as the bake used them, UVs where the layout is
-// current, faces fanned from their first corner (as the bake and OBJ readers do). With
-// colour / normal PNGs, one material wears them (an atlas: every mesh shares it).
-bool glb_write_lows(const char* path, const std::vector<UvExportPart>& parts,
-                    const std::vector<uint8_t>* color_png, const std::vector<uint8_t>* normal_png);
+// Baked maps for a .glb to carry, as PNG bytes; empty = none. Lows sharing an atlas point at one of these.
+struct GlbMaps { std::vector<uint8_t> color_png, normal_png; };
+// One mesh of a .glb: a sculpt, or a low with its layout and maps (each may be null).
+struct GlbPart {
+    std::string       name;   // <mesh>-HI / <mesh>-LO, so Chisel reads a pair back as a sculpt and its retopo
+    const Mesh*       sculpt = nullptr;
+    const RetopoMesh* low = nullptr;
+    const UvLayout*   uv = nullptr;
+    const GlbMaps*    maps = nullptr;
+};
+// One binary glTF: a node + mesh each, all triangles. Lows: smooth normals as the bake used them, UVs,
+// faces fanned from their first corner (as the bake and OBJ readers do), the baked maps. Sculpts: their
+// normals, the paint shown as vertex colours, an imported texture and normal map on its UVs.
+bool glb_write(const char* path, const std::vector<GlbPart>& parts);
