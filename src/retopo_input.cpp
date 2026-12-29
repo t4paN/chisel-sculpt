@@ -1078,7 +1078,7 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
                 if (!old.names.empty() && old.fits(rt.result) && old.key == rt.uv.key) {
                     UvLayout& L = rt.uv;
                     std::map<std::pair<uint32_t, uint32_t>, uint32_t> both;   // (old, new) -> faces in both
-                    for (size_t f = 0; f < L.face_chart.size(); f++) {
+                    for (size_t f = 0; f < std::min(L.face_chart.size(), old.face_chart.size()); f++) {
                         const uint32_t x = old.face_chart[f], y = L.face_chart[f];
                         if (x < old.names.size() && !old.names[x].empty() && y < L.charts) both[{x, y}]++;
                     }
@@ -1093,6 +1093,7 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
                         L.names[y] = old.names[x];
                         used[x] = 1;
                     }
+                    if (L.mouth_faces && L.names.back().empty()) L.names.back() = "Mouth";
                 }
                 for (uint8_t c : rt.uv.needs_cut) folded += c;
                 parts.push_back(UvPackPart{&rt.result, &rt.uv});
@@ -1122,6 +1123,8 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
         }
         input.notification_timer = 2.5f;
     }
+    // The mouth's island follows what's done to the mouth.
+    uv_mouth_sync(retopo.result, retopo.uv, false);
     // Bake (bake.h): started from the UV panel, run a slice a frame while UV mode is up.
     // Leaving UV mode stops it: mode 0 or sculpting could change the low or the sculpt
     // under a job that read them at the start.

@@ -2,6 +2,12 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-29 — Retopo: the inside of the mouth has UVs and bakes
+- The mouth made in the mouth card had no UVs: it was missing from the UV window, the UV map and the bake, and came out of an export without coordinates. Unwrap and Re-pack now give it an island of its own, "Mouth", sized to match the others, to move, turn and scale like them.
+- Adding a loop, changing the columns or dragging points inside keeps the island where it is. Its place is saved in a part of the project file that older versions skip.
+- There is no sculpt behind it to bake from, so its part of the maps is filled: a flat normal and a dark flesh colour.
+- With a layout from before the mouth was made, the UV window says to Re-pack.
+
 ## 2026-12-29 — The bake is kept in the project file
 - Baked maps were gone after a reload: the model still had its low-poly and UVs, but exporting the maps meant baking again. They are now saved in the `.chisel` and come back with it, ready to export.
 - A bake that no longer fits its low-poly or UVs is not saved. An atlas shared by several meshes is stored once. Older versions of Chisel open the file and skip the bake.

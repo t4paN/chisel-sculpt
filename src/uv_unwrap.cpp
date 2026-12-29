@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <map>
+#include <string>
 
 float uv_used(const RetopoMesh& rm, const UvLayout& L) {
     double used = 0.0;
@@ -18,6 +19,97 @@ float uv_used(const RetopoMesh& rm, const UvLayout& L) {
         used += std::fabs(a2) * 0.5;
     }
     return (float)std::min(1.0, used);
+}
+
+// ---- The mouth's island ----
+
+RetopoMesh uv_mesh(const RetopoMesh& rm, const UvLayout& L) {
+    if (L.mouth_faces) {
+        RetopoMesh with = retopo_with_mouth(rm);
+        if (with.face_count() == rm.face_count() + L.mouth_faces) return with;
+    }
+    return rm;
+}
+
+bool uv_mouth_place(const UvLayout& L, float m[6]) {
+    // Least squares over the corners: it's only ever moved, turned and scaled, so this is exact.
+    const size_t n = L.mouth_faces * (size_t)4;
+    if (!n || L.mouth_sheet.size() != 2 * n || L.uv.size() < 2 * n) return false;
+    const float* q = L.uv.data() + L.uv.size() - 2 * n;
+    double mx = 0, my = 0, mu = 0, mv = 0;
+    for (size_t i = 0; i < n; i++) { mx += L.mouth_sheet[2 * i]; my += L.mouth_sheet[2 * i + 1]; mu += q[2 * i]; mv += q[2 * i + 1]; }
+    mx /= n; my /= n; mu /= n; mv /= n;
+    double xx = 0, xy = 0, yy = 0, xu = 0, yu = 0, xv = 0, yv = 0;
+    for (size_t i = 0; i < n; i++) {
+        const double x = L.mouth_sheet[2 * i] - mx, y = L.mouth_sheet[2 * i + 1] - my, u = q[2 * i] - mu, v = q[2 * i + 1] - mv;
+        xx += x * x; xy += x * y; yy += y * y; xu += x * u; yu += y * u; xv += x * v; yv += y * v;
+    }
+    const double d = xx * yy - xy * xy;
+    if (!(d > 1e-20)) return false;
+    const double a = (xu * yy - yu * xy) / d, b = (yu * xx - xu * xy) / d, c = (xv * yy - yv * xy) / d, e = (yv * xx - xv * xy) / d;
+    m[0] = (float)a; m[1] = (float)b; m[2] = (float)(mu - a * mx - b * my);
+    m[3] = (float)c; m[4] = (float)e; m[5] = (float)(mv - c * mx - e * my);
+    return true;
+}
+
+void uv_mouth_drop(UvLayout& L) {
+    if (!L.mouth_faces) return;
+    L.uv.resize(L.uv.size() - L.mouth_faces * (size_t)8);
+    L.face_chart.resize(L.face_chart.size() - L.mouth_faces);
+    L.mouth_faces = 0;
+    L.mouth_sheet.clear();
+    L.charts--;
+    if (L.names.size() > L.charts) L.names.resize(L.charts);
+    if (L.needs_cut.size() > L.charts) L.needs_cut.resize(L.charts);
+}
+
+bool uv_mouth_put(const RetopoMesh& rm, UvLayout& L, const float m[6]) {
+    const MouthPocket& p = retopo_mouth_pocket(rm);
+    std::string name = L.mouth_faces && L.names.size() == L.charts ? L.names.back() : std::string("Mouth");
+    uv_mouth_drop(L);
+    if (!p.closed || p.quads.empty() || !L.fits(rm)) return false;
+    L.mouth_faces = (uint32_t)(p.quads.size() / 4);
+    for (uint32_t i : p.quads) {
+        const float x = p.sheet.uv[2 * i], y = p.sheet.uv[2 * i + 1];
+        L.mouth_sheet.push_back(x);
+        L.mouth_sheet.push_back(y);
+        L.uv.push_back(m[0] * x + m[1] * y + m[2]);
+        L.uv.push_back(m[3] * x + m[4] * y + m[5]);
+    }
+    L.names.resize(L.charts);
+    L.names.push_back(std::move(name));
+    if (!L.needs_cut.empty()) { L.needs_cut.resize(L.charts, 0); L.needs_cut.push_back(0); }
+    L.face_chart.insert(L.face_chart.end(), L.mouth_faces, L.charts++);
+    return true;
+}
+
+bool uv_mouth_sync(const RetopoMesh& rm, UvLayout& L, bool add) {
+    if (L.empty() || !L.fits(rm) || (!add && !L.mouth_faces)) return false;
+    const MouthPocket& p = retopo_mouth_pocket(rm);
+    if (!p.closed || p.quads.empty()) {
+        if (!L.mouth_faces) return false;
+        uv_mouth_drop(L);
+        return true;
+    }
+    bool same = L.mouth_faces * (size_t)4 == p.quads.size() && L.mouth_sheet.size() == 2 * p.quads.size();
+    // Within a hair: another build of Chisel may work the sheet out a last digit off, and that's no change.
+    for (size_t i = 0; same && i < p.quads.size(); i++)
+        same = std::fabs(L.mouth_sheet[2 * i] - p.sheet.uv[2 * p.quads[i]]) < 1e-5f
+            && std::fabs(L.mouth_sheet[2 * i + 1] - p.sheet.uv[2 * p.quads[i] + 1]) < 1e-5f;
+    if (same) return false;
+    float m[6];
+    if (!uv_mouth_place(L, m)) {
+        // New: the sheet as it is, but its faces must run counter-clockwise, like every island's.
+        double a2 = 0.0;
+        for (size_t q = 0; q < p.quads.size(); q += 4)
+            for (int j = 0; j < 4; j++) {
+                const float *a = &p.sheet.uv[2 * p.quads[q + j]], *b = &p.sheet.uv[2 * p.quads[q + (j + 1) % 4]];
+                a2 += (double)a[0] * b[1] - (double)b[0] * a[1];
+            }
+        const float id[6] = {a2 < 0.0 ? -1.0f : 1.0f, 0, 0, 0, 1, 0};
+        std::copy(id, id + 6, m);
+    }
+    return uv_mouth_put(rm, L, m);
 }
 
 uint64_t uv_topology_key(const RetopoMesh& rm) {
@@ -899,12 +991,14 @@ const char* uv_pack(const std::vector<UvPackPart>& parts, const UvSettings& s, d
     // face, which is all the grid needs), scaled back to its size on its mesh, so a
     // centimetre gets the same pixels on every mesh in the square.
     std::vector<std::vector<float>> isl;
+    std::vector<RetopoMesh> mesh;                    // per part, with its mouth
+    for (const UvPackPart& p : parts) { uv_mouth_sync(*p.rm, *p.L, true); mesh.push_back(uv_mesh(*p.rm, *p.L)); }
     std::vector<uint32_t> first(parts.size(), 0);   // per part: its first island in isl
     std::vector<float> k;                            // per island: layout units -> mesh units
     for (size_t p = 0; p < parts.size(); p++) {
-        const RetopoMesh& rm = *parts[p].rm;
+        const RetopoMesh& rm = mesh[p];
         const UvLayout& L = *parts[p].L;
-        if (!L.fits(rm)) return "a layout doesn't fit its mesh: Unwrap it again";
+        if (!L.fits(*parts[p].rm)) return "a layout doesn't fit its mesh: Unwrap it again";
         first[p] = (uint32_t)isl.size();
         std::vector<double> a3(L.charts, 0.0), auv(L.charts, 0.0);
         for (uint32_t f = 0; f < rm.face_count(); f++) {
@@ -949,7 +1043,7 @@ const char* uv_pack(const std::vector<UvPackPart>& parts, const UvSettings& s, d
     double all = 0.0;
     uint32_t turned = 0;
     for (size_t p = 0; p < parts.size(); p++) {
-        const RetopoMesh& rm = *parts[p].rm;
+        const RetopoMesh& rm = mesh[p];
         UvLayout& L = *parts[p].L;
         std::vector<double> area(L.charts, 0.0);
         double used = 0.0;

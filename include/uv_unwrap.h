@@ -24,6 +24,18 @@ float uv_used(const RetopoMesh& rm, const UvLayout& L);
 // A hash of the seams that are still edges: has the user painted since the unwrap?
 uint64_t uv_seam_key(const RetopoMesh& rm);
 
+// The mesh a layout covers: rm, with the inside of its mouth after its own faces if that's in the layout.
+RetopoMesh uv_mesh(const RetopoMesh& rm, const UvLayout& L);
+// Brings the mouth's island up to date with the mouth: the same place on the square, whatever loops,
+// columns or drags did to its quads; gone when the inside is. `add`: put one in that isn't there yet
+// (anywhere: pack after it). True = the layout changed.
+bool uv_mouth_sync(const RetopoMesh& rm, UvLayout& L, bool add);
+void uv_mouth_drop(UvLayout& L);
+// Where the island is: u = m[0] x + m[1] y + m[2], v = m[3] x + m[4] y + m[5] for a point (x, y) of the
+// sheet. False = there's none. And putting one there (a project file's).
+bool uv_mouth_place(const UvLayout& L, float m[6]);
+bool uv_mouth_put(const RetopoMesh& rm, UvLayout& L, const float m[6]);
+
 // Unwrap rm into out, cut along the painted seams (rm.seams) and nowhere else. A piece
 // that can't lie flat (closed, say) is still laid out, folded; out.needs_cut says which. Returns nullptr on success, else why not (out is left cleared).
 // ms = how long it took.
@@ -31,7 +43,8 @@ const char* uv_unwrap(const RetopoMesh& rm, const UvSettings& s, UvLayout& out, 
 
 // Several layouts packed into one square together (an atlas: one texture for every mesh
 // in it), or one layout re-packed as it is. Each island keeps its shape and is scaled to
-// its size on its mesh, so texel density matches across them all. Rewrites each layout's
+// its size on its mesh, so texel density matches across them all. A mouth made since the
+// unwrap gets its island here. Rewrites each layout's
 // uv and used. nullptr on success, else why not (the layouts are left as they were).
 struct UvPackPart { const RetopoMesh* rm; UvLayout* L; };
 // Face f ear-clipped into triangles, as corner positions within the face (0..k-1),

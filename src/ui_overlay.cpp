@@ -3415,7 +3415,9 @@ void draw_retopo_overlay(const RetopoState& st, Renderer& renderer, const Camera
         const bool open = st.mouth_open != ~0u;
         for (size_t q = 0; q < in.quads.size(); q += 4) {
             const Vec3 &a = in.v[in.quads[q]], &b = in.v[in.quads[q + 1]], &c = in.v[in.quads[q + 2]], &d = in.v[in.quads[q + 3]];
-            const ImU32 fill = violet ? IM_COL32(190, 105, 255, 40) : IM_COL32(205, 245, 255, 36);
+            const uint32_t isl = tint && st.uv.mouth_faces ? st.uv.charts - 1 : ~0u;   // UV mode: its island's colour
+            const ImU32 fill = isl != ~0u ? uv_island_color(mesh, isl, isl == st.uv_hover || isl == st.uv_sel ? 0.45f : island_lit ? 0.08f : 0.24f)
+                             : violet ? IM_COL32(190, 105, 255, 40) : IM_COL32(205, 245, 255, 36);
             renderer.overlay_tri(a, b, c, fill, 0.0f);
             renderer.overlay_tri(a, c, d, fill, 0.0f);
         }

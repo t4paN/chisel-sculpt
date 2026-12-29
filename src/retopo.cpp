@@ -7855,7 +7855,8 @@ static uint32_t used_vertices(const RetopoMesh& rm, std::vector<uint32_t>& id) {
 void retopo_write_obj(std::FILE* f, const RetopoMesh& low, const UvLayout* uv, const char* object,
                       uint32_t& v_base, uint32_t& vt_base) {
     if (uv && !uv->fits(low)) uv = nullptr;
-    const RetopoMesh rm = retopo_with_mouth(low);   // the inside of the mouth: last, and no UVs
+    const RetopoMesh rm = retopo_with_mouth(low);   // the inside of the mouth: last; no UVs if the layout is older than it
+    const size_t nuv = uv ? uv->uv.size() / 2 : 0;
     if (object) std::fprintf(f, "o %s\n", object);
     std::vector<uint32_t> id;
     const uint32_t nv = used_vertices(rm, id);
@@ -7864,28 +7865,25 @@ void retopo_write_obj(std::FILE* f, const RetopoMesh& low, const UvLayout* uv, c
     // Normals the bake used, one per written vertex (vn k = v k): left to the importer,
     // each app smooths its own way and a baked normal map shades wrong on top.
     std::vector<Vec3> vn;
-    retopo_smooth_normals(rm, vn);
-    std::vector<Vec3> baked;   // the lips' own stay the ones it was baked with
-    retopo_smooth_normals(low, baked);
-    std::copy(baked.begin(), baked.end(), vn.begin());
+    retopo_with_mouth_normals(low, rm, vn);
     for (size_t i = 0; i < rm.v.size(); i++)
         if (id[i]) std::fprintf(f, "vn %.6f %.6f %.6f\n", vn[i].x, vn[i].y, vn[i].z);
     // One vt per face corner, in corner order: corner k is vt k + 1. Corners that share
     // a vertex inside one island repeat the same value; OBJ readers weld those.
     if (uv)
-        for (size_t k = 0; k < low.faces.size(); k++) std::fprintf(f, "vt %.6f %.6f\n", uv->uv[2 * k], uv->uv[2 * k + 1]);
+        for (size_t k = 0; k < nuv; k++) std::fprintf(f, "vt %.6f %.6f\n", uv->uv[2 * k], uv->uv[2 * k + 1]);
     std::fprintf(f, "s 1\n");
     for (size_t q = 0; q < rm.face_count(); q++) {
         std::fprintf(f, "f");
         for (uint32_t k = rm.face_off[q]; k < rm.face_off[q + 1]; k++) {
             const uint32_t v = v_base + id[rm.faces[k]];
-            if (uv && k < low.faces.size()) std::fprintf(f, " %u/%u/%u", v, vt_base + k + 1, v);
+            if (k < nuv) std::fprintf(f, " %u/%u/%u", v, vt_base + k + 1, v);
             else std::fprintf(f, " %u//%u", v, v);
         }
         std::fprintf(f, "\n");
     }
     v_base += nv;
-    if (uv) vt_base += (uint32_t)low.faces.size();
+    vt_base += (uint32_t)nuv;
 }
 
 bool retopo_export_ply(const RetopoMesh& low, const char* path) {
@@ -8778,6 +8776,15 @@ RetopoMesh retopo_with_mouth(const RetopoMesh& rm) {
         out.add_face(c, 4, owner);
     }
     return out;
+}
+
+void retopo_rebuild_edges(RetopoMesh& rm) { rebuild_edges(rm); }
+
+void retopo_with_mouth_normals(const RetopoMesh& rm, const RetopoMesh& with, std::vector<Vec3>& out) {
+    retopo_smooth_normals(with, out);
+    std::vector<Vec3> own;
+    retopo_smooth_normals(rm, own);
+    std::copy(own.begin(), own.end(), out.begin());
 }
 
 // ---- Copy / paste ------------------------------------------------------------------

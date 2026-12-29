@@ -5842,6 +5842,22 @@ ImU32 uv_island_color(uint32_t mesh, uint32_t c, float a) {
 
 namespace {
 
+// A retopo mesh as its layout covers it, the inside of the mouth included (uv_mesh). Kept: the panel
+// goes over it several times a frame.
+const RetopoMesh& uv_whole(const RetopoState& st) {
+    if (!st.uv.mouth_faces) return st.result;
+    struct Kept { const RetopoState* st = nullptr; uint64_t rev = 0; uint32_t faces = 0, mouth = 0; RetopoMesh rm; };
+    static Kept kept[16];
+    static int next = 0;
+    for (Kept& k : kept)
+        if (k.st == &st && k.rev == st.rev && k.faces == st.result.face_count() && k.mouth == st.uv.mouth_faces) return k.rm;
+    Kept& k = kept[next];
+    next = (next + 1) % 16;
+    k.st = &st; k.rev = st.rev; k.faces = st.result.face_count(); k.mouth = st.uv.mouth_faces;
+    k.rm = uv_mesh(st.result, st.uv);
+    return k.rm;
+}
+
 // Each island's outline as closed loops of corners (an edge two of its faces share,
 // with the same UVs both sides, is inside it). Corner numbers stay good while islands
 // are moved, turned or scaled, so this is only redone when the islands themselves
@@ -5985,7 +6001,7 @@ bool layouts_overlap(const std::vector<const RetopoState*>& ls) {
     static std::vector<int8_t> own;
     own.assign((size_t)N * N, -1);
     for (size_t i = 0; i < ls.size(); i++) {
-        const RetopoMesh& rm = ls[i]->result;
+        const RetopoMesh& rm = uv_whole(*ls[i]);
         const UvLayout& L = ls[i]->uv;
         for (uint32_t f = 0; f < rm.face_count(); f++) {
             if (L.face_chart[f] >= L.charts) continue;
@@ -6401,6 +6417,7 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
         isl_faces.assign(L.charts, 0);
         isl_uv.assign(L.charts, 0.0);
         isl_3d.assign(L.charts, 0.0);
+        const RetopoMesh& rm = uv_whole(st);   // with the mouth
         for (uint32_t f = 0; f < rm.face_count(); f++) {
             const uint32_t isl = L.face_chart[f];
             if (isl >= L.charts) continue;
@@ -6449,7 +6466,7 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
                 mask.assign(t.uv.charts, 0);
                 for (const Pick& q : picked) if (q.st == &t) { mask[q.isl] = 1; any = true; }
             }
-            const uint32_t u = draw_uv_islands(d, s.r->id, t.result, t.uv, o, side, zoom, c, k, t.uv_sel,
+            const uint32_t u = draw_uv_islands(d, s.r->id, uv_whole(t), t.uv, o, side, zoom, c, k, t.uv_sel,
                                                a ? last_hover : ~0u, pick, mouse, any ? &mask : nullptr, pad_uv);
             if (u != ~0u) { under = u; hit = s.r; }
         }
@@ -6557,6 +6574,7 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
     else if (nm) std::snprintf(ro, sizeof ro, "%zu edge%s marked: %s cuts, %s welds", nm, nm == 1 ? "" : "s",
                                input.key_label(KeyAction::UV_SEAM_CUT), input.key_label(KeyAction::UV_SEAM_WELD));
     else if (seams_moved) std::snprintf(ro, sizeof ro, "seams changed: Unwrap again");
+    else if (fresh && !L.mouth_faces && retopo_mouth_pocket(rm).closed) { std::snprintf(ro, sizeof ro, "the mouth isn't in it: Re-pack"); loud = true; }
     else if (fresh) std::snprintf(ro, sizeof ro, "%u islands \xC2\xB7 %.0f%% \xC2\xB7 %zu seam edge%s", L.charts,
                                   L.used * 100.0f, ns, ns == 1 ? "" : "s");
     else if (st.built) std::snprintf(ro, sizeof ro, "%u faces \xC2\xB7 %zu seam edge%s", rm.face_count(), ns, ns == 1 ? "" : "s");
@@ -6703,7 +6721,7 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
                     for (const Shown& sh : shown) {
                         if (!sh.fresh) continue;
                         RetopoState& t = *sh.r->st;
-                        const RetopoMesh& rm2 = t.result;
+                        const RetopoMesh& rm2 = uv_whole(t);
                         UvLayout& L2 = t.uv;
                         static std::vector<float> box;   // per island: lo u, lo v, hi u, hi v
                         box.assign((size_t)L2.charts * 4, 0.0f);
@@ -7030,7 +7048,7 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
         if (drag_on && (io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f)) {
             float lo_u = 1e30f, lo_v = 1e30f, hi_u = -1e30f, hi_v = -1e30f;
             for (const Pick& q : picked) {
-                const RetopoMesh& dm = q.st->result;
+                const RetopoMesh& dm = uv_whole(*q.st);
                 const UvLayout& dL = q.st->uv;
                 for (uint32_t f = 0; f < dm.face_count(); f++) {
                     if (dL.face_chart[f] != q.isl) continue;
@@ -7048,7 +7066,7 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
             const float du = std::max(mu - lo_u, std::min(1.0f - mu - hi_u, io.MouseDelta.x / s));
             const float dv = std::max(mv - lo_v, std::min(1.0f - mv - hi_v, -io.MouseDelta.y / s));
             for (const Pick& q : picked) {
-                const RetopoMesh& dm = q.st->result;
+                const RetopoMesh& dm = uv_whole(*q.st);
                 UvLayout& dL = q.st->uv;
                 for (uint32_t f = 0; f < dm.face_count(); f++) {
                     if (dL.face_chart[f] != q.isl) continue;
@@ -7084,7 +7102,7 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
             float lo_u = 1e30f, lo_v = 1e30f, hi_u = -1e30f, hi_v = -1e30f;
             for (const Pick& q : picked) {
                 if (std::find(turning.begin(), turning.end(), q.st) == turning.end()) { q.st->checkpoint(); q.st->uv.hand_placed = true; turning.push_back(q.st); }
-                const RetopoMesh& dm = q.st->result;
+                const RetopoMesh& dm = uv_whole(*q.st);
                 UvLayout& dL = q.st->uv;
                 for (uint32_t f = 0; f < dm.face_count(); f++) {
                     if (dL.face_chart[f] != q.isl) continue;
@@ -7154,7 +7172,7 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
                 float lo_u = 1e30f, lo_v = 1e30f, hi_u = -1e30f, hi_v = -1e30f;
                 for (const Pick& q : picked) {
                     if (std::find(scaling.begin(), scaling.end(), q.st) == scaling.end()) { q.st->checkpoint(); q.st->uv.hand_placed = true; scaling.push_back(q.st); }
-                    const RetopoMesh& dm = q.st->result;
+                    const RetopoMesh& dm = uv_whole(*q.st);
                     UvLayout& dL = q.st->uv;
                     for (uint32_t f = 0; f < dm.face_count(); f++) {
                         if (dL.face_chart[f] != q.isl) continue;
@@ -7188,7 +7206,7 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
             input.wake_requested = true;
         }
         if (armed && (!big || !io.MouseDown[ImGuiMouseButton_Right])) {   // let go: done
-            for (RetopoState* t : scaling) { t->uv.used = uv_used(t->result, t->uv); t->rev++; }
+            for (RetopoState* t : scaling) { t->uv.used = uv_used(uv_whole(*t), t->uv); t->rev++; }
             scaling.clear();
             from.clear();
             armed = false;

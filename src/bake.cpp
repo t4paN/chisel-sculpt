@@ -45,6 +45,7 @@ struct WorkPart {
     const Mesh* high;
     uint32_t high_v, high_t;
     uint32_t tri0, tri1;   // its soup triangles
+    uint32_t mouth0;       // from here on they're the inside of its mouth (tri1 = none)
     float reach;           // world units: its own low's mean edge x the Reach setting
     uint64_t key;
 };
@@ -128,9 +129,10 @@ void mk_set(const SMikkTSpaceContext* c, const float t[], float sign, int f, int
 // The soup: every face with an island, fanned from its first corner (as OBJ readers
 // triangulate), each corner carrying position, smooth normal, tangent and UV. Returns the
 // mean edge.
-float build_low(BakeResult& r, const RetopoMesh& rm, const UvLayout& L) {
+float build_low(BakeResult& r, const RetopoMesh& low, const UvLayout& L, uint32_t* mouth0 = nullptr) {
+    const RetopoMesh rm = uv_mesh(low, L);
     std::vector<Vec3> vn;
-    retopo_smooth_normals(rm, vn);
+    retopo_with_mouth_normals(low, rm, vn);
     std::vector<float> tan(rm.faces.size() * 4, 0.0f);
     MikkData md{&rm, &L, &vn, {}, &tan};
     for (uint32_t f = 0; f < rm.face_count(); f++) {
@@ -159,9 +161,10 @@ float build_low(BakeResult& r, const RetopoMesh& rm, const UvLayout& L) {
         r.uv.insert(r.uv.end(), {L.uv[2 * k], L.uv[2 * k + 1]});
     };
     for (uint32_t f = 0; f < rm.face_count(); f++) {
+        if (mouth0 && f == low.face_count()) *mouth0 = (uint32_t)(r.pos.size() / 9);
         if (L.face_chart[f] >= L.charts) continue;
         const uint32_t o = rm.face_off[f], k = rm.face_size(f);
-        for (uint32_t j = 0; j < k; j++) {
+        for (uint32_t j = 0; j < k && f < low.face_count(); j++) {   // Reach goes by the outside's edges
             edge += (rm.v[rm.faces[o + j]] - rm.v[rm.faces[o + (j + 1) % k]]).length();
             edges++;
         }
@@ -396,6 +399,9 @@ Vec3 apply_high_map(const BakeWork& w, const Mesh& m, uint32_t t, const Vec3& Nh
     return (Nh + (bent - Nh) * w.hnmix).normalized();
 }
 
+// The inside of a mouth nobody painted: dark flesh.
+constexpr uint32_t kMouthColor = 0xFF3A3478u;   // (120, 52, 58)
+
 // One row of texels: ray, then the sculpt's normal in the low's tangent frame and its
 // paint where the ray landed.
 void shade_row(BakeWork& w, const Mesh& m, uint32_t py) {
@@ -405,8 +411,15 @@ void shade_row(BakeWork& w, const Mesh& m, uint32_t py) {
         const size_t texel = (size_t)py * R + px;
         const uint32_t own = w.owner[texel];
         if (!own || own - 1 < w.parts[w.cur].tri0 || own - 1 >= w.parts[w.cur].tri1) continue;   // not this member's
-        w.covered++;
         const uint32_t t = own - 1;
+        if (t >= w.parts[w.cur].mouth0) {
+            if (r.has_normal) put(&r.normal_rgba[4 * texel], 0xFFFF8080u);
+            if (r.has_color)  put(&r.color_rgba[4 * texel], kMouthColor);
+            if (r.has_id)     put(&r.id_rgba[4 * texel], 0xFF000000u);
+            w.filled[texel] = 1;
+            continue;
+        }
+        w.covered++;
         const float* uv = &r.uv[6 * (size_t)t];
         const float cu = (px + 0.5f) / R, cv = 1.0f - (py + 0.5f) / R;
         const float x0 = uv[0], y0 = uv[1];
@@ -581,6 +594,14 @@ uint64_t bake_key(const RetopoMesh& rm, const UvLayout& L) {
     mix(rm.face_off.data(), rm.face_off.size() * sizeof(uint32_t));
     mix(rm.v.data(), rm.v.size() * sizeof(Vec3));
     mix(L.uv.data(), L.uv.size() * sizeof(float));
+    if (L.mouth_faces) {   // by its recipe: its quads are worked out, maybe a last digit off in another build
+        const MouthWork& w = rm.mouth_work;
+        mix(&w.middle, sizeof w.middle);
+        mix(w.loops.data(), w.loops.size() * sizeof(float));
+        mix(&w.columns, sizeof w.columns);
+        mix(&w.depth, sizeof w.depth);
+        for (const MouthWork::Move& m : w.moves) { mix(&m.v, 4); mix(&m.row, 4); mix(&m.du, 4); mix(&m.dv, 4); }
+    }
     return h;
 }
 
@@ -620,8 +641,10 @@ const char* bake_start(BakeState& b, const std::vector<BakeInput>& in) {
         p.high_v = x.high->vertex_count();
         p.high_t = x.high->tri_count();
         p.tri0 = (uint32_t)(r.pos.size() / 9);
-        p.reach = build_low(r, *x.rm, *x.L) * s.reach;
+        p.mouth0 = ~0u;
+        p.reach = build_low(r, *x.rm, *x.L, &p.mouth0) * s.reach;
         p.tri1 = (uint32_t)(r.pos.size() / 9);
+        p.mouth0 = std::min(p.mouth0, p.tri1);
         p.key = bake_key(*x.rm, *x.L);
         r.high_tris += p.high_t;
         if (p.tri1 > p.tri0) w->parts.push_back(p);

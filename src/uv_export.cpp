@@ -1,5 +1,6 @@
 #include "uv_export.h"
 #include "retopo.h"
+#include "uv_unwrap.h"
 #include "mesh.h"
 #include "ui_skin.h"          // uv_island_color: the picture's islands wear the panel's shades
 #include "stb/stb_image_write.h"
@@ -28,7 +29,7 @@ std::vector<uint8_t> uv_map_rgba(const std::vector<UvExportPart>& parts, int siz
     if (fill) {
         for (const UvExportPart& p : parts) {
             if (!p.uv || !p.uv->fits(*p.rm)) continue;
-            const RetopoMesh& rm = *p.rm;
+            const RetopoMesh rm = uv_mesh(*p.rm, *p.uv);
             const UvLayout& L = *p.uv;
             for (uint32_t f = 0; f < rm.face_count(); f++) {
                 const uint32_t chart = L.face_chart[f];
@@ -66,7 +67,7 @@ std::vector<uint8_t> uv_map_rgba(const std::vector<UvExportPart>& parts, int siz
     const float half = std::max(0.25f, wire_px * 0.5f);
     for (const UvExportPart& p : parts) {
         if (!p.uv || !p.uv->fits(*p.rm)) continue;
-        const RetopoMesh& rm = *p.rm;
+        const RetopoMesh rm = uv_mesh(*p.rm, *p.uv);
         const UvLayout& L = *p.uv;
         for (uint32_t f = 0; f < rm.face_count(); f++) {
             if (L.face_chart[f] >= L.charts) continue;
@@ -202,12 +203,10 @@ std::string esc(const std::string& s) {
 // The attributes and indices of a low, as a JSON primitive without its material.
 std::string low_primitive(Glb& g, const RetopoMesh& low, const UvLayout* uv) {
     const UvLayout* L = uv && uv->fits(low) ? uv : nullptr;
-    // The inside of the mouth: last, its UVs all 0. The lips' normals stay the ones it was baked with.
+    // The inside of the mouth: last. A layout from before it was made has no UVs for it: all 0 then.
     const RetopoMesh rm = retopo_with_mouth(low);
-    std::vector<Vec3> vn, baked;
-    retopo_smooth_normals(rm, vn);
-    retopo_smooth_normals(low, baked);
-    std::copy(baked.begin(), baked.end(), vn.begin());
+    std::vector<Vec3> vn;
+    retopo_with_mouth_normals(low, rm, vn);
     // One glTF vertex per (vertex, UV) pair: a seam vertex sits in two islands.
     std::map<std::tuple<uint32_t, uint32_t, uint32_t>, uint32_t> at;
     std::vector<float> pos, nrm, tex;
@@ -215,7 +214,7 @@ std::string low_primitive(Glb& g, const RetopoMesh& low, const UvLayout* uv) {
     auto corner = [&](uint32_t k) {
         const uint32_t v = rm.faces[k];
         uint32_t bu = 0, bv = 0;
-        const bool has = L && k < low.faces.size();
+        const bool has = L && k < L->uv.size() / 2;
         if (has) {
             std::memcpy(&bu, &L->uv[2 * k], 4);
             std::memcpy(&bv, &L->uv[2 * k + 1], 4);

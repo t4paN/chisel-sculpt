@@ -141,11 +141,16 @@ struct UvLayout {
     // Islands moved, turned or scaled by hand since the last pack (not saved): a Padding
     // change then shrinks them in place rather than re-packing the arrangement away.
     bool hand_placed = false;
+    // The inside of the mouth (retopo_mouth_pocket): that many quads after the mesh's own faces, together
+    // the last island. mouth_sheet: where each of their corners is on the mouth's flat sheet, 2 per corner.
+    // The island is that sheet, moved, turned and scaled (uv_mouth_sync), so changing the inside keeps its place.
+    uint32_t mouth_faces = 0;
+    std::vector<float> mouth_sheet;
     bool empty() const { return uv.empty(); }
-    void clear() { uv.clear(); face_chart.clear(); names.clear(); needs_cut.clear(); charts = 0; used = 0.0f; key = 0; seam_key = 0; hand_placed = false; }
+    void clear() { mouth_faces = 0; mouth_sheet.clear(); uv.clear(); face_chart.clear(); names.clear(); needs_cut.clear(); charts = 0; used = 0.0f; key = 0; seam_key = 0; hand_placed = false; }
     // Sized for rm (a cheap guard for a file or a bug; the key is the real test).
     bool fits(const RetopoMesh& rm) const {
-        return uv.size() == rm.faces.size() * 2 && face_chart.size() == rm.face_count();
+        return uv.size() == (rm.faces.size() + mouth_faces * (size_t)4) * 2 && face_chart.size() == rm.face_count() + mouth_faces;
     }
 };
 
@@ -817,6 +822,10 @@ const MouthPocket& retopo_mouth_pocket(const RetopoMesh& rm);
 // rm with its mouth's inside as faces of its own, for export; rm as it is if there's none, or a
 // hole left in it. The faces added come last.
 RetopoMesh retopo_with_mouth(const RetopoMesh& rm);
+// Edges and topology from the faces: a mesh straight out of a file has none, and the mouth is found by them.
+void retopo_rebuild_edges(RetopoMesh& rm);
+// Its smooth normals, as every export and the bake use them: the lips keep the ones they have without the inside.
+void retopo_with_mouth_normals(const RetopoMesh& rm, const RetopoMesh& with, std::vector<Vec3>& out);
 // The work on the mouth vertex v is on; a fresh one if there's none.
 MouthWork retopo_mouth_work(const RetopoMesh& rm, uint32_t v);
 // Changes to it that take the dragged points along: a loop more (it starts out shaped like the one

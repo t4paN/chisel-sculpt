@@ -20,6 +20,9 @@
 // normals: OBJ export writes them (retopo_smooth_normals), and faces are fanned from
 // their first corner, as OBJ importers triangulate them.
 //
+// The inside of a mouth (retopo_mouth_pocket) has no sculpt behind it: its island takes no rays, it's
+// filled as if smooth, in one colour.
+//
 // An atlas: several meshes whose layouts share one square bake into ONE texture, each
 // low's rays reaching only its own sculpt. The meshes go one at a time (each sculpt's
 // tree is built, used and dropped before the next: the web heap holds one), then one
