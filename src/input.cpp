@@ -1621,6 +1621,35 @@ extern "C" EMSCRIPTEN_KEEPALIVE void chisel_touch_mods(int ctrl, int shift) {
     g_input->shift_held  = g_input->touch_shift;
 }
 
+// Ctrl / Shift / Alt as the browser stamps them on every pointer event. GLFW's own `mods`
+// come from the keydowns it heard, and it can miss them: while the page around itch's
+// iframe has the keyboard, or in a browser that keeps modifier keys from pages. Alt+drag
+// then sculpted instead of orbiting. A pointer event always comes ahead of the mouse or
+// touch event GLFW clicks with, so this is fresh at a press.
+static int g_web_mods = 0;
+extern "C" EMSCRIPTEN_KEEPALIVE void chisel_pointer_mods(int ctrl, int shift, int alt) {
+    const int mods = (ctrl ? GLFW_MOD_CONTROL : 0) | (shift ? GLFW_MOD_SHIFT : 0)
+                   | (alt ? GLFW_MOD_ALT : 0);
+    g_web_mods = mods;
+    if (!g_input) return;
+    const bool c = ctrl != 0 || g_input->touch_ctrl;
+    const bool s = shift != 0 || g_input->touch_shift;
+    const bool a = alt != 0;
+    if (c != g_input->ctrl_held || s != g_input->shift_held || a != g_input->alt_held)
+        g_input->wake_requested = true;
+    g_input->ctrl_held  = c;
+    g_input->shift_held = s;
+    g_input->alt_held   = a;
+}
+
+// The same for a key press, from shell.html: its listener runs ahead of GLFW's, so
+// key_callback finds the modifiers of the very key it is handed (Ctrl+D came in as D).
+static int g_web_key_mods = 0;
+extern "C" EMSCRIPTEN_KEEPALIVE void chisel_key_mods(int ctrl, int shift, int alt) {
+    g_web_key_mods = (ctrl ? GLFW_MOD_CONTROL : 0) | (shift ? GLFW_MOD_SHIFT : 0)
+                   | (alt ? GLFW_MOD_ALT : 0);
+}
+
 // Touch mode: on at the first finger, off at the first real mouse move (shell.html).
 extern "C" EMSCRIPTEN_KEEPALIVE void chisel_touch_mode(int on) {
     if (!g_input) return;
@@ -1787,6 +1816,9 @@ static void mouse_button_callback(GLFWwindow* w, int button, int action, int mod
     }
 #endif
 
+#ifdef __EMSCRIPTEN__
+    mods = g_web_mods;   // not GLFW's: see chisel_pointer_mods
+#endif
     // Update modifiers from mouse event too
     // The on-screen buttons hold their modifier regardless: the emulated touch click
     // always arrives with mods = 0.
@@ -2474,6 +2506,9 @@ static void key_callback(GLFWwindow* w, int key, int scancode, int action, int m
     (void)scancode;
     if (!g_input) return;
     double now = glfwGetTime();
+#ifdef __EMSCRIPTEN__
+    mods = g_web_key_mods;   // not GLFW's: see chisel_key_mods
+#endif
 
     // Track modifiers (the on-screen touch buttons count as held, see touch_ctrl)
     g_input->shift_held = (mods & GLFW_MOD_SHIFT) != 0 || g_input->touch_shift;

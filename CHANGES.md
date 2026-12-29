@@ -2,6 +2,9 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-29 — Web: Ctrl, Shift and Alt work in privacy browsers
+- Browsers with fingerprinting protection don't tell a page when a modifier key goes down, and the web build relied on hearing it: Alt+drag on the model sculpted or filled instead of orbiting, Ctrl strokes built up, and Ctrl+D or Ctrl+Z did nothing. Every click, pointer move and key press says which modifiers are held, and the web build now goes by that. Native builds are unchanged.
+
 ## 2026-12-28 — Replays: strokes-only videos, fast forward, no more drift
 - For recordings made with File > Record (still behind `CHISEL_SPECIAL=1`). `CHISEL_REPLAY_VIDEO_PRESSES=<seconds>` keeps only the time around mouse and pen presses in a replay's video, so the hovering in between is gone.
 - A replay that isn't at recorded speed draws only the frames its video needs, or ten a second to watch it go by. Making a video no longer waits for every frame to come back from the GPU.

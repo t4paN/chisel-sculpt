@@ -178,6 +178,19 @@
     window.addEventListener('keyup', function(e) {
       if (e.key === 'Alt' && appOwnsAlt()) e.preventDefault();
     }, true);
+    // Which modifiers each key event carries (input.cpp chisel_key_mods). GLFW counts
+    // only the modifier presses it heard, and a browser may keep those from the page.
+    // Here because it has to run ahead of GLFW's own listener. A blur makes GLFW release
+    // every key, with nothing held.
+    {
+      var keyMods = function(e) {
+        if (!window.Module || !Module._chisel_key_mods) return;
+        Module._chisel_key_mods(e.ctrlKey ? 1 : 0, e.shiftKey ? 1 : 0, e.altKey ? 1 : 0);
+      };
+      window.addEventListener('keydown', keyMods, true);
+      window.addEventListener('keyup', keyMods, true);
+      window.addEventListener('blur', keyMods, true);
+    }
     // Middle-drag is the camera pan, but a middle mousedown is also Firefox's
     // autoscroll gesture (and the itch.io page around our iframe scrolls now
     // that it carries screenshots), so a pan would scroll the host page under

@@ -616,6 +616,15 @@ void web_install_dom_listeners() {
         window.addEventListener('pointermove', feedPen, true);
         window.addEventListener('pointerdown', feedPen, true);
 
+        // The modifier keys, off the pointer events themselves (chisel_pointer_mods in
+        // input.cpp says why). Capture phase, so the press GLFW latches already has them.
+        var feedMods = function(e) {
+            Module._chisel_pointer_mods(e.ctrlKey ? 1 : 0, e.shiftKey ? 1 : 0, e.altKey ? 1 : 0);
+        };
+        window.addEventListener('pointermove', feedMods, true);
+        window.addEventListener('pointerdown', feedMods, true);
+        window.addEventListener('pointerup', feedMods, true);
+
         // Pen pressure without Windows Ink (Chrome and Edge on Windows; WebHID). With Ink
         // off, or the driver in Mouse mode, the browser is handed a plain mouse and no DOM
         // event carries pressure. The tablet's own USB reports still do, and its vendor
