@@ -3,6 +3,7 @@
 #include "mesh.h"
 #include "multires_stack.h"
 #include "retopo.h"
+#include <memory>
 #include <string>
 
 // Plain, GPU-free description of one scene entity for serialization and scene
@@ -18,6 +19,8 @@ struct EntityRecord {
     std::string   name;            // mesh layer name (MLYR chunk), empty = unnamed
     bool          visible = true;
     RetopoSnapshot retopo;         // its retopo as saved (RTOW + RTPO/RTSM/RTUV), empty = none
+    // The bake it's in (BAKE chunk), shared by every mesh of an atlas. Null = none, or out of date.
+    std::shared_ptr<const BakeResult> bake;
     // Set by the project loader for v<=3 files: multires disp layers are indexed
     // under the saving platform's legacy (hash-order) midpoint numbering and must
     // be migrated to canonical numbering before the stack is usable. Transient —

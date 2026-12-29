@@ -5,15 +5,18 @@
 #include "paint_layers.h"
 #include "mikktspace/mikktspace.h"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <cctype>
+#include <mutex>
 #include <string>
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb/stb_image_write.h"
+#include "stb/stb_image.h"   // the implementation is in window_icon.cpp
 
 namespace {
 
@@ -123,8 +126,9 @@ void mk_set(const SMikkTSpaceContext* c, const float t[], float sign, int f, int
 }
 
 // The soup: every face with an island, fanned from its first corner (as OBJ readers
-// triangulate), each corner carrying position, smooth normal, tangent and UV.
-float build_low(BakeWork& w, const RetopoMesh& rm, const UvLayout& L) {
+// triangulate), each corner carrying position, smooth normal, tangent and UV. Returns the
+// mean edge.
+float build_low(BakeResult& r, const RetopoMesh& rm, const UvLayout& L) {
     std::vector<Vec3> vn;
     retopo_smooth_normals(rm, vn);
     std::vector<float> tan(rm.faces.size() * 4, 0.0f);
@@ -145,7 +149,6 @@ float build_low(BakeWork& w, const RetopoMesh& rm, const UvLayout& L) {
     SMikkTSpaceContext mc = {&mi, &md};
     genTangSpaceDefault(&mc);
 
-    BakeResult& r = w.out;
     double edge = 0.0;
     uint32_t edges = 0;
     auto corner = [&](uint32_t k) {
@@ -164,7 +167,7 @@ float build_low(BakeWork& w, const RetopoMesh& rm, const UvLayout& L) {
         }
         for (uint32_t j = 1; j + 1 < k; j++) { corner(o); corner(o + j); corner(o + j + 1); }
     }
-    return (float)(edge / std::max(1u, edges)) * w.s.reach;
+    return (float)(edge / std::max(1u, edges));
 }
 
 // ---- The sculpt: normals, paint, tree --------------------------------------------------
@@ -559,6 +562,13 @@ void finish(BakeWork& w) {
 
 }  // namespace
 
+// Never repeats in a run: a new project starts a fresh BakeState, and the renderer must
+// still see its first bake as new.
+static uint32_t next_serial() {
+    static std::atomic<uint32_t> serial{0};
+    return ++serial;
+}
+
 // ---- Public -----------------------------------------------------------------------------
 
 uint64_t bake_key(const RetopoMesh& rm, const UvLayout& L) {
@@ -602,6 +612,7 @@ const char* bake_start(BakeState& b, const std::vector<BakeInput>& in) {
     r.has_color = s.color;
     r.has_id = s.color_id && any_id;
     r.flip_green = s.flip_green;
+    r.reach = s.reach;
     for (const BakeInput& x : in) {
         WorkPart p;
         p.id = x.id;
@@ -609,7 +620,7 @@ const char* bake_start(BakeState& b, const std::vector<BakeInput>& in) {
         p.high_v = x.high->vertex_count();
         p.high_t = x.high->tri_count();
         p.tri0 = (uint32_t)(r.pos.size() / 9);
-        p.reach = build_low(*w, *x.rm, *x.L);
+        p.reach = build_low(r, *x.rm, *x.L) * s.reach;
         p.tri1 = (uint32_t)(r.pos.size() / 9);
         p.key = bake_key(*x.rm, *x.L);
         r.high_tris += p.high_t;
@@ -696,11 +707,8 @@ int bake_step(BakeState& b, const std::function<const Mesh*(uint32_t)>& find, do
             else { finish(w); w.phase = Phase::Done; }
             break;
         case Phase::Done: {
-            // Never repeats in a run: a new project starts a fresh BakeState, and the
-            // renderer must still see its first bake as new.
-            static uint32_t serial = 0;
             w.out.ms = ms_since(w.t0);
-            w.out.serial = ++serial;
+            w.out.serial = next_serial();
             for (const WorkPart& p : w.parts) w.out.parts.push_back({p.id, p.tri0, p.tri1, p.key});
             w.out.overlap = w.covered ? (float)((double)w.overlap / (double)(w.covered + w.overlap)) : 0.0f;
             auto done = std::make_shared<BakeResult>(std::move(w.out));
@@ -785,19 +793,74 @@ static std::vector<uint8_t> map_rgb(const BakeResult& r, int which, int& size) {
     return rgb;
 }
 
-bool bake_write_png(const BakeResult& r, int which, const char* path, int size) {
-    const std::vector<uint8_t> rgb = map_rgb(r, which, size);
-    if (rgb.empty()) return false;
-    return stbi_write_png(path, size, size, 3, rgb.data(), size * 3) != 0;
-}
-
-std::vector<uint8_t> bake_png_bytes(const BakeResult& r, int which, int size) {
+static std::vector<uint8_t> encode_rgb(const std::vector<uint8_t>& rgb, int size) {
     std::vector<uint8_t> out;
-    const std::vector<uint8_t> rgb = map_rgb(r, which, size);
     if (rgb.empty()) return out;
     stbi_write_png_to_func([](void* ctx, void* data, int n) {
         auto* o = (std::vector<uint8_t>*)ctx;
         o->insert(o->end(), (uint8_t*)data, (uint8_t*)data + n);
     }, &out, size, size, 3, rgb.data(), size * 3);
     return out;
+}
+
+const std::vector<uint8_t>& bake_png(const BakeResult& r, int which) {
+    static std::mutex making;   // an autosave writing in the background, an export on top of it
+    std::lock_guard<std::mutex> hold(making);
+    if (r.png[which].empty()) {
+        int size = 0;
+        const std::vector<uint8_t> rgb = map_rgb(r, which, size);
+        r.png[which] = encode_rgb(rgb, size);
+    }
+    return r.png[which];
+}
+
+std::vector<uint8_t> bake_png_bytes(const BakeResult& r, int which, int size) {
+    if (size <= 0 || size == r.res) return bake_png(r, which);
+    const std::vector<uint8_t> rgb = map_rgb(r, which, size);
+    return encode_rgb(rgb, size);
+}
+
+bool bake_write_png(const BakeResult& r, int which, const char* path, int size) {
+    const std::vector<uint8_t> png = bake_png_bytes(r, which, size);
+    if (png.empty()) return false;
+    std::FILE* f = std::fopen(path, "wb");
+    if (!f) return false;
+    const bool ok = std::fwrite(png.data(), 1, png.size(), f) == png.size();
+    return std::fclose(f) == 0 && ok;
+}
+
+bool bake_restore(BakeResult& r, const std::vector<BakeInput>& in) {
+    std::vector<uint8_t>* maps[3] = {&r.normal_rgba, &r.color_rgba, &r.id_rgba};
+    const bool has[3] = {r.has_normal, r.has_color, r.has_id};
+    for (int m = 0; m < 3; m++) {
+        if (!has[m]) continue;
+        int w = 0, h = 0, comp = 0;
+        uint8_t* px = r.png[m].empty() ? nullptr
+                    : stbi_load_from_memory(r.png[m].data(), (int)r.png[m].size(), &w, &h, &comp, 4);
+        const bool ok = px && w == r.res && h == r.res;
+        if (ok) maps[m]->assign(px, px + (size_t)w * h * 4);
+        if (px) stbi_image_free(px);
+        if (!ok) return false;
+    }
+    std::vector<BakeResult::Part> parts;
+    for (const BakeResult::Part& p : r.parts)
+        for (const BakeInput& x : in) {
+            if (x.id != p.id || !x.L->fits(*x.rm)) continue;
+            const uint32_t t0 = (uint32_t)(r.pos.size() / 9);
+            build_low(r, *x.rm, *x.L);
+            const uint32_t t1 = (uint32_t)(r.pos.size() / 9);
+            if (t1 > t0) parts.push_back({p.id, t0, t1, bake_key(*x.rm, *x.L)});
+            break;
+        }
+    r.parts = std::move(parts);
+    r.serial = next_serial();
+    return !r.parts.empty() && (has[0] || has[1] || has[2]);
+}
+
+void bake_settings_from(BakeSettings& s, const BakeResult& r) {
+    s.resolution = r.res;
+    s.reach = r.reach;
+    s.normal = r.has_normal;
+    s.color = r.has_color;
+    s.flip_green = r.flip_green;
 }

@@ -216,6 +216,15 @@ void app_build_project(App& a, ProjectData& proj) {
         rec.name         = up->name;
         rec.visible      = up->visible;
         retopo_save(up->retopo, rec.retopo);
+        // Its bake, while it still fits every mesh in it (an atlas shows whole or not at all).
+        const BakeState& bk = up->retopo.bake;
+        if (bk.fresh && bk.result && !bk.result->empty()) {
+            rec.bake = bk.result;
+            for (const BakeResult::Part& p : bk.result->parts) {
+                const MeshEntity* o = scene.find_entity(p.id);
+                if (o && o->alive && (!o->retopo.bake.fresh || o->retopo.bake.result != bk.result)) rec.bake = nullptr;
+            }
+        }
         proj.entities.push_back(std::move(rec));
     }
     proj.active_id           = scene.active_mesh_id();

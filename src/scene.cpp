@@ -867,7 +867,11 @@ std::unique_ptr<MeshEntity> Scene::build_entity_(EntityRecord& rec, RetopoState*
     up->name         = std::move(rec.name);
     up->visible      = rec.visible;
     if (live) up->retopo = std::move(*live);
-    else      retopo_load(up->retopo, std::move(rec.retopo));
+    else {
+        retopo_load(up->retopo, std::move(rec.retopo));
+        up->retopo.bake.result = rec.bake;   // fresh or not is bake_refresh's to say
+        if (rec.bake) bake_settings_from(up->retopo.bake.settings, *rec.bake);
+    }
     // The quad pairing (QUAD chunk) is for the working mesh's triangles: a locked stack rebuilds that mesh below,
     // so it steps aside and comes back if the triangles still line up.
     std::vector<uint8_t> saved_quads = std::move(up->mesh.quad_diag);

@@ -7,6 +7,8 @@
 #include <vector>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <memory>
 #include "stb/stb_image_write.h"   // the implementation is in bake.cpp
 
 // Current on-disk format. Bump VERSION whenever the v2 layout below changes;
@@ -71,6 +73,9 @@ static constexpr uint8_t  RTMW_FORMAT = 1;
 // gives its one retopo to the active mesh. The active mesh's group is written last, so
 // a reader that predates RTOW (each RTPO replaces the last) ends up with that one.
 static constexpr uint8_t  MLYR_FORMAT = 1;
+// Bakes (2026-12-29), again no VERSION bump: a BAKE chunk each after every retopo, naming the
+// meshes that share it. Only the maps are in it, the lows they're on are in the RTPO / RTUV.
+static constexpr uint8_t  BAKE_FORMAT = 1;
 
 // Textured meshes (2026-10-31, an imported glTF), no VERSION bump: an optional MTEX after
 // the entity's MLYR. The UVs are the base level's (the stack's base when locked, else the
@@ -521,6 +526,30 @@ static void write_mlyr_chunk(std::ofstream& f, const EntityRecord& e) {
     write_chunk_end(f, sp);
 }
 
+// BAKE: u8 format, u32 size, u8 flags (1 normal, 2 colour, 4 Color ID, 8 green down), f32 reach, f32 missed,
+// f32 overlap, f32 ms, u32 sculpt triangles, u32 mesh count + their ids, then per map: u32 length + its PNG.
+static void write_bake_chunk(std::ofstream& f, const BakeResult& r, const std::vector<uint32_t>& ids) {
+    const bool has[3] = {r.has_normal, r.has_color, r.has_id};
+    for (int m = 0; m < 3; m++) if (has[m] && bake_png(r, m).empty()) return;
+    std::streampos sp;
+    write_chunk_begin(f, "BAKE", sp);
+    write_u8(f, BAKE_FORMAT);
+    write_u32(f, (uint32_t)r.res);
+    write_u8(f, (uint8_t)((r.has_normal ? 1 : 0) | (r.has_color ? 2 : 0) | (r.has_id ? 4 : 0) | (r.flip_green ? 8 : 0)));
+    const float n[4] = {r.reach, r.missed, r.overlap, (float)r.ms};
+    write_floats(f, n, 4);
+    write_u32(f, r.high_tris);
+    write_u32(f, (uint32_t)ids.size());
+    write_u32s(f, ids);
+    for (int m = 0; m < 3; m++) {
+        if (!has[m]) continue;
+        const std::vector<uint8_t>& png = bake_png(r, m);
+        write_u32(f, (uint32_t)png.size());
+        write_raw(f, png.data(), png.size());
+    }
+    write_chunk_end(f, sp);
+}
+
 SaveResult save_project(const char* path, const ProjectData& data) {
     if (!recorder::may_write(path)) return SaveResult::OK;   // a replay "saves" without touching the user's file
     std::ofstream f(path, std::ios::binary);
@@ -561,6 +590,15 @@ SaveResult save_project(const char* path, const ProjectData& data) {
     };
     for (const EntityRecord& e : data.entities) if (e.id != data.active_id) write_retopo(e);
     for (const EntityRecord& e : data.entities) if (e.id == data.active_id) write_retopo(e);
+    std::vector<const BakeResult*> baked;   // an atlas goes in once
+    for (const EntityRecord& e : data.entities) {
+        if (!e.bake || std::find(baked.begin(), baked.end(), e.bake.get()) != baked.end()) continue;
+        baked.push_back(e.bake.get());
+        std::vector<uint32_t> ids;   // in the bake's order
+        for (const BakeResult::Part& p : e.bake->parts)
+            for (const EntityRecord& o : data.entities) if (o.id == p.id && o.bake == e.bake) ids.push_back(p.id);
+        if (!ids.empty()) write_bake_chunk(f, *e.bake, ids);
+    }
 
     // Flush and close before judging: the last buffered block only hits the disk here,
     // and a full disk shows up then, not at the last write call.
@@ -1093,6 +1131,39 @@ static bool read_mnrm_chunk(ChunkReader& r, ProjectData& data) {
     return true;
 }
 
+// BAKE (see write_bake_chunk). Off = the lows load unbaked.
+static bool read_bake_chunk(ChunkReader& r, ProjectData& data) {
+    uint8_t format, flags;
+    uint32_t res, n;
+    float num[4];
+    auto b = std::make_shared<BakeResult>();
+    if (!r.read_u8(format) || format == 0 || format > BAKE_FORMAT || !r.read_u32(res) || res < 64 || res > 4096
+        || !r.read_u8(flags) || !r.read_raw(num, 16) || !r.read_u32(b->high_tris) || !r.read_u32(n) || n > r.remaining() / 4) return false;
+    for (float x : num) if (!std::isfinite(x)) return false;
+    b->res = (int)res;
+    b->has_normal = flags & 1; b->has_color = flags & 2; b->has_id = flags & 4; b->flip_green = flags & 8;
+    b->reach = num[0]; b->missed = num[1]; b->overlap = num[2]; b->ms = num[3];
+    std::vector<uint32_t> ids;
+    if (!r.read_u32_vec(ids, n)) return false;
+    std::vector<BakeInput> in;
+    for (uint32_t id : ids) {
+        b->parts.push_back({id, 0, 0, 0});
+        for (EntityRecord& e : data.entities) if (e.id == id) in.push_back({id, &e.retopo.result, &e.retopo.uv, nullptr});
+    }
+    for (int m = 0; m < 3; m++) {
+        uint32_t len;
+        if (!(flags & (1 << m))) continue;
+        if (!r.read_u32(len) || len > r.remaining()) return false;
+        b->png[m].resize(len);
+        if (len && !r.read_raw(b->png[m].data(), len)) return false;
+    }
+    if (!bake_restore(*b, in)) return false;
+    for (const BakeResult::Part& p : b->parts)
+        for (EntityRecord& e : data.entities) if (e.id == p.id) e.bake = b;
+    std::printf("[load] bake: %ux%u on %zu mesh%s\n", res, res, b->parts.size(), b->parts.size() == 1 ? "" : "es");
+    return true;
+}
+
 // v2+ reader: file already validated (magic + version ok) and `f` positioned
 // just past the 8-byte header. Layout differences are feature-gated: v3+
 // carries per-vertex paint colour in each mesh body (has_color), v5+ carries
@@ -1188,6 +1259,9 @@ static LoadResult load_project_v2(std::ifstream& f, std::streamoff file_size,
                 rt_target->uv.clear();
                 std::printf("[load] the UV layout didn't read back: unwrap again in UV mode\n");
             }
+        } else if (std::memcmp(hdr.tag, "BAKE", 4) == 0) {
+            if (!read_bake_chunk(cr, data))
+                std::printf("[load] a bake didn't read back: bake again in UV mode\n");
         } else if (std::memcmp(hdr.tag, "SCEN", 4) == 0) {
             if (!read_scen_chunk(cr, data)) return LoadResult::ERR_CORRUPT;
             has_scen = true;

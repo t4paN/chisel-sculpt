@@ -1170,6 +1170,7 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
         const char* why = nullptr;
         const int r = bake_step(retopo.bake, sculpt_of, 12.0, &why);
         if (r == 1) {
+            retopo.rev++;   // it's saved with the project: there's something to save now
             // Every member shares the maps; each one's preview and Save reach them.
             const BakeResult& b = *retopo.bake.result;
             for (const BakeResult::Part& p : b.parts) {

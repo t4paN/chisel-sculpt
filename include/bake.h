@@ -61,6 +61,10 @@ struct BakeResult {
     float    missed = 0.0f;  // share of the islands' texels whose ray found no sculpt
     double   ms = 0.0;
     uint32_t high_tris = 0;
+    float    reach = 1.0f;   // the Reach it was baked with
+    // Each map's PNG, made once when a save or an export first wants it (bake_png), or as the project
+    // file had it. Mutable: the pixels are shared const, the cache rides along.
+    mutable std::vector<uint8_t> png[3];
     bool empty() const { return res == 0; }
     uint32_t corners() const { return (uint32_t)(pos.size() / 3); }
     const Part* part(uint32_t id) const {
@@ -71,8 +75,7 @@ struct BakeResult {
 
 struct BakeWork;   // a bake in progress (bake.cpp)
 
-// Lives in RetopoState: a new or loaded project drops it with the retopo mesh it was
-// baked from. Not saved: the PNGs are the keepers.
+// Lives in RetopoState. Saved with the project while it fits the low (EntityRecord::bake).
 struct BakeState {
     BakeSettings settings;
     // Shared by every mesh of an atlas (the maps are kept once, not per mesh). Use res().
@@ -115,6 +118,14 @@ const char* bake_phase(const BakeState& b);
 // (0 = the bake's; another resamples, nearest, so an ID map keeps its flat colours).
 // False = no such map or not written.
 bool bake_write_png(const BakeResult& r, int which, const char* path, int size = 0);
-// The same PNG as bytes (for a .glb to carry). Empty = no such map.
+// The bake's own size as PNG bytes, made once and kept. The autosave's thread calls it too. Empty = no such map.
+const std::vector<uint8_t>& bake_png(const BakeResult& r, int which);
+// A bake read from a project file: r has its header, its png[]s and the ids of its parts; this decodes
+// the maps and lays the lows (`in`, matched by id, `high` unused) out as they were baked. A part whose low is
+// gone is dropped. False = nothing left to show, or a map that doesn't decode.
+bool bake_restore(BakeResult& r, const std::vector<BakeInput>& in);
+// The settings a bake was made with, for the panel after a load.
+void bake_settings_from(BakeSettings& s, const BakeResult& r);
+// A PNG as bytes at another size (0 = the bake's). Empty = no such map.
 std::vector<uint8_t> bake_png_bytes(const BakeResult& r, int which, int size = 0);
 const std::vector<uint8_t>& bake_map(const BakeResult& r, int which);

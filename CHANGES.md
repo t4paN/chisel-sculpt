@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-29 — The bake is kept in the project file
+- Baked maps were gone after a reload: the model still had its low-poly and UVs, but exporting the maps meant baking again. They are now saved in the `.chisel` and come back with it, ready to export.
+- A bake that no longer fits its low-poly or UVs is not saved. An atlas shared by several meshes is stored once. Older versions of Chisel open the file and skip the bake.
+- A finished bake counts as unsaved work, so quitting asks about it.
+
 ## 2026-12-29 — GLB in the main export
 - File > Export offers .glb beside OBJ, STL and PLY; before, it was only in the UV window. All the picked meshes and low-polys go into one file, with vertex paint, the textures of imported models, and the baked maps on a low-poly whose bake is up to date.
 - Paint is written as linear colour, as the format asks, so other apps show it as Chisel does. Opening a GLB that Chisel made turns it back; files from elsewhere load as before.
