@@ -5929,6 +5929,18 @@ const std::vector<uint32_t>& uv_outline(const RetopoMesh& rm, const UvLayout& L)
     return o.loops;
 }
 
+// A pushpin, its point at the bottom, s high, middle at c. Dark behind, so it shows on any island.
+void draw_pin(ImDrawList* dl, ImVec2 c, float s, ImU32 col, bool halo) {
+    const ImVec2 head(c.x, c.y - s * 0.2f), tip(c.x, c.y + s * 0.5f);
+    if (halo) {
+        const ImU32 dark = IM_COL32(0, 0, 0, 190);
+        dl->AddLine(head, ImVec2(tip.x, tip.y + 1.5f), dark, s * 0.13f + 3.0f);
+        dl->AddCircleFilled(head, s * 0.3f + 1.5f, dark);
+    }
+    dl->AddLine(head, tip, col, std::max(1.2f, s * 0.13f));
+    dl->AddCircleFilled(head, s * 0.3f, col);
+}
+
 // The layout drawn into a square on screen (top-left o, size side), magnified `zoom`
 // times round UV point c; k dims it (a stale layout). Islands lit_a / lit_b (and any
 // marked in lit_mask, one byte per island) stand out and the rest fade. With pick,
@@ -5987,48 +5999,31 @@ uint32_t draw_uv_islands(ImDrawList* dl, uint32_t mesh, const RetopoMesh& rm, co
             if (in) under = isl;
         }
     }
-    return under;
-}
-
-}  // namespace
-
-namespace {
-
-// Do any two of these layouts cover the same spot? Sampled at 256 x 256 points: islands
-// packed together keep the padding apart, so a point inside two of them is an overlap.
-bool layouts_overlap(const std::vector<const RetopoState*>& ls) {
-    const int N = 256;
-    static std::vector<int8_t> own;
-    own.assign((size_t)N * N, -1);
-    for (size_t i = 0; i < ls.size(); i++) {
-        const RetopoMesh& rm = uv_whole(*ls[i]);
-        const UvLayout& L = ls[i]->uv;
+    // A pin on each pinned island: on the face nearest its middle, so a horseshoe's isn't in the gap.
+    for (uint32_t i = 0; i < L.charts; i++) {
+        if (!L.pinned(i)) continue;
+        auto middle = [&](uint32_t f) {
+            ImVec2 m(0, 0);
+            const uint32_t n = rm.face_size(f);
+            for (uint32_t j = rm.face_off[f]; j < rm.face_off[f + 1]; j++) { const ImVec2 q = at(j); m.x += q.x / n; m.y += q.y / n; }
+            return m;
+        };
+        ImVec2 mid(0, 0), best(0, 0);
+        uint32_t nf = 0;
+        for (uint32_t f = 0; f < rm.face_count(); f++)
+            if (L.face_chart[f] == i) { const ImVec2 q = middle(f); mid.x += q.x; mid.y += q.y; nf++; }
+        if (!nf) continue;
+        mid.x /= nf; mid.y /= nf;
+        float near2 = FLT_MAX;
         for (uint32_t f = 0; f < rm.face_count(); f++) {
-            if (L.face_chart[f] >= L.charts) continue;
-            const uint32_t o = rm.face_off[f], m = rm.face_size(f);
-            for (uint32_t j = 1; j + 1 < m; j++) {
-                const uint32_t c[3] = {o, o + j, o + j + 1};
-                float x[3], y[3];
-                for (int k = 0; k < 3; k++) { x[k] = L.uv[2 * c[k]] * N - 0.5f; y[k] = L.uv[2 * c[k] + 1] * N - 0.5f; }
-                const float d = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
-                if (std::fabs(d) < 1e-12f) continue;
-                const int x0 = std::max(0, (int)std::ceil(std::min({x[0], x[1], x[2]})));
-                const int x1 = std::min(N - 1, (int)std::floor(std::max({x[0], x[1], x[2]})));
-                const int y0 = std::max(0, (int)std::ceil(std::min({y[0], y[1], y[2]})));
-                const int y1 = std::min(N - 1, (int)std::floor(std::max({y[0], y[1], y[2]})));
-                for (int py = y0; py <= y1; py++)
-                    for (int px = x0; px <= x1; px++) {
-                        const float a = ((x[1] - px) * (y[2] - py) - (x[2] - px) * (y[1] - py)) / d;
-                        const float b = ((x[2] - px) * (y[0] - py) - (x[0] - px) * (y[2] - py)) / d;
-                        if (a < 0.0f || b < 0.0f || a + b > 1.0f) continue;
-                        int8_t& w = own[(size_t)py * N + px];
-                        if (w >= 0 && w != (int8_t)i) return true;
-                        w = (int8_t)i;
-                    }
-            }
+            if (L.face_chart[f] != i) continue;
+            const ImVec2 q = middle(f);
+            const float d2 = (q.x - mid.x) * (q.x - mid.x) + (q.y - mid.y) * (q.y - mid.y);
+            if (d2 < near2) { near2 = d2; best = q; }
         }
+        draw_pin(dl, best, side > 420.0f ? 18.0f : 13.0f, IM_COL32(255, 255, 255, (int)(255 * std::min(1.0f, k + 0.2f))), true);
     }
-    return false;
+    return under;
 }
 
 }  // namespace
@@ -6523,6 +6518,17 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
         for (const Pick& q : picked) if (q.st == t && q.isl == isl) return true;
         return false;
     };
+    // Pins islands, or takes the pins out: one undo step per mesh.
+    auto set_pins = [&](const std::vector<Pick>& which, bool on) {
+        std::vector<RetopoState*> done;
+        for (const Pick& q : which) {
+            UvLayout& l = q.st->uv;
+            if (q.isl >= l.charts || l.pinned(q.isl) == on) continue;
+            if (std::find(done.begin(), done.end(), q.st) == done.end()) { q.st->checkpoint(); done.push_back(q.st); }
+            l.pins.resize(l.charts, 0);
+            l.pins[q.isl] = on;
+        }
+    };
     const float bh = 30.0f, gap = 6.0f, row_h = 36.0f, sub_h = 30.0f, kIn = 8.0f;
     const float min_w = (g_dos ? 320.0f : 260.0f) + 20.0f;
     const float top = g_cmd_bottom + 12.0f;
@@ -6710,8 +6716,10 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
                 big_c = ImVec2(0.5f, 0.5f);
             } else if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
                 pick_island(hit, under);
+            } else if (hit && under != ~0u && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+                set_pins({Pick{hit->st, under}}, !hit->st->uv.pinned(under));
             }
-            tooltip(sq0, sq1, TipSide::Left, "Double-click: look closer, move islands by hand", nullptr);
+            tooltip(sq0, sq1, TipSide::Left, "Double-click: look closer, move islands by hand. Right-click pins an island: Re-pack and Unwrap leave it there", nullptr);
         }
     }
     dl->AddRect(sq0, sq1, kDivider, g_dos ? 0.0f : rad(4.0f));
@@ -6742,10 +6750,10 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
         if (drag_on) k = ov_key;   // not every frame of a drag
         if (k != ov_key) {
             ov_key = k;
-            static std::vector<const RetopoState*> ls;
+            static std::vector<UvPackPart> ls;
             ls.clear();
-            for (const Shown& s : shown) ls.push_back(s.r->st);
-            ov = layouts_overlap(ls);
+            for (const Shown& s : shown) ls.push_back({&s.r->st->result, &s.r->st->uv});
+            ov = uv_overlap(ls);
         }
     }
     char ro[96];
@@ -6761,6 +6769,7 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
                                input.key_label(KeyAction::UV_SEAM_CUT), input.key_label(KeyAction::UV_SEAM_WELD));
     else if (seams_moved) std::snprintf(ro, sizeof ro, "seams changed: Unwrap again");
     else if (fresh && !L.mouth_faces && retopo_mouth_pocket(rm).closed) { std::snprintf(ro, sizeof ro, "the mouth isn't in it: Re-pack"); loud = true; }
+    else if (fresh && L.pin_count()) std::snprintf(ro, sizeof ro, "%u islands \xC2\xB7 %u pinned \xC2\xB7 %.0f%%", L.charts, L.pin_count(), L.used * 100.0f);
     else if (fresh) std::snprintf(ro, sizeof ro, "%u islands \xC2\xB7 %.0f%% \xC2\xB7 %zu seam edge%s", L.charts,
                                   L.used * 100.0f, ns, ns == 1 ? "" : "s");
     else if (st.built) std::snprintf(ro, sizeof ro, "%u faces \xC2\xB7 %zu seam edge%s", rm.face_count(), ns, ns == 1 ? "" : "s");
@@ -6775,7 +6784,7 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
     } else {
         std::snprintf(unwrap_tip, sizeof unwrap_tip, "%s", any_built ? "Cut the retopo mesh into islands and lay them flat"
                                                                     : "Build a retopo mesh in Retopo mode first");
-        std::snprintf(repack_tip, sizeof repack_tip, "%s", any_fresh ? "Pack the islands again, as they are (moved ones too)"
+        std::snprintf(repack_tip, sizeof repack_tip, "%s", any_fresh ? "Pack the islands again, round the pinned ones (moved ones go too, unless pinned)"
                                                                     : "Unwrap first");
     }
     auto unwrap_buttons = [&]() {
@@ -6855,7 +6864,7 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
                 input.mesh_layer_pick_add = ImGui::GetIO().KeyCtrl;
             }
             tip(baking ? "Baking: Stop it or let it finish before switching meshes"
-                       : "Click shows its layout, Ctrl+click adds it to the square (Unwrap or Re-pack them together for an atlas)");
+                       : "Click shows its layout, Ctrl+click adds it to the square (Atlas, under Bake, takes every visible one)");
             char foot[32];
             if (!t.built) std::snprintf(foot, sizeof foot, "no retopo");
             else if (!lay) std::snprintf(foot, sizeof foot, "not unwrapped");
@@ -6910,6 +6919,7 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
                         const RetopoMesh& rm2 = uv_whole(t);
                         UvLayout& L2 = t.uv;
                         static std::vector<float> box;   // per island: lo u, lo v, hi u, hi v
+                        if (L2.pin_count() == L2.charts) continue;
                         box.assign((size_t)L2.charts * 4, 0.0f);
                         for (uint32_t c = 0; c < L2.charts; c++) { box[4 * c] = box[4 * c + 1] = 1e30f; box[4 * c + 2] = box[4 * c + 3] = -1e30f; }
                         for (uint32_t f = 0; f < rm2.face_count(); f++) {
@@ -6924,7 +6934,7 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
                         t.checkpoint();
                         for (uint32_t f = 0; f < rm2.face_count(); f++) {
                             const uint32_t c = L2.face_chart[f];
-                            if (c >= L2.charts) continue;
+                            if (c >= L2.charts || L2.pinned(c)) continue;
                             const float* b = &box[4 * c];
                             const float ext = std::max(1e-6f, std::max(b[2] - b[0], b[3] - b[1]));
                             const float k = std::max(0.05f, (ext - d) / ext);
@@ -6952,9 +6962,15 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
                     if (ih) {
                         ldl->AddRectFilled(i0, i1, IM_COL32(255, 255, 255, 14), rad(8.0f));
                         st.uv_hover = i;
-                        if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) st.uv_sel = open ? ~0u : i;
-                        tip("Click opens it");
+                        const bool on_pin = ImGui::GetIO().MousePos.x >= i1.x - kIn - 18.0f && ImGui::GetIO().MousePos.y < i0.y + sub_h;
+                        if (ImGui::IsItemClicked(ImGuiMouseButton_Right) || (on_pin && ImGui::IsItemClicked(ImGuiMouseButton_Left)))
+                            set_pins({Pick{&st, i}}, !L.pinned(i));
+                        else if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) st.uv_sel = open ? ~0u : i;
+                        tip(on_pin ? "Pin: Re-pack and Unwrap leave it where it is, at its size (Unwrap: until its own seams change)"
+                                   : "Click opens it, right-click pins it");
                     }
+                    // Its pin at the right edge: faint on the row under the pointer, so it can be found.
+                    if (L.pinned(i) || ih) draw_pin(ldl, ImVec2(i1.x - kIn - 6.0f, i0.y + sub_h * 0.5f), 13.0f, L.pinned(i) ? kText : with_alpha(kMuted, 0.5f), false);
                     char nm[48];
                     if (L.names[i].empty()) std::snprintf(nm, sizeof nm, "Island %u", i + 1);
                     else                    std::snprintf(nm, sizeof nm, "%s", L.names[i].c_str());
@@ -6969,7 +6985,7 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
                     if (folded) std::snprintf(fc, sizeof fc, "folds: add a seam");
                     else        std::snprintf(fc, sizeof fc, "%u face%s", isl_faces[i], isl_faces[i] == 1 ? "" : "s");
                     const ImVec2 fcs = text_size(UiFont::Mono, 11.0f, fc);
-                    text_at(ldl, UiFont::Mono, 11.0f, ImVec2(i1.x - kIn - fcs.x, i0.y + (sub_h - fcs.y) * 0.5f),
+                    text_at(ldl, UiFont::Mono, 11.0f, ImVec2(i1.x - kIn - 18.0f - fcs.x, i0.y + (sub_h - fcs.y) * 0.5f),
                             folded ? kAlert : kMuted, fc);
                     if (open) {
                         // Texel density: how big this island is in the square for its size on
@@ -7035,12 +7051,26 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
             // Go / progress, then the result's switches.
             const float x1 = ImGui::GetCursorPosX();
             if (idle) {
+                // Atlas: every visible mesh with UVs into one square, shown together; Bake beside it then
+                // offers the lot, lit until they've been baked as they lie.
+                int laid = 0;
+                for (int i = 0; i < nrows; i++) {
+                    const RetopoState& t = *rows[i].st;
+                    laid += *rows[i].visible && t.built && !t.uv.empty() && t.uv.fits(t.result) && t.uv.key == uv_topology_key(t.result);
+                }
+                if (chip("Atlas", false, bh, laid > 1)) input.uv_atlas_requested = true;
+                tip(laid > 1 ? "Pack every visible mesh's islands into one square (pinned ones stay put), to bake them all onto one texture"
+                             : "One square for several meshes: needs two or more visible ones, unwrapped");
+                ImGui::SameLine();
                 const bool can = fresh && (bs.normal || bs.color || (bs.color_id && any_id));
-                if (chip(bk.res().empty() ? "Bake" : "Bake again", false, bh, can)) input.uv_bake_requested = true;
+                char go[32];
+                if (many) std::snprintf(go, sizeof go, "Bake %zu meshes", shown.size());
+                else      std::snprintf(go, sizeof go, "%s", bk.res().empty() ? "Bake" : "Bake again");
+                if (chip(go, many && !ov && can && !(bk.fresh && bk.res().parts.size() == shown.size()), bh, can)) input.uv_bake_requested = true;
                 tip(!st.built ? "Build a retopo mesh in Retopo mode first"
                     : !fresh  ? "Unwrap first: the bake goes onto the UV layout"
                     : !(bs.normal || bs.color || (bs.color_id && any_id)) ? "Pick a map to bake"
-                    : many    ? "Bake every mesh shown into one set of maps (an atlas), each from its own sculpt"
+                    : many    ? "Bake every mesh shown into one set of maps, one after another, each from its own sculpt only"
                               : "Bake the active mesh's sculpt under its retopo mesh into these maps");
             } else {
                 // A bar in the button's place: how far, and what it's doing.
@@ -7339,6 +7369,7 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
         static std::vector<Corner> from;
         static std::vector<RetopoState*> scaling;
         static bool armed = false;
+        static Pick at_isl{nullptr, ~0u};   // the island it was pressed on: let go without moving, it's pinned
         static ImVec2 at, pivot;
         static float fit = 1.0f;   // the largest factor that still fits the square
         if (big && inside && !drag_armed && !ImGui::IsKeyDown(ImGuiKey_Q) && !ImGui::IsKeyDown(ImGuiKey_E)
@@ -7348,6 +7379,7 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
                 pick_island(hit, under);
             }
             armed = !picked.empty();
+            at_isl = hit && under != ~0u && is_picked(hit->st, under) ? Pick{hit->st, under} : Pick{nullptr, ~0u};
             at = m;
         }
         if (armed && big && io.MouseDown[ImGuiMouseButton_Right]) {
@@ -7392,11 +7424,17 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
             input.wake_requested = true;
         }
         if (armed && (!big || !io.MouseDown[ImGuiMouseButton_Right])) {   // let go: done
+            if (big && scaling.empty() && at_isl.st && is_picked(at_isl.st, at_isl.isl)) set_pins(picked, !at_isl.st->uv.pinned(at_isl.isl));
             for (RetopoState* t : scaling) { t->uv.used = uv_used(uv_whole(*t), t->uv); t->rev++; }
             scaling.clear();
             from.clear();
             armed = false;
         }
+    }
+    if (big && !picked.empty() && !drag_on && ImGui::IsKeyPressed(ImGuiKey_P, false)) {   // P pins the picked ones, or lets them all go
+        bool all = true;
+        for (const Pick& q : picked) all = all && q.st->uv.pinned(q.isl);
+        set_pins(picked, !all);
     }
     if (e > 0.6f) {
         // Under the square: Unwrap and Re-pack, the island under the pointer (or the
@@ -7414,7 +7452,7 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
             else      std::snprintf(left, sizeof left, "%s", isl);
         } else if (picked.size() > 1) std::snprintf(left, sizeof left, "%zu islands picked", picked.size());
         else std::snprintf(left, sizeof left, "%.0f%%", big_zoom * 100.0f);
-        const char* keys = "Drag moves \xC2\xB7 Right-drag scales \xC2\xB7 Ctrl+click adds \xC2\xB7 Q/E turn \xC2\xB7 Scroll zoom \xC2\xB7 Middle-drag pan \xC2\xB7 Double-click fit \xC2\xB7 Esc back";
+        const char* keys = "Drag moves \xC2\xB7 Right-drag scales \xC2\xB7 Right-click or P pins \xC2\xB7 Ctrl+click adds \xC2\xB7 Q/E turn \xC2\xB7 Scroll zoom \xC2\xB7 Middle-drag pan \xC2\xB7 Esc back";
         const float ty = p.y + bs + 8.0f + (bh - 14.0f) * 0.5f;
         text_at(bdl, UiFont::SansSemibold, 12.0f, ImVec2(bx, ty), kText, left);
         const ImVec2 ks = text_size(UiFont::Sans, 12.0f, keys);

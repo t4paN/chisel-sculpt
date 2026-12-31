@@ -1026,102 +1026,155 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
     }
     // Unwrap and Re-pack act on every mesh the UV panel shows: the active one and the
     // rest of the selection, each with a built retopo. Two or more share one square (an
-    // atlas: one texture for all of them), each island at its size on its mesh.
-    if (input.uv_unwrap_requested || input.uv_repack_requested) {
-        const bool repack = !input.uv_unwrap_requested;
-        input.uv_unwrap_requested = input.uv_repack_requested = false;
-        std::vector<MeshEntity*> on;
-        auto take = [&](uint32_t id) {
-            MeshEntity* e = scene.find_entity(id);
-            if (e && e->alive && !e->preview && e->retopo.built && std::find(on.begin(), on.end(), e) == on.end())
-                on.push_back(e);
+    // atlas: one texture for all of them), each island at its size on its mesh. Atlas is
+    // Re-pack over every visible mesh that has UVs, which it then selects.
+    if (input.uv_unwrap_requested || input.uv_repack_requested || input.uv_atlas_requested) {
+        const bool atlas = input.uv_atlas_requested && !retopo.bake.running();
+        const bool unwrap = input.uv_unwrap_requested && !atlas;
+        input.uv_unwrap_requested = input.uv_repack_requested = input.uv_atlas_requested = false;
+        auto laid = [](const RetopoState& t) {
+            return !t.uv.empty() && t.uv.fits(t.result) && t.uv.key == uv_topology_key(t.result);
         };
-        take(scene.active_mesh_id());
-        for (uint32_t id : scene.selected_ids()) take(id);
+        std::vector<MeshEntity*> on;
         char who[64];
-        const char* why = on.empty() ? "Build a retopo mesh in Retopo mode first" : nullptr;
-        uint32_t skipped = 0, islands = 0, folded = 0;
+        std::string left_out;   // Atlas: the visible meshes it can't take, and why
+        uint32_t skipped = 0, hidden = 0;
+        if (atlas) {
+            for (auto& up : scene.entities()) {
+                if (!up || !up->alive || up->preview) continue;
+                const RetopoState& t = up->retopo;
+                const bool ok = t.built && laid(t);
+                if (!up->visible) { hidden += ok; continue; }
+                if (ok) { on.push_back(up.get()); continue; }
+                left_out += std::string(left_out.empty() ? "" : ", ") + Scene::display_name(*up, who, sizeof who)
+                          + (!t.built ? " (no low-poly)" : t.uv.empty() ? " (not unwrapped)" : " (UVs out of date)");
+            }
+        } else {
+            auto take = [&](uint32_t id) {
+                MeshEntity* e = scene.find_entity(id);
+                if (!e || !e->alive || e->preview || !e->retopo.built || std::find(on.begin(), on.end(), e) != on.end()) return;
+                if (!unwrap && !laid(e->retopo)) { skipped++; return; }
+                on.push_back(e);
+            };
+            take(scene.active_mesh_id());
+            for (uint32_t id : scene.selected_ids()) take(id);
+        }
+        const char* why = !on.empty() ? nullptr : unwrap || (!atlas && !skipped) ? "Build a retopo mesh in Retopo mode first"
+                                                : atlas ? "Atlas: no visible mesh has UVs, Unwrap them first" : "Unwrap first: nothing to re-pack";
+        if (atlas && on.size() == 1) why = "Atlas needs two or more visible meshes with UVs";
+        uint32_t islands = 0, folded = 0, pinned = 0, lost = 0;
         double ms = 0.0;
+        // Worked out on copies: when it can't be done, nothing has changed.
+        std::vector<UvLayout> now(on.size());
         std::vector<UvPackPart> parts;
+        for (size_t i = 0; i < on.size(); i++) {
+            if (!unwrap) now[i] = on[i]->retopo.uv;
+            parts.push_back(UvPackPart{&on[i]->retopo.result, &now[i]});
+        }
         // The Padding, in pixels of the active mesh's bake size (an atlas is one texture).
         UvSettings us;
         us.padding = input.uv_padding;
-        us.resolution = on.empty() ? 1024 : on[0]->retopo.bake.settings.resolution;
-        if (!why && repack) {
-            // Re-pack: the layouts as they are (hand-moved islands included), packed again.
-            for (MeshEntity* e : on) {
-                const UvLayout& L = e->retopo.uv;
-                if (L.empty() || !L.fits(e->retopo.result) || L.key != uv_topology_key(e->retopo.result)) { skipped++; continue; }
-                e->retopo.checkpoint();
-                parts.push_back(UvPackPart{&e->retopo.result, &e->retopo.uv});
+        us.resolution = retopo.bake.settings.resolution;
+        us.pack = false;   // each flattened, then all packed as one
+        if (!why && unwrap) for (size_t i = 0; i < on.size(); i++) {
+            const RetopoState& rt = on[i]->retopo;
+            const UvLayout& old = rt.uv;
+            UvLayout& L = now[i];
+            double one = 0.0;
+            const char* w = uv_unwrap(rt.result, us, L, one);
+            ms += one;
+            if (w) {
+                Scene::display_name(*on[i], who, sizeof who);
+                std::snprintf(input.notification, sizeof(input.notification), "%s: %s", who, w);
+                why = input.notification;
+                break;
             }
-            if (parts.empty()) why = "Unwrap first: nothing to re-pack";
-            else why = uv_pack(parts, us, ms);
-        } else if (!why) {
-            us.pack = on.size() == 1;   // several: each flattened, then all packed as one
-            for (MeshEntity* e : on) {
-                RetopoState& rt = e->retopo;
-                rt.checkpoint();   // Ctrl+Z brings the old layout back
-                double one = 0.0;
-                UvLayout old = std::move(rt.uv);
-                const char* w = uv_unwrap(rt.result, us, rt.uv, one);
-                ms += one;
-                if (w) {
-                    Scene::display_name(*e, who, sizeof who);
-                    std::snprintf(input.notification, sizeof(input.notification), "%s: %s", who, w);
-                    why = input.notification;
-                    break;
+            // Names carry over to the new island that took most of a named one's
+            // faces (biggest overlaps first, one name each). Only over the same faces:
+            // once the mesh changed, face numbers mean other faces.
+            if (!old.names.empty() && old.fits(rt.result) && old.key == L.key) {
+                std::map<std::pair<uint32_t, uint32_t>, uint32_t> both;   // (old, new) -> faces in both
+                for (size_t f = 0; f < std::min(L.face_chart.size(), old.face_chart.size()); f++) {
+                    const uint32_t x = old.face_chart[f], y = L.face_chart[f];
+                    if (x < old.names.size() && !old.names[x].empty() && y < L.charts) both[{x, y}]++;
                 }
-                // Names carry over to the new island that took most of a named one's
-                // faces (biggest overlaps first, one name each). Only over the same faces:
-                // once the mesh changed, face numbers mean other faces.
-                if (!old.names.empty() && old.fits(rt.result) && old.key == rt.uv.key) {
-                    UvLayout& L = rt.uv;
-                    std::map<std::pair<uint32_t, uint32_t>, uint32_t> both;   // (old, new) -> faces in both
-                    for (size_t f = 0; f < std::min(L.face_chart.size(), old.face_chart.size()); f++) {
-                        const uint32_t x = old.face_chart[f], y = L.face_chart[f];
-                        if (x < old.names.size() && !old.names[x].empty() && y < L.charts) both[{x, y}]++;
-                    }
-                    std::vector<std::pair<uint32_t, std::pair<uint32_t, uint32_t>>> order;
-                    for (const auto& kv : both) order.push_back({kv.second, kv.first});
-                    std::sort(order.begin(), order.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
-                    L.names.assign(L.charts, std::string());
-                    std::vector<uint8_t> used(old.names.size(), 0);
-                    for (const auto& o : order) {
-                        const uint32_t x = o.second.first, y = o.second.second;
-                        if (used[x] || !L.names[y].empty()) continue;
-                        L.names[y] = old.names[x];
-                        used[x] = 1;
-                    }
-                    if (L.mouth_faces && L.names.back().empty()) L.names.back() = "Mouth";
+                std::vector<std::pair<uint32_t, std::pair<uint32_t, uint32_t>>> order;
+                for (const auto& kv : both) order.push_back({kv.second, kv.first});
+                std::sort(order.begin(), order.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
+                L.names.assign(L.charts, std::string());
+                std::vector<uint8_t> used(old.names.size(), 0);
+                for (const auto& o : order) {
+                    const uint32_t x = o.second.first, y = o.second.second;
+                    if (used[x] || !L.names[y].empty()) continue;
+                    L.names[y] = old.names[x];
+                    used[x] = 1;
                 }
-                for (uint8_t c : rt.uv.needs_cut) folded += c;
-                parts.push_back(UvPackPart{&rt.result, &rt.uv});
             }
-            if (!why && parts.size() > 1) {
-                double pm = 0.0;
-                why = uv_pack(parts, us, pm);
-                ms += pm;
+            // Pinned islands stay, unless their own faces or seams changed. The mesh the old layout
+            // was made for: this one, or, when its faces changed since, the last one with its faces.
+            if (old.pin_count()) {
+                const RetopoMesh* was = &rt.result;
+                if (old.key != L.key)
+                    for (size_t u = rt.undo_stack.size(); u-- > 0;)
+                        if (rt.undo_stack[u].uv.key == old.key && uv_topology_key(rt.undo_stack[u].result) == old.key) { was = &rt.undo_stack[u].result; break; }
+                lost += uv_keep_pins(*was, old, rt.result, L);
             }
-            // A failed atlas leaves flat, unpacked islands behind: no layout beats that.
-            if (why) for (const UvPackPart& p : parts) p.L->clear();
+            for (uint8_t c : L.needs_cut) folded += c;
         }
+        // Atlas on meshes that share the square already (packed before, arranged by hand since) leaves them be.
+        bool as_is = false;
+        if (!why && atlas) {
+            as_is = !uv_overlap(parts);
+            for (const UvPackPart& p : parts) as_is = as_is && !(!p.L->mouth_faces && retopo_mouth_pocket(*p.rm).closed);
+        }
+        if (!why && !as_is) {
+            double pm = 0.0;
+            why = uv_pack(parts, us, pm);
+            ms += pm;
+        }
+        for (const UvLayout& L : now) { islands += L.charts; pinned += L.pin_count(); }
+        if (!why && !unwrap && !as_is && pinned == islands) why = "Every island is pinned: nothing to re-pack";
         float used = 0.0f;
-        for (const UvPackPart& p : parts) { islands += p.L->charts; used += p.L->used; }
-        for (MeshEntity* e : on) { e->retopo.uv_sel = e->retopo.uv_hover = ~0u; e->retopo.rev++; }   // unsaved work
+        if (!why && !as_is)
+            for (size_t i = 0; i < on.size(); i++) {
+                RetopoState& rt = on[i]->retopo;
+                if (now[i].mouth_faces && now[i].names.size() == now[i].charts && rt.uv.mouth_faces
+                    && rt.uv.names.size() == rt.uv.charts && !rt.uv.names.back().empty())
+                    now[i].names.back() = rt.uv.names.back();
+                rt.checkpoint();   // Ctrl+Z brings the old layout back
+                rt.uv = std::move(now[i]);
+                rt.uv_sel = rt.uv_hover = ~0u;
+                rt.rev++;   // unsaved work
+            }
+        for (const MeshEntity* e : on) used += e->retopo.uv.used;
         if (why) {
-            if (why != input.notification) std::snprintf(input.notification, sizeof(input.notification), "%s", why);
+            if (why != input.notification) std::snprintf(input.notification, sizeof(input.notification), "%s%s%s", why,
+                                                         left_out.empty() ? "" : " - left out: ", left_out.c_str());
+        } else if (atlas) {
+            input.uv_show.clear();
+            for (const MeshEntity* e : on) input.uv_show.push_back(e->id);
+            // The bake runs with the active mesh's settings: whoever that will be has these.
+            for (MeshEntity* e : on) e->retopo.bake.settings = retopo.bake.settings;
+            char hid[40] = "";
+            if (hidden) std::snprintf(hid, sizeof hid, " - %u hidden", hidden);
+            std::snprintf(input.notification, sizeof(input.notification), "Atlas: %zu meshes, %.0f%% of the square%s. Bake does them one after another%s%s%s",
+                          on.size(), used * 100.0f, as_is ? ", as they were" : "", hid, left_out.empty() ? "" : " - left out: ", left_out.c_str());
+            std::printf("[uv] atlas: %zu meshes, %s%s%s\n", on.size(), as_is ? "kept as they were" : "packed",
+                        left_out.empty() ? "" : ", left out: ", left_out.c_str());
         } else {
-            char what[48];
-            if (parts.size() == 1) std::snprintf(what, sizeof what, "%u islands", islands);
-            else std::snprintf(what, sizeof what, "%zu meshes, %u islands", parts.size(), islands);
-            char tail[64] = "";
+            char what[64];
+            if (on.size() == 1) std::snprintf(what, sizeof what, "%u islands", islands);
+            else std::snprintf(what, sizeof what, "%zu meshes, %u islands", on.size(), islands);
+            char tail[128] = "";
             if (skipped) std::snprintf(tail, sizeof tail, " - %u not unwrapped, left out", skipped);
+            else if (lost) std::snprintf(tail, sizeof tail, " - %u pin%s gone: %s seams or faces changed", lost, lost == 1 ? "" : "s", lost == 1 ? "its" : "their");
             else if (folded) std::snprintf(tail, sizeof tail, " - %u fold%s over: paint a seam across", folded, folded == 1 ? "s" : "");
+            else if (pinned) std::snprintf(tail, sizeof tail, " - %u pinned, left in place", pinned);
             std::snprintf(input.notification, sizeof(input.notification), "%s: %s, %.0f%% of the square%s",
-                          repack ? "Re-packed" : "Unwrapped", what, used * 100.0f, tail);
+                          unwrap ? "Unwrapped" : "Re-packed", what, used * 100.0f, tail);
         }
-        input.notification_timer = 2.5f;
+        input.notification_timer = atlas ? 5.0f : 2.5f;
+        input.wake_requested = true;
     }
     input.mouth_pressure = tablet.available() && input.active_device == InputDevice::TABLET ? std::max(0.05f, tablet.pressure()) : 1.0f;
     // The mouth's island follows what's done to the mouth.

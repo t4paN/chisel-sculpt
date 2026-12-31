@@ -192,6 +192,9 @@ struct UvLayout {
     // Per island, from the unwrap (not saved): 1 = it came out folded over itself (or is
     // closed, with no border at all); a seam across it would open it.
     std::vector<uint8_t> needs_cut;
+    // Per island: 1 = pinned. Re-pack leaves it exactly where it is, and so does Unwrap while its
+    // own faces and seams are the same. Shorter than `charts` (empty, mostly) = the rest aren't.
+    std::vector<uint8_t> pins;
     // Islands moved, turned or scaled by hand since the last pack (not saved): a Padding
     // change then shrinks them in place rather than re-packing the arrangement away.
     bool hand_placed = false;
@@ -201,7 +204,9 @@ struct UvLayout {
     uint32_t mouth_faces = 0;
     std::vector<float> mouth_sheet;
     bool empty() const { return uv.empty(); }
-    void clear() { mouth_faces = 0; mouth_sheet.clear(); uv.clear(); face_chart.clear(); names.clear(); needs_cut.clear(); charts = 0; used = 0.0f; key = 0; seam_key = 0; hand_placed = false; }
+    bool pinned(uint32_t c) const { return c < pins.size() && pins[c]; }
+    uint32_t pin_count() const { uint32_t n = 0; for (uint32_t c = 0; c < charts; c++) n += pinned(c); return n; }
+    void clear() { pins.clear(); mouth_faces = 0; mouth_sheet.clear(); uv.clear(); face_chart.clear(); names.clear(); needs_cut.clear(); charts = 0; used = 0.0f; key = 0; seam_key = 0; hand_placed = false; }
     // Sized for rm (a cheap guard for a file or a bug; the key is the real test).
     bool fits(const RetopoMesh& rm) const {
         return uv.size() == (rm.faces.size() + mouth_faces * (size_t)4) * 2 && face_chart.size() == rm.face_count() + mouth_faces;

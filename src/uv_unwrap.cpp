@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <map>
 #include <string>
+#include <unordered_map>
 
 float uv_used(const RetopoMesh& rm, const UvLayout& L) {
     double used = 0.0;
@@ -61,11 +62,13 @@ void uv_mouth_drop(UvLayout& L) {
     L.charts--;
     if (L.names.size() > L.charts) L.names.resize(L.charts);
     if (L.needs_cut.size() > L.charts) L.needs_cut.resize(L.charts);
+    if (L.pins.size() > L.charts) L.pins.resize(L.charts);
 }
 
 bool uv_mouth_put(const RetopoMesh& rm, UvLayout& L, const float m[6]) {
     const MouthPocket& p = retopo_mouth_pocket(rm);
     std::string name = L.mouth_faces && L.names.size() == L.charts ? L.names.back() : std::string("Mouth");
+    const bool pin = L.mouth_faces && L.pinned(L.charts - 1);
     uv_mouth_drop(L);
     if (!p.closed || p.quads.empty() || !L.fits(rm)) return false;
     L.mouth_faces = (uint32_t)(p.quads.size() / 4);
@@ -79,6 +82,7 @@ bool uv_mouth_put(const RetopoMesh& rm, UvLayout& L, const float m[6]) {
     L.names.resize(L.charts);
     L.names.push_back(std::move(name));
     if (!L.needs_cut.empty()) { L.needs_cut.resize(L.charts, 0); L.needs_cut.push_back(0); }
+    if (pin || !L.pins.empty()) { L.pins.resize(L.charts, 0); L.pins.push_back(pin); }
     L.face_chart.insert(L.face_chart.end(), L.mouth_faces, L.charts++);
     return true;
 }
@@ -575,6 +579,30 @@ struct PackShape {
     int cx0 = 0, cy0 = 0, cx1 = 0, cy1 = 0;   // a rectangle wholly inside the grown mask
 };
 
+// Calls set(x, y) for every cell of [x0, x1] x [y0, y1] the triangle so much as touches (cells = units).
+template <class Set>
+static void pack_cells(float px[3], float py[3], int x0, int y0, int x1, int y1, const Set& set) {
+    if ((px[1] - px[0]) * (py[2] - py[0]) - (px[2] - px[0]) * (py[1] - py[0]) < 0.0f) {
+        std::swap(px[1], px[2]); std::swap(py[1], py[2]);
+    }
+    auto cell = [](float v, int lo, int hi) { return std::min(hi, std::max(lo, (int)std::floor(v))); };
+    const int cx0 = cell(std::min({px[0], px[1], px[2]}), x0, x1), cx1 = cell(std::max({px[0], px[1], px[2]}), x0, x1);
+    const int cy0 = cell(std::min({py[0], py[1], py[2]}), y0, y1), cy1 = cell(std::max({py[0], py[1], py[2]}), y0, y1);
+    // A cell is in if, for every edge, its corner furthest inside that edge is inside:
+    // with the box test that's exact overlap, and a flat triangle gets the cells its
+    // line crosses rather than none.
+    for (int y = cy0; y <= cy1; y++)
+        for (int x = cx0; x <= cx1; x++) {
+            bool in = true;
+            for (int k = 0; k < 3 && in; k++) {
+                const float ex = px[(k + 1) % 3] - px[k], ey = py[(k + 1) % 3] - py[k];
+                const float cx = ey < 0.0f ? x + 1.0f : (float)x, cy = ex > 0.0f ? y + 1.0f : (float)y;
+                in = ex * (cy - py[k]) - ey * (cx - px[k]) >= 0.0f;
+            }
+            if (in) set(x, y);
+        }
+}
+
 struct PackPlace { int q = 0, x = 0, y = 0; float mnx = 0.0f, mny = 0.0f; };
 
 static void pack_turn(int q, float x, float y, float& ox, float& oy) {
@@ -610,25 +638,7 @@ static bool pack_raster(const std::vector<float>& tris, int q, float s, int pad,
             px[k] = (px[k] - mnx) * s + pad;
             py[k] = (py[k] - mny) * s + pad;
         }
-        if ((px[1] - px[0]) * (py[2] - py[0]) - (px[2] - px[0]) * (py[1] - py[0]) < 0.0f) {
-            std::swap(px[1], px[2]); std::swap(py[1], py[2]);
-        }
-        auto cell = [](float v, int lo, int hi) { return std::min(hi, std::max(lo, (int)std::floor(v))); };
-        const int x0 = cell(std::min({px[0], px[1], px[2]}), pad, w - pad - 1), x1 = cell(std::max({px[0], px[1], px[2]}), pad, w - pad - 1);
-        const int y0 = cell(std::min({py[0], py[1], py[2]}), pad, h - pad - 1), y1 = cell(std::max({py[0], py[1], py[2]}), pad, h - pad - 1);
-        // A cell is in if, for every edge, its corner furthest inside that edge is inside:
-        // with the box test that's exact overlap, and a flat triangle gets the cells its
-        // line crosses rather than none.
-        for (int y = y0; y <= y1; y++)
-            for (int x = x0; x <= x1; x++) {
-                bool in = true;
-                for (int k = 0; k < 3 && in; k++) {
-                    const float ex = px[(k + 1) % 3] - px[k], ey = py[(k + 1) % 3] - py[k];
-                    const float cx = ey < 0.0f ? x + 1.0f : (float)x, cy = ex > 0.0f ? y + 1.0f : (float)y;
-                    in = ex * (cy - py[k]) - ey * (cx - px[k]) >= 0.0f;
-                }
-                if (in) o.raw[(size_t)y * w + x] = 1;
-            }
+        pack_cells(px, py, pad, pad, w - pad - 1, h - pad - 1, [&](int x, int y) { o.raw[(size_t)y * w + x] = 1; });
     }
     // Grown by pad cells every way (a square, so two islands' cells end up at least pad+1
     // apart along some axis: a gap of at least pad cells between the real edges).
@@ -756,10 +766,10 @@ struct PackGrid {
     }
 };
 
-// Every island placed at s cells per mesh unit, biggest first; false when one won't fit.
+// Every island placed at s cells per mesh unit, biggest first, on what `base` has free; false when one won't fit.
 static bool pack_try(const std::vector<std::vector<float>>& isl, const std::vector<uint32_t>& order,
-                     float s, int pad, PackGrid& g, std::vector<PackPlace>& at) {
-    g.reset(g.n);
+                     float s, int pad, const PackGrid& base, PackGrid& g, std::vector<PackPlace>& at) {
+    g = base;
     at.assign(isl.size(), PackPlace());
     PackShape sh[4];
     for (uint32_t i : order) {
@@ -777,9 +787,12 @@ static bool pack_try(const std::vector<std::vector<float>>& isl, const std::vect
 }
 
 // Packs the islands (each a list of triangles, 6 floats apiece, mesh units) into an
-// n-cell square with pad cells between them. Writes where each went; returns the scale
-// (cells per mesh unit), 0 when they can't be made to fit.
-static float pack_islands(const std::vector<std::vector<float>>& isl, int n, int pad, std::vector<PackPlace>& out) {
+// square with pad cells between them, round whatever's taken in it already (an empty list = a pinned
+// island: skipped). Writes where each went; returns the scale (cells per mesh unit), at most `most`,
+// 0 when they can't be made to fit at `least`.
+static float pack_islands(const std::vector<std::vector<float>>& isl, const PackGrid& base, int pad, float least, float most,
+                          std::vector<PackPlace>& out) {
+    const int n = base.n;
     double area = 0.0;
     std::vector<double> isl_area(isl.size(), 0.0);
     for (size_t i = 0; i < isl.size(); i++) {
@@ -788,24 +801,24 @@ static float pack_islands(const std::vector<std::vector<float>>& isl, int n, int
             isl_area[i] += 0.5 * std::fabs((double)(t[k + 2] - t[k]) * (t[k + 5] - t[k + 1]) - (double)(t[k + 4] - t[k]) * (t[k + 3] - t[k + 1]));
         area += isl_area[i];
     }
-    if (isl.empty()) return 0.0f;
-    std::vector<uint32_t> order(isl.size());
-    for (uint32_t i = 0; i < order.size(); i++) order[i] = i;
+    std::vector<uint32_t> order;
+    for (uint32_t i = 0; i < isl.size(); i++) if (!isl[i].empty()) order.push_back(i);
+    if (order.empty()) return 0.0f;
     std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return isl_area[a] > isl_area[b]; });
     PackGrid g;
-    g.n = n;
     std::vector<PackPlace> trial;
     // A first guess from the area, stepped until one scale fits and a bigger one doesn't,
     // then halved between them.
     float s = (float)std::sqrt(0.6 * n * n / std::max(area, 1e-12)), lo = 0.0f, hi = 0.0f;
+    s = std::max(least, std::min(most, s));
     for (int i = 0; i < 150 && (lo == 0.0f || hi == 0.0f); i++) {
-        if (pack_try(isl, order, s, pad, g, trial)) { lo = s; out = trial; s *= 1.1f; }
-        else { hi = s; s /= 1.1f; }
+        if (pack_try(isl, order, s, pad, base, g, trial)) { lo = s; out = trial; if (s >= most) break; s = std::min(most, s * 1.1f); }
+        else { hi = s; if (s <= least) break; s = std::max(least, s / 1.1f); }
     }
     if (lo == 0.0f) return 0.0f;
     for (int i = 0; i < 4 && hi > 0.0f; i++) {
         const float mid = std::sqrt(lo * hi);
-        if (pack_try(isl, order, mid, pad, g, trial)) { lo = mid; out = trial; }
+        if (pack_try(isl, order, mid, pad, base, g, trial)) { lo = mid; out = trial; }
         else hi = mid;
     }
     return lo;
@@ -992,13 +1005,19 @@ const char* uv_pack(const std::vector<UvPackPart>& parts, const UvSettings& s, d
     // centimetre gets the same pixels on every mesh in the square.
     std::vector<std::vector<float>> isl;
     std::vector<RetopoMesh> mesh;                    // per part, with its mouth
+    std::vector<UvLayout> was;                       // put back when it can't be done
+    for (const UvPackPart& p : parts) was.push_back(*p.L);
+    auto fail = [&](const char* why) { for (size_t p = 0; p < parts.size(); p++) *parts[p].L = std::move(was[p]); return why; };
     for (const UvPackPart& p : parts) { uv_mouth_sync(*p.rm, *p.L, true); mesh.push_back(uv_mesh(*p.rm, *p.L)); }
     std::vector<uint32_t> first(parts.size(), 0);   // per part: its first island in isl
     std::vector<float> k;                            // per island: layout units -> mesh units
+    double area_all = 0.0;                           // on the meshes, pinned ones too
+    float  pin_k = 0.0f;                             // the densest pinned island's k
+    uint32_t pins = 0;
     for (size_t p = 0; p < parts.size(); p++) {
         const RetopoMesh& rm = mesh[p];
         const UvLayout& L = *parts[p].L;
-        if (!L.fits(*parts[p].rm)) return "a layout doesn't fit its mesh: Unwrap it again";
+        if (!L.fits(*parts[p].rm)) return fail("a layout doesn't fit its mesh: Unwrap it again");
         first[p] = (uint32_t)isl.size();
         std::vector<double> a3(L.charts, 0.0), auv(L.charts, 0.0);
         for (uint32_t f = 0; f < rm.face_count(); f++) {
@@ -1015,12 +1034,16 @@ const char* uv_pack(const std::vector<UvPackPart>& parts, const UvSettings& s, d
             a3[c] += cr.length() * 0.5;
             auv[c] += std::fabs(a2) * 0.5;
         }
-        for (uint32_t c = 0; c < L.charts; c++)
+        for (uint32_t c = 0; c < L.charts; c++) {
             k.push_back(auv[c] > 1e-20 && a3[c] > 0.0 ? (float)std::sqrt(a3[c] / auv[c]) : 1.0f);
+            area_all += a3[c];
+            if (!L.pinned(c)) continue;
+            pin_k = pins++ ? std::min(pin_k, k.back()) : k.back();
+        }
         isl.resize(isl.size() + L.charts);
         for (uint32_t f = 0; f < rm.face_count(); f++) {
             const uint32_t c = L.face_chart[f];
-            if (c >= L.charts) continue;
+            if (c >= L.charts || L.pinned(c)) continue;
             const uint32_t o = rm.face_off[f], m = rm.face_size(f), i = first[p] + c;
             for (uint32_t j = 1; j + 1 < m; j++)
                 for (uint32_t q : {o, o + j, o + j + 1}) {
@@ -1029,16 +1052,53 @@ const char* uv_pack(const std::vector<UvPackPart>& parts, const UvSettings& s, d
                 }
         }
     }
-    if (isl.empty()) return "no islands to pack: Unwrap first";
+    if (isl.empty()) return fail("no islands to pack: Unwrap first");
     // The grid is at most 1024 cells a side, the padding rounded up to whole cells: 2 px a
     // cell up to 2K, so every 2 px step of the Padding packs apart (at 512 cells, 2 to 8 px
     // all came out as one cell at 4K); 4 px a cell at 4K, where 2 px is a hair anyway.
     const int res = std::max(1, s.resolution);
     const int n = std::min(std::min(1024, res), std::max(512, res / 2));
     const int pad = std::max(1, (int)std::ceil(s.padding * (float)n / res - 1e-4f));
-    std::vector<PackPlace> at;
-    const float sc = pack_islands(isl, n, pad, at);
-    if (sc <= 0.0f) return "the islands didn't fit one texture";
+    PackGrid base;
+    base.reset(n);
+    // The pinned ones first, where they are: taken cells to the rest. Two meshes' pins on one spot would
+    // bake over each other; one mesh's own may (halves laid over each other on purpose).
+    if (pins) {
+        std::vector<uint16_t> own((size_t)n * n, 0);
+        size_t cells = 0, both = 0;
+        for (size_t p = 0; p < parts.size(); p++) {
+            const RetopoMesh& rm = mesh[p];
+            const UvLayout& L = *parts[p].L;
+            for (uint32_t f = 0; f < rm.face_count(); f++) {
+                if (!L.pinned(L.face_chart[f])) continue;
+                const uint32_t o = rm.face_off[f], m = rm.face_size(f);
+                for (uint32_t j = 1; j + 1 < m; j++) {
+                    float px[3], py[3];
+                    int q = 0;
+                    for (uint32_t c : {o, o + j, o + j + 1}) { px[q] = L.uv[2 * c] * n; py[q++] = L.uv[2 * c + 1] * n; }
+                    pack_cells(px, py, 0, 0, n - 1, n - 1, [&](int x, int y) {
+                        const size_t i = (size_t)y * n + x;
+                        cells += !own[i];
+                        if (own[i] && own[i] != p + 1 && own[i] != 0xFFFF) { both++; own[i] = 0xFFFF; }
+                        else if (!own[i]) own[i] = (uint16_t)(p + 1);
+                        base.occ[i] = 1;
+                    });
+                }
+            }
+        }
+        if (both > 8 && both > cells / 200) return fail("Pinned islands of two meshes lie on each other: unpin one of them");
+        base.fix(0, 0, n);
+    }
+    // With pins, the rest get no bigger than the densest pinned island, or than an even pack of everything
+    // would make them: one small loose island mustn't grow to fill the square.
+    const float even = n / (float)std::sqrt(std::max(area_all, 1e-12));
+    const float most = pins ? std::max(even * std::sqrt(0.75f), n / std::max(pin_k, 1e-12f)) : 1e30f;
+    std::vector<PackPlace> at(isl.size());
+    float sc = 1.0f;
+    if (pins < isl.size()) {
+        sc = pack_islands(isl, base, pad, pins ? even * 0.1f : 0.0f, most, at);
+        if (sc <= 0.0f) return fail(pins ? "The pinned islands leave no room for the rest: unpin or shrink some" : "the islands didn't fit one texture");
+    }
 
     double all = 0.0;
     uint32_t turned = 0;
@@ -1053,7 +1113,7 @@ const char* uv_pack(const std::vector<UvPackPart>& parts, const UvSettings& s, d
             const uint32_t i = first[p] + c;
             const PackPlace& P = at[i];
             const uint32_t o = rm.face_off[f], m = rm.face_size(f);
-            for (uint32_t j = o; j < o + m; j++) {
+            if (!L.pinned(c)) for (uint32_t j = o; j < o + m; j++) {
                 float x, y;
                 pack_turn(P.q, L.uv[2 * j] * k[i], L.uv[2 * j + 1] * k[i], x, y);
                 L.uv[2 * j]     = ((x - P.mnx) * sc + pad + P.x) / n;
@@ -1075,7 +1135,158 @@ const char* uv_pack(const std::vector<UvPackPart>& parts, const UvSettings& s, d
         all += used;
     }
     ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::printf("[uv] pack: %zu islands from %zu mesh%s, %.0f%% of the square used, %.1f ms (BACKWARDS %u)\n",
-                isl.size(), parts.size(), parts.size() == 1 ? "" : "es", all * 100.0, ms, turned);
+    std::printf("[uv] pack: %zu islands (%u pinned) from %zu mesh%s, %.0f%% of the square used, %.1f ms (BACKWARDS %u)\n",
+                isl.size(), pins, parts.size(), parts.size() == 1 ? "" : "es", all * 100.0, ms, turned);
     return nullptr;
+}
+
+bool uv_overlap(const std::vector<UvPackPart>& parts) {
+    // Sampled at 256 x 256 points: islands packed together keep the padding apart, so a
+    // point inside two of them is an overlap.
+    const int N = 256;
+    static std::vector<int16_t> own;
+    own.assign((size_t)N * N, -1);
+    for (size_t i = 0; i < parts.size(); i++) {
+        const UvLayout& L = *parts[i].L;
+        const RetopoMesh rm = uv_mesh(*parts[i].rm, L);
+        for (uint32_t f = 0; f < std::min<uint32_t>(rm.face_count(), (uint32_t)L.face_chart.size()); f++) {
+            if (L.face_chart[f] >= L.charts) continue;
+            const uint32_t o = rm.face_off[f], m = rm.face_size(f);
+            for (uint32_t j = 1; j + 1 < m; j++) {
+                const uint32_t c[3] = {o, o + j, o + j + 1};
+                float x[3], y[3];
+                for (int k = 0; k < 3; k++) { x[k] = L.uv[2 * c[k]] * N - 0.5f; y[k] = L.uv[2 * c[k] + 1] * N - 0.5f; }
+                const float d = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+                if (std::fabs(d) < 1e-12f) continue;
+                const int x0 = std::max(0, (int)std::ceil(std::min({x[0], x[1], x[2]})));
+                const int x1 = std::min(N - 1, (int)std::floor(std::max({x[0], x[1], x[2]})));
+                const int y0 = std::max(0, (int)std::ceil(std::min({y[0], y[1], y[2]})));
+                const int y1 = std::min(N - 1, (int)std::floor(std::max({y[0], y[1], y[2]})));
+                for (int py = y0; py <= y1; py++)
+                    for (int px = x0; px <= x1; px++) {
+                        const float a = ((x[1] - px) * (y[2] - py) - (x[2] - px) * (y[1] - py)) / d;
+                        const float b = ((x[2] - px) * (y[0] - py) - (x[0] - px) * (y[2] - py)) / d;
+                        if (a < 0.0f || b < 0.0f || a + b > 1.0f) continue;
+                        int16_t& w = own[(size_t)py * N + px];
+                        if (w >= 0 && w != (int16_t)i) return true;
+                        w = (int16_t)i;
+                    }
+            }
+        }
+    }
+    return false;
+}
+
+// Per face of `was`: the same face of rm (~0u = gone), and which of its corners was's corner 0 is now.
+static void match_faces(const RetopoMesh& was, const RetopoMesh& rm, std::vector<uint32_t>& to, std::vector<uint32_t>& turn) {
+    const uint32_t nw = was.face_count(), nf = rm.face_count();
+    to.assign(nw, ~0u);
+    turn.assign(nw, 0);
+    if (uv_topology_key(was) == uv_topology_key(rm)) {
+        for (uint32_t f = 0; f < nw; f++) to[f] = f;
+        return;
+    }
+    // An edit renumbers vertices and faces, but leaves the ones it didn't touch to the last bit where they were.
+    auto less = [](const Vec3& a, const Vec3& b) { return a.x != b.x ? a.x < b.x : a.y != b.y ? a.y < b.y : a.z < b.z; };
+    auto same = [](const Vec3& a, const Vec3& b) { return a.x == b.x && a.y == b.y && a.z == b.z; };
+    auto start = [&](const RetopoMesh& m, uint32_t f) {   // the corner to read a face from, whatever its first is
+        uint32_t b = 0;
+        for (uint32_t j = 1; j < m.face_size(f); j++) if (less(m.v[m.face(f)[j]], m.v[m.face(f)[b]])) b = j;
+        return b;
+    };
+    auto hash = [&](const RetopoMesh& m, uint32_t f, uint32_t b) {
+        uint64_t h = 1469598103934665603ull;
+        for (uint32_t j = 0; j < m.face_size(f); j++) {
+            const Vec3& p = m.v[m.face(f)[(b + j) % m.face_size(f)]];
+            for (float x : {p.x, p.y, p.z}) h = (h ^ std::hash<float>()(x)) * 1099511628211ull;
+        }
+        return h;
+    };
+    std::unordered_multimap<uint64_t, uint32_t> at;
+    std::vector<uint32_t> first(nf);
+    for (uint32_t f = 0; f < nf; f++) at.emplace(hash(rm, f, first[f] = start(rm, f)), f);
+    for (uint32_t f = 0; f < nw; f++) {
+        const uint32_t b = start(was, f), k = was.face_size(f);
+        const auto r = at.equal_range(hash(was, f, b));
+        for (auto it = r.first; it != r.second; ++it) {
+            const uint32_t g = it->second;
+            if (rm.face_size(g) != k) continue;
+            bool eq = true;
+            for (uint32_t j = 0; eq && j < k; j++) eq = same(was.v[was.face(f)[(b + j) % k]], rm.v[rm.face(g)[(first[g] + j) % k]]);
+            if (!eq) continue;
+            to[f] = g;
+            turn[f] = (first[g] + k - b) % k;
+            break;
+        }
+    }
+}
+
+uint32_t uv_keep_pins(const RetopoMesh& was, const UvLayout& old, const RetopoMesh& rm, UvLayout& L) {
+    const uint32_t pins = old.pin_count();
+    if (!pins) return 0;
+    uint32_t kept = 0;
+    const uint32_t old_n = old.charts - (old.mouth_faces ? 1 : 0);   // the mouth's own, below
+    if (old.fits(was) && L.fits(rm) && old.key == uv_topology_key(was)) {
+        std::vector<uint32_t> to, turn, size(L.charts, 0);
+        match_faces(was, rm, to, turn);
+        for (uint32_t f = 0; f < rm.face_count(); f++) if (L.face_chart[f] < L.charts) size[L.face_chart[f]]++;
+        std::vector<uint32_t> goes(old_n, ~0u), n(old_n, 0);   // per old island: the new one with its faces, how many
+        std::vector<uint8_t> ok(old_n, 1);
+        for (uint32_t f = 0; f < was.face_count(); f++) {
+            const uint32_t c = old.face_chart[f];
+            if (c >= old_n || !old.pinned(c)) continue;
+            const uint32_t d = to[f] == ~0u ? ~0u : L.face_chart[to[f]];
+            if (d >= L.charts || (goes[c] != ~0u && goes[c] != d)) { ok[c] = 0; continue; }
+            goes[c] = d;
+            n[c]++;
+        }
+        // The old UVs, on the new corners.
+        std::vector<float> uv = L.uv;
+        for (uint32_t f = 0; f < was.face_count(); f++) {
+            const uint32_t c = old.face_chart[f], k = was.face_size(f);
+            if (c >= old_n || !old.pinned(c) || !ok[c] || to[f] == ~0u) continue;
+            for (uint32_t j = 0; j < k; j++) {
+                const uint32_t a = was.face_off[f] + j, b = rm.face_off[to[f]] + (j + turn[f]) % k;
+                uv[2 * b] = old.uv[2 * a]; uv[2 * b + 1] = old.uv[2 * a + 1];
+            }
+        }
+        // A seam that ends inside an island cuts it open without splitting it: an edge that was
+        // open and isn't now (or the other way) is a seam changed.
+        std::vector<uint8_t> moved(L.charts, 0);
+        std::map<std::pair<uint32_t, uint32_t>, std::pair<uint32_t, uint32_t>> side;   // edge -> its corners in the first face
+        auto open = [](const std::vector<float>& q, uint32_t a, uint32_t b) { return q[2 * a] != q[2 * b] || q[2 * a + 1] != q[2 * b + 1]; };
+        for (uint32_t f = 0; f < rm.face_count(); f++) {
+            const uint32_t k = rm.face_size(f), o = rm.face_off[f];
+            if (L.face_chart[f] >= L.charts) continue;
+            for (uint32_t j = 0; j < k; j++) {
+                uint32_t a = o + j, b = o + (j + 1) % k;
+                if (rm.faces[a] > rm.faces[b]) std::swap(a, b);
+                const auto it = side.find({rm.faces[a], rm.faces[b]});
+                if (it == side.end()) { side[{rm.faces[a], rm.faces[b]}] = {a, b}; continue; }
+                const uint32_t c = it->second.first, d = it->second.second;
+                const uint32_t g = (uint32_t)(std::upper_bound(rm.face_off.begin(), rm.face_off.end(), c) - rm.face_off.begin()) - 1;
+                if (L.face_chart[g] != L.face_chart[f]) continue;   // a border either way
+                if ((open(L.uv, a, c) || open(L.uv, b, d)) != (open(uv, a, c) || open(uv, b, d))) moved[L.face_chart[f]] = 1;
+            }
+        }
+        for (uint32_t c = 0; c < old_n; c++) {
+            const uint32_t d = goes[c];
+            if (!old.pinned(c) || !ok[c] || d == ~0u || n[c] != size[d] || moved[d]) continue;
+            for (uint32_t f = 0; f < rm.face_count(); f++)
+                if (L.face_chart[f] == d) std::copy(&uv[2 * rm.face_off[f]], &uv[0] + 2 * rm.face_off[f + 1], &L.uv[2 * rm.face_off[f]]);
+            L.pins.resize(L.charts, 0);
+            L.pins[d] = 1;
+            if (c < old.names.size()) { L.names.resize(L.charts); L.names[d] = old.names[c]; }
+            kept++;
+        }
+    }
+    // The mouth's island is its sheet, wherever that lies: it only goes when the mouth does.
+    float m[6];
+    if (old.mouth_faces && old.pinned(old.charts - 1) && uv_mouth_place(old, m) && uv_mouth_put(rm, L, m)) {
+        L.pins.resize(L.charts, 0);
+        L.pins.back() = 1;
+        if (old.names.size() == old.charts) L.names.back() = old.names.back();
+        kept++;
+    }
+    return pins - kept;
 }

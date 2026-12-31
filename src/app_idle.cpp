@@ -648,6 +648,15 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
             }
         }
     }
+    // UV mode's Atlas: the meshes in it are what's selected. An active mesh that isn't one of them hands over.
+    if (!input.uv_show.empty()) {
+        const std::vector<uint32_t> want = std::move(input.uv_show), had = scene.selected_ids();
+        input.uv_show.clear();
+        for (uint32_t id : had) if (std::find(want.begin(), want.end(), id) == want.end()) scene.toggle_selected(id);
+        for (uint32_t id : want) if (std::find(had.begin(), had.end(), id) == had.end()) scene.toggle_selected(id);
+        if (std::find(want.begin(), want.end(), scene.active_mesh_id()) == want.end()) input.uv_focus = want[0];
+        screen_buffers_dirty = true;
+    }
     // UV mode's panel picked an island on another mesh it shows: that mesh becomes the
     // active one (its undo, its bake), the others stay in the view.
     if (input.uv_focus) {

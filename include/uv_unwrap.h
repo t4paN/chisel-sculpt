@@ -43,7 +43,8 @@ const char* uv_unwrap(const RetopoMesh& rm, const UvSettings& s, UvLayout& out, 
 
 // Several layouts packed into one square together (an atlas: one texture for every mesh
 // in it), or one layout re-packed as it is. Each island keeps its shape and is scaled to
-// its size on its mesh, so texel density matches across them all. A mouth made since the
+// its size on its mesh, so texel density matches across them all. Pinned islands (UvLayout::pins)
+// stay exactly as they are, on any of the meshes, and the rest go round them. A mouth made since the
 // unwrap gets its island here. Rewrites each layout's
 // uv and used. nullptr on success, else why not (the layouts are left as they were).
 struct UvPackPart { const RetopoMesh* rm; UvLayout* L; };
@@ -51,3 +52,9 @@ struct UvPackPart { const RetopoMesh* rm; UvLayout* L; };
 // appended to out: concave n-gons (the eraser's merges) come out right where a fan folds.
 void retopo_face_triangles(const RetopoMesh& rm, uint32_t f, std::vector<uint32_t>& out);
 const char* uv_pack(const std::vector<UvPackPart>& parts, const UvSettings& s, double& ms);
+// Do any two of these layouts cover the same spot? (Islands of one mesh over each other don't count.)
+bool uv_overlap(const std::vector<UvPackPart>& parts);
+// After an unwrap (into L, not packed yet): old's pinned islands that came out with the same faces and the
+// same seams get their old UVs, name and pin back. `was` = the mesh old was made for: rm itself, or
+// rm before its faces changed (faces are then matched by where their corners are). Returns how many pins were lost.
+uint32_t uv_keep_pins(const RetopoMesh& was, const UvLayout& old, const RetopoMesh& rm, UvLayout& L);

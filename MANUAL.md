@@ -585,6 +585,11 @@ edges rather than crunched round the rim; a plain cut that doesn't enclose anyth
 to open. **Re-pack** packs them again as they are. The **Padding** slider sets the gap
 between islands, in pixels at the bake size.
 
+**Pinning.** Right-click an island in the square, or click the pin on its row, to pin it (in
+the big view, **P** pins every picked one). A pinned island keeps its place, turn and size: Re-pack puts the others
+round it, and so does Unwrap, unless that island's own seams or faces changed. Pins can still be
+moved by hand, and they're saved with the project.
+
 **The panel.** The layout shows in a square; double-click it for a big centred view
 (scroll zooms, middle-drag pans, Esc or a click outside flies it back). In the big view,
 drag moves islands, Ctrl+click picks several, **Q / E** turn them (Shift: exact quarter
@@ -592,8 +597,11 @@ turns) and right-drag scales them; each move is one Ctrl+Z. Below the square the
 are listed: click one to show its layout, the arrow folds out its islands (hover one
 to light it on the model, click for its share of the square and texel density).
 
-**Several meshes, one texture (atlas).** Ctrl+click more meshes in the panel's list: the
-square shows them all, and Unwrap, Re-pack and Bake take them together into one texture,
+**Several meshes, one texture (atlas).** **Atlas**, under Bake, packs every visible mesh that
+has UVs into one square, and the button beside it then bakes them all onto one texture, one after
+another, each from its own sculpt only. Meshes that already share the square stay as they lie. For
+just some of them, Ctrl+click meshes in the panel's list: the
+square shows them all, and Unwrap, Re-pack and Bake take them together,
 each island at its real size so detail is even across them. Each mesh has its own colour
 in the square and on the model; with Viewfinder corners on, each also gets brackets.
 

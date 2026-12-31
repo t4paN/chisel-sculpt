@@ -2,6 +2,12 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-31 — UV: Atlas button, pinned islands
+- Atlas, under Bake, packs every visible mesh that has UVs into one square, and the button beside it bakes them all onto one texture. They go one after another, each from its own sculpt only. Before, it took Ctrl+clicking the meshes together first. Meshes without UVs are left out and named; meshes that already share the square stay as they lie.
+- Right-click pins an island (or the pin on its row, or P in the big view). Re-pack and Atlas leave it where it is, at its size, and pack the rest round it. So does Unwrap, unless that island's own seams or faces changed. Pins are saved in a part of the project file that older versions skip.
+- With pins, the loose islands get no bigger than the densest pinned one or an even pack would make them, so a single small one doesn't grow to fill the square.
+- An Unwrap or Re-pack that can't be done now leaves the layout as it was; a failed Unwrap used to clear it.
+
 ## 2026-12-31 — Replays: straight to a sped-up video
 - `CHISEL_REPLAY_VIDEO_SPEED=<n>` makes a replay's video n times faster and finished in one go: 60 fps, with black bars up to 1920x1080. Before, the whole session was filmed at normal speed and a second ffmpeg pass threw most of the frames away. Now only the frames the video shows are read back, so the replay is quicker too.
 - Without it, videos come out as before: normal speed, 30 fps.
