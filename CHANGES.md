@@ -2,6 +2,9 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2027-01-01 — Meshes dock: open and hidden eyes are easy to tell apart
+- Open eyes are white, bolder and a touch bigger; hidden ones are thin and faded. Both used to be nearly the same grey.
+
 ## 2027-01-01 — Symmetrize copies the sculpt too, and can bake
 - Retopo's Symmetrize only ever rebuilt the low-poly. On a mesh that is a separate left and right (arms, eyes), it now copies the whole kept limb over: sculpt, subdivision levels, paint, mask and low-poly. "The sculpt too" in its menu turns that off.
 - The pair is set back round the middle. A pair that had slid off it no longer counted as one in Object mode, and its halves stopped moving as mirror images.

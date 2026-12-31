@@ -556,6 +556,7 @@ struct BtnOpts {
     TipSide side = TipSide::Below;
     float icon_px = 20.0f;
     ImU32 icol = 0;             // the icon's colour instead of the skin's (0 = the skin's)
+    float stroke = 1.75f;       // the icon's line weight, in its 24-unit grid (the set's own)
     float swirl = -1.0f;        // the Paint mode button: how far its droplet's colours have turned
 };
 
@@ -655,7 +656,7 @@ bool icon_button(const char* id, Icon icon, float size, const BtnOpts& o) {
     if (o.icol && !o.on) icol = o.icol;
     if (!o.enabled) icol = with_alpha(icol, 0.35f);
     if (o.swirl >= 0.0f) draw_droplet_swirl(dl, ImVec2(c.x + wiggle, c.y), ipx * s * icon_k, o.swirl, o.on);
-    else                 draw_icon(dl, icon, ImVec2(c.x + wiggle, c.y), ipx * s * icon_k, icol);
+    else                 draw_icon(dl, icon, ImVec2(c.x + wiggle, c.y), ipx * s * icon_k, icol, o.stroke);
     if (o.corner) {
         ImVec2 ks = text_size(UiFont::MonoMedium, 11.0f * g_k, o.corner);
         text_at(dl, UiFont::MonoMedium, 11.0f * g_k, ImVec2(b.x - 4.0f * g_k - ks.x, b.y - 3.0f * g_k - ks.y),
@@ -5186,12 +5187,21 @@ void draw_mesh_layers_dock(InputState& input, MeshLayerRow* rows, int n, int win
                                 ImGui::ColorConvertFloat4ToU32(c));
         } else {
             o.tip = *r.visible ? "Hide it" : "Show it";
-            o.icol = *r.visible ? 0 : kMuted;
+            // Open and crossed-out are nearly the same drawing at this size, so brightness and
+            // weight tell them apart: open is bold and white, hidden thin and faded.
+            const BtnOpts plain = o;
+            if (*r.visible) {
+                if (!g_dos && !g_y2k) o.icol = IM_COL32_WHITE;
+                o.stroke = 2.5f;
+                o.icon_px = 20.0f;
+            } else {
+                o.icol = g_dos ? kDim : with_alpha(kMuted, 0.5f);
+            }
             if (icon_button("vis", *r.visible ? Icon::ViewPaintShow : Icon::ViewPaintHide, bh, o)) {
                 *r.visible = !*r.visible;
                 input.mesh_layers_changed = true;
             }
-            o.icol = 0;
+            o = plain;
         }
         ImGui::SameLine(0.0f, 4.0f);
         ImGui::SetCursorPosY(ly);
