@@ -2,6 +2,13 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2027-01-01 — Symmetrize copies the sculpt too, and can bake
+- Retopo's Symmetrize only ever rebuilt the low-poly. On a mesh that is a separate left and right (arms, eyes), it now copies the whole kept limb over: sculpt, subdivision levels, paint, mask and low-poly. "The sculpt too" in its menu turns that off.
+- The pair is set back round the middle. A pair that had slid off it no longer counted as one in Object mode, and its halves stopped moving as mirror images.
+- An up-to-date UV layout comes along: the kept islands as they were, pins and names too, each with a turned-over copy, packed again.
+- One Ctrl+Z in Retopo takes back sculpt and low-poly together, but never sculpting done since. The sculpt's own undo history starts over, as after a remesh.
+- "Then bake", for any mesh: on to UV mode, lay out, bake. A mesh that shares an atlas goes back into it. UVs that fold over themselves stop it before the bake.
+
 ## 2026-12-31 — A made mouth comes with a throat, a roof and a tongue
 - Mouth middle also puts in a ready-made mouth, colour and bumps: a dark throat, waves on the roof, a creased tongue, sized to the lips. It goes into the same pictures the Paint tools use, so it bakes, saves and undoes like painting, and can be painted over. The bumps only become normals in the bake; the mesh doesn't move.
 - One that's been painted on is kept when the middle is taken off or made again; an untouched one is drawn again to fit. Mouths in older files stay as they were.

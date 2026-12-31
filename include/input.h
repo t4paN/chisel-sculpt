@@ -948,6 +948,12 @@ struct InputState {
     bool retopo_fill_requested = false;    // H / the dock's Fill: quads over holes
     bool retopo_dissolve_requested = false;  // Del in mode 0: dissolve the picked edges
     int  retopo_symmetrize_request = 0;      // the panel's Symmetrize: +1 keep +X, -1 keep -X
+    bool retopo_sym_open = false;            // its menu is up (set every frame it's drawn)...
+    bool retopo_sym_twins = false;           // ...and the sculpt is a separate left and right (twins.h)
+    bool retopo_sym_sculpt = true;           // then: copy the sculpt over too, not just the low-poly
+    bool retopo_sym_bake = false;            // go on to UV mode, lay out and bake
+    int  retopo_twins_request = 0;           // retopo_frame hands such a pair on to app_twins_frame: +1 / -1
+    int  retopo_sym_then = 0;                // the bake after a Symmetrize: 1 = lay out, 2 = bake
     bool retopo_build_quiet = false;   // a slider asked: rebuild without the toast
     bool retopo_menu_request = false;  // a right-click on the quads: the bar opens their menu
     bool retopo_wand_request = false;  // the wand opened a hole's options: the bar shows them

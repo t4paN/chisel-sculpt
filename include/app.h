@@ -99,6 +99,9 @@ void app_quad_dyntopo_after_smooth(App& a);   // a Smooth stroke: no re-lay, the
 // The active mesh's topology changed under an undo / redo of such an entry (or the pass
 // itself): mirror map, GPU buffers, residency, pick buffers.
 void app_topology_changed(App& a);
+// Retopo's Symmetrize where it reaches the sculpt (twins.h): copies one half over, puts a sculpt back
+// that a retopo undo or redo asks for, and goes on to the bake when that was ticked. Each frame, after retopo_frame.
+void app_twins_frame(App& a);
 
 // app_ops.cpp: the frame's one-shot user operations, each called where it ran in main.
 void app_ops_paint_clicks(App& app, int win_w, int win_h);   // C colour picker, fill bucket

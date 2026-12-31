@@ -219,6 +219,9 @@ public:
     // Paste from the Meshes dock: `rec` (an entity_record_lean copy) becomes a new mesh
     // with a fresh id, active and selected; Ctrl+Z takes it out again. Syncs. Returns its id.
     uint32_t add_entity(EntityRecord&& rec);
+    // Give the active mesh this record's sculpt (consumes it): surface, levels and paint. Its id,
+    // name and retopo stay, its stroke history goes. Caller refreshes the mirror map and syncs.
+    void replace_active_sculpt(EntityRecord& rec);
 
     // ---- INSERT preview lifecycle ----
     uint32_t add_preview(const Mesh& src, uint32_t subdiv_level);

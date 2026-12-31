@@ -5513,7 +5513,7 @@ void draw_retopo_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int n
     ImGui::SetCursorPosX(x0 + w - bh);
     o.on = false; o.tip = "Undo"; o.key = input.key_label(KeyAction::UNDO);
     o.enabled = !st.undo_stack.empty();
-    if (icon_button("rUndo", Icon::CmdUndo, bh, o)) st.undo();
+    if (icon_button("rUndo", Icon::CmdUndo, bh, o)) st.undo();   // a sculpt it brings back: app_twins_frame
     o.key = nullptr; o.enabled = true;
 
     const float export_y = ImGui::GetCursorPosY();   // the Export button's top, drawn below
@@ -5523,13 +5523,13 @@ void draw_retopo_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int n
 
     // Symmetrize asks which half is the base first: the button can't know which one the
     // user got right.
-    if (chip("Symmetrize", false, bh, st.built)) {
+    if (chip("Symmetrize", false, bh)) {
         ImGui::SetNextWindowPos(ImVec2(ImGui::GetItemRectMin().x, ImGui::GetItemRectMax().y + 4.0f));
         ImGui::OpenPopup("##retopoSym");
     }
     if (ImGui::IsItemHovered())
         tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Left,
-                st.built ? "Keep one half, rebuild the other as its mirror image" : "Build first", nullptr);
+                "Keep one half, rebuild the other as its mirror image. A separate left and right (arms, eyes) can take the sculpt along", nullptr);
     if (!st.result.mouth.empty()) {   // beside Symmetrize while it clears the Export button, else a row of its own
         ImGui::SameLine(0.0f, 4.0f);
         if (ImGui::GetCursorPosX() + text_size(UiFont::Sans, 13.0f, "Mouth tint").x + 24.0f > x0 + w - kExportBtn * g_k - 4.0f)
@@ -5544,11 +5544,24 @@ void draw_retopo_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int n
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 6.0f));
     if (ImGui::BeginPopup("##retopoSym", ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings)) {
         window_panel(12.0f);
+        input.retopo_sym_open = true;   // app_twins_frame says whether the sculpt is a pair
+        const bool twins = input.retopo_sym_twins && input.retopo_sym_sculpt, can = st.built || twins;
+        if (input.retopo_sym_twins) {
+            if (chip("The sculpt too", input.retopo_sym_sculpt, bh)) input.retopo_sym_sculpt = !input.retopo_sym_sculpt;
+            if (ImGui::IsItemHovered())
+                tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Left,
+                        "Copy the whole limb over: sculpt, paint and low-poly, and set the pair back round the middle", nullptr);
+            ImGui::SameLine(0.0f, 6.0f);
+        }
+        if (chip("Then bake", input.retopo_sym_bake && st.built, bh, st.built)) input.retopo_sym_bake = !input.retopo_sym_bake;
+        if (ImGui::IsItemHovered())
+            tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Left,
+                    st.built ? "Go on to UV mode, lay the UVs out and bake both halves" : "Build a low-poly first", nullptr);
         label_item(UiFont::SansSemibold, 13.0f, kText, "Keep which half?", 0.0f, 20.0f);
-        if (chip("+X  (right)", false, bh)) { input.retopo_symmetrize_request = 1; ImGui::CloseCurrentPopup(); }
+        if (chip("+X  (right)", false, bh, can)) { input.retopo_symmetrize_request = 1; ImGui::CloseCurrentPopup(); }
         ImGui::SameLine(0.0f, 6.0f);
-        if (chip("-X  (left)", false, bh)) { input.retopo_symmetrize_request = -1; ImGui::CloseCurrentPopup(); }
-        label_item(UiFont::Sans, 12.0f, kMuted, "Seen from the front \xC2\xB7 the other half is replaced", 0.0f, 18.0f);
+        if (chip("-X  (left)", false, bh, can)) { input.retopo_symmetrize_request = -1; ImGui::CloseCurrentPopup(); }
+        label_item(UiFont::Sans, 12.0f, kMuted, can ? "Seen from the front \xC2\xB7 the other half is replaced" : "Build a low-poly first", 0.0f, 18.0f);
         if (ImGui::IsKeyPressed(ImGuiKey_Escape)) ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }

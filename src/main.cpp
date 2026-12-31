@@ -2237,6 +2237,7 @@ int main(int argc, char* argv[]) {
         RetopoState& retopo = scene.active_entity().retopo;
         retopo_frame(retopo, input, scene, *mesh, renderer, camera, tablet, win_w, win_h,
                      screen_buffers_dirty, imgui_wants_mouse);
+        app_twins_frame(app);
         if (input.retopo_export_requested) {
             input.retopo_export_requested = false;
             input.export_kind = InputState::ExportKind::UV_ASSETS;

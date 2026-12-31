@@ -553,6 +553,13 @@ quad gets a twin, and points dropped near the middle snap onto it.
 of the first. Grab and Smooth never carry a vertex across the middle: it stops on it.
 The dock's **Symmetrize** keeps one half and rebuilds the other from it.
 
+On a mesh that is a separate left and right (arms, eyes, horns), its menu has **The sculpt too**, on
+by default: the whole kept limb is copied over, sculpt, paint, levels and low-poly, with its UV islands,
+and the pair is set back round the middle, so Object mode moves the two as mirror images again. It works
+without a low-poly too. Ctrl+Z in Retopo takes it back, unless you've sculpted on it since: then only the
+low-poly steps back. The sculpt's own undo starts over. **Then bake** goes on to UV mode, lays the UVs
+out and bakes; if they fold over themselves it stops there, since that wants seams first.
+
 The cage is saved in the `.chisel` project. **Export** (the dock) opens the same window as
 UV mode's big export button: **GLB**, **OBJ** or **STL**, quads as quads in an OBJ, with UVs
 once it's unwrapped and any baked maps ticked. The toolbar's Export

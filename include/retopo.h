@@ -217,6 +217,8 @@ struct UvLayout {
 // thousand vertices), so a whole copy per step costs ~100 KB and can't drift the way a
 // diff can. Eyes and selection aren't history: undo leaves them as they are. The picked
 // loop is: after an extrude or a line gone wrong, undo hands it back to try again.
+struct SculptHold;   // twins.h
+
 struct RetopoSnapshot {
     std::vector<RetopoStroke> strokes;
     RetopoMesh result;
@@ -226,6 +228,9 @@ struct RetopoSnapshot {
     // History steps carry it too: islands moved, turned, scaled or re-packed by hand are
     // edits, and an undo of a mesh edit brings back the layout that went with that mesh.
     UvLayout uv;
+    // History only: this step replaced the sculpt too (Symmetrize on twins), and this is the one it
+    // took. Not in bytes(): push_capped keeps two at most instead.
+    std::shared_ptr<SculptHold> sculpt;
     size_t bytes() const;
 };
 
@@ -404,6 +409,10 @@ struct RetopoState {
     // alone could tear its neighbour. checkpoint() before any change; `tag` != 0 folds
     // repeats of the same change into one step (a slider drag) until the tag is reset.
     std::vector<RetopoSnapshot> undo_stack, redo_stack;
+    // An undo or redo that crossed a step with a sculpt in it: the app puts it back
+    // (app_twins_frame) and leaves the one it took out in the step on the other stack.
+    std::shared_ptr<SculptHold> sculpt_due;
+    bool sculpt_due_undo = false;
     int last_tag = 0;
     void checkpoint(int tag = 0);
     // Grab and Smooth: the press takes the step, the release keeps it only if the
@@ -753,6 +762,12 @@ const char* retopo_wand_open_edge_vertex(RetopoState& st, const Camera& cam, int
 // far side go, the rest freeze. One undo step. nullptr when done (`faces` = the count
 // now), else why not (nothing changed).
 const char* retopo_symmetrize(RetopoState& st, const Mesh& m, int keep, int& faces);
+// The low-poly's part of Symmetrize on twins (twins.h), after `m` had one half copied over: it slides
+// along (`shift` on x) and is symmetrized, and an up-to-date UV layout comes with it, each kept island
+// with a reflected copy (not packed yet: `laid` = there is one to pack). Always one undo step, which
+// carries `was`, the sculpt before. faces = 0: there was nothing to symmetrize.
+void retopo_symmetrize_twins(RetopoState& st, const Mesh& m, int keep, float shift,
+                             std::shared_ptr<SculptHold> was, int& faces, bool& laid);
 
 // A saved project's retopo (strokes + result as saved) becomes the session's: history,
 // picks and tools start fresh, edges / outlines / holes are worked out again from the

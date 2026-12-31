@@ -30,6 +30,8 @@
 #include "retopo.h"
 #include "brush_alpha.h"
 #include "scene_snapshot.h"
+#include "twins.h"
+#include "uv_unwrap.h"
 #include "object_xform.h"
 #include "quad_dyntopo.h"
 #include "tri_dyntopo.h"
@@ -4294,6 +4296,143 @@ void app_topology_changed(App& a) {
     a.screen_buffers_dirty = true;
     a.brush_stroke.vertex_count = 0;
     a.brush_stroke.phase = StrokePhase::NONE;
+}
+
+// ---- Symmetrize on twins ----------------------------------------------------------------------------------------
+
+// The active sculpt as a record a history step can hold (scene_snapshot.h's lean copy, without the low).
+static std::shared_ptr<SculptHold> hold_active_sculpt(App& a) {
+    a.scene.materialize_active_cpu();
+    MeshEntity& e = a.scene.active_entity();
+    if (e.multires.locked) {
+        multires_sync_paint(e.multires, e.mesh);   // the lean copy keeps the planes, not the surface
+        multires_adopt_quads(e.multires, e.mesh);
+    }
+    auto h = std::make_shared<SculptHold>();
+    h->rec = entity_record_lean(e);
+    h->rec.retopo = RetopoSnapshot{};
+    return h;
+}
+
+static void put_active_sculpt(App& a, EntityRecord& rec) {
+    auto& scene = a.scene;
+    scene.replace_active_sculpt(rec);
+    scene.set_mirror_topology(false);   // pairs by position, as after a remesh
+    scene.refresh_mirror_map();
+    scene.sync();
+    a.mesh     = &scene.active_mesh();
+    a.multires = &scene.active_multires();
+    app_refresh_active_gpu_residency(a);
+    a.mesh->compute_bounding_sphere(a.mesh_center, a.mesh_radius);
+    a.brush_stroke.vertex_count = 0;
+    a.brush_stroke.phase = StrokePhase::NONE;
+    a.screen_buffers_dirty = true;
+}
+
+void app_twins_frame(App& a) {
+    auto& input = a.input;
+    auto& scene = a.scene;
+    MeshEntity& ent = scene.active_entity();
+    RetopoState& rt = ent.retopo;
+    auto say = [&](float secs, const char* text) {
+        std::snprintf(input.notification, sizeof input.notification, "%s", text);
+        input.notification_timer = secs;
+        input.wake_requested = true;
+    };
+
+    // Asked once, as the menu opens: it walks the whole mesh.
+    static bool was_open = false;
+    if (input.retopo_sym_open && !was_open) {
+        scene.materialize_active_cpu();
+        TwinSides t;
+        input.retopo_sym_twins = twin_sides(ent.mesh, t);
+        input.wake_requested = true;
+    }
+    was_open = input.retopo_sym_open;
+    input.retopo_sym_open = false;
+
+    // A retopo undo or redo crossed a Symmetrize that replaced the sculpt: swap them. Not when the sculpt was
+    // worked on since: a retopo Ctrl+Z must never take sculpting with it.
+    if (rt.sculpt_due) {
+        std::shared_ptr<SculptHold> back = std::move(rt.sculpt_due);
+        rt.sculpt_due.reset();
+        if (ent.undo.can_undo() || ent.mesh.topo_version != back->topo || input.qdt_busy || input.remesh_in_progress) {
+            say(5.0f, "Low-poly stepped back. The sculpt was worked on since the Symmetrize, so it stays as it is");
+        } else {
+            std::shared_ptr<SculptHold> now = hold_active_sculpt(a);
+            put_active_sculpt(a, back->rec);
+            now->topo = a.mesh->topo_version;
+            auto& other = rt.sculpt_due_undo ? rt.redo_stack : rt.undo_stack;
+            if (!other.empty()) other.back().sculpt = std::move(now);
+            say(2.5f, rt.sculpt_due_undo ? "Took back the Symmetrize, sculpt and low-poly" : "Symmetrized again, sculpt and low-poly");
+        }
+    }
+
+    if (input.retopo_twins_request) {
+        const int keep = input.retopo_twins_request;
+        input.retopo_twins_request = 0;
+        if (input.qdt_busy || input.remesh_in_progress) { say(2.5f, "Wait for the remesh to finish"); return; }
+        const auto t0 = std::chrono::steady_clock::now();
+        std::shared_ptr<SculptHold> was = hold_active_sculpt(a);
+        TwinSides t;
+        EntityRecord next = was->rec;
+        if (!twin_sides(ent.mesh, t) || !twins_from_side(next, t, keep)) {
+            say(4.0f, "This sculpt isn't a separate left and right any more: nothing changed");
+            return;
+        }
+        put_active_sculpt(a, next);
+        was->topo = a.mesh->topo_version;
+        int faces = 0;
+        bool laid = false;
+        retopo_symmetrize_twins(rt, *a.mesh, keep, -t.middle, std::move(was), faces, laid);
+        if (laid) {   // the new islands need a place
+            UvSettings us;
+            us.padding = input.uv_padding;
+            us.resolution = rt.bake.settings.resolution;
+            us.pack = false;
+            double ms = 0.0;
+            UvLayout L = rt.uv;
+            if (!uv_pack({UvPackPart{&rt.result, &L}}, us, ms)) rt.uv = std::move(L);
+            rt.uv_sel = rt.uv_hover = ~0u;
+        }
+        char text[160];
+        if (faces) std::snprintf(text, sizeof text, "Copied the %s side over: the sculpt and %d low-poly faces%s - Ctrl+Z takes it back",
+                                 keep > 0 ? "+X" : "-X", faces, laid ? ", UVs too" : "");
+        else std::snprintf(text, sizeof text, "Copied the %s side of the sculpt over - Ctrl+Z takes it back", keep > 0 ? "+X" : "-X");
+        say(4.0f, text);
+        std::printf("[twins] kept %s, slid %.4f to the middle: %u v, %d low faces%s, %.0f ms\n", keep > 0 ? "+X" : "-X", -t.middle,
+                    a.mesh->vertex_count(), faces, laid ? ", UVs carried" : "",
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        if (faces && input.retopo_sym_bake) input.retopo_sym_then = 1;
+    }
+
+    // ...and bake: the layout (as it is, or made now), then the bake itself once that's in. A mesh that shares a
+    // bake with others goes back into their atlas.
+    if (input.interaction_mode != InputState::InteractionMode::RETOPO) input.retopo_sym_then = 0;
+    if (input.retopo_sym_then == 1) {
+        input.retopo_sym_then = 2;
+        input.enter_uv_mode();
+        const bool laid = !rt.uv.empty() && rt.uv.fits(rt.result) && rt.uv.key == uv_topology_key(rt.result);
+        const bool shared = rt.bake.result && rt.bake.result->parts.size() > 1;
+        if (!laid) { input.uv_unwrap_requested = true; if (shared) input.retopo_sym_then = 3; }
+        else if (shared) input.uv_atlas_requested = true;
+        input.wake_requested = true;
+    } else if (input.retopo_sym_then == 3) {   // unwrapped: now back into the atlas
+        input.retopo_sym_then = 2;
+        input.uv_atlas_requested = true;
+        input.wake_requested = true;
+    } else if (input.retopo_sym_then == 2) {
+        // Atlas shows its meshes next frame (InputState::uv_show); the bake takes the ones shown.
+        if (!input.uv_atlas_requested && !input.uv_unwrap_requested && input.uv_show.empty()) {
+            input.retopo_sym_then = 0;
+            // Folded UVs bake into a mess: that wants seams first.
+            uint32_t folded = 0;
+            for (uint8_t c : rt.uv.needs_cut) folded += c;
+            if (folded) say(6.0f, "Symmetrized, not baked: the UVs fold over themselves. Mark seams and press C to cut them, then Bake");
+            else input.uv_bake_requested = true;
+        }
+        input.wake_requested = true;
+    }
 }
 
 bool app_quad_dyntopo_ask_collapse(App& a) {

@@ -1335,13 +1335,17 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
     if (input.retopo_symmetrize_request) {
         const int keep = input.retopo_symmetrize_request;
         input.retopo_symmetrize_request = 0;
-        if (retopo.built) scene.materialize_active_cpu();   // seam cuts snap onto mesh.pos
+        const bool twins = input.retopo_sym_twins && input.retopo_sym_sculpt;
+        if (twins) input.retopo_twins_request = keep;   // the sculpt too: app_twins_frame
+        else if (retopo.built) scene.materialize_active_cpu();   // seam cuts snap onto mesh.pos
         int faces = 0;
-        const char* why = retopo_symmetrize(retopo, mesh, keep, faces);
-        if (why) std::snprintf(input.notification, sizeof(input.notification), "%s", why);
+        const char* why = twins ? nullptr : retopo_symmetrize(retopo, mesh, keep, faces);
+        if (twins) {}
+        else if (why) std::snprintf(input.notification, sizeof(input.notification), "%s", why);
         else     std::snprintf(input.notification, sizeof(input.notification),
                                "Symmetrized from %s: %d faces - Ctrl+Z takes it back",
                                keep > 0 ? "+X" : "-X", faces);
+        if (!why && !twins && input.retopo_sym_bake) input.retopo_sym_then = 1;
         input.notification_timer = 2.5f;
     }
     if (input.retopo_copy_request) {

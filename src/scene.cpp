@@ -940,6 +940,21 @@ std::unique_ptr<MeshEntity> Scene::build_entity_(EntityRecord& rec, RetopoState*
 
 // Paste: the record (a copy taken earlier) joins the scene as a new mesh under a fresh
 // id, active and alone in the selection. One mesh op, so Ctrl+Z takes it back out.
+void Scene::replace_active_sculpt(EntityRecord& rec) {
+    MeshEntity* e = active_entity_();
+    if (!e) return;
+    std::unique_ptr<MeshEntity> up = build_entity_(rec, nullptr);
+    const uint32_t topo = e->mesh.topo_version + 1;   // caches keyed on it must see a new mesh
+    e->mesh = std::move(up->mesh);
+    e->mesh.topo_version = e->mesh.mirror_topo_version = topo;
+    e->mesh.invalidate_mirror_symmetry();
+    e->multires = std::move(up->multires);
+    e->multires_gpu.cleanup();
+    e->topo_edit = TopoEdit{};
+    e->undo.clear(&compute_);
+    mark_edited();
+}
+
 uint32_t Scene::add_entity(EntityRecord&& rec) {
     rec.id = next_id_++;
     rec.keep_live_retopo = false;

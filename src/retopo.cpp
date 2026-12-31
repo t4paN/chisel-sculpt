@@ -1,5 +1,6 @@
 #include "retopo.h"
 #include "uv_unwrap.h"
+#include "twins.h"
 #include <map>
 #include <algorithm>
 #include <iterator>
@@ -135,6 +136,9 @@ void push_capped(std::vector<RetopoSnapshot>& stack, RetopoSnapshot&& s) {
     size_t drop = 0;
     while (stack.size() - drop > 1 && (stack.size() - drop > kHistorySteps || total > kHistoryBytes))
         total -= stack[drop++].bytes();
+    // Whole sculpts are big: two at most, and a step can't be crossed without its own.
+    for (size_t i = stack.size(), held = 0; i-- > drop;)
+        if (stack[i].sculpt && ++held > 2) { drop = i + 1; break; }
     stack.erase(stack.begin(), stack.begin() + drop);
 }
 
@@ -188,6 +192,7 @@ bool RetopoState::undo() {
     if (undo_stack.empty()) return false;
     last_tag = 0;
     rev++;
+    if (undo_stack.back().sculpt) { sculpt_due = std::move(undo_stack.back().sculpt); sculpt_due_undo = true; }
     push_capped(redo_stack, snapshot_of(*this));
     restore(*this, std::move(undo_stack.back()));
     undo_stack.pop_back();
@@ -198,6 +203,7 @@ bool RetopoState::redo() {
     if (redo_stack.empty()) return false;
     last_tag = 0;
     rev++;
+    if (redo_stack.back().sculpt) { sculpt_due = std::move(redo_stack.back().sculpt); sculpt_due_undo = false; }
     push_capped(undo_stack, snapshot_of(*this));
     restore(*this, std::move(redo_stack.back()));
     redo_stack.pop_back();
@@ -7558,6 +7564,75 @@ const char* retopo_symmetrize(RetopoState& st, const Mesh& m, int keep, int& fac
     return nullptr;
 }
 
+// The layout `old` (made for `was`) on `rm`, where every face is one of was's or the reflection of
+// one: a kept island stays as it is, its reflection is a new island, turned over so its faces still
+// run counter-clockwise. False = a face is neither.
+static bool uv_carry_twins(const RetopoMesh& was, const UvLayout& old, const RetopoMesh& rm, UvLayout& L) {
+    using Corner = std::array<float, 3>;
+    auto corners = [](const RetopoMesh& m, uint32_t f, bool flip) {
+        std::vector<Corner> c;
+        for (uint32_t k = 0; k < m.face_size(f); k++) {
+            const Vec3 p = m.v[m.face(f)[k]];
+            c.push_back({(flip ? -p.x : p.x) + 0.0f, p.y, p.z});
+        }
+        return c;
+    };
+    auto sorted = [](std::vector<Corner> c) { std::sort(c.begin(), c.end()); return c; };
+    std::map<std::vector<Corner>, uint32_t> at;
+    for (uint32_t f = 0; f < was.face_count(); f++) at[sorted(corners(was, f, false))] = f;
+    L.clear();
+    std::vector<uint32_t> to[2] = {std::vector<uint32_t>(old.charts, ~0u), std::vector<uint32_t>(old.charts, ~0u)};
+    for (uint32_t f = 0; f < rm.face_count(); f++) {
+        int flip = 0;
+        auto it = at.find(sorted(corners(rm, f, false)));
+        if (it == at.end()) { flip = 1; it = at.find(sorted(corners(rm, f, true))); }
+        if (it == at.end()) return false;
+        const std::vector<Corner> from = corners(was, it->second, false), here = corners(rm, f, flip);
+        for (const Corner& c : here) {
+            const size_t k = was.face_off[it->second] + (std::find(from.begin(), from.end(), c) - from.begin());
+            L.uv.push_back(flip ? 1.0f - old.uv[2 * k] : old.uv[2 * k]);
+            L.uv.push_back(old.uv[2 * k + 1]);
+        }
+        const uint32_t oc = old.face_chart[it->second];
+        if (oc >= old.charts) { L.face_chart.push_back(~0u); continue; }
+        uint32_t& c = to[flip][oc];
+        if (c == ~0u) {
+            c = L.charts++;
+            L.names.push_back(oc < old.names.size() && !old.names[oc].empty() ? old.names[oc] + (flip ? " 2" : "") : std::string());
+            L.needs_cut.push_back(oc < old.needs_cut.size() ? old.needs_cut[oc] : 0);
+            L.pins.push_back(!flip && old.pinned(oc));
+        }
+        L.face_chart.push_back(c);
+    }
+    L.key = uv_topology_key(rm);
+    L.seam_key = uv_seam_key(rm);
+    L.used = uv_used(rm, L);
+    return true;
+}
+
+void retopo_symmetrize_twins(RetopoState& st, const Mesh& m, int keep, float shift,
+                             std::shared_ptr<SculptHold> was, int& faces, bool& laid) {
+    faces = 0;
+    laid = false;
+    RetopoSnapshot before = snapshot_of(st);
+    before.sculpt = std::move(was);
+    for (Vec3& p : st.result.v) p.x += shift;
+    for (RetopoStroke& k : st.strokes) for (Vec3& p : k.pts) p.x += shift;
+    const RetopoMesh slid = st.result;
+    const UvLayout& old = before.uv;
+    const bool had = !old.empty() && !old.mouth_faces && old.fits(slid) && old.key == uv_topology_key(slid);
+    if (!retopo_symmetrize(st, m, keep, faces)) {
+        st.undo_stack.pop_back();   // its own step: this one is the whole of it
+        UvLayout L;
+        if (had && uv_carry_twins(slid, old, st.result, L)) { st.uv = std::move(L); laid = true; }
+    }
+    st.last_tag = 0;
+    st.rev++;
+    push_capped(st.undo_stack, std::move(before));
+    st.redo_stack.clear();
+    st.loop_edges.clear();
+}
+
 void retopo_load(RetopoState& st, RetopoSnapshot&& s) {
     const bool show_result = st.show_result, show_strokes = st.show_strokes, mouth_tint = st.mouth_tint;
     const uint64_t rev = st.rev + 1;
@@ -7709,6 +7784,20 @@ bool retopo_from_obj(const ObjPart& p, RetopoSnapshot& out) {
 }
 
 void retopo_transform(RetopoState& st, const std::function<void(Mesh&)>& run, float size) {
+    // A sculpt a history step holds moves too, or it would come back where it was. Its detail is
+    // sized with it (scale_detail_layers); its normals are worked out again when it returns.
+    auto held = [&](std::vector<RetopoSnapshot>& steps) {
+        for (RetopoSnapshot& s : steps) {
+            if (!s.sculpt) continue;
+            MultiresStack& r = s.sculpt->rec.multires;
+            run(r.locked ? r.base : s.sculpt->rec.mesh);
+            if (size != 1.0f)
+                for (auto& layer : r.disp)
+                    for (Vec3& d : layer) d = d * size;
+        }
+    };
+    held(st.undo_stack);
+    held(st.redo_stack);
     // Every point the retopo keeps, live and in history, each with its normal if it has one.
     // Gathered in one order, mapped, scattered back in the same order.
     auto each = [&](auto&& fn) {
