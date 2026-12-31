@@ -19,6 +19,7 @@
 // is checked against the recording: the first difference is printed as "[replay] DIVERGED".
 // CHISEL_REPLAY_VIDEO=<file.mp4> (GL build, needs ffmpeg): the frames from Record on, as a video
 // CHISEL_REPLAY_VIDEO_PRESSES=<s>: of those, only the ones around a held mouse button or pen, <s> seconds either side
+// CHISEL_REPLAY_VIDEO_SPEED=<n>: a finished n-times-speed video at 60 fps, in one pass (without it: 1x, 30 fps)
 // (CHISEL_REPLAY_VIDEO_ALL=1: from launch, for a session saved by pressing Record and Stop at its end).
 #include <atomic>
 #include <string>

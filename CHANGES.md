@@ -2,6 +2,10 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-31 — Replays: straight to a sped-up video
+- `CHISEL_REPLAY_VIDEO_SPEED=<n>` makes a replay's video n times faster and finished in one go: 60 fps, with black bars up to 1920x1080. Before, the whole session was filmed at normal speed and a second ffmpeg pass threw most of the frames away. Now only the frames the video shows are read back, so the replay is quicker too.
+- Without it, videos come out as before: normal speed, 30 fps.
+
 ## 2026-12-29 — Retopo: paint inside the mouth
 - The mouth card has a Paint side, for once the mouth middle is made: Raise, Lower, Smooth and Colour, with size, strength, Mirror, Fill and Clear. Ctrl swaps Raise and Lower, Shift smooths, the wheel over the mouth sets the size, and pen pressure counts. Each stroke is one undo step.
 - The bake turns the bumps into the normal map and copies the colour, in the Mouth island. The mesh itself never moves.

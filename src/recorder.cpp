@@ -175,6 +175,9 @@ bool g_vid_all = false;   // CHISEL_REPLAY_VIDEO_ALL=1: from launch, not from th
 // CHISEL_REPLAY_VIDEO_PRESSES=<s>: only the time around a held mouse button or pen, this much either side
 double g_vid_pad = -1;
 std::vector<std::pair<double, double>> g_vid_spans; size_t g_vid_span = 0;
+// CHISEL_REPLAY_VIDEO_SPEED=<n>: a finished n-times-speed video at 60 fps, black bars up to 1920x1080. Only the
+// frames it shows are read back.
+double g_vid_step = 1.0 / 30; int g_vid_fps = 30;   // recorded seconds per video frame
 // fallback state when a read runs past what was recorded
 double g_last_t = 0;
 double g_cx = 0, g_cy = 0;
@@ -304,7 +307,7 @@ void finish() {
     g_just_finished = true;
     if (g_vid) {
         const int rc = pclose(g_vid); g_vid = nullptr;
-        std::printf("[replay] video: %ld frames (%.0f s at 30 fps) -> %s%s\n", g_vid_frames, g_vid_frames / 30.0,
+        std::printf("[replay] video: %ld frames (%.0f s at %d fps) -> %s%s\n", g_vid_frames, double(g_vid_frames) / g_vid_fps, g_vid_fps,
                     g_vid_path.c_str(), rc == 0 ? "" : " (ffmpeg reported an error)");
     }
     long miss = 0;
@@ -416,6 +419,7 @@ void init(int& argc, char**& argv) {
             g_quit = std::getenv("CHISEL_REPLAY_QUIT") && std::getenv("CHISEL_REPLAY_QUIT")[0] == '1';
             if (const char* vp = std::getenv("CHISEL_REPLAY_VIDEO")) g_vid_path = vp;
             if (const char* va = std::getenv("CHISEL_REPLAY_VIDEO_ALL")) g_vid_all = std::atoi(va) != 0;
+            if (const char* vs = std::getenv("CHISEL_REPLAY_VIDEO_SPEED"); vs && std::atof(vs) > 0) { g_vid_fps = 60; g_vid_step = std::atof(vs) / 60; }
             // the recorded environment: CHISEL_* as it was (the replay's own switches stay)
             std::vector<std::string> drop;
             for (char** e = environ; *e; ++e) {
@@ -805,8 +809,9 @@ int video_frames_due() {
     const double t = g_iv_time[size_t(g_iv)];
     if (g_vid_next < 0) g_vid_next = t;
     int n = 0;
-    while (g_vid_next <= t && n < 60) { g_vid_next += 1.0 / 30; ++n; }
-    if (g_vid_next <= t) g_vid_next = t + 1.0 / 30;
+    const int most = std::max(1, int(2.0 / g_vid_step + 0.5));
+    while (g_vid_next <= t && n < most) { g_vid_next += g_vid_step; ++n; }
+    if (g_vid_next <= t) g_vid_next = t + g_vid_step;
     return n;
 }
 
@@ -826,12 +831,13 @@ void video_write(const unsigned char* rgba, int w, int h, int copies) {
         std::string q;   // the path, single-quoted for the shell
         for (char c : g_vid_path) { if (c == '\'') q += "'\\''"; else q += c; }
         char cmd[1024];
-        std::snprintf(cmd, sizeof cmd, "ffmpeg -loglevel error -y -f rawvideo -pix_fmt rgba -s %dx%d -r 30 -i - "
-                      "-vf 'vflip,scale=trunc(iw/2)*2:trunc(ih/2)*2' -c:v libx264 -preset veryfast -crf 20 -pix_fmt yuv420p '%s'",
-                      w, h, q.c_str());
+        std::snprintf(cmd, sizeof cmd, "ffmpeg -loglevel error -y -f rawvideo -pix_fmt rgba -s %dx%d -r %d -i - "
+                      "-vf 'vflip,scale=trunc(iw/2)*2:trunc(ih/2)*2%s' -c:v libx264 -preset veryfast -crf %d -pix_fmt yuv420p '%s'",
+                      w, h, g_vid_fps, g_vid_fps == 60 ? ",pad=max(iw\\,1920):max(ih\\,1080):(ow-iw)/2:(oh-ih)/2:black" : "",
+                      g_vid_fps == 60 ? 18 : 20, q.c_str());
         g_vid = popen(cmd, "w");
         if (!g_vid) { g_vid_failed = true; std::printf("[replay] video: can't start ffmpeg\n"); return; }
-        std::printf("[replay] video: %dx%d at 30 fps -> %s\n", w, h, g_vid_path.c_str());
+        std::printf("[replay] video: %dx%d at %d fps, %.3gx speed -> %s\n", w, h, g_vid_fps, g_vid_step * g_vid_fps, g_vid_path.c_str());
     }
     if (w != g_vid_w || h != g_vid_h) return;   // the window was resized: those frames are left out
     const size_t bytes = size_t(w) * h * 4;
