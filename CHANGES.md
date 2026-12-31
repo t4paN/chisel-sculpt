@@ -4,7 +4,9 @@ Short, chronological log of notable changes. Newest on top.
 
 ## 2026-12-31 — UV: Atlas button, pinned islands
 - Atlas, under Bake, packs every visible mesh that has UVs into one square, and the button beside it bakes them all onto one texture. They go one after another, each from its own sculpt only. Before, it took Ctrl+clicking the meshes together first. Meshes without UVs are left out and named; meshes that already share the square stay as they lie.
-- Right-click pins an island (or the pin on its row, or P in the big view). Re-pack and Atlas leave it where it is, at its size, and pack the rest round it. So does Unwrap, unless that island's own seams or faces changed. Pins are saved in a part of the project file that older versions skip.
+- Right-click pins an island (or the pin on its row, or P). Re-pack and Atlas leave it where it is, at its size, and pack the rest round it. So does Unwrap, unless that island's own seams or faces changed. Pins are saved in a part of the project file that older versions skip.
+- P pins from anywhere in UV mode: the island pointed at, in the panel or on the model, or else the picked one; every picked one in the big view. It can be rebound, and "Project detail down" keeps P in the other modes.
+- Pinned islands are one grey whatever their mesh, and the picked island is a lighter shade of its colour, in the square and on the model.
 - With pins, the loose islands get no bigger than the densest pinned one or an even pack would make them, so a single small one doesn't grow to fill the square.
 - An Unwrap or Re-pack that can't be done now leaves the layout as it was; a failed Unwrap used to clear it.
 

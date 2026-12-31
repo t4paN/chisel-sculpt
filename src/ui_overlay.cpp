@@ -3320,8 +3320,8 @@ void draw_retopo_overlay(const RetopoState& st, Renderer& renderer, const Camera
             for (uint32_t i = 0; i < k && ok; i++) ok = fac[q[i]] != 0;
             if (!ok) continue;
             const uint32_t isl = tint ? st.uv.face_chart[f] : ~0u;
-            const ImU32 col = isl != ~0u ? uv_island_color(mesh, isl, isl == st.uv_hover || isl == st.uv_sel ? 0.45f
-                                                                : island_lit ? 0.08f : 0.24f)
+            const ImU32 col = isl != ~0u ? uv_island_shade(mesh, isl, isl == st.uv_hover || isl == st.uv_sel ? 0.45f : island_lit ? 0.12f : 0.24f,
+                                                         st.uv.pinned(isl), isl == st.uv_sel)
                             : is_sel(ow) ? IM_COL32(255, 190, 120, 40) : IM_COL32(205, 245, 255, 36);
             // Quads and triangles fan; Erase's merged n-gons (maybe concave) ear-clip.
             tri.clear();
@@ -3416,7 +3416,8 @@ void draw_retopo_overlay(const RetopoState& st, Renderer& renderer, const Camera
         for (size_t q = 0; q < in.quads.size(); q += 4) {
             const Vec3 &a = in.v[in.quads[q]], &b = in.v[in.quads[q + 1]], &c = in.v[in.quads[q + 2]], &d = in.v[in.quads[q + 3]];
             const uint32_t isl = tint && st.uv.mouth_faces ? st.uv.charts - 1 : ~0u;   // UV mode: its island's colour
-            const ImU32 fill = isl != ~0u ? uv_island_color(mesh, isl, isl == st.uv_hover || isl == st.uv_sel ? 0.45f : island_lit ? 0.08f : 0.24f)
+            const ImU32 fill = isl != ~0u ? uv_island_shade(mesh, isl, isl == st.uv_hover || isl == st.uv_sel ? 0.45f : island_lit ? 0.12f : 0.24f,
+                                                          st.uv.pinned(isl), isl == st.uv_sel)
                              : violet ? IM_COL32(190, 105, 255, 40) : IM_COL32(205, 245, 255, 36);
             renderer.overlay_tri(a, b, c, fill, 0.0f);
             renderer.overlay_tri(a, c, d, fill, 0.0f);

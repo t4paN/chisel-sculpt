@@ -2478,6 +2478,9 @@ float brush_panel(InputState& input, int win_h) {
         hint("Shift+Ctrl+click: mark a path");
         hint("Ctrl+drag: unmark");
         hint("C: cut the marked, W: weld them");
+        char pk[48];
+        std::snprintf(pk, sizeof pk, "%s: pin the island", input.key_label(KeyAction::UV_PIN));
+        hint(pk);
         hint("Click off the model: drop the marks");
     } else if (mode == InputState::InteractionMode::RETOPO) {
         // Size for every tool: the band as drawn, or the reach of Grab / Smooth. Drawing
@@ -5840,6 +5843,15 @@ ImU32 uv_island_color(uint32_t mesh, uint32_t c, float a) {
     return ImGui::GetColorU32(ImVec4(r, g, b, a));
 }
 
+ImU32 uv_island_shade(uint32_t mesh, uint32_t c, float a, bool pinned, bool picked) {
+    if (g_dos) return picked ? with_alpha(cga::white, a) : pinned ? with_alpha(cga::light_gray, a) : uv_island_color(mesh, c, a);
+    // Pinned: a steel grey. Every hue can be some mesh's, but none of them is this pale.
+    const ImU32 base = pinned ? with_alpha(IM_COL32(150, 163, 182, 255), a) : uv_island_color(mesh, c, a);
+    if (!picked) return base;
+    auto up = [](ImU32 v) { return v + (255 - v) * 6 / 10; };
+    return IM_COL32(up(base & 255), up(base >> 8 & 255), up(base >> 16 & 255), base >> 24);
+}
+
 namespace {
 
 // A retopo mesh as its layout covers it, the inside of the mouth included (uv_mesh). Kept: the panel
@@ -5943,7 +5955,8 @@ void draw_pin(ImDrawList* dl, ImVec2 c, float s, ImU32 col, bool halo) {
 
 // The layout drawn into a square on screen (top-left o, size side), magnified `zoom`
 // times round UV point c; k dims it (a stale layout). Islands lit_a / lit_b (and any
-// marked in lit_mask, one byte per island) stand out and the rest fade. With pick,
+// marked in lit_mask, one byte per island) stand out and the rest fade; lit_a and the mask are the
+// picked ones, lighter. With pick,
 // returns the island under `mouse` (~0u for none). pad_uv: the padding, in UV units,
 // drawn as a band that wide on each island's outline (half outside, so two islands
 // whose bands just touch sit exactly the padding apart).
@@ -5955,6 +5968,7 @@ uint32_t draw_uv_islands(ImDrawList* dl, uint32_t mesh, const RetopoMesh& rm, co
         return ImVec2(mx + (L.uv[2 * corner] - c.x) * s, my - (L.uv[2 * corner + 1] - c.y) * s);
     };
     const bool any_lit = lit_a < L.charts || lit_b < L.charts || lit_mask;
+    auto isl_picked = [&](uint32_t i) { return i == lit_a || (lit_mask && i < lit_mask->size() && (*lit_mask)[i]); };
     uint32_t under = ~0u;
     if (pad_uv > 0.0f && !L.face_chart.empty()) {
         // The padding band under the faces: true to size, but never thinner than a hair.
@@ -5974,7 +5988,7 @@ uint32_t draw_uv_islands(ImDrawList* dl, uint32_t mesh, const RetopoMesh& rm, co
             }
             if (ring.size() >= 3) {
                 const bool lit = isl == lit_a || isl == lit_b || (lit_mask && isl < lit_mask->size() && (*lit_mask)[isl]);
-                dl->AddPolyline(ring.data(), (int)ring.size(), uv_island_color(mesh, isl, (any_lit && !lit ? 0.18f : 0.45f) * k),
+                dl->AddPolyline(ring.data(), (int)ring.size(), uv_island_shade(mesh, isl, (any_lit && !lit ? 0.22f : 0.45f) * k, L.pinned(isl), isl_picked(isl)),
                                 ImDrawFlags_Closed, bw);
             }
             ring.clear();
@@ -5987,8 +6001,9 @@ uint32_t draw_uv_islands(ImDrawList* dl, uint32_t mesh, const RetopoMesh& rm, co
         const uint32_t base = rm.face_off[f], n = std::min<uint32_t>(rm.face_size(f), 64);
         for (uint32_t j = 0; j < n; j++) pts[j] = at(base + j);
         const bool lit = isl == lit_a || isl == lit_b || (lit_mask && isl < lit_mask->size() && (*lit_mask)[isl]);
-        dl->AddConvexPolyFilled(pts, (int)n, uv_island_color(mesh, isl, (any_lit ? (lit ? 0.6f : 0.12f) : 0.30f) * k));
-        dl->AddPolyline(pts, (int)n, uv_island_color(mesh, isl, (any_lit && !lit ? 0.35f : 0.95f) * k),
+        const bool pin = L.pinned(isl), sel = isl_picked(isl);
+        dl->AddConvexPolyFilled(pts, (int)n, uv_island_shade(mesh, isl, (any_lit ? (lit ? 0.6f : 0.18f) : 0.30f) * k, pin, sel));
+        dl->AddPolyline(pts, (int)n, uv_island_shade(mesh, isl, (any_lit && !lit ? 0.5f : 0.95f) * k, pin, sel),
                         ImDrawFlags_Closed, lit ? 1.5f : 1.0f);
         if (pick && under == ~0u) {
             bool in = false;
@@ -6518,6 +6533,9 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
         for (const Pick& q : picked) if (q.st == t && q.isl == isl) return true;
         return false;
     };
+    static Pick over{nullptr, ~0u};   // the island under the pointer in the small square, whoever's it is
+    static Pick over_big{nullptr, ~0u};   // ...and in the big view, a frame ago (it's drawn after the pin key is read)
+    over = Pick{nullptr, ~0u};
     // Pins islands, or takes the pins out: one undo step per mesh.
     auto set_pins = [&](const std::vector<Pick>& which, bool on) {
         std::vector<RetopoState*> done;
@@ -6709,6 +6727,7 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
         const uint32_t under = draw_all(dl, sq0, side, 1.0f, ImVec2(0.5f, 0.5f), sq_hov, m, hit, false);
         if (sq_hov) {
             if (hit && hit->active) st.uv_hover = under;
+            if (hit && under != ~0u) over = Pick{hit->st, under};
             if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
                 big = true;
                 big_frame = ImGui::GetFrameCount();
@@ -6966,7 +6985,7 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
                         if (ImGui::IsItemClicked(ImGuiMouseButton_Right) || (on_pin && ImGui::IsItemClicked(ImGuiMouseButton_Left)))
                             set_pins({Pick{&st, i}}, !L.pinned(i));
                         else if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) st.uv_sel = open ? ~0u : i;
-                        tip(on_pin ? "Pin: Re-pack and Unwrap leave it where it is, at its size (Unwrap: until its own seams change)"
+                        tip(on_pin ? "Pin (P): Re-pack and Unwrap leave it where it is, at its size (Unwrap: until its own seams change)"
                                    : "Click opens it, right-click pins it");
                     }
                     // Its pin at the right edge: faint on the row under the pointer, so it can be found.
@@ -6976,7 +6995,7 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
                     else                    std::snprintf(nm, sizeof nm, "%s", L.names[i].c_str());
                     const float sw = 12.0f;
                     const ImVec2 sp(i0.x + kIn, i0.y + (sub_h - sw) * 0.5f);
-                    ldl->AddRectFilled(sp, ImVec2(sp.x + sw, sp.y + sw), uv_island_color(r.id, i, fresh ? 0.95f : 0.4f), rad(3.0f));
+                    ldl->AddRectFilled(sp, ImVec2(sp.x + sw, sp.y + sw), uv_island_shade(r.id, i, fresh ? 0.95f : 0.4f, L.pinned(i), open), rad(3.0f));
                     const ImVec2 ns2 = text_size(UiFont::Sans, 13.0f, nm);
                     text_at(ldl, UiFont::Sans, 13.0f, ImVec2(sp.x + sw + 8.0f, i0.y + (sub_h - ns2.y) * 0.5f), kText, nm);
                     // Folded over itself (the unwrap's flag): said in place of the face count.
@@ -6999,7 +7018,7 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
                         text_at(ldl, UiFont::Mono, 12.0f, ImVec2(sp.x + sw + 8.0f, i0.y + sub_h + 14.0f), kMuted, l2);
                         ldl->AddRect(i0, i1, kAccent, rad(8.0f), 0, 2.0f);
                     }
-                    if (ih || i == last_hover) ldl->AddRect(i0, i1, uv_island_color(r.id, i, 1.0f), rad(8.0f), 0, 1.5f);
+                    if (ih || i == last_hover) ldl->AddRect(i0, i1, uv_island_shade(r.id, i, 1.0f, L.pinned(i), false), rad(8.0f), 0, 1.5f);
                     ImGui::SetCursorScreenPos(ImVec2(s0r.x, i1.y + gap));
                     ImGui::PopID();
                 }
@@ -7130,6 +7149,29 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
     }
     end_panel();
 
+    // The pin key: the picked islands in the big view; else the one pointed at in the panel, else the one
+    // picked (from the model too, retopo_frame). All of them pinned already: unpinned.
+    if (input.uv_pin_requested && !drag_on) {
+        std::vector<Pick> which;
+        if (big && !picked.empty()) which = picked;
+        else if (big) { for (const Shown& sh : shown) if (sh.r->st == over_big.st && over_big.isl < over_big.st->uv.charts) which.push_back(over_big); }
+        else if (over.st) which.push_back(over);
+        else if (have && st.uv_hover < L.charts) which.push_back({&st, st.uv_hover});
+        else if (have && st.uv_sel < L.charts) which.push_back({&st, st.uv_sel});
+        bool all = !which.empty();
+        for (const Pick& q : which) all = all && q.st->uv.pinned(q.isl);
+        set_pins(which, !all);
+        if (which.empty()) std::snprintf(input.notification, sizeof input.notification, "Point at an island or pick one, then %s pins it", input.key_label(KeyAction::UV_PIN));
+        else if (which.size() > 1) std::snprintf(input.notification, sizeof input.notification, "%zu islands %s", which.size(), all ? "unpinned" : "pinned");
+        else {
+            const Pick& q = which[0];
+            const std::string n = q.isl < q.st->uv.names.size() && !q.st->uv.names[q.isl].empty() ? q.st->uv.names[q.isl] : "Island " + std::to_string(q.isl + 1);
+            std::snprintf(input.notification, sizeof input.notification, "%s %s", n.c_str(), all ? "unpinned" : "pinned");
+        }
+        input.notification_timer = 1.5f;
+    }
+    input.uv_pin_requested = false;
+
     // The big view: the square flies out to the middle of the screen over a dimmed
     // backdrop. Scroll zooms round the pointer, the middle button pans, left-drag moves
     // an island (one undo step a drag; dragging another mesh's makes that one active, so
@@ -7154,7 +7196,7 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
         drag_armed = drag_on = false;
         press = Pick{nullptr, ~0u};
     }
-    if (!big) picked.clear();
+    if (!big) { picked.clear(); over_big = Pick{nullptr, ~0u}; }
     if (big_a <= 0.0f || shown.empty()) { last_hover = st.uv_hover; return; }
     input.uv_preview_frame = ImGui::GetFrameCount();
     const float e = big_a * big_a * (3.0f - 2.0f * big_a);
@@ -7222,6 +7264,7 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
     bdl->AddRect(p, ImVec2(p.x + bs, p.y + bs), kDivider, g_dos ? 0.0f : rad(4.0f));
     if (big && ImGui::GetFrameCount() != big_frame) {
         if (inside && hit && hit->active) st.uv_hover = under;
+        over_big = inside && hit && under != ~0u ? Pick{hit->st, under} : Pick{nullptr, ~0u};
         if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && inside && under == ~0u) {
             big_zoom = 1.0f;   // double-click on the empty square: the whole square again
             big_c = ImVec2(0.5f, 0.5f);
@@ -7430,11 +7473,6 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
             from.clear();
             armed = false;
         }
-    }
-    if (big && !picked.empty() && !drag_on && ImGui::IsKeyPressed(ImGuiKey_P, false)) {   // P pins the picked ones, or lets them all go
-        bool all = true;
-        for (const Pick& q : picked) all = all && q.st->uv.pinned(q.isl);
-        set_pins(picked, !all);
     }
     if (e > 0.6f) {
         // Under the square: Unwrap and Re-pack, the island under the pointer (or the

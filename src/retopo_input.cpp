@@ -1024,6 +1024,12 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
         }
         input.undo_requested = input.redo_requested = false;
     }
+    // The pin key over the model: the island under the pointer is picked, and the panel then pins it.
+    if (input.uv_pin_requested && input.uv_on() && !imgui_wants_mouse
+        && retopo.uv.fits(retopo.result) && retopo.uv.key == uv_topology_key(retopo.result)) {
+        const uint32_t f = retopo_face_at(retopo, camera, win_w, win_h, (float)input.mouse_x, (float)input.mouse_y, 0.0f);
+        if (f < retopo.result.face_count() && retopo.uv.face_chart[f] < retopo.uv.charts) retopo.uv_sel = retopo.uv.face_chart[f];
+    }
     // Unwrap and Re-pack act on every mesh the UV panel shows: the active one and the
     // rest of the selection, each with a built retopo. Two or more share one square (an
     // atlas: one texture for all of them), each island at its size on its mesh. Atlas is

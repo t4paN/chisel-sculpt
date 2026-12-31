@@ -136,7 +136,7 @@ enum class KeyAction : int {
     BRUSH_MOVE, BRUSH_LIMB, BRUSH_POSE, BRUSH_STIPPLE, BRUSH_CLIP, BRUSH_MASK, BRUSH_PREV, BRUSH_NEXT,
     PAINT_BUCKET, PAINT_PICKER, PAINT_BRUSH, PAINT_STIPPLE, PAINT_BLEND, PAINT_SWAP,
     RETOPO_BUILD, RETOPO_DRAW, RETOPO_GRAB, RETOPO_CUT, RETOPO_ERASE, RETOPO_FILL, RETOPO_WAND, RETOPO_MASK,
-    RETOPO_CONTOUR, RETOPO_POINTS, UV_SEAM_CUT, UV_SEAM_WELD,
+    RETOPO_CONTOUR, RETOPO_POINTS, UV_SEAM_CUT, UV_SEAM_WELD, UV_PIN,
     HOLD_SIZE, HOLD_STRENGTH, HOLD_HARDNESS, HOLD_SPACING, SIZE_DOWN, SIZE_UP, AUTOSMOOTH,
     LEVEL_UP, LEVEL_DOWN, PROJECT, REMESH, MERGE, DELETE_MESH,   // Mirror: the top bar's button only, no key
     MASK_INVERT, MASK_CLEAR,
@@ -925,6 +925,7 @@ struct InputState {
     bool uv_unwrap_requested = false;  // the UV panel's Unwrap (every mesh it shows, packed together)
     bool uv_repack_requested = false;  // its Re-pack: the shown layouts packed again, as they are
     uint32_t uv_focus = 0;             // this mesh becomes the active one, the selection kept
+    bool uv_pin_requested = false;     // P: pin / unpin the island picked in the panel or pointed at (draw_uv_dock)
     bool uv_atlas_requested = false;   // the Bake section's Atlas: every visible mesh with UVs into one square
     std::vector<uint32_t> uv_show;     // ...then those meshes are the selection, so the square shows them all (app_idle)
     bool uv_seams_clear_requested = false;  // its Clear seams

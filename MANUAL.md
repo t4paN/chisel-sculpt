@@ -585,8 +585,10 @@ edges rather than crunched round the rim; a plain cut that doesn't enclose anyth
 to open. **Re-pack** packs them again as they are. The **Padding** slider sets the gap
 between islands, in pixels at the bake size.
 
-**Pinning.** Right-click an island in the square, or click the pin on its row, to pin it (in
-the big view, **P** pins every picked one). A pinned island keeps its place, turn and size: Re-pack puts the others
+**Pinning.** **P** pins the island you point at, in the panel or on the model, or else the picked
+one; in the big view, every picked one. Right-clicking an island in the square or
+clicking the pin on its row does the same. Pinned islands turn grey, whichever mesh they're on, and
+the picked island is a lighter shade. A pinned island keeps its place, turn and size: Re-pack puts the others
 round it, and so does Unwrap, unless that island's own seams or faces changed. Pins can still be
 moved by hand, and they're saved with the project.
 

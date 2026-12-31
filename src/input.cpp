@@ -91,6 +91,7 @@ const KeyActionInfo kKeyActions[(int)KeyAction::COUNT] = {
     {"retopo_points", "Retopo mode", "Points",           "Click four points on the model: they make a quad. A built vertex under the pointer is taken instead of a new one. Click a point again to drop it", {GLFW_KEY_V, 0}, KeyScope::Retopo},
     {"uv_seam_cut",   "UV mode", "Cut seams",        "The marked edges become seams, and the mesh unwraps along them", {GLFW_KEY_C, 0}, KeyScope::Uv},
     {"uv_seam_weld",  "UV mode", "Weld seams",       "The marked seams join back into plain edges, and the mesh unwraps again", {GLFW_KEY_W, 0}, KeyScope::Uv},
+    {"uv_pin",        "UV mode", "Pin island",       "The islands picked or pointed at keep their place: Re-pack and Unwrap work round them. Again unpins", {GLFW_KEY_P, 0}, KeyScope::Uv},
     {"hold_size",     "Brush feel", "Size",             "Hold and drag", {GLFW_KEY_S, 0}},
     {"hold_strength", "Brush feel", "Strength",         "Hold and drag. In Retopo mode: the next stroke's Density", {GLFW_KEY_W, 0}},
     {"hold_hardness", "Brush feel", "Hardness",         "Hold and drag. In Retopo mode: the next stroke's Rings", {GLFW_KEY_A, 0}},
@@ -2089,6 +2090,9 @@ static void run_key_action(GLFWwindow* w, KeyAction a, bool repeat) {
         case KeyAction::UV_SEAM_WELD:
             if (!repeat) in.uv_seams_weld_requested = true;
             break;
+        case KeyAction::UV_PIN:
+            if (!repeat) in.uv_pin_requested = true;
+            break;
         case KeyAction::RETOPO_DRAW:
         case KeyAction::RETOPO_GRAB:
         case KeyAction::RETOPO_CUT:
@@ -2601,6 +2605,7 @@ static void key_callback(GLFWwindow* w, int key, int scancode, int action, int m
         if (action != GLFW_RELEASE && !busy) {
             const int a = find_key_action(key, mods);
             if (a == (int)KeyAction::UNDO) { g_input->undo_requested = true; std::printf("[key] undo\n"); }
+            if (a == (int)KeyAction::UV_PIN && action == GLFW_PRESS) g_input->uv_pin_requested = true;
             if (a == (int)KeyAction::REDO) { g_input->redo_requested = true; std::printf("[key] redo\n"); }
         }
         return;

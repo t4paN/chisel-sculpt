@@ -152,3 +152,5 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int n, in
 // islands' shades of it (the UV panel's, and the model's tint in UV mode).
 ImU32 uv_mesh_color(uint32_t mesh, float alpha);
 ImU32 uv_island_color(uint32_t mesh, uint32_t island, float alpha);
+// The same as it stands: pinned islands are one colour whatever their mesh, picked ones lighter.
+ImU32 uv_island_shade(uint32_t mesh, uint32_t island, float alpha, bool pinned, bool picked);
