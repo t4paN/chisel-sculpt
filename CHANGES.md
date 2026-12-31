@@ -2,6 +2,12 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2026-12-31 — A made mouth comes with a throat, a roof and a tongue
+- Mouth middle also puts in a ready-made mouth, colour and bumps: a dark throat, waves on the roof, a creased tongue, sized to the lips. It goes into the same pictures the Paint tools use, so it bakes, saves and undoes like painting, and can be painted over. The bumps only become normals in the bake; the mesh doesn't move.
+- One that's been painted on is kept when the middle is taken off or made again; an untouched one is drawn again to fit. Mouths in older files stay as they were.
+- Ready-made, beside Clear in the Paint tools, puts it back. Clear still means plain flesh.
+- The mouth card no longer opens partly under the mode buttons.
+
 ## 2026-12-31 — UV: Atlas button, pinned islands
 - Atlas, under Bake, packs every visible mesh that has UVs into one square, and the button beside it bakes them all onto one texture. They go one after another, each from its own sculpt only. Before, it took Ctrl+clicking the meshes together first. Meshes without UVs are left out and named; meshes that already share the square stay as they lie.
 - Right-click pins an island (or the pin on its row, or P). Re-pack and Atlas leave it where it is, at its size, and pack the rest round it. So does Unwrap, unless that island's own seams or faces changed. Pins are saved in a part of the project file that older versions skip.

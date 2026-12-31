@@ -866,6 +866,9 @@ struct MouthSheet {
 };
 // Else why it can't have loops or a middle (`out` is then the lips alone).
 const char* retopo_mouth_sheet(const RetopoMesh& rm, const MouthLips& lips, const MouthWork& work, MouthSheet& out);
+// A mouth nobody had to paint: a dark throat, waves on the roof, a creased tongue, to the size of this
+// sheet's outline. The same sheet always gives the same picture (its key tells if it's been painted on).
+MouthPaint retopo_mouth_ready(const MouthSheet& sheet);
 // The inside of the mouth on the model: the sheet folded back along the mouth middle, a pocket
 // behind the lips with a roof, a floor and a throat. It hangs on the lips and takes its shape from
 // the sheet; it's never part of RetopoMesh, so no tool can move, weld or snap a point of it.

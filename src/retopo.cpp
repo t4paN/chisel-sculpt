@@ -8942,6 +8942,83 @@ void MouthCanvas::shade(const Box& b, uint8_t* rgba) const {
     }
 }
 
+MouthPaint retopo_mouth_ready(const MouthSheet& sheet) {
+    if (sheet.lip.size() < 4) return {};
+    auto ease = [](float a, float b, float x) { x = std::max(0.0f, std::min(1.0f, (x - a) / (b - a))); return x * x * (3.0f - 2.0f * x); };
+    auto row_v = [](int y) { return MouthPaint::R - (y + 0.5f) / kMPx; };
+    // How far out the lips are on each row, eased: their corners would show in what follows them.
+    std::vector<float> wide(kMN, 0.0f), tmp(kMN);
+    for (int y = 0; y < kMN; y++) for (size_t i = 2; i + 1 < sheet.lip.size(); i += 2) {
+        const float u0 = -sheet.lip[i - 2], v0 = sheet.lip[i - 1], u1 = -sheet.lip[i], v1 = sheet.lip[i + 1], v = row_v(y);
+        if ((v0 >= v) == (v1 >= v)) continue;
+        wide[y] = std::max(wide[y], u0 + (u1 - u0) * (v - v0) / (v1 - v0));
+    }
+    for (int pass = 0; pass < 2; pass++) {
+        const int r = (int)(0.05f * kMPx);
+        for (int y = 0; y < kMN; y++) {
+            float sum = 0.0f;
+            for (int k = -r; k <= r; k++) sum += wide[std::max(0, std::min(kMN - 1, y + k))];
+            tmp[y] = sum / (2 * r + 1);
+        }
+        wide.swap(tmp);
+    }
+    auto wide_at = [&](float v) { return wide[std::max(0, std::min(kMN - 1, (int)((MouthPaint::R - v) * kMPx)))]; };
+    const float T = std::max(0.05f, sheet.lip[1]), B = std::max(0.05f, -sheet.lip[sheet.lip.size() - 1]);
+    // The throat, round where there's room, wider than high in a flat mouth.
+    const float rv = std::min(0.32f, 0.3f * std::min(T, B)), ru = std::max(rv, std::min(0.18f, 0.3f * wide_at(0.0f)));
+    // The roof's waves.
+    const float r0 = 1.25f * rv, r1 = 0.84f * T;
+    const int waves = std::max(2, std::min(6, (int)std::lround((r1 - r0) / 0.2f)));
+    const float gap = (r1 - r0) / waves;
+    // The tongue, its root in the throat and its tip short of the lip.
+    const float t0 = -0.45f * rv, t1 = -0.9f * B, tl = 0.5f * (t0 - t1), tc = 0.5f * (t0 + t1);
+    float tw = 0.42f;
+    for (int k = 0; k <= 8; k++) tw = std::min(tw, 0.7f * wide_at(tc + tl * (0.6f - 0.15f * k)));
+    tw = std::max(0.05f, tw);
+    const float th = 0.34f * std::min(tw, tl);
+
+    MouthCanvas out;
+    out.load({});
+    for (int y = 0; y < kMN; y++) for (int x = 0; x < kMN / 2; x++) {   // the -X half; the other is its mirror
+        const float u = -((x + 0.5f) / kMPx - MouthPaint::R), v = row_v(y), q = u / std::max(0.05f, wide[y]);
+        float h = 0.0f, c[3];
+        for (int k = 0; k < 3; k++) c[k] = (float)((MouthPaint::kFlesh >> (8 * k)) & 255);
+        auto mix = [&](float r, float g, float b, float a) { c[0] += (r - c[0]) * a; c[1] += (g - c[1]) * a; c[2] += (b - c[2]) * a; };
+        const float d = std::hypot(u / ru, v / rv);
+        mix(82, 33, 39, 1.0f - ease(1.0f, 3.2f, d));   // darker the further in
+        if (v > 0.0f) {
+            const float bow = v + gap * (0.9f * u * u / (0.25f + u * u) * (v / T) + 0.10f * std::cos(11.0f * u));
+            const float in = (1.0f - ease(0.66f, 0.92f, q)) * ease(r0 - 0.3f * gap, r0 + 0.3f * gap, bow) * (1.0f - ease(r1 - 0.3f * gap, r1 + 0.3f * gap, bow));
+            const float wave = 0.5f - 0.5f * std::cos(6.2831853f * (bow - r0) / gap);
+            mix(60, 21, 27, 0.9f * in);
+            mix(184, 95, 97, in * ease(0.25f, 0.8f, wave));
+            h += 0.16f * gap * in * (wave - 0.5f);
+        }
+        const float dark = 1.0f - ease(0.55f, 1.35f, d);
+        mix(48, 16, 22, dark);
+        mix(18, 6, 8, 1.0f - ease(0.1f, 0.95f, d));
+        // Its dip runs out before the tongue's root, or the rim would show through it.
+        h -= 0.55f * rv * dark * ease(-1.2f * rv, 0.2f * rv, v);
+        const float s = std::max(0.0f, std::min(1.0f, (t0 - v) / (t0 - t1))), w = tw * (1.0f - 0.42f * s * s);   // 0 at the root, 1 at the tip
+        const float ty = std::fabs(v - tc) / tl, f = 1.0f - (u * u) / (w * w) - ty * ty * ty;   // 1 along its middle, 0 at its edge
+        if (f > -0.8f) {
+            const float on = ease(0.0f, 0.3f, f), back = ease(0.08f, 0.5f, s);   // back: out of the throat's shade
+            mix(62, 23, 29, 0.75f * ease(-0.8f, 0.0f, f) * (0.3f + 0.7f * back));   // the shade round it
+            mix(118 + 60 * back, 52 + 38 * back, 57 + 36 * back, on);
+            mix(200, 112, 113, 0.45f * back * ease(0.45f, 1.0f, f));
+            h += th * ease(-0.5f, 0.95f, f);
+            const float cw = 0.09f * tw, crease = std::exp(-(u * u) / (cw * cw)) * ease(0.12f, 0.35f, s) * (1.0f - ease(0.55f, 0.85f, s)) * ease(0.5f, 0.9f, tl / tw);
+            mix(110, 46, 52, 0.7f * crease);
+            h -= 0.2f * th * crease;
+        }
+        for (const size_t i : {(size_t)y * kMN + x, (size_t)y * kMN + kMN - 1 - x}) {
+            out.h[i] = std::max(-MouthPaint::kBump, std::min(MouthPaint::kBump, h));
+            for (int k = 0; k < 3; k++) out.c[3 * i + k] = c[k];
+        }
+    }
+    return out.store(true, true);
+}
+
 void retopo_with_mouth_normals(const RetopoMesh& rm, const RetopoMesh& with, std::vector<Vec3>& out) {
     retopo_smooth_normals(with, out);
     std::vector<Vec3> own;

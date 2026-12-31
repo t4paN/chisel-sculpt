@@ -1469,6 +1469,7 @@ float g_rail_right = 0.0f;    // the rail's right edge (the touch brush button i
 float g_brush_left = 0.0f;    // the brush panel's left edge
 float g_rail_bottom = 0.0f;   // the rail's bottom edge this frame, for brush_panel's fit check
 float g_file_bottom = kEdge;  // the file bar's bottom edge; the rail starts below it
+float g_modes_bottom = 0.0f;  // the mode bar's, at REST size: it's wider than the rail
 float g_cmd_bottom = 64.0f;   // the command bar's bottom edge at REST size; the retopo dock hangs under it
 
 // A tab hanging off the dock's edge beside a rail button (whose top-left is btn_at):
@@ -1583,6 +1584,7 @@ void rail(InputState& input, int win_h, const AlphaLibrary* alpha_lib) {
     // Rest height: a grown modes dock covers the rail instead of shoving it down.
     const float modes_bottom = ImGui::GetWindowPos().y +
         (modes_dock.rest.y > 0.0f ? modes_dock.rest.y : ImGui::GetWindowSize().y);
+    g_modes_bottom = modes_bottom;
     end_panel();
 
     // UV mode's rail: the seam brush (chalk: mark), Cut (scissors), which turns the marks
@@ -6081,8 +6083,8 @@ void mouth_paint_show(MouthPainting& p, const MouthCanvas::Box& b) {
 
 const MouthCanvas::Box kMouthAll = {0, 0, MouthPaint::N, MouthPaint::N};
 
-// The tools' two rows. True = the paint changed (Fill, Clear): canvas.from has it.
-bool mouth_paint_tools(InputState& input, MouthPainting& p) {
+// The tools' two rows. True = the paint changed (Fill, Clear, Ready-made): canvas.from has it.
+bool mouth_paint_tools(InputState& input, MouthPainting& p, const MouthSheet& sheet) {
     auto tip = [](const char* t) { if (ImGui::IsItemHovered()) tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Below, t, nullptr); };
     auto tool = [&](const char* name, MouthCanvas::Tool t, const char* what) {
         if (chip(name, p.tool == t)) p.tool = t;
@@ -6109,7 +6111,7 @@ bool mouth_paint_tools(InputState& input, MouthPainting& p) {
         tip(names[i]);
         ImGui::PopID();
     }
-    const float sw = std::max(80.0f, std::min(150.0f, (ImGui::GetContentRegionAvail().x - 200.0f) * 0.5f));
+    const float sw = std::max(80.0f, std::min(150.0f, (ImGui::GetContentRegionAvail().x - 300.0f) * 0.5f));
     char txt[24];
     float wheel;
     std::snprintf(txt, sizeof txt, "Size: %d%%", (int)std::lround(p.size * 100.0f));
@@ -6135,6 +6137,9 @@ bool mouth_paint_tools(InputState& input, MouthPainting& p) {
     ImGui::SameLine();
     if (chip("Clear", false, 30.0f, !p.canvas.from.empty()) && !p.stroke) { p.canvas.load(MouthPaint{}); changed = true; }
     tip("Take all the paint and bumps off");
+    ImGui::SameLine();
+    if (chip("Ready-made", false) && !p.stroke) { p.canvas.load(retopo_mouth_ready(sheet)); changed = true; }
+    tip("A throat, a roof and a tongue to start from, in place of what's painted");
     if (changed) mouth_paint_show(p, kMouthAll);
     return changed;
 }
@@ -6161,7 +6166,7 @@ void draw_mouth_view(InputState& input, RetopoState& st, int win_w, int win_h) {
     }
     input.mouth_view_frame = ImGui::GetFrameCount();
     const RetopoMesh& rm = st.result;
-    const float top = g_cmd_bottom + 12.0f;
+    const float top = std::max(g_cmd_bottom, g_modes_bottom) + 12.0f;
     const float bottom = (g_status_top > top ? g_status_top : (float)win_h - kEdge) - 12.0f;
     const ImGuiWindowFlags flags =
         ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse |
@@ -6214,6 +6219,14 @@ void draw_mouth_view(InputState& input, RetopoState& st, int win_w, int win_h) {
         st.checkpoint(tag);
         st.result.mouth_work = work;
     };
+    // Nobody painted on the ready-made one: moving the middle draws it again, taking it off takes it along.
+    auto ready_still = [&]() {
+        if (work.middle == ~0u || work.paint.empty()) return false;
+        MouthLips on;
+        MouthSheet s;
+        return !retopo_mouth_lips(rm, work.at, work.middle, on) && on.picked && !retopo_mouth_sheet(rm, on, work, s)
+            && retopo_mouth_ready(s).key == work.paint.key;
+    };
     // Laid out from the side the middle was made at; one picked since only shows.
     static MouthSheet sheet, trial;
     static MouthLips made;
@@ -6227,19 +6240,28 @@ void draw_mouth_view(InputState& input, RetopoState& st, int win_w, int win_h) {
             paint.stroke = false;
             mouth_paint_show(paint, kMouthAll);
         }
-        if (mouth_paint_tools(input, paint)) { work.paint = paint.canvas.from; store(0); }
+        if (mouth_paint_tools(input, paint, retopo_mouth_pocket(rm).sheet)) { work.paint = paint.canvas.from; store(0); }
     } else {
     if (chip("Mouth middle", false)) {
         MouthWork w = work;
         w.middle = st.mouth_side;
         const char* why = lips.picked ? retopo_mouth_sheet(rm, lips, w, trial) : "Pick the side point first, here or on the model";
         if (why) say(why);
-        else if (w.middle != work.middle) { work = w; store(0); }
+        else if (w.middle != work.middle) {
+            // It comes with a throat, a roof and a tongue. One that's been painted on stays as it is.
+            if (w.paint.empty() || ready_still()) w.paint = retopo_mouth_ready(trial);
+            work = w;
+            store(0);
+        }
     }
     if (ImGui::IsItemHovered()) tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Below, "Join the side point to its twin, and the rest follow", nullptr);
     if (work.middle != ~0u) {
         ImGui::SameLine();
-        if (chip("Clear", false)) { work.middle = ~0u; store(0); }
+        if (chip("Clear", false)) {
+            if (ready_still()) work.paint = {};
+            work.middle = ~0u;
+            store(0);
+        }
         if (ImGui::IsItemHovered()) tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Below, "Take the mouth middle and its rows off", nullptr);
         ImGui::SameLine();
         char txt[24];
