@@ -2,6 +2,9 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2027-01-01 — Retopo Contours remembers its Tip
+- Open or Closed is saved with the settings, so it holds on every mesh and after a restart. It used to go back to Open.
+
 ## 2027-01-01 — Retopo Contours: closed fingertips, and turning the tube
 - Tip: Closed on the Contours panel runs the tube on past the line to the end of a finger, toe, tail or horn, and closes it with a row of quads. The line only says which finger and how far back; the rings follow the finger's own middle. It starts at 8 rings, 6 round, and stays on for the next line.
 - Where there's no tip to find, it lays an open tube and says why.

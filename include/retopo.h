@@ -386,7 +386,7 @@ struct RetopoState {
     int grid_rings = 0;
     float grid_wheel_ctrl = 0.0f;           // Ctrl+wheel notches waiting, as grid_wheel
     // Closed tip: the tube runs on past the line's end until the finger does, and a row of quads caps it.
-    bool contour_tip = false;               // what the next line gets (the panel's Tip, as last set)
+    bool contour_tip = false;               // what the next line gets (retopo_frame sets it, from input.retopo_contour_tip)
     bool grid_tip = false;                  // this tube's: open after all when there was no tip to find
     int grid_tip_from = -1;                 // which ring its middle line was found from, -1 = not yet (contour_apply)
     int grid_tip_set = -1;                  // the panel's click waiting: 0 open, 1 closed

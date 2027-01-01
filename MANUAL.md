@@ -546,7 +546,7 @@ Rings that slip off the limb (into the body at a joint) are left out, so stop th
 short of the shoulder or hip.
 **Tip: Closed** on that panel is for fingers, toes, tails and horns: the tube carries on
 past the line to the very end and a row of quads closes it. It starts at 8 rings, 6 round,
-and the next line gets a closed tip too until you set it back to **Open**.
+and every new line gets a closed tip too, on any mesh and after a restart, until you set it back to **Open**.
 
 **Points (V).** Click four points on the model and they become a quad, in any order (a
 crossed order is put right, and the quad faces outward). Clicking on a built vertex

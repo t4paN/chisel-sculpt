@@ -966,6 +966,7 @@ struct InputState {
     bool retopo_paste_panel = false;   // a paste was just made: its sliders float by the pointer
     bool retopo_paste_redo = false;
     bool retopo_contour_panel = false; // contours just made: their counts float by the pointer
+    bool retopo_contour_tip = false;   // the panel's Tip, as last set: what the next tube gets, on any mesh (saved in settings)
     bool retopo_contour_open = false;  // the wheel can still re-make them: Q / E turn them, not Wand / Erase
     int  retopo_contour_turn = 0;      // Q / E presses waiting: E +1, Q -1 (retopo_frame takes them)
     // Right button: where it went down, and a one-frame flag on release (retopo's menu

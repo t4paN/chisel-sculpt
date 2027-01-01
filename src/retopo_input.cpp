@@ -366,6 +366,7 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
                     cw.push_back(wpp);
                 }
             }
+            retopo.contour_tip = input.retopo_contour_tip;
             const char* why = cp.size() < 2 ? "Draw the line along the limb, on the model"
                             : retopo_contour(retopo, mesh, cp, ct, kGridPx * cw[cw.size() / 2], input.mirror_x);
             if (why) {
@@ -894,7 +895,8 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
     if (retopo.grid_tip_set >= 0) {
         if (retopo.grid_open && retopo.grid_contour) {
             scene.materialize_active_cpu();
-            retopo_contour_tip(retopo, mesh, retopo.grid_tip_set == 1);
+            input.retopo_contour_tip = retopo.grid_tip_set == 1;
+            retopo_contour_tip(retopo, mesh, input.retopo_contour_tip);
             if (retopo.grid_tip_why) {
                 std::snprintf(input.notification, sizeof(input.notification), "%s", retopo.grid_tip_why);
                 input.notification_timer = 3.0f;
