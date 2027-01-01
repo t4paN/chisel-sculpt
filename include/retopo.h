@@ -283,8 +283,12 @@ struct RetopoState {
     // stops drawing.
     std::vector<uint32_t> loop_edges;
     // The edge a Shift+Ctrl+click path starts from: the last one clicked to pick. Only
-    // trusted while it's still in loop_edges (whatever renumbers clears those).
+    // trusted while it's still in loop_edges (whatever renumbers clears those). Grab goes
+    // vertex to vertex: then both are that vertex, which may not have an edge picked yet
+    // (path_rev: good until the mesh changes).
     uint32_t path_a = ~0u, path_b = ~0u;
+    uint64_t path_rev = ~0ull;
+    bool path_ready = false;   // Grab with Shift+Ctrl held: the overlay marks the start (and snap_v)
     float last_sx = 0, last_sy = 0;   // screen position of the last captured point
     uint32_t next_id = 1;
     // Bumped by every change (each undo step taken, undo, redo, a load): main compares it
@@ -496,8 +500,9 @@ int  retopo_smooth_dab(RetopoState& st, const Camera& cam, int win_w, int win_h,
 // Grab (G in mode 0): at the press, take every vertex under the ring with a soft
 // falloff (mirror: their twins follow as reflections); while dragging, move each by the
 // pointer's screen offset since the press, carried into the world at that vertex's
-// depth, then snap onto the sculpt. A press on a picked loop takes the loop instead, all of
-// it by the same distance, and nothing beside it. Returns how many vertices it holds.
+// depth, then snap onto the sculpt. A press on picked edges (a loop, a run, one edge) takes
+// those instead, all by the same distance, and nothing beside them. One edge goes as a piece:
+// the surface under the pointer says how far, for both its ends. Returns how many vertices it holds.
 int  retopo_grab_begin(RetopoState& st, const Camera& cam, int win_w, int win_h,
                        float cx, float cy, float radius_px, bool mirror);
 void retopo_grab_drag(RetopoState& st, const Camera& cam, int win_w, int win_h,
@@ -575,9 +580,12 @@ int retopo_select_loop(RetopoState& st, const Camera& cam, int win_w, int win_h,
 // edge under (x, y) joins st.loop_edges, and that edge is the next run's start. Both on
 // one outline: the run stays on it, the short way round, so Extrude can take it. With
 // nothing picked yet it picks just that edge. Returns the edges added (0 = none), -1 =
-// nothing joins the two (separate islands).
+// nothing joins the two (separate islands). `to_vertex` (Grab): a vertex in snap reach is
+// taken before an edge. The first is only where the run starts, the next ones carry it on.
 int retopo_select_path(RetopoState& st, const Camera& cam, int win_w, int win_h,
-                       float x, float y, bool mirror);
+                       float x, float y, bool mirror, bool to_vertex = false);
+// The vertex the next run starts from, ~0u = none (or it starts from an edge).
+uint32_t retopo_path_vertex(const RetopoState& st);
 
 // Erase (E in mode 0): a round brush. Each dab takes the inner edge whose middle is
 // nearest the ring's centre (inside the ring; the island's outline stays): its two

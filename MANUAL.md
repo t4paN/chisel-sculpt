@@ -498,7 +498,8 @@ draw a line from one to the other.
 | Input | Action |
 |---|---|
 | D | Draw: strips and donuts; from an edited island, lines (below) |
-| G | Grab: drag the built quads (soft falloff), they stay on the surface |
+| G | Grab: drag the built quads (soft falloff), they stay on the surface. Drag a picked edge, run or loop and only that moves, all of it by the same amount |
+| Click on an edge (Draw, Grab) | Pick it (Ctrl adds it or takes it out). On nothing: drop the pick |
 | Shift + drag | Smooth: even out the quads under the ring; outlines slide along themselves |
 | C | Cut: a line across the quads splits every face it crosses; starts and ends snap to vertices |
 | E | Erase: the edge nearest the ring goes, its two faces become one. Ctrl + E: whole faces |
@@ -510,7 +511,7 @@ draw a line from one to the other.
 | Space | Build: rebuild every unedited stroke |
 | Del | Dissolve the picked edges |
 | Double-click on or beside an edge | Pick its edge loop, on any island (Ctrl adds it, finishes one half picked, or drops one picked whole) |
-| Shift + Ctrl + click | Pick the shortest run of edges from the last edge picked |
+| Shift + Ctrl + click | Draw: pick the shortest run of edges from the last edge picked. Grab: vertex to vertex; the first click is where the run starts, each one after carries it on |
 | F / Ctrl + F | Frame the piece being worked on / centre on it and step back out |
 | RMB on an island | Its Size / Rings / Density until it's edited, and Delete (Ctrl+click first for several) |
 | Ctrl+Z / Ctrl+Shift+Z | Retopo's own undo; the sculpt's history is left alone |

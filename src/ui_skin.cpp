@@ -2533,6 +2533,11 @@ float brush_panel(InputState& input, int win_h) {
         else if (points) { hint("Click four points: a quad"); hint("Three, then the first again: a triangle"); hint("On a vertex: it's shared"); hint("Click a point again: gone"); }
         else if (wand) { hint("Click a hole"); hint("Hover a fill to see it"); hint("Click it to keep it"); }
         else meter_widget("##mS", input, 0, w, k, !can_grow || big);
+        if (!smoothing && input.retopo_tool == InputState::RetopoTool::GRAB) {
+            hint("Click an edge, then drag it");
+            hint("Double-click: its loop");
+            hint("Shift+Ctrl+click: vertex to vertex");
+        }
         if (!smoothing && input.retopo_tool == InputState::RetopoTool::ERASE) {
             hint("The edge nearest the centre goes");
             hint("Ctrl: the whole face goes");

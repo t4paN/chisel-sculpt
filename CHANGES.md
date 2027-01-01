@@ -2,6 +2,12 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2027-01-01 — Retopo Grab picks edges
+- A click on an edge in Grab picks it, as it does in Draw, and a double-click its loop. Dragging what's picked moves only that. Before, Grab had to go back to Draw to pick anything.
+- Shift+Ctrl+click runs the pick from vertex to vertex; the start and the vertex under the pointer are marked.
+- A single picked edge moves as one piece. Its two ends used to follow the surface each on its own, so the one on the steeper side ran ahead.
+- A plain click no longer nudges the quads: Grab waits until the pointer leaves the spot, or is held a moment.
+
 ## 2027-01-01 — Meshes dock: the active mesh's dot breathes all the time
 - The dot marking the active mesh is bigger and has a white ring, so it holds its own beside the eyes.
 - It goes on breathing while the app sleeps. The scene isn't redrawn for it: one picture of it is kept as the app dozes off, and only the interface is drawn over that. Behind another window it stays lit and nothing is drawn.

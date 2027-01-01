@@ -166,8 +166,12 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
             mouth_key = key;
         }
     }
-    // Shift+Ctrl in Draw: a path-pick click (below), never a stroke. Decided at the press.
+    // Shift+Ctrl in Draw and Grab: a path-pick click (below), never a stroke. Decided at the press.
     static bool retopo_path_press = false;
+    // A press that may still turn out to be a click (it picks, far below). Grab waits for
+    // the pointer to leave the spot, so a click on an edge picks it and moves nothing.
+    static bool click_armed = false, click_path = false;
+    static double retopo_press_t = 0.0;
     // Where the pen went down. A stroke can start a few frames later (plane cache
     // still dirty) with the pen already moving; what it starts on is judged here.
     static float retopo_press_x = 0.0f, retopo_press_y = 0.0f;
@@ -178,7 +182,9 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
         static bool was_press = false;
         if (retopo_press && !was_press) {
             retopo_path_press = input.shift_held && input.ctrl_held
-                             && input.retopo_tool == InputState::RetopoTool::DRAW;
+                             && (input.retopo_tool == InputState::RetopoTool::DRAW
+                                 || input.retopo_tool == InputState::RetopoTool::GRAB);
+            retopo_press_t = glfwGetTime();   // the recorder's clock
             retopo_press_x = (float)input.mouse_x;
             retopo_press_y = (float)input.mouse_y;
         }
@@ -473,7 +479,7 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
                               // Fixed for now: Size is the only knob (user).
                               (float)input.mouse_y, input.brush_size,
                               0.5f, input.mirror_x);
-    } else if (retopo_press && !retopo.drawing
+    } else if (retopo_press && !retopo.drawing && !retopo_path_press
                && (retopo_grabbing || input.retopo_tool == InputState::RetopoTool::GRAB)) {
         // Grab: the press takes what's under the ring, the drag carries it.
         static float grab_x = 0.0f, grab_y = 0.0f;
@@ -483,12 +489,14 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
                               "Nothing to grab: Build first (Space)");
                 input.notification_timer = 2.0f;
                 input.drag_mode = InputState::DragMode::NONE;
-            } else {
+            } else if (const float gone = std::hypot((float)input.mouse_x - retopo_press_x, (float)input.mouse_y - retopo_press_y);
+                       gone > 4.0f || (gone > 0.0f && glfwGetTime() - retopo_press_t > 0.25)) {   // held a moment: a small nudge
+                click_armed = false;
                 scene.materialize_active_cpu();
                 retopo.begin_edit();
                 retopo_edit_begin(retopo, mesh);
-                grab_x = (float)input.mouse_x;
-                grab_y = (float)input.mouse_y;
+                grab_x = retopo_press_x;
+                grab_y = retopo_press_y;
                 retopo_grab_begin(retopo, camera, win_w, win_h, grab_x, grab_y,
                                   input.brush_size, input.mirror_x);
                 retopo_grabbing = true;
@@ -906,15 +914,15 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
             || input.retopo_symmetrize_request || input.retopo_export_requested))
         retopo_wand_close(retopo, retopo.wand_keep_shown ? retopo.wand_shown : -1);
 
-    // A click (pressed and let go within a few pixels) in Draw picks the edge there: plain
-    // picks only it, Ctrl adds or takes out, on nothing clears. Shift is Smooth's,
-    // except Shift+Ctrl in Draw: the shortest edge path from the last edge picked.
-    // A press on the bar never gets here: ImGui ate mouse1_just_pressed.
-    static bool click_armed = false, click_path = false;
+    // A click (pressed and let go within a few pixels) in Draw or Grab picks the edge there:
+    // plain picks only it, Ctrl adds or takes out, on nothing clears. Shift is Smooth's,
+    // except Shift+Ctrl: the shortest edge path from the last edge picked (Grab: vertex to
+    // vertex). A press on the bar never gets here: ImGui ate mouse1_just_pressed.
+    const bool picks_edges = input.retopo_tool == InputState::RetopoTool::DRAW
+                          || input.retopo_tool == InputState::RetopoTool::GRAB;
     static float click_x = 0.0f, click_y = 0.0f;
     // Ctrl+click with the eraser deletes a face; it doesn't pick.
-    const bool path_mods = input.shift_held && input.ctrl_held
-                        && input.retopo_tool == InputState::RetopoTool::DRAW;
+    const bool path_mods = input.shift_held && input.ctrl_held && picks_edges;
     if (retopo_on && input.mouse1_just_pressed && (!input.shift_held || path_mods) && !input.alt_held
         && !(input.ctrl_held && input.retopo_tool == InputState::RetopoTool::ERASE)) {
         click_armed = true;
@@ -933,14 +941,15 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
         click_armed = false;
         if (retopo_on && click_path) {
             last_click_t = -1.0;   // never half of a double-click
-            if (retopo_select_path(retopo, camera, win_w, win_h, click_x, click_y, input.mirror_x) < 0) {
+            if (retopo_select_path(retopo, camera, win_w, win_h, click_x, click_y, input.mirror_x,
+                                   input.retopo_tool == InputState::RetopoTool::GRAB) < 0) {
                 std::snprintf(input.notification, sizeof(input.notification),
                               "No edges join those two");
                 input.notification_timer = 2.0f;
             }
         } else if (retopo_on) {
             const double now = glfwGetTime();   // the recorder's clock: a replay pairs clicks as the session did
-            const bool dbl = input.retopo_tool == InputState::RetopoTool::DRAW
+            const bool dbl = picks_edges
                           && now - last_click_t < 0.4
                           && std::hypot(click_x - last_click_x, click_y - last_click_y) <= 6.0f;
             last_click_t = dbl ? -1.0 : now;   // a third click starts over
@@ -975,7 +984,7 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
                 }
             } else {
                 before_click = retopo.loop_edges;
-                if (input.retopo_tool == InputState::RetopoTool::DRAW)
+                if (picks_edges)
                     retopo_select_edge(retopo, camera, win_w, win_h, click_x, click_y, input.ctrl_held, input.mirror_x);
                 else if (!input.ctrl_held) retopo.loop_edges.clear();
             }
@@ -1401,7 +1410,11 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
     // press and the pen-up read it.
     const bool knife = retopo_on && retopo.built && !input.is_smooth_active()
                     && input.retopo_tool == InputState::RetopoTool::CUT;
-    retopo.snap_v = knife ? retopo_snap_vertex(retopo, camera, win_w, win_h,
+    // Grab with Shift+Ctrl: the vertex a click would run the pick to, and where it starts.
+    retopo.path_ready = retopo_on && retopo.built && !retopo_grabbing && input.shift_held && input.ctrl_held
+                     && input.retopo_tool == InputState::RetopoTool::GRAB;
+    retopo.snap_v = knife || retopo.path_ready
+                          ? retopo_snap_vertex(retopo, camera, win_w, win_h,
                                                (float)input.mouse_x, (float)input.mouse_y,
                                                0.0f, retopo.snap_v)
                           : ~0u;

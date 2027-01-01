@@ -3566,8 +3566,11 @@ void draw_retopo_overlay(const RetopoState& st, Renderer& renderer, const Camera
         }
         mark(st.mouth_lit != ~0u ? st.mouth_lit : st.mouth_point, false);
     }
+    // (Grab's Shift+Ctrl path wears the same: filled where it starts, open where it would go.)
+    const uint32_t path_v = st.path_ready ? retopo_path_vertex(st) : ~0u;
+    mark(path_v, true);
     if (st.cutting) mark(st.cut_from_v, true);
-    if (st.snap_v != st.cut_from_v || !st.cutting) mark(st.snap_v, false);
+    if ((st.snap_v != st.cut_from_v || !st.cutting) && st.snap_v != path_v) mark(st.snap_v, false);
     // Draw's snap: an orange dot on the vertex a line starts or ends on, else the edge
     // in bold blue, so a line meant for a vertex never quietly lands on an edge.
     if (st.draw_v < rm.v.size() && vis[st.draw_v] == 2) {

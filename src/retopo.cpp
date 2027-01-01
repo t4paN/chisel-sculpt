@@ -2047,6 +2047,8 @@ std::vector<Vec3>     g_grab_rest;    // every vertex at the press
 std::vector<uint8_t>  g_grab_away;    // a picked loop: this one faced away from the eye at the press
 float g_grab_wpp = 0.0f;              // a picked loop: world units per pixel where it was pressed (0 = no loop held)
 bool g_grab_mirror = false;
+bool g_grab_one = false;              // ...it's a single edge: both ends go by what this point does:
+Vec3 g_grab_at;                       // where on the surface it was pressed
 // Per vertex, its side of x = 0 at pen-down (+1 / -1, 0 = a seam vertex). With mirror,
 // Grab and Smooth never carry a vertex across: it stops on x = 0 (user's rule,
 // 2026-10-26), so a half can't fold over its twin. Coincident pairs left on the seam
@@ -2223,11 +2225,12 @@ int retopo_grab_begin(RetopoState& st, const Camera& cam, int win_w, int win_h,
     g_grab_mirror = mirror;
     g_grab_away.clear();
     g_grab_wpp = 0.0f;
+    g_grab_one = false;
     if (!st.built || g_smooth_grid.m == nullptr) return 0;
-    // On a picked loop: all of it, the far side too, whatever the ring covers. With mirror
+    // On picked edges: all of them, a loop's far side too, whatever the ring covers. With mirror
     // only the half on the pressed side follows the pointer; its twins copy it.
     Vec3 at, an;
-    if (st.loop_edges.size() > 2 && !retopo_one_edge_picked(st) && retopo_on_loop(st, cam, win_w, win_h, cx, cy)
+    if (!st.loop_edges.empty() && retopo_on_loop(st, cam, win_w, win_h, cx, cy)
         && retopo_loop_point(st, cam, win_w, win_h, cx, cy, at, an)) {
         for (uint32_t i : st.loop_edges) {
             if (i >= rm.v.size() || g_grab_in[i] || !alive(rm, i) || st.hidden(rm.v_owner[i])) continue;
@@ -2243,7 +2246,12 @@ int retopo_grab_begin(RetopoState& st, const Camera& cam, int win_w, int win_h,
             g_grab_in[i] = 1;
         }
         g_grab_wpp = 2.0f * cam.half_height_at(cam.view_depth(at)) / (float)win_h;
-        std::printf("[retopo] grab: the picked loop, %zu vertices%s\n", g_grab_idx.size(), mirror ? ", twins follow" : "");
+        g_grab_one = retopo_one_edge_picked(st);
+        g_grab_at = at;
+        Vec3 on, onn;
+        if (g_grab_one && g_smooth_grid.closest(at, on, onn, 8)) g_grab_at = on;   // the edge itself cuts under the surface
+        std::printf("[retopo] grab: the picked %s, %zu vertices%s\n", g_grab_one ? "edge" : "edges", g_grab_idx.size(),
+                    mirror ? ", twins follow" : "");
         return (int)g_grab_idx.size();
     }
     const float r2 = radius_px * radius_px;
@@ -2310,10 +2318,34 @@ void retopo_grab_drag(RetopoState& st, const Camera& cam, int win_w, int win_h,
     const Vec3 fwd = (cam.target - cam_pos).normalized();
     const Vec3 right = fwd.cross(Vec3(0, 1, 0)).normalized();
     const Vec3 up = right.cross(fwd).normalized();
+    // One edge: how far the surface point it was pressed at has gone, and both ends go exactly
+    // that. Each following the surface by itself, the end on the steeper side ran ahead.
+    Vec3 one;
+    if (g_grab_one) {
+        const Vec3 d = (right * dx_px - up * dy_px) * g_grab_wpp;
+        const float near_z = std::max(4.0f * d.length(), 30.0f * g_grab_wpp);
+        Vec3 from, to, n;
+        float sx, sy;
+        if (surface_at && cam.world_to_screen(g_grab_at, win_w, win_h, sx, sy) && surface_at(sx, sy, from, n)
+            && std::fabs(cam.view_depth(from) - cam.view_depth(g_grab_at)) < 30.0f * g_grab_wpp
+            && surface_at(sx + dx_px, sy + dy_px, to, n)
+            && std::fabs(cam.view_depth(to) - cam.view_depth(from)) < near_z)
+            one = to - from;
+        else
+            one = g_smooth_grid.closest(g_grab_at + d, to, n, 8) ? to - g_grab_at : d;
+    }
     for (size_t k = 0; k < g_grab_idx.size(); k++) {
         const uint32_t i = g_grab_idx[k];
         if (i >= rm.v.size()) continue;
         const Vec3 p0 = g_grab_start[k];
+        if (g_grab_one) {
+            Vec3 q, qn;
+            if (g_smooth_grid.closest(p0 + one * g_grab_w[k], q, qn, 8)) {
+                if (g_grab_mirror) hold_side(q, i);
+                rm.v[i] = q; rm.n[i] = qn;
+            }
+            continue;
+        }
         // The pointer's pixels, as world distance at this vertex's own depth (the
         // foreshortening term: under perspective a far vertex needs more world per pixel).
         // A picked loop goes by one distance, all of it: it moves as a piece.
@@ -2777,20 +2809,35 @@ int retopo_select_loop(RetopoState& st, const Camera& cam, int win_w, int win_h,
     return (int)(loop.size() / 2);
 }
 
+namespace {
+// The path starts from a vertex (path_a == path_b) that's still the one it was.
+bool path_vertex_ok(const RetopoState& st) {
+    const uint32_t v = st.path_a;
+    if (v >= st.result.v.size() || st.path_b != v || !alive(st.result, v)) return false;
+    return st.path_rev == st.rev || std::find(st.loop_edges.begin(), st.loop_edges.end(), v) != st.loop_edges.end();
+}
+}  // namespace
+
+uint32_t retopo_path_vertex(const RetopoState& st) {
+    return st.built && st.result.nb_off.size() == st.result.v.size() + 1 && path_vertex_ok(st) ? st.path_a : ~0u;
+}
+
 int retopo_select_path(RetopoState& st, const Camera& cam, int win_w, int win_h,
-                       float x, float y, bool mirror) {
+                       float x, float y, bool mirror, bool to_vertex) {
     const RetopoMesh& rm = st.result;
     const uint32_t nv = (uint32_t)rm.v.size();
     if (!st.built || rm.nb_off.size() != nv + 1) return 0;
-    uint32_t ta, tb;
-    if (!edge_under(st, cam, win_w, win_h, x, y, ta, tb)) return 0;
+    uint32_t ta, tb;   // where it ends: an edge, or one vertex (the same twice)
+    ta = tb = to_vertex ? retopo_snap_vertex(st, cam, win_w, win_h, x, y) : ~0u;
+    if (ta == ~0u && !edge_under(st, cam, win_w, win_h, x, y, ta, tb)) return 0;
 
     std::vector<uint64_t> have;
     for (size_t i = 0; i + 1 < st.loop_edges.size(); i += 2)
         have.push_back(edge_key(st.loop_edges[i], st.loop_edges[i + 1]));
     std::sort(have.begin(), have.end());
     const uint32_t pa = st.path_a, pb = st.path_b;
-    const bool from = pa < nv && pb < nv && std::binary_search(have.begin(), have.end(), edge_key(pa, pb));
+    const bool from = pa < nv && pb < nv
+                   && (pa == pb ? path_vertex_ok(st) : std::binary_search(have.begin(), have.end(), edge_key(pa, pb)));
     if (from && edge_key(pa, pb) == edge_key(ta, tb)) return 0;
     // No run to carry on (nothing picked, or what's picked came from Extrude or a loop
     // dropped): a fresh pick. Joining the old one gave Extrude a branched or wrong chain.
@@ -2802,27 +2849,30 @@ int retopo_select_path(RetopoState& st, const Camera& cam, int win_w, int win_h,
     // the inside isn't an outline chain, and Extrude needs one.
     int r_from = -1, r_to = -1;
     uint32_t k_from = 0, k_to = 0;
+    const uint32_t e_from = pa != pb, e_to = ta != tb;   // sides each end spans: an edge 1, a vertex 0
     for (uint32_t r = 0; from && r < rm.rim_count(); r++) {
         const uint32_t o = rm.rim_off[r], n = rm.rim_off[r + 1] - o;
         for (uint32_t k = 0; k < n; k++) {
-            const uint64_t key = edge_key(rm.rim[o + k], rm.rim[o + (k + 1) % n]);
-            if (key == edge_key(pa, pb)) { r_from = (int)r; k_from = k; }
-            if (key == edge_key(ta, tb)) { r_to = (int)r; k_to = k; }
+            const uint32_t v = rm.rim[o + k], w = rm.rim[o + (k + 1) % n];
+            if (edge_key(v, e_from ? w : v) == edge_key(pa, pb)) { r_from = (int)r; k_from = k; }
+            if (edge_key(v, e_to ? w : v) == edge_key(ta, tb)) { r_to = (int)r; k_to = k; }
         }
     }
     if (!from) {
-        run = {ta, tb};
+        if (e_to) run = {ta, tb};
+        else how = "starts at a vertex";
     } else if (r_from >= 0 && r_from == r_to) {
         // Rim side k runs rim[k] -> rim[k + 1]. Forward or back from the start side to
         // the clicked one, whichever is shorter on the surface.
         const uint32_t o = rm.rim_off[r_from], n = rm.rim_off[r_from + 1] - o;
         auto side_len = [&](uint32_t k) { return (rm.v[rm.rim[o + (k + 1) % n]] - rm.v[rm.rim[o + k % n]]).length(); };
-        const uint32_t n_fwd = (k_to + n - k_from) % n, n_bwd = (k_from + n - k_to) % n;
+        // Forward: from the start's far end through the target. Back: from its near end.
+        const uint32_t n_fwd = (k_to + e_to + 2 * n - k_from - e_from) % n, n_bwd = (k_from + n - k_to) % n;
         float fwd = 0.0f, bwd = 0.0f;
-        for (uint32_t i = 1; i <= n_fwd; i++) fwd += side_len(k_from + i);
+        for (uint32_t i = 0; i < n_fwd; i++) fwd += side_len(k_from + e_from + i);
         for (uint32_t i = 1; i <= n_bwd; i++) bwd += side_len(k_from + n - i);
         for (uint32_t i = 1; i <= (fwd <= bwd ? n_fwd : n_bwd); i++) {
-            const uint32_t k = fwd <= bwd ? k_from + i : k_from + n - i;
+            const uint32_t k = fwd <= bwd ? k_from + e_from + i - 1 : k_from + n - i;
             run.push_back(rm.rim[o + k % n]);
             run.push_back(rm.rim[o + (k + 1) % n]);
         }
@@ -2855,8 +2905,7 @@ int retopo_select_path(RetopoState& st, const Camera& cam, int win_w, int win_h,
             return -1;
         }
         for (uint32_t u = end; prev[u] != ~0u; u = prev[u]) { run.push_back(prev[u]); run.push_back(u); }
-        run.push_back(ta);
-        run.push_back(tb);
+        if (e_to) { run.push_back(ta); run.push_back(tb); }
         how = "across";
     }
     if (mirror && rm.mirror.size() == nv) {
@@ -2877,6 +2926,7 @@ int retopo_select_path(RetopoState& st, const Camera& cam, int win_w, int win_h,
         added++;
     }
     st.path_a = ta; st.path_b = tb;
+    st.path_rev = st.rev;
     std::printf("[retopo] path: %d edge(s) added, %s; %zu picked in all\n", added, how,
                 st.loop_edges.size() / 2);
     return added;
