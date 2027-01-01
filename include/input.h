@@ -966,6 +966,8 @@ struct InputState {
     bool retopo_paste_panel = false;   // a paste was just made: its sliders float by the pointer
     bool retopo_paste_redo = false;
     bool retopo_contour_panel = false; // contours just made: their counts float by the pointer
+    bool retopo_contour_open = false;  // the wheel can still re-make them: Q / E turn them, not Wand / Erase
+    int  retopo_contour_turn = 0;      // Q / E presses waiting: E +1, Q -1 (retopo_frame takes them)
     // Right button: where it went down, and a one-frame flag on release (retopo's menu
     // is a click, so main.cpp compares the two to tell it from a zoom drag).
     float mouse2_press_x = 0.0f, mouse2_press_y = 0.0f;

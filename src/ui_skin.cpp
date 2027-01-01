@@ -5836,6 +5836,13 @@ void draw_retopo_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int n
         if (p.y + contour_size.y > win_h - 8.0f) p.y = std::max(8.0f, (float)win_h - 8.0f - contour_size.y);
         begin_panel("##retopoContour", p, ImVec2(0, 0), ImVec2(10.0f, 8.0f), 6.0f, 12.0f);
         label_item(UiFont::SansSemibold, 13.0f, strip_col, "Contours", 0.0f, 20.0f);
+        {
+            char turn[48];
+            std::snprintf(turn, sizeof turn, "%s - %s rotate", input.key_label(KeyAction::BRUSH_PREV),
+                          input.key_label(KeyAction::BRUSH_NEXT));
+            ImGui::SameLine(0.0f, 10.0f);
+            label_item(UiFont::Mono, 12.0f, kMuted, turn, 0.0f, 20.0f);
+        }
         auto row = [&](const char* id, const char* what, int n, const char* wheel, float& notches) {
             ImGui::PushID(id);
             char num[16];
@@ -5853,6 +5860,11 @@ void draw_retopo_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int n
         };
         row("rings", "Rings", st.grid_rings, "wheel", st.grid_wheel);
         row("round", "Round", st.grid_sides, "Ctrl+wheel", st.grid_wheel_ctrl);
+        label_item(UiFont::Sans, 12.0f, kText, "Tip", 48.0f, bh);
+        ImGui::SameLine(0.0f, 6.0f);
+        if (chip("Open", !st.grid_tip, bh) && st.grid_tip) st.grid_tip_set = 0;
+        ImGui::SameLine(0.0f, 4.0f);
+        if (chip("Closed", st.grid_tip, bh) && !st.grid_tip) st.grid_tip_set = 1;
         label_item(UiFont::Sans, 12.0f, kMuted, "Click on to keep \xC2\xB7 Ctrl+Z takes it back", 0.0f, 18.0f);
         contour_size = ImGui::GetWindowSize();
         end_panel();

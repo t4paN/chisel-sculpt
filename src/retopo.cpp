@@ -9911,6 +9911,174 @@ bool contour_slice(const Mesh& m, Vec3 at, Vec3 axis, uint32_t seed,
     return false;
 }
 
+// A finger from the knuckle to its very end (Contours' closed tip): the line through its middle.
+struct TipRun {
+    std::vector<Vec3> c, axis;       // stations: centre and way, toward the tip
+    std::vector<float> s, per;       // how far along each is, and its girth
+    float end = 0.0f;                // where the last of the finger is, on the same measure
+    uint32_t hint = 0;               // a vertex near the last slice
+    std::vector<uint32_t> seen, ring;   // tip_slice's search: a stamp per vertex, and its queue
+    uint32_t stamp = 0;
+};
+
+// The sculpt's cross-section there. The walk starts from the vertex the last one was near, hopping over to this
+// plane; stuck on a bump, by spreading out from there until something crosses it.
+bool tip_slice(const Mesh& m, TipRun& run, Vec3 at, Vec3 axis, std::vector<Vec3>& out, std::vector<Vec3>& out_n) {
+    auto dist = [&](uint32_t v) { return (m.get_pos(v) - at).dot(axis); };
+    uint32_t v = run.hint, seed = ~0u;
+    for (float d = dist(v); seed == ~0u;) {
+        uint32_t next = ~0u;
+        float bd = std::fabs(d);
+        for (uint32_t k = m.vert_tri_offset[v]; k < m.vert_tri_offset[v + 1] && seed == ~0u; k++)
+            for (int j = 0; j < 3; j++) {
+                const uint32_t w = m.indices[m.vert_tri_list[k] * 3 + j];
+                const float e = dist(w);
+                if ((e >= 0.0f) != (d >= 0.0f)) { seed = m.vert_tri_list[k]; break; }
+                if (std::fabs(e) < bd) { bd = std::fabs(e); next = w; }
+            }
+        if (seed != ~0u || next == ~0u) break;
+        v = next;
+        d = dist(v);
+    }
+    // The same plane runs through the next finger too: a ring that isn't round `at` is that one's.
+    auto cut = [&]() {
+        if (seed == ~0u || !contour_slice(m, at, axis, seed, out, out_n)) return false;
+        Vec3 mid;
+        float round = 0.0f;
+        for (size_t i = 0; i < out.size(); i++) {
+            mid += out[i] * (1.0f / (float)out.size());
+            round += (out[(i + 1) % out.size()] - out[i]).length();
+        }
+        if ((mid - at).length() > round / 6.0f) return false;
+        run.hint = m.indices[seed * 3];
+        return true;
+    };
+    if (cut()) return true;
+    if (run.seen.size() != m.vertex_count()) { run.seen.assign(m.vertex_count(), 0); run.stamp = 0; }
+    run.stamp++;
+    run.ring.assign(1, run.hint);
+    run.seen[run.hint] = run.stamp;
+    const bool side = dist(run.hint) >= 0.0f;
+    for (size_t h = 0; h < run.ring.size() && run.ring.size() < 20000; h++)
+        for (uint32_t k = m.vert_tri_offset[run.ring[h]]; k < m.vert_tri_offset[run.ring[h] + 1]; k++)
+            for (int j = 0; j < 3; j++) {
+                const uint32_t w = m.indices[m.vert_tri_list[k] * 3 + j];
+                if ((dist(w) >= 0.0f) != side) { seed = m.vert_tri_list[k]; return cut(); }
+                if (run.seen[w] != run.stamp) { run.seen[w] = run.stamp; run.ring.push_back(w); }
+            }
+    return false;
+}
+
+// From a ring round the middle of the finger (its plane, a triangle on it, its centre and girth) out to the tip and
+// back toward the knuckle, no further than `base`. Each step is aimed down the centres so far, so a bent finger or a
+// hooked claw is followed. nullptr = done, else why not.
+const char* tip_run(const Mesh& m, Vec3 at, Vec3 axis, uint32_t seed, Vec3 centre0, float girth, float len, Vec3 base,
+                    TipRun& out) {
+    out = TipRun{};
+    const float reach = 2.0f * girth + len;
+    std::vector<uint8_t> seen(m.vertex_count(), 0);
+    // Everything past the plane that hangs together with the ring.
+    std::vector<uint32_t> front;
+    auto add = [&](uint32_t v) {
+        if (seen[v] || (m.get_pos(v) - at).dot(axis) < 0.0f) return;
+        seen[v] = 1;
+        front.push_back(v);
+    };
+    for (int j = 0; j < 3; j++) {
+        const uint32_t v = m.indices[seed * 3 + j];
+        add(v);
+        for (uint32_t k = m.vert_tri_offset[v]; k < m.vert_tri_offset[v + 1]; k++)
+            for (int i = 0; i < 3; i++) add(m.indices[m.vert_tri_list[k] * 3 + i]);
+    }
+    for (size_t h = 0; h < front.size(); h++) {
+        const uint32_t v = front[h];
+        if ((m.get_pos(v) - centre0).length() > reach)   // ran on into the hand
+            return "No tip past that end: draw from the knuckle out to the tip";
+        for (uint32_t k = m.vert_tri_offset[v]; k < m.vert_tri_offset[v + 1]; k++)
+            for (int i = 0; i < 3; i++) add(m.indices[m.vert_tri_list[k] * 3 + i]);
+    }
+    if (front.empty()) return "No tip past that end: draw from the knuckle out to the tip";
+
+    std::vector<Vec3> Q, Qn;
+    auto slice = [&](Vec3 p, Vec3 a, Vec3& c, float& w) {
+        if (!tip_slice(m, out, p, a, Q, Qn)) return false;
+        c = Vec3();
+        w = 0.0f;
+        for (size_t i = 0; i < Q.size(); i++) {
+            const Vec3 q = Q[(i + 1) % Q.size()];
+            const float l = (q - Q[i]).length();
+            c += (Q[i] + q) * (0.5f * l);
+            w += l;
+        }
+        if (w <= 1e-12f) return false;
+        c = c * (1.0f / w);
+        return true;
+    };
+    const float step = girth / 32.0f;
+    auto walk = [&](float way, std::vector<Vec3>& C, std::vector<float>& P) {
+        C = {centre0};
+        P = {girth};
+        Vec3 a = axis * way;
+        out.hint = m.indices[seed * 3];
+        for (int k = 0; k < 512; k++) {
+            Vec3 c;
+            float w;
+            const Vec3 p = C.back() + a * step;
+            if (!slice(p, a, c, w)) break;
+            if (w > 1.5f * girth) return false;
+            if (way < 0.0f && ((base - c).dot(a) < 0.0f || w > 1.15f * P.back())) break;   // the line's start, or the palm
+            if (way > 0.0f && w < 0.15f * girth) break;
+            if ((c - C.back()).dot(a) < 0.25f * step) break;
+            C.push_back(c);
+            P.push_back(w);
+            const Vec3 d = c - C[C.size() > 9 ? C.size() - 9 : 0];   // a quarter girth back
+            a = (a * 3.0f + d.normalized()).normalized();
+        }
+        return true;
+    };
+    std::vector<Vec3> CF, CB;
+    std::vector<float> PF, PB;
+    if (!walk(1.0f, CF, PF)) return "No tip past that end: draw from the knuckle out to the tip";
+    walk(-1.0f, CB, PB);
+    for (size_t k = CB.size(); k-- > 1;) { out.c.push_back(CB[k]); out.per.push_back(PB[k]); }
+    out.c.insert(out.c.end(), CF.begin(), CF.end());
+    out.per.insert(out.per.end(), PF.begin(), PF.end());
+    const int n = (int)out.c.size();
+    if (n < 8) return "That finger is too short for a tube";
+
+    // The planes square to the line of centres, over a third of a girth each way (planes that turn faster than that
+    // cross inside the finger), cut again on them, twice. At an end the reach is shorter on one side: what's there,
+    // carried straight on.
+    out.axis.resize(n);
+    const int W = 10;
+    for (int round = 0; round < 3; round++) {
+        for (int k = 0; k < n; k++) {
+            Vec3 d;
+            for (int i = 1; i <= W; i++) d += out.c[std::min(n - 1, k + i)] - out.c[std::max(0, k - i)];
+            out.axis[k] = d.normalized();
+        }
+        if (round == 2) break;
+        std::vector<Vec3> C = out.c;
+        out.hint = m.indices[seed * 3];
+        for (int k = 0; k < n; k++) {
+            Vec3 c;
+            float w;
+            if (slice(out.c[k], out.axis[k], c, w) && w < 1.5f * girth && (c - out.c[k]).length() < 0.1f * girth) {
+                C[k] = c;
+                out.per[k] = w;
+            }
+        }
+        // A centre slides along the finger as its plane turns; evened out, so no two swap places.
+        for (int k = 1; k + 1 < n; k++) out.c[k] = (C[k - 1] + C[k] * 2.0f + C[k + 1]) * 0.25f;
+    }
+    out.s.assign(n, 0.0f);
+    for (int k = 1; k < n; k++) out.s[k] = out.s[k - 1] + (out.c[k] - out.c[k - 1]).length();
+    float past = 0.0f;
+    for (uint32_t v : front) past = std::max(past, (m.get_pos(v) - out.c.back()).dot(out.axis.back()));
+    out.end = out.s.back() + past;
+    return nullptr;
+}
+
 // Contours onto `result` (see retopo_contour): rings round the limb square to the line
 // in st.grid_pts, st.grid_sides round each, bridged ring to ring. The first slices go
 // square to the line itself (which runs over the limb's skin), the later ones square to
@@ -9957,6 +10125,10 @@ const char* contour_apply(RetopoState& st, const Mesh& m) {
     for (int tryi : {n / 2, n / 3, 2 * n / 3, n / 4, 3 * n / 4})
         if (contour_slice(m, L[tryi], line_dir(tryi), LT[tryi], Q, Qn)) { girth = perimeter(Q); break; }
     if (girth <= 0.0f) return "The model doesn't close round under that line (a hole, or not a limb)";
+    // A closed tip is a finger far more often than an arm: few round, the same few along.
+    const bool tip = st.grid_tip;
+    if (tip && st.grid_sides <= 0) st.grid_sides = 6;
+    if (tip && st.grid_rings <= 0) st.grid_rings = 8;
     if (st.grid_sides <= 0)
         st.grid_sides = 2 * std::clamp((int)std::lround(girth / std::max(1e-9f, 2.0f * st.grid_edge)), 4, 64);
     const int N = st.grid_sides;
@@ -9987,10 +10159,11 @@ const char* contour_apply(RetopoState& st, const Mesh& m) {
     std::vector<Vec3> C(S), AS(S);
     for (int k = 0; k < S; k++) AS[k] = line_dir(JS[k]);
     std::vector<uint8_t> ok(S, 0);
+    std::vector<float> PS(S, 0.0f);
     for (int round = 0; round < 4; round++) {
         for (int k = 0; k < S; k++) {
             ok[k] = contour_slice(m, L[JS[k]], AS[k], LT[JS[k]], Q, Qn);
-            if (ok[k]) C[k] = centre(Q);
+            if (ok[k]) { C[k] = centre(Q); PS[k] = perimeter(Q); }
         }
         for (int k = 0; k < S; k++) {
             // The axis here: from the nearest closed slice behind to the nearest ahead.
@@ -10017,6 +10190,48 @@ const char* contour_apply(RetopoState& st, const Mesh& m) {
             AS = B;
         }
     }
+    // Closed tip: the finger's own middle line from here on, found from the ring halfway down the stretch. The last
+    // ring goes where the end starts to round over, close enough to it that the flat cap is the tip (on a claw: near
+    // the point, but no smaller than a third of the finger).
+    TipRun run;
+    float tip_s = 0.0f;
+    if (tip) {
+        // Which ring to start from: the one whose tube covers most of the line. The line may start in the palm, where
+        // a ring goes round the whole hand (far thicker than the thinnest that will do: out), or end on a claw, whose
+        // tube stops where the finger starts. Drawn from the tip back to the knuckle is as good.
+        std::vector<int> cand;
+        for (int k = 0; k < S; k++) if (ok[k]) cand.push_back(k);
+        const char* why = "No finger under that line: draw from the knuckle out to the tip";
+        if (cand.empty()) return why;
+        std::sort(cand.begin(), cand.end(), [&](int a, int b) { return PS[a] < PS[b]; });
+        float g = 0.0f, thin = 0.0f;
+        int most = 0;
+        for (int t = st.grid_tip_from >= 0 ? st.grid_tip_from : 0, pick = st.grid_tip_from; t < (pick >= 0 ? pick + 1 : 20); t++) {
+            const int k = cand[(cand.size() - 1) * (size_t)(t / 2) / 9];
+            if (!contour_slice(m, L[JS[k]], AS[k], LT[JS[k]], Q, Qn)) continue;
+            const float gk = perimeter(Q);
+            if (gk > 4.0f * len || (thin > 0.0f && gk > 2.5f * thin)) continue;
+            TipRun r;
+            const char* no = tip_run(m, L[JS[k]], t % 2 ? AS[k] * -1.0f : AS[k], LT[JS[k]], centre(Q), gk, len,
+                                     t % 2 ? L[n - 1] : L[0], r);
+            if (no) { if (!most) why = no; continue; }
+            int on = 0;
+            for (const Vec3& l : L) on += (l - r.c[0]).dot(r.axis[0]) > -0.05f * gk;
+            if (on * 5 < n * 2) continue;
+            if (thin <= 0.0f) thin = gk;
+            if (on * 20 <= most * 21) continue;   // no better by a twentieth: the thinner one stays
+            most = on;
+            st.grid_tip_from = t;   // the line stays as drawn: the wheel's re-makes start there at once
+            g = gk;
+            std::swap(run, r);
+        }
+        if (!most) return why;
+        size_t e = run.s.size() - 1;
+        while (e > 0 && (run.per[e] < 0.3f * g || run.end - run.s[e] < 0.4f * run.per[e] / 6.2831853f)) e--;
+        tip_s = run.s[e];
+        if (tip_s < 0.25f * g) return "That finger is too short for a tube";
+    }
+
     // Each ring's plane: the axis where it falls, between the two stations round it.
     const std::vector<int> J = spots(R);
     std::vector<Vec3> A(R);
@@ -10033,9 +10248,32 @@ const char* contour_apply(RetopoState& st, const Mesh& m) {
     // nearest the line (so the line itself becomes an edge run down the limb), wound
     // the same way round the axis.
     std::vector<std::vector<Vec3>> RV(R), RN(R);
+    std::vector<Vec3> last;   // closed tip, turned (grid_turn): its last ring as it was before the turn
     std::vector<float> per(R, 0.0f);
+    Vec3 prev_at, prev_c;   // closed tip: the ring before's first point and middle
+    // Closed with a row of quads that has an odd number along it: the line runs down the middle of a face
+    // instead of an edge, or the cap couldn't sit square under it.
+    const float shift = tip && N % 4 == 0 ? 0.5f : 0.0f;
     for (int k = 0; k < R; k++) {
-        if (!contour_slice(m, L[J[k]], A[k], LT[J[k]], Q, Qn)) continue;
+        Vec3 from = L[J[k]];
+        if (tip) {
+            const float s = tip_s * (float)k / (float)(R - 1);
+            size_t i = 0;
+            while (i + 2 < run.s.size() && run.s[i + 1] < s) i++;
+            const float w = run.s[i + 1] - run.s[i], f = w > 1e-12f ? std::clamp((s - run.s[i]) / w, 0.0f, 1.0f) : 0.0f;
+            const Vec3 at = run.c[i] * (1.0f - f) + run.c[i + 1] * f;
+            A[k] = (run.axis[i] * (1.0f - f) + run.axis[i + 1] * f).normalized();
+            if (!tip_slice(m, run, at, A[k], Q, Qn)) continue;
+            // Each ring starts straight on from the one before, drawn in as the ring is; the first where the line is.
+            if (k > 0 && per[k - 1] > 0.0f) from = at + (prev_at - prev_c) * (perimeter(Q) / per[k - 1]);
+            else {
+                float bd = 1e30f;
+                for (const Vec3& l : L) {
+                    const float d = std::fabs((l - at).dot(A[k]));
+                    if (d < bd) { bd = d; from = l; }
+                }
+            }
+        } else if (!contour_slice(m, L[J[k]], A[k], LT[J[k]], Q, Qn)) continue;
         const int q = (int)Q.size();
         Vec3 area;
         const Vec3 c = centre(Q);
@@ -10047,22 +10285,34 @@ const char* contour_apply(RetopoState& st, const Mesh& m) {
         int s0 = 0;
         float bd = 1e30f;
         for (int i = 0; i < q; i++) {
-            const float d = (Q[i] - L[J[k]]).length();
+            const float d = (Q[i] - from).length();
             if (d < bd) { bd = d; s0 = i; }
         }
+        prev_at = Q[s0];
+        prev_c = c;
         std::vector<float> qa(q + 1, 0.0f);
         for (int i = 0; i < q; i++)
             qa[i + 1] = qa[i] + (Q[(s0 + i + 1) % q] - Q[(s0 + i) % q]).length();
         per[k] = qa[q];
         RV[k].resize(N);
         RN[k].resize(N);
-        for (int j = 0, seg = 0; j < N; j++) {
-            const float t = qa[q] * (float)j / (float)N;
+        auto at_arc = [&](float t, int& seg, float& f) {
             while (seg + 1 < q && qa[seg + 1] < t) seg++;
             const float sl = qa[seg + 1] - qa[seg];
-            const float f = sl > 1e-12f ? std::min(1.0f, (t - qa[seg]) / sl) : 0.0f;
+            f = sl > 1e-12f ? std::min(1.0f, (t - qa[seg]) / sl) : 0.0f;
             const int i0 = (s0 + seg) % q, i1 = (s0 + seg + 1) % q;
-            RV[k][j] = Q[i0] + (Q[i1] - Q[i0]) * f;
+            return Q[i0] + (Q[i1] - Q[i0]) * f;
+        };
+        if (tip && k == R - 1 && st.grid_turn > 0.0f) {
+            last.resize(N);
+            float f;
+            for (int j = 0, seg = 0; j < N; j++) last[j] = at_arc(qa[q] * ((float)j + shift) / (float)N, seg, f);
+        }
+        for (int j = 0, seg = 0; j < N; j++) {
+            float t = qa[q] * ((float)j + shift + st.grid_turn * (float)N) / (float)N, f;
+            if (t >= qa[q]) { t = std::max(0.0f, t - qa[q]); if (j == 0 || t < qa[seg]) seg = 0; }
+            RV[k][j] = at_arc(t, seg, f);
+            const int i0 = (s0 + seg) % q, i1 = (s0 + seg + 1) % q;
             const Vec3 nn = Qn[i0] * (1.0f - f) + Qn[i1] * f;
             RN[k][j] = nn.length() > 1e-9f ? nn.normalized() : A[k];
         }
@@ -10084,6 +10334,7 @@ const char* contour_apply(RetopoState& st, const Mesh& m) {
         k = e;
     }
     if (best_n < 2) return "The rings wouldn't stay on one limb: draw along it, clear of the joint";
+    if (tip && best0 + best_n < R) return "Couldn't follow that finger to its tip";
 
     const uint32_t id = st.grid_id, v0 = (uint32_t)rm.v.size(), f0 = rm.face_count();
     std::vector<uint32_t> VI((size_t)best_n * N);
@@ -10100,6 +10351,25 @@ const char* contour_apply(RetopoState& st, const Mesh& m) {
         for (int j = 0; j < N; j++)
             F.insert(F.end(), {VI[(size_t)k * N + j], VI[(size_t)k * N + (j + 1) % N],
                                VI[(size_t)(k + 1) * N + (j + 1) % N], VI[(size_t)(k + 1) * N + j]});
+    // The cap: one row of quads across the last ring, its two short ends on the finger's flanks. Flanks: where
+    // the ring is widest, and on a round one a quarter turn off the line (so the row lies flat with the nail).
+    if (tip) {
+        const std::vector<Vec3>& T = last.empty() ? RV[R - 1] : last;   // turned, the cap turns along with the tube
+        const int K = N / 2 - 1;
+        int r0 = 0;
+        float best = -1.0f;
+        for (int r = 0; r < N / 2; r++) {
+            const Vec3 a = (T[r] + T[(r + N - 1) % N]) * 0.5f, b = (T[r + K] + T[(r + K + 1) % N]) * 0.5f;
+            const float mid = shift + (float)r + 0.5f * (float)K;   // the row's middle, in steps round from the line
+            const float off = std::fabs(std::remainder(mid, 0.5f * (float)N)) / (0.25f * (float)N);
+            const float score = (b - a).length() * (1.0f - 0.15f * off);
+            if (score > best) { best = score; r0 = r; }
+        }
+        const size_t at = (size_t)(best_n - 1) * N;
+        for (int i = 0; i < K; i++)
+            F.insert(F.end(), {VI[at + (r0 + i) % N], VI[at + (r0 + i + 1) % N],
+                               VI[at + (r0 + 2 * N - 2 - i) % N], VI[at + (r0 + N - 1 - i) % N]});
+    }
     float facing = 0.0f;
     for (size_t q = 0; q < F.size(); q += 4) {
         const Vec3 a = rm.v[F[q]], b = rm.v[F[q + 1]], c = rm.v[F[q + 2]];
@@ -10130,8 +10400,8 @@ const char* contour_apply(RetopoState& st, const Mesh& m) {
     st.strokes.push_back(stroke);
     st.built = true;
     st.rev++;
-    std::printf("[retopo] contours: %d rings x %d round (girth %.3f, line %.3f), %d of %d rings dropped%s\n",
-                best_n, N, girth, len, R - best_n, R, twin ? ", twin too" : "");
+    std::printf("[retopo] contours: %d rings x %d round (girth %.3f, line %.3f), %d of %d rings dropped%s%s\n",
+                best_n, N, girth, len, R - best_n, R, tip ? ", tip closed" : "", twin ? ", twin too" : "");
     return nullptr;
 }
 }  // namespace
@@ -10180,7 +10450,19 @@ const char* retopo_contour(RetopoState& st, const Mesh& m, const std::vector<Vec
     st.grid_wheel = 0.0f;
     st.grid_contour = true;
     st.grid_open = true;
-    return grid_first(st, contour_apply(st, m));
+    st.grid_tip = st.contour_tip;
+    st.grid_tip_why = nullptr;
+    st.grid_tip_from = -1;
+    st.grid_turn = 0.0f;
+    const char* why = contour_apply(st, m);
+    if (why && st.grid_tip) {   // no tip there: an open tube, if that works
+        st.grid_tip_why = why;
+        st.grid_tip = false;
+        st.grid_sides = st.grid_rings = 0;
+        put(st, st.grid_base);
+        why = contour_apply(st, m);
+    }
+    return grid_first(st, why);
 }
 
 const char* retopo_grid(RetopoState& st, const Mesh& m, const std::vector<Vec3>& pts,
@@ -10210,9 +10492,27 @@ void retopo_grid_redo(RetopoState& st, const Mesh& m, int sides) {
     st.grid_seen = grid_stamp(st);
 }
 
+void retopo_contour_tip(RetopoState& st, const Mesh& m, bool closed) {
+    if (!retopo_grid_live(st) || !st.grid_contour) return;
+    st.contour_tip = closed;
+    st.grid_tip_why = nullptr;
+    for (bool c : {closed, false}) {
+        st.grid_tip = c;
+        st.grid_sides = st.grid_rings = 0;   // each kind's own counts to start from
+        put(st, st.grid_base);
+        const char* why = contour_apply(st, m);
+        if (!why) break;
+        if (c) st.grid_tip_why = why;
+        st.rev++;
+        if (!c) break;
+    }
+    st.grid_seen = grid_stamp(st);
+}
+
 void retopo_grid_close(RetopoState& st) {
     st.grid_open = false;
     st.grid_contour = false;
+    st.grid_tip = false;
     st.grid_base = RetopoSnapshot{};
     st.grid_pts.clear();
     st.grid_nrm.clear();

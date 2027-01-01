@@ -373,6 +373,10 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
                 input.notification_timer = 3.0f;
             } else {
                 input.retopo_contour_panel = true;   // its counts float by the pointer
+                if (retopo.grid_tip_why) {
+                    std::snprintf(input.notification, sizeof(input.notification), "%s", retopo.grid_tip_why);
+                    input.notification_timer = 3.0f;
+                }
             }
         }
         retopo.contour.clear();
@@ -887,6 +891,27 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
     // Contours: the wheel steps the rings (about 10% a notch, at least one, down to two),
     // Ctrl+wheel the count round (as the grid's sides, down to four). The panel by the
     // pointer shows both, so no toast.
+    if (retopo.grid_tip_set >= 0) {
+        if (retopo.grid_open && retopo.grid_contour) {
+            scene.materialize_active_cpu();
+            retopo_contour_tip(retopo, mesh, retopo.grid_tip_set == 1);
+            if (retopo.grid_tip_why) {
+                std::snprintf(input.notification, sizeof(input.notification), "%s", retopo.grid_tip_why);
+                input.notification_timer = 3.0f;
+            }
+        }
+        retopo.grid_tip_set = -1;
+    }
+    // Q / E turn it about the limb, 5 degrees a press: Q counter-clockwise looking at the line's end (or the closed
+    // tip) from outside, E clockwise, as in Object mode.
+    if (retopo.grid_open && retopo.grid_contour && input.retopo_contour_turn != 0) {
+        scene.materialize_active_cpu();
+        const float t = retopo.grid_turn - (float)input.retopo_contour_turn * 5.0f / 360.0f;
+        retopo.grid_turn = t - std::floor(t);
+        retopo_grid_redo(retopo, mesh, retopo.grid_sides);
+    }
+    input.retopo_contour_turn = 0;
+    input.retopo_contour_open = retopo.grid_open && retopo.grid_contour;
     if (retopo.grid_open && retopo.grid_contour
         && (std::fabs(retopo.grid_wheel) >= 0.99f || std::fabs(retopo.grid_wheel_ctrl) >= 0.99f)) {
         const int along = std::clamp((int)std::lround(retopo.grid_wheel), -4, 4);

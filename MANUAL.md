@@ -540,9 +540,13 @@ correct it. Pasted across the middle it comes out mirrored.
 right angles to the line, each one the sculpt's own cross-section there, bridged into a
 tube, the line itself an edge running down it. While it's still open the **wheel** sets
 the rings (down to 2) and **Ctrl + wheel** the lines round it; a panel by the pointer
-shows both, with - / + for a pen. The next click keeps it; one Ctrl+Z takes it all back.
+shows both, with - / + for a pen. **Q** and **E** turn the tube round the limb, 5 degrees a
+press (hold to keep going); each new tube starts unturned. The next click keeps it; one Ctrl+Z takes it all back.
 Rings that slip off the limb (into the body at a joint) are left out, so stop the line
 short of the shoulder or hip.
+**Tip: Closed** on that panel is for fingers, toes, tails and horns: the tube carries on
+past the line to the very end and a row of quads closes it. It starts at 8 rings, 6 round,
+and the next line gets a closed tip too until you set it back to **Open**.
 
 **Points (V).** Click four points on the model and they become a quad, in any order (a
 crossed order is put right, and the quad faces outward). Clicking on a built vertex

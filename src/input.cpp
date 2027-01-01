@@ -2689,6 +2689,15 @@ static void key_callback(GLFWwindow* w, int key, int scancode, int action, int m
                           : (kp.bound() && kp.key == key) ? -1 : 0;
             if (dir != 0) { slider_key_step(dir); return; }
         }
+        // Contours just made: the same two keys turn the tube, as they turn things in Object mode; held, they go on.
+        // By key too, or they'd pick the wand and erase. With Ctrl or Alt it's some other shortcut.
+        if (g_input->retopo_contour_open && !g_input->ctrl_held && !g_input->alt_held) {
+            const KeyBind& kp = g_input->keybinds[(int)KeyAction::BRUSH_PREV];
+            const KeyBind& kn = g_input->keybinds[(int)KeyAction::BRUSH_NEXT];
+            const int dir = (kn.bound() && kn.key == key) ? +1
+                          : (kp.bound() && kp.key == key) ? -1 : 0;
+            if (dir != 0) { g_input->retopo_contour_turn += dir; return; }
+        }
         if (a >= 0) run_key_action(w, (KeyAction)a, action == GLFW_REPEAT);
     }
 

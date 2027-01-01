@@ -385,6 +385,14 @@ struct RetopoState {
     float grid_edge = 0.0f;
     int grid_rings = 0;
     float grid_wheel_ctrl = 0.0f;           // Ctrl+wheel notches waiting, as grid_wheel
+    // Closed tip: the tube runs on past the line's end until the finger does, and a row of quads caps it.
+    bool contour_tip = false;               // what the next line gets (the panel's Tip, as last set)
+    bool grid_tip = false;                  // this tube's: open after all when there was no tip to find
+    int grid_tip_from = -1;                 // which ring its middle line was found from, -1 = not yet (contour_apply)
+    int grid_tip_set = -1;                  // the panel's click waiting: 0 open, 1 closed
+    const char* grid_tip_why = nullptr;     // why it stayed open, for the toast
+    // Q / E while the panel is up turn the tube about the limb: a part of a full turn, 0 to 1, each new tube from 0.
+    float grid_turn = 0.0f;
     // Contour drag: the line so far, screen x, y pairs (empty = none).
     std::vector<float> contour;
     // Points (V): the clicks so far toward the next quad, each a built vertex (v) or a
@@ -986,6 +994,9 @@ const char* retopo_add_island(RetopoState& st, const std::vector<Vec3>& v, const
                               const char* name, bool twin, uint32_t twin_v0, uint32_t twin_f0,
                               const std::vector<char>* seam = nullptr, const std::vector<int32_t>* pair = nullptr);
 void retopo_grid_redo(RetopoState& st, const Mesh& m, int sides);
+// An open tube's tip closed or opened, from fresh counts; also what the next line gets. No tip there: it stays
+// open and st.grid_tip_why says so.
+void retopo_contour_tip(RetopoState& st, const Mesh& m, bool closed);
 void retopo_grid_close(RetopoState& st);
 void retopo_grid_cancel(RetopoState& st);
 // Open, and nothing changed since it was made or re-made. The dock, the mask keys and undo edit the state on
