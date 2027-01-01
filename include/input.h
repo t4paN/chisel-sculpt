@@ -1000,7 +1000,7 @@ struct InputState {
     bool     mesh_layer_pick_range = false;  // Shift: every mesh from the active one to this row
     bool     mesh_dock_hovered = false;      // pointer over the dock: Ctrl+A means its meshes
     float    idle_for = 0.0f;                // seconds since anything happened (main's idle skip)
-    bool     dot_breathes = false;           // the Meshes dock's dot goes on breathing while the app sleeps (main sets it)
+    bool     row_breathes = false;           // the layer lists' active row goes on breathing while the app sleeps (main sets it)
     bool     hold_picture = false;           // this frame keeps a copy of the scene for that (ui_backdrop::hold)
     uint32_t mesh_layer_delete = 0;
     uint32_t mesh_layer_rename = 0;          // this mesh takes mesh_layer_rename_to

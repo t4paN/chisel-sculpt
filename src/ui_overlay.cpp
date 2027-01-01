@@ -2729,6 +2729,8 @@ void draw_paint_layers_panel(InputState& input, Scene& scene, int win_w, int /*w
     for (int i = (int)st.layers.size() - 1; i >= 0; i--) {
         PaintLayer& L = st.layers[i];
         ImGui::PushID((int)L.id);
+        const ImVec2 row0 = ImGui::GetCursorScreenPos();
+        const bool working = i == st.active;   // before a click below changes it
         bool vis = L.visible;
         if (ImGui::Checkbox("##vis", &vis)) { L.visible = vis; props(); }
         if (ImGui::IsItemHovered()) ui_set_tip("Show / hide");
@@ -2796,6 +2798,11 @@ void draw_paint_layers_panel(InputState& input, Scene& scene, int win_w, int /*w
         if (ImGui::IsItemHovered())
             ui_set_tip(st.layers.size() == 1 ? "Clear this layer (it's the only one)"
                                                     : "Delete this layer");
+        if (working && !input.ui_classic()) {
+            const ImVec2 row1 = ImGui::GetItemRectMax();
+            ui_skin_active_row(input, ImGui::GetWindowDrawList(), ImVec2(row0.x - 3.0f, row0.y - 2.0f),
+                               ImVec2(row1.x + 3.0f, row1.y + 2.0f), 5.0f);
+        }
         ImGui::PopID();
     }
 

@@ -908,10 +908,10 @@ int main(int argc, char* argv[]) {
     // Idle frame skip (see the block before ImGui::NewFrame).
     double last_active_time = glfwGetTime();
     bool idle_last_frame = false;
-    // The Meshes dock's dot breathes on while the app sleeps, over a picture of the scene
+    // The layer lists' active row breathes on while the app sleeps, over a picture of the scene
     // kept by one extra frame as it dozes off.
     bool   sleep_picture = false;    // that frame has been drawn
-    double sleep_step_time = 0.0;    // the dot's last step
+    double sleep_step_time = 0.0;    // the outline's last step
     double sleep_wait = 0.1;         // how long the idle wait may last
     int idle_prev_w = 0, idle_prev_h = 0;
     unsigned long idle_prev_pen = tablet.sample_count();
@@ -1320,8 +1320,8 @@ int main(int argc, char* argv[]) {
                 const bool focused = glfwGetWindowAttrib(window, GLFW_FOCUSED) != 0;
 #endif
                 const bool breathes = focused && ui_backdrop::can_hold() && !recorder::replaying();
-                if (breathes != input.dot_breathes) active = true;   // to settle, or to start again
-                input.dot_breathes = breathes;
+                if (breathes != input.row_breathes) active = true;   // to settle, or to start again
+                input.row_breathes = breathes;
             }
             input.wake_requested = false;
             idle_prev_w = win_w; idle_prev_h = win_h;
@@ -1331,16 +1331,16 @@ int main(int argc, char* argv[]) {
             input.idle_for = (float)(now - last_active_time);
             sleep_wait = 0.1;
             const bool asleep = now - last_active_time > kIdleTail;
-            if (asleep && !sleep_picture && input.dot_breathes && ui_skin_dot_shown()) {
+            if (asleep && !sleep_picture && input.row_breathes && ui_skin_breath_shown()) {
                 sleep_picture = true;
                 input.hold_picture = true;   // drawn as usual, and kept
                 sleep_step_time = now;
             } else if (asleep) {
-                // Lit, the dot costs nothing. Fading, it's 30 redraws of the UI a second.
+                // Lit, it costs nothing. Fading, it's 30 redraws of the UI a second.
                 if (sleep_picture && now - sleep_step_time >= 1.0 / 32.0) {
                     bool changed = false;
                     float wait = 0.0f;
-                    if (ui_skin_dot_step((float)(now - sleep_step_time), &changed, &wait)) {
+                    if (ui_skin_breath_step((float)(now - sleep_step_time), &changed, &wait)) {
                         if (changed) app_sleep_frame(app, win_w, win_h);
                         sleep_wait = std::max(1.0 / 30.0, std::min(0.1, (double)wait));
                     }

@@ -164,28 +164,25 @@ ImU32 with_alpha(ImU32 c, float a) {
     return (c & ~IM_COL32_A_MASK) | ((ImU32)na << IM_COL32_A_SHIFT);
 }
 
-// The active mesh's dot. It stays lit longer than it takes to fade out and back, so it
-// reads as "on" with a blink in it. ui_skin_dot_step carries it on while the app sleeps.
-constexpr float kDotLit = 1.2f, kDotFade = 0.4f, kDotRound = kDotLit + 2.0f * kDotFade;
-struct ActiveDot {
-    ImDrawList* dl = nullptr;   // the last built frame's, null = no dot in it
-    int   v0 = 0, v1 = 0;       // its disc's vertices there
+// The outline of the row being worked on, in whichever layer list is up. It stays lit longer
+// than it takes to fade down and back, so it reads as "on" with a breath in it, and never goes
+// all the way out. ui_skin_breath_step carries it on while the app sleeps.
+constexpr float kBreathLit = 1.2f, kBreathFade = 0.4f, kBreathRound = kBreathLit + 2.0f * kBreathFade;
+constexpr float kBreathLow = 0.2f;
+struct Breath {
+    ImDrawList* dl = nullptr;   // the last built frame's, null = no such row in it
+    int   v0 = 0, v1 = 0;       // the outline's vertices there
     ImU32 col = 0;
     float t = 0.0f, amp = 0.0f; // where in the round; how deep it fades (0 = steady)
-} g_dot;
+} g_breath;
 
-float dot_glow() {
-    if (g_dot.t < kDotLit) return 1.0f;
-    const float x = (g_dot.t - kDotLit) / kDotFade;   // 0 lit, 1 dark, 2 lit again
-    return 1.0f - g_dot.amp * (0.5f - 0.5f * std::cos(x * 3.14159265f));
-}
-
-ImU32 dot_colour() {
-    // A shade above the interface colour, so it holds its own beside the white eyes.
-    ImVec4 c = ImGui::ColorConvertU32ToFloat4(g_dos || g_y2k ? kAccent : accent_shade(0.25f));
-    const float k = dot_glow();
-    c.x *= k; c.y *= k; c.z *= k;
-    return ImGui::ColorConvertFloat4ToU32(c);
+ImU32 breath_colour() {
+    float k = 1.0f;
+    if (g_breath.t > kBreathLit) {
+        const float x = (g_breath.t - kBreathLit) / kBreathFade;   // 0 lit, 1 low, 2 lit again
+        k -= g_breath.amp * (1.0f - kBreathLow) * (0.5f - 0.5f * std::cos(x * 3.14159265f));
+    }
+    return with_alpha(kAccent, k);
 }
 
 // ---- Fonts -----------------------------------------------------------------
@@ -3721,29 +3718,45 @@ void ui_skin_load_fonts() {
 
 }
 
-bool ui_skin_dot_shown() { return g_dot.dl && g_dot.v1 > g_dot.v0; }
+// It never asks for a frame itself: a drawn frame repaints the whole scene. Asleep, main steps
+// it over a kept picture. Where it can't (row_breathes off: another window has the focus), it
+// settles at full colour inside main's 1 s idle tail.
+void ui_skin_active_row(const InputState& input, ImDrawList* dl, ImVec2 a, ImVec2 b, float r) {
+    const float dt = ImGui::GetIO().DeltaTime;
+    Breath& g = g_breath;
+    if (input.row_breathes || input.idle_for < 0.25f) g.amp = std::min(1.0f, g.amp + std::min(dt, 0.05f) / 0.3f);
+    else                                              g.amp = std::max(0.0f, g.amp - dt / 0.5f);
+    g.t = g.amp > 0.0f ? std::fmod(g.t + std::min(dt, 0.25f), kBreathRound) : 0.0f;
+    g.dl = dl;
+    g.col = breath_colour();
+    g.v0 = dl->VtxBuffer.Size;
+    dl->AddRect(a, b, g.col, rad(r), 0, 2.0f);
+    g.v1 = dl->VtxBuffer.Size;
+}
 
-bool ui_skin_dot_step(float dt, bool* changed, float* wait) {
+bool ui_skin_breath_shown() { return g_breath.dl && g_breath.v1 > g_breath.v0; }
+
+bool ui_skin_breath_step(float dt, bool* changed, float* wait) {
     *changed = false; *wait = 0.0f;
-    if (!ui_skin_dot_shown() || g_dot.v1 > g_dot.dl->VtxBuffer.Size) return false;
-    g_dot.amp = 1.0f;
-    g_dot.t = std::fmod(g_dot.t + dt, kDotRound);
-    const ImU32 col = dot_colour();
-    if (col != g_dot.col) {
-        // The rim's vertices are see-through (its smooth edge): only the colour changes.
-        for (int i = g_dot.v0; i < g_dot.v1; i++) {
-            ImU32& v = g_dot.dl->VtxBuffer[i].col;
-            v = (v & IM_COL32_A_MASK) | (col & ~IM_COL32_A_MASK);
+    if (!ui_skin_breath_shown() || g_breath.v1 > g_breath.dl->VtxBuffer.Size) return false;
+    g_breath.amp = 1.0f;
+    g_breath.t = std::fmod(g_breath.t + dt, kBreathRound);
+    const ImU32 col = breath_colour();
+    if (col != g_breath.col) {
+        // See-through vertices are the line's smooth edge: those stay so.
+        for (int i = g_breath.v0; i < g_breath.v1; i++) {
+            ImU32& v = g_breath.dl->VtxBuffer[i].col;
+            if (v & IM_COL32_A_MASK) v = col;
         }
-        g_dot.col = col;
+        g_breath.col = col;
         *changed = true;
     }
-    if (g_dot.t < kDotLit) *wait = kDotLit - g_dot.t;
+    if (g_breath.t < kBreathLit) *wait = kBreathLit - g_breath.t;
     return true;
 }
 
 void ui_skin_begin_frame(const InputState& input) {
-    g_dot.dl = nullptr;   // the dock says where it is, if it's drawn
+    g_breath.dl = nullptr;   // the list says where it is, if one is up
     ImGuiIO& io = ImGui::GetIO();
     ImGuiStyle& s = ImGui::GetStyle();
     if (!g_style_ready) {
@@ -5127,7 +5140,7 @@ static void dock_follow_right_edge(int& last_w, int win_w) {
 // row per mesh, newest on top (eye / name / trash), the one being worked on outlined.
 // Click makes a mesh the active one (showing it if it was hidden), Ctrl+click adds it to
 // or takes it out of the selection (the SDF merge takes those), Shift+click selects from the
-// active one to it, double-click renames. The active one has a glowing dot for an eye. A mesh carrying a
+// active one to it, double-click renames. Its outline breathes. A mesh carrying a
 // retopo says "hi + lo": the low-poly lives with the sculpt it was made on. Deleting a
 // mesh can't be undone, so its trash takes two clicks. The title folds it away.
 void draw_mesh_layers_dock(InputState& input, MeshLayerRow* rows, int n, int win_w, int win_h) {
@@ -5197,16 +5210,6 @@ void draw_mesh_layers_dock(InputState& input, MeshLayerRow* rows, int n, int win
     if (arm_id && ImGui::GetTime() - arm_t > 3.0) arm_id = 0;
     if (arm_id) input.wake_requested = true;   // frames keep coming so it disarms on time
 
-    // The active dot never asks for a frame itself: a drawn frame repaints the whole scene.
-    // Asleep, main steps it over a kept picture. Where it can't (dot_breathes off: another
-    // window has the focus), it settles at full colour inside main's 1 s idle tail.
-    {
-        const float dt = ImGui::GetIO().DeltaTime;
-        if (input.dot_breathes || input.idle_for < 0.25f) g_dot.amp = std::min(1.0f, g_dot.amp + std::min(dt, 0.05f) / 0.3f);
-        else                                              g_dot.amp = std::max(0.0f, g_dot.amp - dt / 0.5f);
-        g_dot.t = g_dot.amp > 0.0f ? std::fmod(g_dot.t + std::min(dt, 0.25f), kDotRound) : 0.0f;
-    }
-
     // The list scrolls once it would run past the status panel.
     const float list_h = std::max(row_h, std::min((float)n * (row_h + gap), bottom - ImGui::GetCursorScreenPos().y - 10.0f));
     ImGui::BeginChild("##meshList", ImVec2(w, list_h), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
@@ -5221,24 +5224,17 @@ void draw_mesh_layers_dock(InputState& input, MeshLayerRow* rows, int n, int win
         const float lx = ImGui::GetCursorPosX(), ly = ImGui::GetCursorPosY();
         ImGui::BeginGroup();
         ImGui::SetCursorPos(ImVec2(lx + kIn, ly + ioff));
-        // The eye. The active mesh has a dot instead: hiding it would be sculpting blind.
+        // The eye. The active mesh's is always open, and no button: hiding it would be sculpting
+        // blind.
         o.on = false;
         if (r.active) {
-            const ImVec2 p = ImGui::GetCursorScreenPos();
+            const ImVec2 p = ImGui::GetCursorScreenPos(), c(p.x + bh * 0.5f, p.y + bh * 0.5f);
             ImGui::InvisibleButton("vis", ImVec2(bh, bh));
             if (ImGui::IsItemHovered())
                 tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Left,
                         "The mesh you're working on always shows", nullptr);
-            // Three times the eye's iris (radius 3 in the icon's 24-unit box), inside a ring
-            // of the open eyes' line. The disc runs on under the ring: no gap at its edge.
-            const ImVec2 c(p.x + bh * 0.5f, p.y + bh * 0.5f);
-            const float rad_in = 3.0f * 3.0f * o.icon_px / 24.0f, ring = 2.5f * 20.0f / 24.0f;
-            g_dot.dl = dl;
-            g_dot.col = dot_colour();
-            g_dot.v0 = dl->VtxBuffer.Size;
-            dl->AddCircleFilled(c, rad_in + ring * 0.5f, g_dot.col);
-            g_dot.v1 = dl->VtxBuffer.Size;
-            dl->AddCircle(c, rad_in + ring * 0.5f, g_dos ? cga::white : IM_COL32_WHITE, 0, ring);
+            if (g_dos) draw_pixel_icon(dl, Icon::ViewPaintShow, c, 2.0f, cga::white);
+            else       draw_icon(dl, Icon::ViewPaintShow, c, 20.0f, g_y2k ? kText : IM_COL32_WHITE, 2.5f);
         } else {
             o.tip = *r.visible ? "Hide it" : "Show it";
             // Open and crossed-out are nearly the same drawing at this size, so brightness and
@@ -5338,7 +5334,7 @@ void draw_mesh_layers_dock(InputState& input, MeshLayerRow* rows, int n, int win
         }
         o.icol = 0; o.enabled = true;
         ImGui::EndGroup();
-        if (r.active)        dl->AddRect(r0, r1, kAccent, rad(9.0f), 0, 2.0f);
+        if (r.active)        ui_skin_active_row(input, dl, r0, r1, 9.0f);
         else if (r.selected) dl->AddRect(r0, r1, with_alpha(kAccent, 0.45f), rad(9.0f), 0, 1.5f);
         else if (armed)      dl->AddRect(r0, r1, kAlert, rad(9.0f), 0, 1.5f);
         ImGui::SetCursorScreenPos(ImVec2(r0.x, r1.y + gap));
@@ -5539,7 +5535,7 @@ void draw_retopo_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int n
             tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Left,
                     m.active ? "The mesh you're working on. Right-click quads on the model to delete them, or a strip just drawn for its settings"
                              : "Click works on it, Ctrl+click adds it or takes it out", nullptr);
-        if (m.active)        dl->AddRect(r0, r1, kAccent, rad(9.0f), 0, 2.0f);
+        if (m.active)        ui_skin_active_row(input, dl, r0, r1, 9.0f);
         else if (m.selected) dl->AddRect(r0, r1, with_alpha(kAccent, 0.45f), rad(9.0f), 0, 1.5f);
         ImGui::SetCursorScreenPos(ImVec2(r0.x, r1.y + gap));
         ImGui::PopID();
@@ -7010,7 +7006,7 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
             // Its colour: a strip down the row's left edge, the hue its islands and brackets wear.
             ldl->AddRectFilled(ImVec2(r0.x + 3.0f, r0.y + 7.0f), ImVec2(r0.x + 6.0f, r1.y - 7.0f),
                                uv_mesh_color(r.id, t.built ? 1.0f : 0.3f), rad(2.0f));
-            if (r.active)        ldl->AddRect(r0, r1, kAccent, rad(9.0f), 0, 2.0f);
+            if (r.active)        ui_skin_active_row(input, ldl, r0, r1, 9.0f);
             else if (r.selected) ldl->AddRect(r0, r1, with_alpha(kAccent, 0.45f), rad(9.0f), 0, 1.5f);
             ImGui::SetCursorScreenPos(ImVec2(r0.x, r1.y + gap));
 

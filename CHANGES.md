@@ -2,6 +2,11 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2027-01-01 — Layer lists: the active row's outline breathes
+- The outline round the row being worked on breathes in every layer list: Meshes, Polygon Layers in Retopo, the meshes in UV mode, and Paint's layers, which had no outline before. It never fades right out.
+- It replaces the breathing dot in Meshes; the active mesh has a plain open eye there again.
+- Like the dot, it goes on while the app sleeps without the scene being redrawn.
+
 ## 2027-01-01 — Retopo Contours remembers its Tip
 - Open or Closed is saved with the settings, so it holds on every mesh and after a restart. It used to go back to Open.
 

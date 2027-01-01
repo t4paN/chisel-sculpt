@@ -25,7 +25,7 @@ ImTextureID texture();
 void uv_for(ImVec2 p0, ImVec2 p1, ImVec2* uv0, ImVec2* uv1);
 
 // A sharp copy of the scene, kept while the app sleeps so the UI over it can still be
-// redrawn (the Meshes dock's breathing dot) without drawing a single mesh. hold() goes
+// redrawn (the layer lists' breathing outline) without drawing a single mesh. hold() goes
 // after the scene, before the ImGui pass; restore() puts it back into the frame. False
 // when the surface can't be copied both ways or the window has changed size since.
 bool can_hold();
