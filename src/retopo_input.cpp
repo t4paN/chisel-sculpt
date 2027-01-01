@@ -344,9 +344,20 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
     // Contour line let go: its points on the sculpt (off the plane cache) and the
     // triangle under each, which the rings are sliced from. A few pixels is a click.
     if (!retopo_press && !retopo.contour.empty()) {
-        const std::vector<float>& L = retopo.contour;
-        float px_len = 0.0f;
-        for (size_t i = 2; i + 1 < L.size(); i += 2) px_len += std::hypot(L[i] - L[i - 2], L[i + 1] - L[i - 1]);
+        std::vector<float> L;
+        std::vector<int> bends, joints;   // the joints scribbled into it: points of L, then of cp
+        retopo_scribbles(retopo.contour, retopo.contour_dots, &L, &bends);
+        float px_len = 0.0f, px_bend = 0.0f;
+        for (size_t i = 2; i + 1 < L.size(); i += 2) {
+            px_len += std::hypot(L[i] - L[i - 2], L[i + 1] - L[i - 1]);
+            if (!bends.empty() && (int)i / 2 == bends[0]) px_bend = px_len;
+        }
+        // Line, scribble, line, and only the one: a kneecap. A scribble at either end, or more of them: fans.
+        bool knee = false;
+        if (bends.size() == 1) {
+            const float r = retopo.contour_dots[2], clear = r + std::max(12.0f, 0.5f * r);
+            knee = px_bend > clear && px_len - px_bend > clear;
+        }
         if (retopo_on && px_len > 8.0f && !screen_buffers_dirty) {
             if (retopo.wand_open) retopo_wand_close(retopo, retopo.wand_keep_shown ? retopo.wand_shown : -1);
             scene.materialize_active_cpu();   // the rings are sliced off mesh.pos
@@ -365,10 +376,13 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
                     ct.push_back(tid);
                     cw.push_back(wpp);
                 }
+                if (joints.size() < bends.size() && (int)i / 2 == bends[joints.size()])
+                    joints.push_back(std::max(0, (int)cp.size() - 1));
             }
             retopo.contour_tip = input.retopo_contour_tip;
             const char* why = cp.size() < 2 ? "Draw the line along the limb, on the model"
-                            : retopo_contour(retopo, mesh, cp, ct, kGridPx * cw[cw.size() / 2], input.mirror_x);
+                            : retopo_contour(retopo, mesh, cp, ct, kGridPx * cw[cw.size() / 2], input.mirror_x,
+                                             joints, knee);
             if (why) {
                 std::snprintf(input.notification, sizeof(input.notification), "%s", why);
                 input.notification_timer = 3.0f;
@@ -381,6 +395,7 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
             }
         }
         retopo.contour.clear();
+        retopo.contour_dots.clear();
     }
     // A line's pen-up that opened a wand menu (spine, notch, edge to vertex): the
     // menu goes up, or the toast says why not; the line is done either way.
@@ -586,9 +601,11 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
         const size_t k = retopo.contour.size();
         if (k == 0) {
             retopo.contour = {retopo_press_x, retopo_press_y};
+            retopo.contour_dots.clear();
         } else if (std::hypot(mx - retopo.contour[k - 2], my - retopo.contour[k - 1]) >= 3.0f) {
             retopo.contour.push_back(mx);
             retopo.contour.push_back(my);
+            retopo_scribbles(retopo.contour, retopo.contour_dots);   // joints light up as they're drawn
         }
     } else if (retopo_press && !retopo.drawing
                && input.retopo_tool == InputState::RetopoTool::POINTS) {

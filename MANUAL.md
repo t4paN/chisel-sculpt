@@ -547,6 +547,11 @@ short of the shoulder or hip.
 **Tip: Closed** on that panel is for fingers, toes, tails and horns: the tube carries on
 past the line to the very end and a row of quads closes it. It starts at 8 rings, 6 round,
 and every new line gets a closed tip too, on any mesh and after a restart, until you set it back to **Open**.
+**Joints:** mark a knuckle, elbow or knee as you draw past it, pen down all the while: a heartbeat (a quick stroke to one
+side, across to the other and back to the line), or a little scribble. An orange dot shows it was seen. The tube gets a fan there: three rows of quads over the side you
+drew on, closing into one on the other, so it bends without crumpling.
+**Kneecap:** line, one mark, line gives a kneecap there instead: a round patch with loops running round it, still with
+one row behind. For fans, make more than one mark, or start or end the line with it. **Q** and **E** turn the joints along with the tube.
 
 **Points (V).** Click four points on the model and they become a quad, in any order (a
 crossed order is put right, and the quad faces outward). Clicking on a built vertex

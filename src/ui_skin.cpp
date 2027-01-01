@@ -2526,7 +2526,7 @@ float brush_panel(InputState& input, int win_h) {
         const bool points = !smoothing && input.retopo_tool == InputState::RetopoTool::POINTS;
         // Cut and Contours draw a bare line and the wand only clicks: no width, so no Size either.
         if (cutting) hint("Drag a line across the quads");
-        else if (contour) { hint("Drag along a limb"); hint("Rings go round it, bridged"); hint("Scroll: more or fewer round"); }
+        else if (contour) { hint("Drag along a limb"); hint("Rings go round it, bridged"); hint("A joint: a heartbeat in the line"); hint("Just one, mid-line: a kneecap"); hint("Scroll: more or fewer rings"); }
         else if (points) { hint("Click four points: a quad"); hint("Three, then the first again: a triangle"); hint("On a vertex: it's shared"); hint("Click a point again: gone"); }
         else if (wand) { hint("Click a hole"); hint("Hover a fill to see it"); hint("Click it to keep it"); }
         else meter_widget("##mS", input, 0, w, k, !can_grow || big);
@@ -5861,6 +5861,14 @@ void draw_retopo_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int n
         if (chip("Open", !st.grid_tip, bh) && st.grid_tip) st.grid_tip_set = 0;
         ImGui::SameLine(0.0f, 4.0f);
         if (chip("Closed", st.grid_tip, bh) && !st.grid_tip) st.grid_tip_set = 1;
+        if (!st.grid_joints.empty()) {
+            char num[16];
+            if (st.grid_knee && st.grid_joints_laid) std::snprintf(num, sizeof num, "kneecap");
+            else std::snprintf(num, sizeof num, "%d", st.grid_joints_laid);
+            label_item(UiFont::Sans, 12.0f, kText, "Joints", 48.0f, bh);
+            ImGui::SameLine(0.0f, 6.0f);
+            label_item(UiFont::Mono, 12.0f, kText, num, 60.0f, bh);
+        }
         label_item(UiFont::Sans, 12.0f, kMuted, "Click on to keep \xC2\xB7 Ctrl+Z takes it back", 0.0f, 18.0f);
         contour_size = ImGui::GetWindowSize();
         end_panel();

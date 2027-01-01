@@ -393,8 +393,13 @@ struct RetopoState {
     const char* grid_tip_why = nullptr;     // why it stayed open, for the toast
     // Q / E while the panel is up turn the tube about the limb: a part of a full turn, 0 to 1, each new tube from 0.
     float grid_turn = 0.0f;
-    // Contour drag: the line so far, screen x, y pairs (empty = none).
-    std::vector<float> contour;
+    // Joints scribbled into the line, as points of grid_pts, and how many of them the tube has (one on the very tip
+    // or back in the palm gets none).
+    std::vector<int> grid_joints;
+    int grid_joints_laid = 0;
+    bool grid_knee = false;   // the one joint is a kneecap, not a fan
+    // Contour drag: the line so far, screen x, y pairs (empty = none), and the joints seen in it: x, y, radius each.
+    std::vector<float> contour, contour_dots;
     // Points (V): the clicks so far toward the next quad, each a built vertex (v) or a
     // new spot on the sculpt (v = ~0u: p, n). The fourth makes the quad. Not history:
     // any change to the retopo that isn't a point's own (an undo, an edit, a Build:
@@ -977,9 +982,17 @@ const char* retopo_grid(RetopoState& st, const Mesh& m, const std::vector<Vec3>&
 // each ring is the sculpt's own cross-section, so it hugs the limb whatever its shape.
 // With mirror and the tube wholly on one side, its twin too. Opens as a lasso grid does
 // (retopo_grid_redo re-makes it, retopo_grid_close keeps it): the wheel sets
-// st.grid_rings, Ctrl+wheel the count round.
+// st.grid_rings, Ctrl+wheel the count round. `joints`: points of the line where the limb bends; each gets a fan,
+// three rows of quads over the side the line is on, closing into one on the other. `knee`: a lone one gets a kneecap
+// instead, an oval patch with loops running round it, over the same one row.
 const char* retopo_contour(RetopoState& st, const Mesh& m, const std::vector<Vec3>& pts,
-                           const std::vector<uint32_t>& tris, float edge, bool mirror);
+                           const std::vector<uint32_t>& tris, float edge, bool mirror,
+                           const std::vector<int>& joints = {}, bool knee = false);
+// The joints in a contour line on screen (x, y pairs): a heartbeat (out to one side, across, back), or a spot where
+// the pen went round or to and fro in a small patch. `dots`: x, y, radius each. `line`: the path with the scribbles taken out, `at`: where in it each joint is.
+// False = none (`line` is the path as it was).
+bool retopo_scribbles(const std::vector<float>& path, std::vector<float>& dots, std::vector<float>* line = nullptr,
+                      std::vector<int>* at = nullptr);
 // Points (V): st.points holds four picks; they become one quad, in whichever order
 // they went round (a bowtie is untangled), facing out of the sculpt. Built vertices
 // among them are shared, so a quad clicked onto an island's edge joins it (islands it

@@ -10134,20 +10134,23 @@ const char* contour_apply(RetopoState& st, const Mesh& m) {
     const int N = st.grid_sides;
     const float spacing = girth / (float)N;   // quads about square
     if (len < 0.5f * spacing) return "Draw a longer line along the limb";
-    // Rings as far apart as quads are wide, at first; then the wheel's to set.
-    if (st.grid_rings <= 0) st.grid_rings = std::clamp((int)std::lround(len / spacing) + 1, 2, 256);
-    const int R = st.grid_rings;
+    st.grid_joints_laid = 0;
 
-    // Each slice on the line sample nearest its even spot (samples are a few pixels
+    // Each slice on the line sample nearest its spot (samples are a few pixels
     // apart): it then goes through a point known to be on its seed triangle.
-    auto spots = [&](int count) {
-        std::vector<int> J(count);
-        for (int k = 0, i = 0; k < count; k++) {
-            const float s = len * (float)k / (float)(count - 1);
-            while (i + 1 < n && acc[i + 1] <= s) i++;
-            J[k] = i + 1 < n && acc[i + 1] - s < s - acc[i] ? i + 1 : i;
+    auto nearest = [&](const std::vector<float>& at) {
+        std::vector<int> J(at.size());
+        for (size_t k = 0, i = 0; k < at.size(); k++) {
+            const float s = at[k];
+            while ((int)i + 1 < n && acc[i + 1] <= s) i++;
+            J[k] = (int)i + 1 < n && acc[i + 1] - s < s - acc[i] ? (int)i + 1 : (int)i;
         }
         return J;
+    };
+    auto even = [](float whole, int count) {
+        std::vector<float> at(count);
+        for (int k = 0; k < count; k++) at[k] = whole * (float)k / (float)(count - 1);
+        return at;
     };
     // The axis, on its own stations a sixteenth of the girth apart whatever the ring
     // count (two rings over a bent arm made a chord of it, both planes tipped off the
@@ -10155,7 +10158,7 @@ const char* contour_apply(RetopoState& st, const Mesh& m) {
     // slice again. A plane leaning with the skin puts its centre a little off; a few
     // rounds settle it (each walk touches only the ring's own triangles).
     const int S = std::clamp((int)std::lround(len / (girth / 16.0f)) + 1, 3, 256);
-    const std::vector<int> JS = spots(S);
+    const std::vector<int> JS = nearest(even(len, S));
     std::vector<Vec3> C(S), AS(S);
     for (int k = 0; k < S; k++) AS[k] = line_dir(JS[k]);
     std::vector<uint8_t> ok(S, 0);
@@ -10232,8 +10235,82 @@ const char* contour_apply(RetopoState& st, const Mesh& m) {
         if (tip_s < 0.25f * g) return "That finger is too short for a tube";
     }
 
+    // Where the joints are, on the same measure as the rings: the scribbles' middles, each given room for its fan
+    // (a quarter of the girth, less where they crowd each other or an end).
+    // A lone one with line on both sides is a kneecap (grid_knee), which takes up more of the limb.
+    struct Joint { float s, half; Vec3 p; int ring; };
+    constexpr int kKneeCuts = 17;   // its slices: its points are found between them
+    std::vector<Joint> joints;
+    const float whole = tip ? tip_s : len;
+    for (int i : st.grid_joints) {
+        if (i < 0 || i >= n) continue;
+        float s = acc[i];
+        if (tip) {
+            size_t b = 0;
+            for (size_t k = 1; k < run.c.size(); k++)
+                if ((L[i] - run.c[k]).length() < (L[i] - run.c[b]).length()) b = k;
+            s = run.s[b];
+            if (s >= tip_s) continue;                                                       // on the tip itself
+            if (b == 0 && (L[i] - run.c[0]).dot(run.axis[0]) < -0.1f * run.per[0]) continue;   // in the palm
+        }
+        joints.push_back({s, st.grid_knee ? 0.18f * girth : girth / 8.0f, L[i], 0});
+    }
+    std::sort(joints.begin(), joints.end(), [](const Joint& a, const Joint& b) { return a.s < b.s; });
+    for (size_t k = 1; k < joints.size();)
+        if (joints[k].s - joints[k - 1].s < girth / 16.0f) joints.erase(joints.begin() + k);
+        else k++;
+    for (size_t k = 0; k < joints.size(); k++) {
+        Joint& j = joints[k];
+        if (k > 0) j.half = std::min(j.half, 0.4f * (j.s - joints[k - 1].s));
+        if (k + 1 < joints.size()) j.half = std::min(j.half, 0.4f * (joints[k + 1].s - j.s));
+        j.half = std::min(j.half, whole / (st.grid_knee ? 4.0f : 6.0f));
+        j.s = std::clamp(j.s, 1.3f * j.half, whole - 1.3f * j.half);
+    }
+    const int K = (int)joints.size();
+    const bool knee = st.grid_knee && K == 1;
+
+    // Rings as far apart as quads are wide, at first; then the wheel's to set.
+    if (st.grid_rings <= 0) {
+        float plain = len;
+        for (const Joint& j : joints) plain -= 2.0f * j.half;
+        st.grid_rings = std::clamp((int)std::lround(plain / spacing) + 1 + K, 2, 256);
+    }
+    st.grid_rings = std::max(st.grid_rings, 2 * K + 2);   // both ends, and each joint's own two
+    // Everything that gets sliced, along the limb. At a joint, two rings all the way round and between them two
+    // that only run over the knuckle (`part`); the rest are spread over the plain stretches, the longest gaps first.
+    std::vector<float> at_s;
+    std::vector<uint8_t> part;
+    if (K == 0) {
+        at_s = even(whole, st.grid_rings);
+        part.assign(at_s.size(), 0);
+    } else {
+        std::vector<int> segs(K + 1, 1);
+        auto from = [&](int i) { return i > 0 ? joints[i - 1].s + joints[i - 1].half : 0.0f; };
+        auto to = [&](int i) { return i < K ? joints[i].s - joints[i].half : whole; };
+        for (int left = st.grid_rings - (2 * K + 2); left > 0; left--) {
+            int b = 0;
+            for (int i = 1; i <= K; i++)
+                if ((to(i) - from(i)) / (float)segs[i] > (to(b) - from(b)) / (float)segs[b]) b = i;
+            segs[b]++;
+        }
+        for (int i = 0; i <= K; i++) {
+            for (int g = 0; g <= segs[i]; g++) {
+                at_s.push_back(from(i) + (to(i) - from(i)) * (float)g / (float)segs[i]);
+                part.push_back(0);
+            }
+            if (i == K) break;
+            joints[i].ring = (int)at_s.size() - 1;
+            const int cuts = knee ? kKneeCuts : 2;
+            for (int c = 1; c <= cuts; c++) {
+                at_s.push_back(joints[i].s + joints[i].half * (2.0f * (float)c / (float)(cuts + 1) - 1.0f));
+                part.push_back(1);
+            }
+        }
+    }
+    const int R = (int)at_s.size();
+
     // Each ring's plane: the axis where it falls, between the two stations round it.
-    const std::vector<int> J = spots(R);
+    const std::vector<int> J = tip ? std::vector<int>(R, 0) : nearest(at_s);
     std::vector<Vec3> A(R);
     for (int k = 0; k < R; k++) {
         const float s = acc[J[k]];
@@ -10248,6 +10325,12 @@ const char* contour_apply(RetopoState& st, const Mesh& m) {
     // nearest the line (so the line itself becomes an edge run down the limb), wound
     // the same way round the axis.
     std::vector<std::vector<Vec3>> RV(R), RN(R);
+    std::vector<std::vector<Vec3>> HV(R), HN(R);   // a joint's part rings: the points halfway between, too
+    // The side the scribbles are on, as a direction round the ring: the fans' rows go over it. One side for all of
+    // them, or two knuckles drawn a little apart would be a quad out of line.
+    Vec3 side;
+    struct Cut { std::vector<Vec3> q, n; std::vector<float> arc; int first = 0; };   // a kneecap's slices, whole
+    std::vector<Cut> cuts(knee ? R : 0);
     std::vector<Vec3> last;   // closed tip, turned (grid_turn): its last ring as it was before the turn
     std::vector<float> per(R, 0.0f);
     Vec3 prev_at, prev_c;   // closed tip: the ring before's first point and middle
@@ -10257,7 +10340,7 @@ const char* contour_apply(RetopoState& st, const Mesh& m) {
     for (int k = 0; k < R; k++) {
         Vec3 from = L[J[k]];
         if (tip) {
-            const float s = tip_s * (float)k / (float)(R - 1);
+            const float s = at_s[k];
             size_t i = 0;
             while (i + 2 < run.s.size() && run.s[i + 1] < s) i++;
             const float w = run.s[i + 1] - run.s[i], f = w > 1e-12f ? std::clamp((s - run.s[i]) / w, 0.0f, 1.0f) : 0.0f;
@@ -10316,15 +10399,46 @@ const char* contour_apply(RetopoState& st, const Mesh& m) {
             const Vec3 nn = Qn[i0] * (1.0f - f) + Qn[i1] * f;
             RN[k][j] = nn.length() > 1e-9f ? nn.normalized() : A[k];
         }
+        if (knee && k >= joints[0].ring && k <= joints[0].ring + kKneeCuts + 1) cuts[k] = {Q, Qn, qa, s0};
+        if (!part[k]) continue;
+        HV[k].resize(N);
+        HN[k].resize(N);
+        for (int j = 0; j < N; j++) {
+            const float u = ((float)j + 0.5f + shift) / (float)N + st.grid_turn;
+            int seg = 0;
+            float f;
+            HV[k][j] = at_arc(qa[q] * (u - std::floor(u)), seg, f);
+            const Vec3 nn = Qn[(s0 + seg) % q] * (1.0f - f) + Qn[(s0 + seg + 1) % q] * f;
+            HN[k][j] = nn.length() > 1e-9f ? nn.normalized() : A[k];
+        }
+        for (const Joint& jt : joints) {
+            if (k <= jt.ring || k > jt.ring + (knee ? kKneeCuts : 2)) continue;
+            int b = 0;
+            for (int i = 1; i < q; i++)
+                if ((Q[(s0 + i) % q] - jt.p).length() < (Q[(s0 + b) % q] - jt.p).length()) b = i;
+            const float w = 6.2831853f * qa[b] / qa[q];
+            side += Vec3(std::cos(w), std::sin(w), 0.0f);
+        }
     }
     // A ring far longer than the rest slipped off the limb (into the torso at the
     // shoulder, round both legs at the hip): it goes, and so does one that didn't close.
     // What's kept is the longest unbroken run.
     std::vector<float> sorted;
-    for (int k = 0; k < R; k++) if (per[k] > 0.0f) sorted.push_back(per[k]);
+    for (int k = 0; k < R; k++) if (per[k] > 0.0f && !(knee && part[k])) sorted.push_back(per[k]);
     if (sorted.size() < 2) return "The model doesn't close round under that line (a hole, or not a limb)";
     std::nth_element(sorted.begin(), sorted.begin() + sorted.size() / 2, sorted.end());
     const float med = sorted[sorted.size() / 2];
+    // A kneecap does without a slice or two of its own (one that didn't close, or went round a spike): what's between
+    // the ones on either side will do.
+    if (knee) {
+        int good = 0;
+        const int r0 = joints[0].ring;
+        for (int k = r0 + 1; k <= r0 + kKneeCuts; k++) {
+            if (per[k] > 0.0f && per[k] <= 2.0f * med) good++;
+            else cuts[k].q.clear();
+        }
+        if (good * 2 > kKneeCuts) for (int k = r0 + 1; k <= r0 + kKneeCuts; k++) per[k] = med;
+    }
     int best0 = 0, best_n = 0;
     for (int k = 0; k < R;) {
         if (per[k] <= 0.0f || per[k] > 2.0f * med) { k++; continue; }
@@ -10333,40 +10447,165 @@ const char* contour_apply(RetopoState& st, const Mesh& m) {
         if (e - k > best_n) { best_n = e - k; best0 = k; }
         k = e;
     }
+    while (best_n > 0 && part[best0]) { best0++; best_n--; }   // a joint cut short goes
+    while (best_n > 0 && part[best0 + best_n - 1]) best_n--;
     if (best_n < 2) return "The rings wouldn't stay on one limb: draw along it, clear of the joint";
     if (tip && best0 + best_n < R) return "Couldn't follow that finger to its tip";
 
     const uint32_t id = st.grid_id, v0 = (uint32_t)rm.v.size(), f0 = rm.face_count();
-    std::vector<uint32_t> VI((size_t)best_n * N);
-    for (int k = 0; k < best_n; k++)
-        for (int j = 0; j < N; j++) {
-            rm.v.push_back(RV[best0 + k][j]);
-            rm.n.push_back(RN[best0 + k][j]);
-            rm.v_owner.push_back(id);
-            rm.mirror.push_back(~0u);
-            VI[(size_t)k * N + j] = (uint32_t)rm.v.size() - 1;
+    auto point = [&](const Vec3& p, const Vec3& nn) {
+        rm.v.push_back(p);
+        rm.n.push_back(nn);
+        rm.v_owner.push_back(id);
+        rm.mirror.push_back(~0u);
+        return (uint32_t)rm.v.size() - 1;
+    };
+    // The fan: P sides over the knuckle with three rows each, one on either flank where three turn into one, the
+    // rest underneath with one. `first` is the first of the P.
+    const int P = N / 2 - ((N / 2) % 2 == (shift > 0.0f ? 0 : 1) ? 1 : 0);
+    const int mid = (int)std::lround(std::atan2(side.y, side.x) / 6.2831853f * (float)N);
+    const int first = ((shift > 0.0f ? mid - 1 - (P - 1) / 2 : mid - P / 2) % N + N) % N;
+    std::vector<uint32_t> VI((size_t)best_n * N, ~0u), HI((size_t)best_n * N, ~0u);
+    for (int k = 0; k < best_n; k++) {
+        const int r = best0 + k;
+        if (!part[r]) {
+            for (int j = 0; j < N; j++) VI[(size_t)k * N + j] = point(RV[r][j], RN[r][j]);
+            continue;
         }
+        if (knee) continue;   // its points come with its faces
+        for (int i = 0; i <= P; i++) {
+            const int j = (first + i) % N;
+            VI[(size_t)k * N + j] = point(RV[r][j], RN[r][j]);
+        }
+        for (int j : {(first + P) % N, (first + N - 1) % N}) HI[(size_t)k * N + j] = point(HV[r][j], HN[r][j]);
+    }
     std::vector<uint32_t> F;
-    for (int k = 0; k + 1 < best_n; k++)
-        for (int j = 0; j < N; j++)
-            F.insert(F.end(), {VI[(size_t)k * N + j], VI[(size_t)k * N + (j + 1) % N],
-                               VI[(size_t)(k + 1) * N + (j + 1) % N], VI[(size_t)(k + 1) * N + j]});
+    for (int k = 0; k + 1 < best_n; k++) {
+        auto at = [&](int ring, int j) { return VI[(size_t)ring * N + j % N]; };
+        auto half = [&](int ring, int j) { return HI[(size_t)ring * N + j % N]; };
+        auto quad = [&](uint32_t a, uint32_t b, uint32_t c, uint32_t d) { F.insert(F.end(), {a, b, c, d}); };
+        if (!part[best0 + k + 1]) {
+            for (int j = 0; j < N; j++) quad(at(k, j), at(k, j + 1), at(k + 1, j + 1), at(k + 1, j));
+            continue;
+        }
+        for (int i = P + 1, far = k + (knee ? kKneeCuts : 2) + 1; i < N - 1; i++)   // underneath, one row
+            quad(at(k, first + i), at(k, first + i + 1), at(far, first + i + 1), at(far, first + i));
+        st.grid_joints_laid++;
+        if (knee) {
+            // Kneecap: over the same sides as a fan, an oval patch of its own (`across` by `along` quads) with loops
+            // running right round it, out to the two rings and, on either flank, the one edge between them.
+            const int far = k + kKneeCuts + 1, M = P + 2, c = std::max(1, (int)std::lround((float)(M - 1) / 5.0f));
+            const int across = M - 2 * c, along = 2 * c + 1, loops = std::max(1, (int)std::lround(0.09f * (float)N));
+            // A spot on the sculpt: `u` in sides round from the patch's middle, `v` from ring to ring, -1 to 1.
+            auto spot = [&](float u, float v) {
+                const int r0 = best0 + k;
+                const float want = joints[0].s + joints[0].half * v;
+                auto where = [&](int r) { return tip ? at_s[r] : acc[J[r]]; };   // an open tube's are on line points
+                int r = r0, r1 = r0 + 1;
+                for (int i = r0 + 1; i <= r0 + kKneeCuts + 1; i++) {
+                    if (cuts[i].q.empty()) continue;
+                    r1 = i;
+                    if (where(i) >= want) break;
+                    if (i <= r0 + kKneeCuts) r = i;
+                }
+                if (r1 == r) r1 = r0 + kKneeCuts + 1;
+                const float span = where(r1) - where(r);
+                const float f = span > 1e-12f ? std::clamp((want - where(r)) / span, 0.0f, 1.0f) : 0.0f;
+                float t = ((float)first + 0.5f * (float)P + u + shift) / (float)N + st.grid_turn;
+                t -= std::floor(t);
+                Vec3 p, nn;
+                for (int e = 0; e < 2; e++) {
+                    const Cut& q = cuts[e ? r1 : r];
+                    const int n_q = (int)q.q.size();
+                    const float d = t * q.arc[n_q], w = e ? f : 1.0f - f;
+                    const int g = std::clamp((int)(std::upper_bound(q.arc.begin(), q.arc.end(), d) - q.arc.begin()) - 1, 0, n_q - 1);
+                    const float l = q.arc[g + 1] - q.arc[g], h = l > 1e-12f ? std::min(1.0f, (d - q.arc[g]) / l) : 0.0f;
+                    const int a = (q.first + g) % n_q, b = (a + 1) % n_q;
+                    p += (q.q[a] + (q.q[b] - q.q[a]) * h) * w;
+                    nn += (q.n[a] * (1.0f - h) + q.n[b] * h) * w;
+                }
+                return point(p, nn.length() > 1e-9f ? nn.normalized() : A[r]);
+            };
+            // The patch: a square grid halfway to a disc, so its outline is round without flattening its corners.
+            const float wide = 0.18f * (float)N, tall = 0.64f;
+            auto oval = [&](float x, float y, float& u, float& v) {
+                u = wide * x * 0.5f * (1.0f + std::sqrt(1.0f - 0.5f * y * y));
+                v = tall * y * 0.5f * (1.0f + std::sqrt(1.0f - 0.5f * x * x));
+            };
+            std::vector<uint32_t> G((size_t)(across + 1) * (along + 1));
+            auto g = [&](int i, int r) -> uint32_t& { return G[(size_t)r * (across + 1) + i]; };
+            auto gx = [&](int i) { return 2.0f * (float)i / (float)across - 1.0f; };
+            auto gy = [&](int r) { return 2.0f * (float)r / (float)along - 1.0f; };
+            for (int r = 0; r <= along; r++)
+                for (int i = 0; i <= across; i++) {
+                    float u, v;
+                    oval(gx(i), gy(r), u, v);
+                    g(i, r) = spot(u, v);
+                }
+            for (int r = 0; r < along; r++)
+                for (int i = 0; i < across; i++) quad(g(i, r), g(i + 1, r), g(i + 1, r + 1), g(i, r + 1));
+            // Once round, from the near ring's first corner: the sides of it, over to the far ring, and back.
+            const int T = 2 * M + 2;
+            std::vector<uint32_t> out(T), in(T);
+            std::vector<float> ou(T), ov(T), iu(T), iv(T);
+            for (int i = 0; i < T; i++) {
+                const int j = i <= M ? i : T - 1 - i;
+                out[i] = at(i <= M ? k : far, first + N - 1 + j);
+                ou[i] = (float)j - 0.5f * (float)M;
+                ov[i] = i <= M ? -1.0f : 1.0f;
+                int w = (i - c + T) % T, x, y;   // steps round the patch from its near, first corner
+                if (w <= across) { x = w; y = 0; }
+                else if ((w -= across) <= along) { x = across; y = w; }
+                else if ((w -= along) <= across) { x = across - w; y = along; }
+                else { x = 0; y = along - (w - across); }
+                in[i] = g(x, y);
+                oval(gx(x), gy(y), iu[i], iv[i]);
+            }
+            for (int l = 1; l <= loops; l++) {
+                std::vector<uint32_t> next = in;
+                const float f = (float)l / (float)loops;
+                if (l < loops)
+                    for (int i = 0; i < T; i++) next[i] = spot(ou[i] + (iu[i] - ou[i]) * f, ov[i] + (iv[i] - ov[i]) * f);
+                for (int i = 0; i < T; i++) quad(out[i], out[(i + 1) % T], next[(i + 1) % T], next[i]);
+                out = next;
+            }
+            k = far - 1;   // on from the far ring
+            continue;
+        }
+        const int x = k + 1, y = k + 2, e = k + 3;   // the joint's two part rings and its far one
+        for (int i = 0; i < P; i++)
+            for (int r = k; r < e; r++) {
+                const int j = first + i;
+                quad(at(r, j), at(r, j + 1), at(r + 1, j + 1), at(r + 1, j));
+            }
+        int j = first + P;          // three rows on its near side, one on its far side
+        quad(at(k, j), at(k, j + 1), half(x, j), at(x, j));
+        quad(at(x, j), half(x, j), half(y, j), at(y, j));
+        quad(at(y, j), half(y, j), at(e, j + 1), at(e, j));
+        quad(half(x, j), at(k, j + 1), at(e, j + 1), half(y, j));
+        j = first + N - 1;          // and the other way round
+        quad(at(k, j), at(k, j + 1), at(x, j + 1), half(x, j));
+        quad(half(x, j), at(x, j + 1), at(y, j + 1), half(y, j));
+        quad(half(y, j), at(y, j + 1), at(e, j + 1), at(e, j));
+        quad(at(k, j), half(x, j), half(y, j), at(e, j));
+        k = y;   // on from the far ring
+    }
     // The cap: one row of quads across the last ring, its two short ends on the finger's flanks. Flanks: where
     // the ring is widest, and on a round one a quarter turn off the line (so the row lies flat with the nail).
     if (tip) {
         const std::vector<Vec3>& T = last.empty() ? RV[R - 1] : last;   // turned, the cap turns along with the tube
-        const int K = N / 2 - 1;
+        const int cap = N / 2 - 1;
         int r0 = 0;
         float best = -1.0f;
         for (int r = 0; r < N / 2; r++) {
-            const Vec3 a = (T[r] + T[(r + N - 1) % N]) * 0.5f, b = (T[r + K] + T[(r + K + 1) % N]) * 0.5f;
-            const float mid = shift + (float)r + 0.5f * (float)K;   // the row's middle, in steps round from the line
+            const Vec3 a = (T[r] + T[(r + N - 1) % N]) * 0.5f, b = (T[r + cap] + T[(r + cap + 1) % N]) * 0.5f;
+            const float mid = shift + (float)r + 0.5f * (float)cap;   // the row's middle, in steps round from the line
             const float off = std::fabs(std::remainder(mid, 0.5f * (float)N)) / (0.25f * (float)N);
             const float score = (b - a).length() * (1.0f - 0.15f * off);
             if (score > best) { best = score; r0 = r; }
         }
         const size_t at = (size_t)(best_n - 1) * N;
-        for (int i = 0; i < K; i++)
+        for (int i = 0; i < cap; i++)
             F.insert(F.end(), {VI[at + (r0 + i) % N], VI[at + (r0 + i + 1) % N],
                                VI[at + (r0 + 2 * N - 2 - i) % N], VI[at + (r0 + N - 1 - i) % N]});
     }
@@ -10400,8 +10639,9 @@ const char* contour_apply(RetopoState& st, const Mesh& m) {
     st.strokes.push_back(stroke);
     st.built = true;
     st.rev++;
-    std::printf("[retopo] contours: %d rings x %d round (girth %.3f, line %.3f), %d of %d rings dropped%s%s\n",
-                best_n, N, girth, len, R - best_n, R, tip ? ", tip closed" : "", twin ? ", twin too" : "");
+    std::printf("[retopo] contours: %d rings x %d round (girth %.3f, line %.3f), %d of %d rings dropped, %d of %zu joints%s%s%s\n",
+                best_n - (knee ? kKneeCuts : 2) * st.grid_joints_laid, N, girth, len, R - best_n, R, st.grid_joints_laid,
+                st.grid_joints.size(), knee ? " (kneecap)" : "", tip ? ", tip closed" : "", twin ? ", twin too" : "");
     return nullptr;
 }
 }  // namespace
@@ -10433,9 +10673,175 @@ static const char* grid_first(RetopoState& st, const char* why) {
     return nullptr;
 }
 
+// Two kinds. A scribble: the stretch of the line that's longest for its width is the heart of it, and from there it
+// grows while that adds more than 2.2 times its width in length (more rounds do, going on along the limb doesn't).
+// And a heartbeat: out, across and back, once.
+bool retopo_scribbles(const std::vector<float>& path, std::vector<float>& dots, std::vector<float>* line,
+                      std::vector<int>* at) {
+    constexpr float kMin = 12.0f, kMax = 90.0f;   // across, in pixels
+    constexpr float kTurns = 2.7f;                // length over width: there and back is 2, once round is 3
+    dots.clear();
+    const int n = (int)path.size() / 2;
+    std::vector<float> acc(std::max(n, 1), 0.0f);
+    struct Box {   // the width, seen from four directions
+        float lo[4], hi[4];
+        Box() { for (int d = 0; d < 4; d++) { lo[d] = 1e30f; hi[d] = -1e30f; } }
+        void add(float x, float y) {
+            const float w[4] = {x, y, (x + y) * 0.70710678f, (x - y) * 0.70710678f};
+            for (int d = 0; d < 4; d++) { lo[d] = std::min(lo[d], w[d]); hi[d] = std::max(hi[d], w[d]); }
+        }
+        float across() const { return std::max({hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2], hi[3] - lo[3]}); }
+    } all;
+    for (int i = 0; i < n; i++) {
+        all.add(path[2 * i], path[2 * i + 1]);
+        if (i) acc[i] = acc[i - 1] + std::hypot(path[2 * i] - path[2 * i - 2], path[2 * i + 1] - path[2 * i - 1]);
+    }
+    const float most = n ? std::min(kMax, 0.5f * all.across()) : 0.0f;   // small beside the line: a line that's all zigzag isn't a dot
+    struct Dot { int a, b; float x, y, r; };
+    std::vector<Dot> found;
+    std::vector<std::pair<int, int>> todo = {{0, n}};
+    while (!todo.empty()) {
+        const auto [from, to] = todo.back();
+        todo.pop_back();
+        Dot d{};
+        float wide = 0.0f, gain = 0.0f;
+        auto windows = [&](int a0, int a1, int b0, float limit, auto&& better) {
+            for (int a = a0; a < a1; a++) {
+                Box box;
+                for (int b = a; b < to; b++) {
+                    box.add(path[2 * b], path[2 * b + 1]);
+                    const float w = box.across(), l = acc[b] - acc[a];
+                    if (w > limit) break;
+                    if (b < b0 || w < kMin || l < kTurns * w || !better(w, l)) continue;
+                    d = {a, b + 1, 0.0f, 0.0f, 0.5f * w};
+                    wide = w;
+                    gain = l - 2.2f * w;
+                }
+            }
+        };
+        float dense = 0.0f;
+        // Small ones first: two side by side are denser still when taken as one.
+        for (float limit = kMin * 1.25f; dense <= 0.0f; limit *= 1.25f) {
+            windows(from, to, from, std::min(limit, most), [&](float w, float l) {
+                if (l <= dense * w) return false;
+                dense = l / w;
+                return true;
+            });
+            if (limit >= most) break;
+        }
+        if (dense <= 0.0f) continue;
+        windows(from, d.a + 1, d.b - 1, std::min(most, 1.3f * wide), [&](float w, float l) { return l - 2.2f * w > gain; });
+        // Its middle by length drawn: a bit of the way on, inside its width, hardly pulls it.
+        for (int i = d.a + 1; i < d.b; i++) {
+            const float f = 0.5f * (acc[i] - acc[i - 1]) / (acc[d.b - 1] - acc[d.a]);
+            d.x += f * (path[2 * i - 2] + path[2 * i]);
+            d.y += f * (path[2 * i - 1] + path[2 * i + 1]);
+        }
+        found.push_back(d);
+        todo.push_back({from, d.a});
+        todo.push_back({d.b, to});
+    }
+    auto by_start = [](const Dot& p, const Dot& q) { return p.a < q.a; };
+    std::sort(found.begin(), found.end(), by_start);
+    // The heartbeat, in what's left of the line: out to one side, straight across to the other, and back. What tells
+    // it is the stroke across: the pen turns sharply back at both its ends.
+    for (size_t k = 0, had = found.size(); k <= had; k++)
+        todo.push_back({k ? found[k - 1].b : 0, k < had ? found[k].a : n});
+    while (!todo.empty()) {
+        const auto [from, to] = todo.back();
+        todo.pop_back();
+        // The way from point i to the line `reach` before or after it, against the stroke's (ux, uy): -1 = straight back.
+        auto back = [&](int i, int step, float reach, float ux, float uy) {
+            int k = i;
+            while (k + step >= from && k + step < to && std::fabs(acc[k] - acc[i]) < reach) k += step;
+            const float over = std::fabs(acc[k] - acc[i]);
+            if (over < 0.6f * reach) return 1.0f;
+            float x = path[2 * k], y = path[2 * k + 1];
+            if (over > reach) {   // between two points: the pen is quick here
+                const float f = (over - reach) / std::max(1e-6f, std::fabs(acc[k] - acc[k - step]));
+                x += (path[2 * (k - step)] - x) * f;
+                y += (path[2 * (k - step) + 1] - y) * f;
+            }
+            x -= path[2 * i];
+            y -= path[2 * i + 1];
+            return (float)step * (x * ux + y * uy) / std::max(1e-6f, std::hypot(x, y));
+        };
+        Dot d{};
+        int i0 = 0, j0 = 0;
+        for (int i = from; i < to; i++)
+            for (int j = i + 1; j < to && acc[j] - acc[i] <= 1.15f * most; j++) {
+                const float x = path[2 * j] - path[2 * i], y = path[2 * j + 1] - path[2 * i + 1], w = std::hypot(x, y);
+                if (w < kMin || w <= 2.0f * d.r || w > most || w < 0.87f * (acc[j] - acc[i])) continue;
+                const float b0 = back(i, -1, 0.35f * w, x / w, y / w), b1 = back(j, 1, 0.35f * w, x / w, y / w);
+                if (b0 > -0.5f || b1 > -0.5f) continue;
+                d = {i, j + 1, path[2 * i] + 0.5f * x, path[2 * i + 1] + 0.5f * y, 0.5f * w};
+                i0 = i;
+                j0 = j;
+            }
+        if (d.r <= 0.0f) continue;
+        while (d.a > from && acc[i0] - acc[d.a - 1] < 0.8f * d.r) d.a--;
+        while (d.b < to && acc[d.b] - acc[j0] < 0.8f * d.r) d.b++;
+        found.push_back(d);
+        todo.push_back({from, d.a});
+        todo.push_back({d.b, to});
+    }
+    std::sort(found.begin(), found.end(), by_start);
+    for (size_t k = 1; k < found.size();) {   // one scribble that wandered
+        Dot &p = found[k - 1], &q = found[k];
+        if (std::hypot(q.x - p.x, q.y - p.y) > p.r + q.r) { k++; continue; }
+        if (q.r > p.r) { p.x = q.x; p.y = q.y; p.r = q.r; }
+        p.b = q.b;
+        found.erase(found.begin() + k);
+    }
+    for (const Dot& d : found) dots.insert(dots.end(), {d.x, d.y, d.r});
+    if (!line || !at) return !found.empty();
+    *line = path;
+    at->clear();
+    if (found.empty()) return false;
+    // The line without them: straight through each scribble, its middle brought onto the way past it, a point
+    // every pixel and a half (a joint's rings are closer together than the pointer's own steps).
+    std::vector<float> P;
+    std::vector<size_t> J;
+    for (size_t k = 0; k <= found.size(); k++) {
+        const int a = k ? found[k - 1].b : 0, b = k < found.size() ? found[k].a : n;
+        for (int i = a; i < b; i++) {
+            const float x = path[2 * i], y = path[2 * i + 1];
+            if (k && std::hypot(x - found[k - 1].x, y - found[k - 1].y) < 1.2f * found[k - 1].r) continue;
+            if (k < found.size() && std::hypot(x - found[k].x, y - found[k].y) < 1.2f * found[k].r) continue;
+            P.insert(P.end(), {x, y});
+        }
+        if (k == found.size()) break;
+        J.push_back(P.size());
+        P.insert(P.end(), {found[k].x, found[k].y});
+    }
+    for (size_t j : J) {
+        if (j < 2 || j + 3 >= P.size()) continue;
+        const float ux = P[j + 2] - P[j - 2], uy = P[j + 3] - P[j - 1], uu = ux * ux + uy * uy;
+        if (uu < 1.0f) continue;
+        const float t = std::clamp(((P[j] - P[j - 2]) * ux + (P[j + 1] - P[j - 1]) * uy) / uu, 0.0f, 1.0f);
+        P[j] = P[j - 2] + ux * t;
+        P[j + 1] = P[j - 1] + uy * t;
+    }
+    line->clear();
+    for (size_t i = 0, j = 0; i < P.size(); i += 2) {
+        if (i) {
+            const float dx = P[i] - P[i - 2], dy = P[i + 1] - P[i - 1];
+            const int steps = std::max(1, (int)std::ceil(std::hypot(dx, dy) / 1.5f));
+            for (int s = 1; s < steps; s++)
+                line->insert(line->end(), {P[i - 2] + dx * (float)s / (float)steps, P[i - 1] + dy * (float)s / (float)steps});
+        }
+        line->insert(line->end(), {P[i], P[i + 1]});
+        if (j < J.size() && J[j] == i) { at->push_back((int)line->size() / 2 - 1); j++; }
+    }
+    return true;
+}
+
 const char* retopo_contour(RetopoState& st, const Mesh& m, const std::vector<Vec3>& pts,
-                           const std::vector<uint32_t>& tris, float edge, bool mirror) {
+                           const std::vector<uint32_t>& tris, float edge, bool mirror, const std::vector<int>& joints,
+                           bool knee) {
     if (pts.size() < 2 || pts.size() != tris.size()) return "Draw the line along the limb, on the model";
+    st.grid_joints = joints;
+    st.grid_knee = knee && joints.size() == 1;
     st.grid_base = snapshot_of(st);
     st.loop_edges.clear();
     st.grid_id = st.next_id++;
@@ -10517,6 +10923,7 @@ void retopo_grid_close(RetopoState& st) {
     st.grid_pts.clear();
     st.grid_nrm.clear();
     st.grid_tris.clear();
+    st.grid_joints.clear();
     st.grid_rings = 0;
     st.grid_wheel_ctrl = 0.0f;
     st.grid_wheel = 0.0f;

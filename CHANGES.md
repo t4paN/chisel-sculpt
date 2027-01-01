@@ -2,6 +2,12 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2027-01-01 — Retopo Contours: joints drawn into the line
+- A mark in the line puts a joint there, for a knuckle, elbow or knee: a heartbeat (a quick stroke to one side, across to the other and back) or a little scribble. An orange dot shows it was seen, before the pen is lifted.
+- A joint is three rows of quads over the side drawn on, closing into one flat row on the other, all quads, so it bends without bunching up inside.
+- Exactly one mark with line on both sides makes a kneecap instead: a round patch with loops running round it, still one row behind. Two or more marks, or one at the start or end of the line, make the plain joints.
+- The wheel adds rings only between the joints; Q and E turn them along with the tube. Lines without a mark come out as before.
+
 ## 2027-01-01 — Layer lists: the active row's outline breathes
 - The outline round the row being worked on breathes in every layer list: Meshes, Polygon Layers in Retopo, the meshes in UV mode, and Paint's layers, which had no outline before. It never fades right out.
 - It replaces the breathing dot in Meshes; the active mesh has a plain open eye there again.

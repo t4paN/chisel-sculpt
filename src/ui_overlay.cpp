@@ -3159,6 +3159,15 @@ void draw_retopo_overlay(const RetopoState& st, Renderer& renderer, const Camera
         for (size_t i = 0; i + 1 < st.contour.size(); i += 2) cp.push_back(ImVec2(st.contour[i], st.contour[i + 1]));
         dl->AddPolyline(cp.data(), (int)cp.size(), IM_COL32(10, 20, 15, 170), 0, 3.5f);
         dl->AddPolyline(cp.data(), (int)cp.size(), IM_COL32(120, 210, 255, 255), 0, 1.5f);
+        // Joints seen in it so far: an orange dot in a ring.
+        for (size_t i = 0; i + 2 < st.contour_dots.size(); i += 3) {
+            const ImVec2 c(st.contour_dots[i], st.contour_dots[i + 1]);
+            const float r = st.contour_dots[i + 2] + 5.0f;
+            dl->AddCircle(c, r, IM_COL32(10, 20, 15, 170), 0, 5.0f);
+            dl->AddCircle(c, r, IM_COL32(255, 150, 40, 255), 0, 2.5f);
+            dl->AddCircleFilled(c, 5.5f, IM_COL32(10, 20, 15, 200));
+            dl->AddCircleFilled(c, 4.0f, IM_COL32(255, 150, 40, 255));
+        }
     }
     // Points (V): the picks so far, joined in order, the side that would close the quad
     // dimmer; the built vertex a click would take, an orange dot (Draw's snap colour).
