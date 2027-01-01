@@ -67,7 +67,7 @@ WGPUAdapter  g_adapter = nullptr;   // kept for present-mode queries in configur
 WGPUTexture  g_depth_tex  = nullptr;
 WGPUTextureView g_depth_view = nullptr;
 WGPUTextureFormat g_surface_fmt = WGPUTextureFormat_BGRA8Unorm;
-WGPUTextureUsage  g_surface_usage = WGPUTextureUsage_RenderAttachment;   // + CopySrc if offered
+WGPUTextureUsage  g_surface_usage = WGPUTextureUsage_RenderAttachment;   // + CopySrc, CopyDst if offered
 static const WGPUTextureFormat kDepthFormat = WGPUTextureFormat_Depth24Plus;
 // Set when a frame's surface texture first comes back suboptimal at a window size: that
 // frame still presents, and the next frame reconfigures before acquiring.
@@ -343,6 +343,9 @@ bool wgpu_init(GLFWwindow* window, int fbw, int fbh) {
     // (ui_backdrop). Optional: without it the panels are tinted but not blurred.
     if (caps.usages & WGPUTextureUsage_CopySrc)
         g_surface_usage = (WGPUTextureUsage)(g_surface_usage | WGPUTextureUsage_CopySrc);
+    // CopyDst puts a kept picture back while the app sleeps (ui_backdrop::restore).
+    if (caps.usages & WGPUTextureUsage_CopyDst)
+        g_surface_usage = (WGPUTextureUsage)(g_surface_usage | WGPUTextureUsage_CopyDst);
     wgpuSurfaceCapabilitiesFreeMembers(caps);
     gpu::webgpu_set_surface_format(g_surface_fmt);
     configureSurface(fbw, fbh);

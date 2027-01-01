@@ -42,6 +42,55 @@
 #include "scene_snapshot.h"
 #include "object_xform.h"
 
+#ifdef CHISEL_BACKEND_WEBGPU
+// ImGui's last draw data over whatever `view` already holds.
+static void ui_pass(WGPUTextureView view) {
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, nullptr);
+    WGPURenderPassColorAttachment uiColor = {};
+    uiColor.view       = view;
+    uiColor.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+    uiColor.loadOp     = WGPULoadOp_Load;
+    uiColor.storeOp    = WGPUStoreOp_Store;
+    WGPURenderPassDescriptor uiRp = {};
+    uiRp.colorAttachmentCount = 1;
+    uiRp.colorAttachments = &uiColor;
+    WGPURenderPassEncoder uiPass = wgpuCommandEncoderBeginRenderPass(enc, &uiRp);
+    ImGui_ImplWGPU_RenderDrawData(ImGui::GetDrawData(), uiPass);
+    wgpuRenderPassEncoderEnd(uiPass);
+    wgpuRenderPassEncoderRelease(uiPass);
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
+    wgpuQueueSubmit(wgpuDeviceGetQueue(g_device), 1, &cmd);
+    wgpuCommandBufferRelease(cmd);
+    wgpuCommandEncoderRelease(enc);
+}
+#endif
+
+bool app_sleep_frame(App& a, int win_w, int win_h) {
+    ImDrawData* ui = ImGui::GetDrawData();
+    if (!ui || !ui->Valid) return false;
+#ifdef CHISEL_BACKEND_WEBGPU
+    WGPUSurfaceTexture st = {};
+    wgpuSurfaceGetCurrentTexture(g_surface, &st);
+    if (!st.texture) return false;   // the next real frame sorts the surface out
+    const bool ok = ui_backdrop::restore(win_w, win_h, st.texture);
+    if (ok) {
+        WGPUTextureView view = wgpuTextureCreateView(st.texture, nullptr);
+        ui_pass(view);
+        wgpuTextureViewRelease(view);
+#ifndef __EMSCRIPTEN__
+        wgpuSurfacePresent(g_surface);
+#endif
+    }
+    wgpuTextureRelease(st.texture);
+    return ok;
+#else
+    if (!ui_backdrop::restore(win_w, win_h, nullptr)) return false;
+    ImGui_ImplOpenGL3_RenderDrawData(ui);
+    glfwSwapBuffers(a.window);
+    return true;
+#endif
+}
+
 void app_render_frame(App& a, int win_w, int win_h, bool imgui_wants_mouse) {
     bench::split_to(bench::Split::RENDER);
     auto& window = a.window;
@@ -682,29 +731,19 @@ void app_render_frame(App& a, int win_w, int win_h, bool imgui_wants_mouse) {
     // Overlay wire queued while the UI was built (retopo, UV marks): on the GPU, against
     // the scene's depth, under the UI.
     renderer.flush_overlay(camera, win_w, win_h);
+    if (input.hold_picture) {   // the app is about to sleep: app_sleep_frame shows this
+        input.hold_picture = false;
+#ifdef CHISEL_BACKEND_WEBGPU
+        ui_backdrop::hold(win_w, win_h, surfTex.texture);
+#else
+        ui_backdrop::hold(win_w, win_h, nullptr);
+#endif
+    }
     ImGui::Render();
 #ifdef CHISEL_BACKEND_WEBGPU
     // UI pass: load the scene already drawn into the swapchain view, draw ImGui on
     // top (no depth), then present.
-    if (frameView) {
-        WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_device, nullptr);
-        WGPURenderPassColorAttachment uiColor = {};
-        uiColor.view       = frameView;
-        uiColor.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
-        uiColor.loadOp     = WGPULoadOp_Load;
-        uiColor.storeOp    = WGPUStoreOp_Store;
-        WGPURenderPassDescriptor uiRp = {};
-        uiRp.colorAttachmentCount = 1;
-        uiRp.colorAttachments = &uiColor;
-        WGPURenderPassEncoder uiPass = wgpuCommandEncoderBeginRenderPass(enc, &uiRp);
-        ImGui_ImplWGPU_RenderDrawData(ImGui::GetDrawData(), uiPass);
-        wgpuRenderPassEncoderEnd(uiPass);
-        wgpuRenderPassEncoderRelease(uiPass);
-        WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
-        wgpuQueueSubmit(wgpuDeviceGetQueue(g_device), 1, &cmd);
-        wgpuCommandBufferRelease(cmd);
-        wgpuCommandEncoderRelease(enc);
-    }
+    if (frameView) ui_pass(frameView);
 #ifndef __EMSCRIPTEN__
     // Native (wgpu-native) presents explicitly. On the web the browser composites
     // the canvas automatically when the requestAnimationFrame callback returns, and

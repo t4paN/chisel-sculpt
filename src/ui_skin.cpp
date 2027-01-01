@@ -164,6 +164,30 @@ ImU32 with_alpha(ImU32 c, float a) {
     return (c & ~IM_COL32_A_MASK) | ((ImU32)na << IM_COL32_A_SHIFT);
 }
 
+// The active mesh's dot. It stays lit longer than it takes to fade out and back, so it
+// reads as "on" with a blink in it. ui_skin_dot_step carries it on while the app sleeps.
+constexpr float kDotLit = 1.2f, kDotFade = 0.4f, kDotRound = kDotLit + 2.0f * kDotFade;
+struct ActiveDot {
+    ImDrawList* dl = nullptr;   // the last built frame's, null = no dot in it
+    int   v0 = 0, v1 = 0;       // its disc's vertices there
+    ImU32 col = 0;
+    float t = 0.0f, amp = 0.0f; // where in the round; how deep it fades (0 = steady)
+} g_dot;
+
+float dot_glow() {
+    if (g_dot.t < kDotLit) return 1.0f;
+    const float x = (g_dot.t - kDotLit) / kDotFade;   // 0 lit, 1 dark, 2 lit again
+    return 1.0f - g_dot.amp * (0.5f - 0.5f * std::cos(x * 3.14159265f));
+}
+
+ImU32 dot_colour() {
+    // A shade above the interface colour, so it holds its own beside the white eyes.
+    ImVec4 c = ImGui::ColorConvertU32ToFloat4(g_dos || g_y2k ? kAccent : accent_shade(0.25f));
+    const float k = dot_glow();
+    c.x *= k; c.y *= k; c.z *= k;
+    return ImGui::ColorConvertFloat4ToU32(c);
+}
+
 // ---- Fonts -----------------------------------------------------------------
 ImFont* g_classic_font = nullptr;
 ImFont* g_bitmap_font = nullptr;     // ChiselBitmap.ttf, Plex Mono merged for the rest
@@ -3692,7 +3716,29 @@ void ui_skin_load_fonts() {
 
 }
 
+bool ui_skin_dot_shown() { return g_dot.dl && g_dot.v1 > g_dot.v0; }
+
+bool ui_skin_dot_step(float dt, bool* changed, float* wait) {
+    *changed = false; *wait = 0.0f;
+    if (!ui_skin_dot_shown() || g_dot.v1 > g_dot.dl->VtxBuffer.Size) return false;
+    g_dot.amp = 1.0f;
+    g_dot.t = std::fmod(g_dot.t + dt, kDotRound);
+    const ImU32 col = dot_colour();
+    if (col != g_dot.col) {
+        // The rim's vertices are see-through (its smooth edge): only the colour changes.
+        for (int i = g_dot.v0; i < g_dot.v1; i++) {
+            ImU32& v = g_dot.dl->VtxBuffer[i].col;
+            v = (v & IM_COL32_A_MASK) | (col & ~IM_COL32_A_MASK);
+        }
+        g_dot.col = col;
+        *changed = true;
+    }
+    if (g_dot.t < kDotLit) *wait = kDotLit - g_dot.t;
+    return true;
+}
+
 void ui_skin_begin_frame(const InputState& input) {
+    g_dot.dl = nullptr;   // the dock says where it is, if it's drawn
     ImGuiIO& io = ImGui::GetIO();
     ImGuiStyle& s = ImGui::GetStyle();
     if (!g_style_ready) {
@@ -5146,17 +5192,15 @@ void draw_mesh_layers_dock(InputState& input, MeshLayerRow* rows, int n, int win
     if (arm_id && ImGui::GetTime() - arm_t > 3.0) arm_id = 0;
     if (arm_id) input.wake_requested = true;   // frames keep coming so it disarms on time
 
-    // The active dot's glow: accent to black and back, only on frames drawn anyway. A drawn
-    // frame repaints the whole scene, so it never asks for one: when input stops it settles
-    // at full colour inside main's 1 s idle tail, before the app sleeps.
-    static float glow_amp = 0.0f, glow_t = 0.0f;
+    // The active dot never asks for a frame itself: a drawn frame repaints the whole scene.
+    // Asleep, main steps it over a kept picture. Where it can't (dot_breathes off: another
+    // window has the focus), it settles at full colour inside main's 1 s idle tail.
     {
         const float dt = ImGui::GetIO().DeltaTime;
-        if (input.idle_for < 0.25f) glow_amp = std::min(1.0f, glow_amp + std::min(dt, 0.05f) / 0.3f);
-        else                        glow_amp = std::max(0.0f, glow_amp - dt / 0.5f);
-        glow_t = glow_amp > 0.0f ? std::fmod(glow_t + std::min(dt, 0.05f), 2.0f) : 0.0f;   // 2 s round
+        if (input.dot_breathes || input.idle_for < 0.25f) g_dot.amp = std::min(1.0f, g_dot.amp + std::min(dt, 0.05f) / 0.3f);
+        else                                              g_dot.amp = std::max(0.0f, g_dot.amp - dt / 0.5f);
+        g_dot.t = g_dot.amp > 0.0f ? std::fmod(g_dot.t + std::min(dt, 0.25f), kDotRound) : 0.0f;
     }
-    const float glow = 1.0f - glow_amp * (0.5f - 0.5f * std::cos(glow_t * 3.14159265f));
 
     // The list scrolls once it would run past the status panel.
     const float list_h = std::max(row_h, std::min((float)n * (row_h + gap), bottom - ImGui::GetCursorScreenPos().y - 10.0f));
@@ -5180,11 +5224,16 @@ void draw_mesh_layers_dock(InputState& input, MeshLayerRow* rows, int n, int win
             if (ImGui::IsItemHovered())
                 tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Left,
                         "The mesh you're working on always shows", nullptr);
-            ImVec4 c = ImGui::ColorConvertU32ToFloat4(kAccent);
-            c.x *= glow; c.y *= glow; c.z *= glow;
-            // Twice the eye's iris (radius 3 in the icon's 24-unit box).
-            dl->AddCircleFilled(ImVec2(p.x + bh * 0.5f, p.y + bh * 0.5f), 2.0f * 3.0f * o.icon_px / 24.0f,
-                                ImGui::ColorConvertFloat4ToU32(c));
+            // Three times the eye's iris (radius 3 in the icon's 24-unit box), inside a ring
+            // of the open eyes' line. The disc runs on under the ring: no gap at its edge.
+            const ImVec2 c(p.x + bh * 0.5f, p.y + bh * 0.5f);
+            const float rad_in = 3.0f * 3.0f * o.icon_px / 24.0f, ring = 2.5f * 20.0f / 24.0f;
+            g_dot.dl = dl;
+            g_dot.col = dot_colour();
+            g_dot.v0 = dl->VtxBuffer.Size;
+            dl->AddCircleFilled(c, rad_in + ring * 0.5f, g_dot.col);
+            g_dot.v1 = dl->VtxBuffer.Size;
+            dl->AddCircle(c, rad_in + ring * 0.5f, g_dos ? cga::white : IM_COL32_WHITE, 0, ring);
         } else {
             o.tip = *r.visible ? "Hide it" : "Show it";
             // Open and crossed-out are nearly the same drawing at this size, so brightness and

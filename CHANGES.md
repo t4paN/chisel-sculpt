@@ -2,6 +2,10 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2027-01-01 — Meshes dock: the active mesh's dot breathes all the time
+- The dot marking the active mesh is bigger and has a white ring, so it holds its own beside the eyes.
+- It goes on breathing while the app sleeps. The scene isn't redrawn for it: one picture of it is kept as the app dozes off, and only the interface is drawn over that. Behind another window it stays lit and nothing is drawn.
+
 ## 2027-01-01 — Meshes dock: open and hidden eyes are easy to tell apart
 - Open eyes are white, bolder and a touch bigger; hidden ones are thin and faded. Both used to be nearly the same grey.
 

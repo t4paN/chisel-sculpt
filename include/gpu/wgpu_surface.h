@@ -8,6 +8,7 @@ struct GLFWwindow;
 extern WGPUSurface       g_surface;
 extern WGPUDevice        g_device;
 extern WGPUTextureFormat g_surface_fmt;
+extern WGPUTextureUsage  g_surface_usage;
 // Set when a frame's surface texture comes back suboptimal: the next frame
 // reconfigures before acquiring.
 extern bool              g_surface_reconfigure;

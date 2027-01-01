@@ -8,6 +8,7 @@
 #if defined(CHISEL_BACKEND_WEBGPU)
 #include <webgpu/webgpu.h>
 #include "gpu/gpu.h"
+#include "gpu/wgpu_surface.h"
 #else
 #include <glad/glad.h>
 #endif
@@ -30,6 +31,7 @@ int   g_qw = 0, g_qh = 0;           // used quarter-res region of A/B
 int   g_cap_w = 0, g_cap_h = 0;     // allocated A/B size
 bool  g_ok = false;                 // a blurred frame exists this frame
 bool  g_failed = false;             // init failed once: stop trying
+int   g_hold_w = 0, g_hold_h = 0;   // the kept picture's size (0 = none)
 
 int grow(int need, int have) {
     if (need <= have) return have;
@@ -222,7 +224,24 @@ bool capture_gl(float sigma_q, float saturate) {
     return true;
 }
 
+GLuint g_texH = 0, g_fboH = 0;   // the kept picture
+int    g_hw = 0, g_hh = 0;
+
+void blit_gl(GLuint from, GLuint to, int w, int h) {
+    const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+    glDisable(GL_SCISSOR_TEST);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, from);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, to);
+    glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    if (scissor) glEnable(GL_SCISSOR_TEST);
+}
+
 void shutdown_gl() {
+    if (g_texH) glDeleteTextures(1, &g_texH);
+    if (g_fboH) glDeleteFramebuffers(1, &g_fboH);
+    g_texH = g_fboH = 0;
+    g_hw = g_hh = 0;
     if (g_prog) glDeleteProgram(g_prog);
     if (g_vao) glDeleteVertexArrays(1, &g_vao);
     if (g_texF) glDeleteTextures(1, &g_texF);
@@ -288,19 +307,21 @@ WGPUSampler g_smp = nullptr;
 WGPUBuffer g_ubo[3] = {nullptr, nullptr, nullptr};
 WGPUBindGroup g_bg[3] = {nullptr, nullptr, nullptr};
 Tex g_F, g_A, g_B;
+Tex g_H;   // the kept picture
+int g_hw = 0, g_hh = 0;
 int g_fw = 0, g_fh = 0;
 // ImGui's WebGPU renderer caches one bind group per ImTextureID (the view pointer)
 // and never evicts it. Releasing A's view on growth could let a later allocation
 // reuse the address and inherit that stale bind group, so retired views are kept.
 std::vector<WGPUTextureView> g_retired;
 
-Tex make_tex(WGPUDevice dev, int w, int h, WGPUTextureUsage usage) {
+Tex make_tex(WGPUDevice dev, int w, int h, WGPUTextureUsage usage, WGPUTextureFormat fmt) {
     Tex t;
     WGPUTextureDescriptor td = {};
     td.usage = usage;
     td.dimension = WGPUTextureDimension_2D;
     td.size = { (uint32_t)w, (uint32_t)h, 1 };
-    td.format = g_fmt;
+    td.format = fmt;
     td.mipLevelCount = 1; td.sampleCount = 1;
     t.tex = wgpuDeviceCreateTexture(dev, &td);
     t.view = t.tex ? wgpuTextureCreateView(t.tex, nullptr) : nullptr;
@@ -408,6 +429,20 @@ void encode_pass(WGPUCommandEncoder enc, WGPUTextureView dst, int vw, int vh, WG
     wgpuRenderPassEncoderRelease(pass);
 }
 
+void copy_wgpu(WGPUTexture from, WGPUTexture to, int w, int h) {
+    gpu::Device d = gpu::app_device();
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(d.device, nullptr);
+    WGPUTexelCopyTextureInfo src = {}, dst = {};
+    src.texture = from; src.aspect = WGPUTextureAspect_All;
+    dst.texture = to;   dst.aspect = WGPUTextureAspect_All;
+    WGPUExtent3D ext = { (uint32_t)w, (uint32_t)h, 1 };
+    wgpuCommandEncoderCopyTextureToTexture(enc, &src, &dst, &ext);
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, nullptr);
+    wgpuQueueSubmit(d.queue, 1, &cmd);
+    wgpuCommandBufferRelease(cmd);
+    wgpuCommandEncoderRelease(enc);
+}
+
 bool capture_wgpu(WGPUTexture frame, float sigma_q, float saturate) {
     if (!frame) return false;
     if (!(wgpuTextureGetUsage(frame) & WGPUTextureUsage_CopySrc)) return false;
@@ -427,7 +462,7 @@ bool capture_wgpu(WGPUTexture frame, float sigma_q, float saturate) {
         g_fw = grow(g_win_w, g_fw); g_fh = grow(g_win_h, g_fh);
         drop_tex(g_F, false);
         g_F = make_tex(dev, g_fw, g_fh,
-                       (WGPUTextureUsage)(WGPUTextureUsage_CopyDst | WGPUTextureUsage_TextureBinding));
+                       (WGPUTextureUsage)(WGPUTextureUsage_CopyDst | WGPUTextureUsage_TextureBinding), g_fmt);
         rebind = true;
     }
     if (g_qw > g_cap_w || g_qh > g_cap_h) {
@@ -436,8 +471,8 @@ bool capture_wgpu(WGPUTexture frame, float sigma_q, float saturate) {
                                                 WGPUTextureUsage_TextureBinding);
         drop_tex(g_A, true);
         drop_tex(g_B, false);
-        g_A = make_tex(dev, g_cap_w, g_cap_h, u);
-        g_B = make_tex(dev, g_cap_w, g_cap_h, u);
+        g_A = make_tex(dev, g_cap_w, g_cap_h, u, g_fmt);
+        g_B = make_tex(dev, g_cap_w, g_cap_h, u, g_fmt);
         rebind = true;
     }
     if (!g_F.view || !g_A.view || !g_B.view) return false;
@@ -493,6 +528,54 @@ void capture(int win_w, int win_h, float blur_px, float saturate, void* frame_te
 
 bool available() { return g_ok; }
 
+bool can_hold() {
+#if defined(CHISEL_BACKEND_WEBGPU)
+    return (g_surface_usage & WGPUTextureUsage_CopySrc) && (g_surface_usage & WGPUTextureUsage_CopyDst);
+#else
+    return true;
+#endif
+}
+
+bool hold(int win_w, int win_h, void* frame_texture) {
+    g_hold_w = g_hold_h = 0;
+    if (!can_hold() || win_w < 1 || win_h < 1) return false;
+#if defined(CHISEL_BACKEND_WEBGPU)
+    WGPUTexture frame = (WGPUTexture)frame_texture;
+    if (!frame) return false;
+    if (g_hw != win_w || g_hh != win_h || !g_H.tex) {
+        drop_tex(g_H, false);
+        g_H = make_tex(gpu::app_device().device, win_w, win_h,
+                       (WGPUTextureUsage)(WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst
+                                          | WGPUTextureUsage_TextureBinding), wgpuTextureGetFormat(frame));
+        g_hw = win_w; g_hh = win_h;
+    }
+    if (!g_H.tex) return false;
+    copy_wgpu(frame, g_H.tex, win_w, win_h);
+#else
+    (void)frame_texture;
+    if (g_hw != win_w || g_hh != win_h || !g_texH) {
+        make_target(g_texH, g_fboH, win_w, win_h);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        g_hw = win_w; g_hh = win_h;
+    }
+    blit_gl(0, g_fboH, win_w, win_h);
+#endif
+    g_hold_w = win_w; g_hold_h = win_h;
+    return true;
+}
+
+bool restore(int win_w, int win_h, void* frame_texture) {
+    if (!g_hold_w || g_hold_w != win_w || g_hold_h != win_h) return false;
+#if defined(CHISEL_BACKEND_WEBGPU)
+    if (!frame_texture) return false;
+    copy_wgpu(g_H.tex, (WGPUTexture)frame_texture, win_w, win_h);
+#else
+    (void)frame_texture;
+    blit_gl(g_fboH, 0, win_w, win_h);
+#endif
+    return true;
+}
+
 ImTextureID texture() {
 #if defined(CHISEL_BACKEND_WEBGPU)
     return (ImTextureID)(intptr_t)g_A.view;
@@ -518,6 +601,7 @@ void uv_for(ImVec2 p0, ImVec2 p1, ImVec2* uv0, ImVec2* uv1) {
 
 void shutdown() {
     g_ok = false;
+    g_hold_w = g_hold_h = 0;
 #if defined(CHISEL_BACKEND_WEBGPU)
     drop_bind_groups();
     for (auto& b : g_ubo) if (b) { wgpuBufferRelease(b); b = nullptr; }
@@ -528,6 +612,8 @@ void shutdown() {
     drop_tex(g_F, false);
     drop_tex(g_A, true);
     drop_tex(g_B, false);
+    drop_tex(g_H, false);
+    g_hw = g_hh = 0;
     g_fw = g_fh = g_cap_w = g_cap_h = 0;
     g_fmt = WGPUTextureFormat_Undefined;
 #else

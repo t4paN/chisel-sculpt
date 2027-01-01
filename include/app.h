@@ -120,6 +120,9 @@ void app_autosave_tick(App& a, double idle_secs);
 // app_render.cpp: cursor visibility, the scene pass, overlays and dialogs, then (after
 // app_files_frame) the button islands, panels, error popup, ImGui render and present.
 void app_render_frame(App& a, int win_w, int win_h, bool imgui_wants_mouse);
+// A frame while the app sleeps: the kept picture of the scene with the last UI over it. No
+// mesh is drawn and no UI built. False if there is no picture to show.
+bool app_sleep_frame(App& a, int win_w, int win_h);
 
 // app_idle.cpp: the IDLE state's update (camera drags, Select-mode move / scale / spin,
 // mask ops, undo/redo, IDLE-only one-shots). dx, dy = this frame's mouse delta.

@@ -908,6 +908,11 @@ int main(int argc, char* argv[]) {
     // Idle frame skip (see the block before ImGui::NewFrame).
     double last_active_time = glfwGetTime();
     bool idle_last_frame = false;
+    // The Meshes dock's dot breathes on while the app sleeps, over a picture of the scene
+    // kept by one extra frame as it dozes off.
+    bool   sleep_picture = false;    // that frame has been drawn
+    double sleep_step_time = 0.0;    // the dot's last step
+    double sleep_wait = 0.1;         // how long the idle wait may last
     int idle_prev_w = 0, idle_prev_h = 0;
     unsigned long idle_prev_pen = tablet.sample_count();
 
@@ -1082,7 +1087,7 @@ int main(int argc, char* argv[]) {
         // timeout keeps the signal/close checks and settings autosave ticking. The web
         // can't block — the browser's rAF paces it and a skipped frame costs ~nothing.
         // A replay's input doesn't come through GLFW, so it would sleep the whole timeout on every idle frame.
-        if (idle_last_frame && !recorder::replaying()) glfwWaitEventsTimeout(0.1);
+        if (idle_last_frame && !recorder::replaying()) glfwWaitEventsTimeout(sleep_wait);
         else
 #endif
         glfwPollEvents();
@@ -1307,13 +1312,42 @@ int main(int argc, char* argv[]) {
             bool held = false;
             for (int k = ImGuiKey_NamedKey_BEGIN; k < ImGuiKey_NamedKey_END && !held; ++k)
                 held = ImGui::IsKeyDown((ImGuiKey)k);
+            {
+                // Not behind another window: nobody's looking, and it would cost power.
+#ifdef __EMSCRIPTEN__
+                const bool focused = true;   // a hidden tab gets no frames at all
+#else
+                const bool focused = glfwGetWindowAttrib(window, GLFW_FOCUSED) != 0;
+#endif
+                const bool breathes = focused && ui_backdrop::can_hold() && !recorder::replaying();
+                if (breathes != input.dot_breathes) active = true;   // to settle, or to start again
+                input.dot_breathes = breathes;
+            }
             input.wake_requested = false;
             idle_prev_w = win_w; idle_prev_h = win_h;
             idle_prev_pen = tablet.sample_count();
 
-            if (active || busy || held) last_active_time = now;
+            if (active || busy || held) { last_active_time = now; sleep_picture = false; }
             input.idle_for = (float)(now - last_active_time);
-            if (now - last_active_time > kIdleTail) {
+            sleep_wait = 0.1;
+            const bool asleep = now - last_active_time > kIdleTail;
+            if (asleep && !sleep_picture && input.dot_breathes && ui_skin_dot_shown()) {
+                sleep_picture = true;
+                input.hold_picture = true;   // drawn as usual, and kept
+                sleep_step_time = now;
+            } else if (asleep) {
+                // Lit, the dot costs nothing. Fading, it's 30 redraws of the UI a second.
+                if (sleep_picture && now - sleep_step_time >= 1.0 / 32.0) {
+                    bool changed = false;
+                    float wait = 0.0f;
+                    if (ui_skin_dot_step((float)(now - sleep_step_time), &changed, &wait)) {
+                        if (changed) app_sleep_frame(app, win_w, win_h);
+                        sleep_wait = std::max(1.0 / 30.0, std::min(0.1, (double)wait));
+                    }
+                    sleep_step_time = now;
+                } else if (sleep_picture) {
+                    sleep_wait = 1.0 / 30.0;
+                }
                 // Settings still save on their debounce while nothing is drawn.
                 settings_tick(input, (float)(now - settings_last_time));
                 settings_last_time = now;

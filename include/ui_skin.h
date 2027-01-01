@@ -132,6 +132,11 @@ struct MeshLayerRow {
     uint32_t     lo_faces = 0;       // its retopo's built faces: 0 = no low-poly yet
 };
 void draw_mesh_layers_dock(InputState& input, MeshLayerRow* rows, int n, int win_w, int win_h);
+// The active mesh's dot breathing on while the app sleeps (main's idle skip): no new UI is
+// built, the dot is recoloured in the last frame's draw data. False if that frame has no
+// dot. `changed`: draw it again. `wait`: seconds it holds still from here.
+bool ui_skin_dot_shown();
+bool ui_skin_dot_step(float dt, bool* changed, float* wait);
 // The pose hinge's right-click menu, at the pointer (input.pose_menu_request opens it).
 void draw_pose_menu(InputState& input);
 
