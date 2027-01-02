@@ -1673,6 +1673,7 @@ int main(int argc, char* argv[]) {
         // meanwhile orbits and drops the wait, as does anything else that changes the mesh or mode.
         // Copies (part_source.h): the modes that work on a mesh need a real one. Coming in with only copies selected
         // (a shape just placed, a copy clicked), or clicking one's row in the dock, makes that one real first.
+        scene.mirror_pairs = input.mirror_x;
         if (app_state == AppState::IDLE && !input.qdt_busy && !brush_stroke.dab_readbacks_pending()
             && (input.interaction_mode == InputState::InteractionMode::EDIT
                 || input.interaction_mode == InputState::InteractionMode::RETOPO)
@@ -1875,6 +1876,8 @@ int main(int argc, char* argv[]) {
                 // Contours: the wheel sets the rings, Ctrl+wheel the count round.
                 RetopoState& rs = scene.active_entity().retopo;
                 (rs.grid_contour && input.ctrl_held ? rs.grid_wheel_ctrl : rs.grid_wheel) += scroll;
+            } else if (std::fabs(scroll) > 0.01f && input.insert_held) {
+                input.insert_wheel += scroll;   // a part in hand: in and out of the surface (insert_controller)
             } else if (std::fabs(scroll) > 0.01f) {
                 camera.zoom(scroll);
                 screen_buffers_dirty = true;
@@ -2235,6 +2238,9 @@ int main(int argc, char* argv[]) {
                     }
                 } else {
                     if (scene.select(clicked_mesh)) {
+                        // With Mirror on, a part brings its twin: the two move, scale and go as one.
+                        if (input.mirror_x)
+                            if (const MeshEntity* t = scene.twin_of(*scene.find_entity(clicked_mesh))) scene.toggle_selected(t->id);
                         mesh = &scene.active_mesh();
                         multires = &scene.active_multires();
                         scene.refresh_mirror_map();
@@ -2260,10 +2266,7 @@ int main(int argc, char* argv[]) {
         prev_interaction_mode = input.interaction_mode;
 
         // ---- INSERT mode state machine ----
-        insert_ctrl.tick(input, camera, *multires, brush_stroke,
-                         mesh_center, mesh_radius, dx,
-                         app_state == AppState::IDLE,
-                         win_w, win_h, window, screen_buffers_dirty);
+        insert_ctrl.tick(input, camera, mesh_radius, app_state == AppState::IDLE, win_w, win_h, screen_buffers_dirty);
 
 #ifndef __EMSCRIPTEN__
         // Debug instance: Esc closes without the dialog. Checked after the tick above,

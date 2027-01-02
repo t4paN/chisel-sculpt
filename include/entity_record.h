@@ -39,4 +39,7 @@ struct EntityRecord {
     // Set = a copy (part_source.h): only id, name, visible and these two mean anything.
     std::shared_ptr<PartSource> part;
     float         part_m[12] = {1,0,0,0, 0,1,0,0, 0,0,1,0};
+    bool          cut  = false;     // see MeshEntity
+    uint32_t      host = 0;
+    uint32_t      twin = 0;
 };

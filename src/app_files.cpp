@@ -212,7 +212,13 @@ void app_build_project(App& a, ProjectData& proj) {
     for (auto& up : scene.entities()) {
         if (!up || !up->alive || up->preview) continue;
         EntityRecord rec;
-        if (up->is_copy()) { proj.entities.push_back(entity_record_lean(*up)); continue; }   // the mesh is shared, not copied
+        rec.cut = up->cut; rec.host = up->host; rec.twin = up->twin;
+        if (up->is_copy()) {
+            rec = entity_record_lean(*up);
+            rec.twin = up->twin;
+            proj.entities.push_back(std::move(rec));
+            continue;
+        }
         rec.id           = up->id;
         rec.subdiv_level = up->subdiv_level;
         rec.mesh         = up->mesh;
@@ -630,6 +636,7 @@ void app_files_frame(App& a) {
         // Each mesh brings its own retopo (none in the file = none now).
         scene.load_entities(proj.entities, proj.active_id,
                             proj.selected_ids, proj.next_id);
+        if (!input.object_mode()) scene.leave_copies();
         clean_retopo_rev = scene.retopo_rev();
         xforms.clear();      // records point at the outgoing scene
         scene.refresh_mirror_map(input.subdiv_level);

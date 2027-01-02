@@ -69,6 +69,7 @@ void draw_partial_retopo_panel(InputState& input, int win_w, int win_h);
 struct DialogInfo {
     int   levels_to_bake = 0;    // see snapshot_levels_to_bake: -1 = too big to stash
     int   n_selected     = 0;    // meshes the merge welds
+    int   n_cut          = 0;    // Cut parts that reach it: they carve whichever button is pressed
     int   n_unselected   = 0;    // unselected meshes touching the selection: what a subtract carves with
     bool  has_density    = false;
     float merge_progress = 0.0f; // 0..1 while a merge runs
@@ -129,6 +130,9 @@ struct MeshLayerRow {
     bool         active = false, selected = false;
     uint32_t     tris = 0;
     int          level = 0;
+    bool         cut = false;        // J carves with it (MeshEntity::cut)
+    uint32_t     parts = 0;          // meshes seated on it, listed under it while `open`
+    bool         open = false, under = false;   // under = this row is one of those
     bool         copy = false;       // shares another mesh's memory (part_source.h)
     uint32_t     lo_faces = 0;       // its retopo's built faces: 0 = no low-poly yet
 };

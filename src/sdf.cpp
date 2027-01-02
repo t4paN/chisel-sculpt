@@ -160,7 +160,7 @@ uint32_t gather_soup(const Scene& scene,
 
     // Additive: the current selection.
     for (uint32_t id : scene.selected_ids())
-        if (add_entity(scene.find_entity(id), /*cutter=*/false)) n_additive++;
+        if (const MeshEntity* e = scene.find_entity(id); e && !e->cut && add_entity(e, /*cutter=*/false)) n_additive++;
     additive_floats = pos.size();
 
     // Cutters: the unselected meshes that reach the selection — subtract merge only.
@@ -243,7 +243,8 @@ static bool gather_coarse_soup(const Scene& scene, bool subtract,
             for (uint32_t i : m->indices) idx.push_back(base + i);
         }
     };
-    for (uint32_t id : scene.selected_ids()) add(scene.find_entity(id), false);
+    for (uint32_t id : scene.selected_ids())
+        if (const MeshEntity* e = scene.find_entity(id); e && !e->cut) add(e, false);
     additive_floats = pos.size();
     if (subtract)
         for (uint32_t id : cutters) add(scene.find_entity(id), true);
@@ -5555,6 +5556,7 @@ struct VoxelMergeJob {
     bool     mirror = false;
     bool     use_nets = false;     // Surface Nets extractor chosen (vs Marching Cubes)
     SdfPatternOpts pat;            // Pattern / Poles rows of the dialog
+    std::vector<uint32_t> cutters; // the meshes it carves with
     bool     keep_detail = true;   // snap the extracted surface back onto the source soup
     bool     wrap = false;         // thin skin: shell round the source (see wrap_thin_skin)
     float    wrap_t = 0.0f;        // how far out the flood puts that shell
@@ -6115,15 +6117,15 @@ VoxelMergeJob* voxel_merge_begin(Scene& scene, ComputeState& cs,
     if (!cs.supported) return fail("GPU compute unavailable");
 
     // ---- 1. Gather soup ----
+    // Cut parts always carve what they reach. The dialog's Subtract adds the unselected meshes that do; the Remesh
+    // key works on one mesh as it is and carves nothing.
     std::vector<uint32_t> cutters;
-    if (subtract) {
-        voxel_merge_cutters(scene, cutters);
-        int unsel = 0;
-        for (const auto& up : scene.entities()) if (up && up->alive && !up->preview) unsel++;
-        unsel -= (int)scene.selected_ids().size();
-        std::printf("[sdf] subtract: carving with %zu of %d unselected mesh(es), the ones touching the selection\n",
-                    cutters.size(), unsel);
-    }
+    if (pattern.cut_parts) voxel_merge_cutters(scene, subtract, cutters);
+    if (subtract || !cutters.empty())
+        std::printf("[sdf] carving with %zu mesh(es)%s\n", cutters.size(),
+                    subtract ? ": the Cut parts and the unselected ones touching the selection" : ", the Cut parts that reach it");
+    subtract = subtract || !cutters.empty();
+    job->cutters = cutters;
     std::vector<uint32_t> idx;
     uint32_t n_additive = 0, n_cutter = 0;
     size_t   additive_floats = 0;
@@ -6132,7 +6134,11 @@ VoxelMergeJob* voxel_merge_begin(Scene& scene, ComputeState& cs,
                                        subtract, cutters, n_additive, n_cutter, additive_floats,
                                        job->soup_uv, job->soup_tex, job->texs, job->ntexs, job->soup_nrm);
     job->res.in_tris     = (uint32_t)(idx.size() / 3);
-    if (idx.empty()) return fail("selection has no triangles");
+    if (idx.empty()) {
+        for (uint32_t id : scene.selected_ids())
+            if (const MeshEntity* e = scene.find_entity(id); e && e->cut) return fail("only Cut parts are selected: select what they cut");
+        return fail("selection has no triangles");
+    }
     // Dev (CHISEL_FLOW_LINES / the Quad flow dev panel): Flow lines for Flow and Quad flow, from a
     // lines file of "x y z" rows, a blank row between lines. The tool that drew them on the model
     // (U) was removed 2026-12-04; this is the only way in.
@@ -6185,7 +6191,7 @@ VoxelMergeJob* voxel_merge_begin(Scene& scene, ComputeState& cs,
         }
     }
     if (subtract && n_additive == 0)
-        return fail("subtract needs at least one selected (kept) mesh");
+        return fail("only Cut parts are selected: select what they cut");
     // GPU-side soup: coarse when a mesh is far denser than the grid (see
     // gather_coarse_soup), else the gathered one. pos/idx stay the full soup.
     std::vector<float>    coarse_pos;
@@ -6584,6 +6590,10 @@ VoxelMergeStatus voxel_merge_tick(Scene& scene, ComputeState& cs,
 
             // ---- Splice into the scene as the merged entity ----
             uint32_t merged_id = scene.merge_selected_into(welded, 0);
+            // What carved by its role has done so: out of sight, kept for the next time. Meshes the dialog's Subtract
+            // used stay as they were.
+            for (uint32_t id : j.cutters)
+                if (MeshEntity* e = scene.find_entity(id); e && e->cut) e->visible = false;
             if (merged_id == 0) return fail("scene splice failed");
 
             auto t1 = std::chrono::high_resolution_clock::now();
@@ -7263,7 +7273,7 @@ void voxel_merge_measure_selection(const Scene& scene, double& area, float& exte
     Vec3 lo(1e30f, 1e30f, 1e30f), hi(-1e30f, -1e30f, -1e30f);
     for (uint32_t id : scene.selected_ids()) {
         const MeshEntity* e = scene.find_entity(id);
-        if (!e || !e->alive) continue;
+        if (!e || !e->alive || e->cut) continue;
         Mesh own;
         const Mesh& m = sculpt_of(*e, own);
         const uint32_t nt = m.tri_count();
@@ -7281,7 +7291,7 @@ void voxel_merge_measure_selection(const Scene& scene, double& area, float& exte
     if (tris) extent = std::max(hi.x - lo.x, std::max(hi.y - lo.y, hi.z - lo.z));
 }
 
-void voxel_merge_cutters(const Scene& scene, std::vector<uint32_t>& out) {
+void voxel_merge_cutters(const Scene& scene, bool unselected, std::vector<uint32_t>& out) {
     out.clear();
     auto box = [](const MeshEntity& e, Vec3& lo, Vec3& hi) {
         Vec3 l, h;
@@ -7295,7 +7305,7 @@ void voxel_merge_cutters(const Scene& scene, std::vector<uint32_t>& out) {
     };
     Vec3 slo(1e30f, 1e30f, 1e30f), shi(-1e30f, -1e30f, -1e30f);
     for (uint32_t id : scene.selected_ids())
-        if (const MeshEntity* e = scene.find_entity(id); e && e->alive) box(*e, slo, shi);
+        if (const MeshEntity* e = scene.find_entity(id); e && e->alive && !e->cut) box(*e, slo, shi);
     if (!(slo.x <= shi.x)) return;
     // A mesh wholly outside the selection's box takes nothing out of it (A - B = A). The pad
     // keeps one that stops just short, within the distance band, in, so the result can't
@@ -7304,7 +7314,8 @@ void voxel_merge_cutters(const Scene& scene, std::vector<uint32_t>& out) {
     slo = slo - Vec3(pad, pad, pad);
     shi = shi + Vec3(pad, pad, pad);
     for (const auto& up : scene.entities()) {
-        if (!up || !up->alive || up->preview || selected(up->id)) continue;
+        if (!up || !up->alive || up->preview) continue;
+        if (up->cut ? !up->visible : !unselected || selected(up->id)) continue;   // a hidden Cut part rests
         if (entity_verts(*up) == 0) continue;
         Vec3 lo(1e30f, 1e30f, 1e30f), hi(-1e30f, -1e30f, -1e30f);
         box(*up, lo, hi);

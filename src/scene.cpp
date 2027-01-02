@@ -291,11 +291,16 @@ void Scene::show_source_(const std::shared_ptr<PartSource>& s) {
     s->built = true;
 }
 
-void Scene::place_copies_() {
+// The reflection of a placement in x = 0.
+static void reflect_x(const float m[12], float out[12]) {
+    for (int k = 0; k < 4; k++) { out[k] = -m[k]; out[4 + k] = m[4 + k]; out[8 + k] = m[8 + k]; }
+}
+
+void Scene::place_copies_(bool for_pick) {
     for (size_t i = 0; i < sources_.size(); ) {
         PartSource& s = *sources_[i];
-        static std::vector<CopyGpu> now;
-        now.clear();
+        static std::vector<CopyGpu> solid, ghost;
+        solid.clear(); ghost.clear();
         bool used = false;
         for (auto& up : entities_) {
             if (!up || !up->alive || up->part != sources_[i]) continue;
@@ -304,8 +309,19 @@ void Scene::place_copies_() {
             CopyGpu c;
             std::memcpy(c.m, up->part_m, sizeof c.m);
             c.id = (float)up->id;
-            c.dim = std::find(selected_ids_.begin(), selected_ids_.end(), up->id) == selected_ids_.end() ? 1.0f : 0.0f;
-            now.push_back(c);
+            const bool sel = std::find(selected_ids_.begin(), selected_ids_.end(), up->id) != selected_ids_.end();
+            c.dim = (no_dim || sel ? 0.0f : 1.0f) + (up->cut ? 2.0f : 0.0f);
+            (up->cut ? ghost : solid).push_back(c);
+        }
+        if (ghost_.part == sources_[i]) {
+            used = true;
+            CopyGpu c;
+            c.dim = ghost_.look;
+            std::memcpy(c.m, ghost_.m, sizeof c.m);
+            if (!for_pick) for (int k = 0; k < (ghost_.pair ? 2 : 1); k++) {
+                if (k) reflect_x(ghost_.m, c.m);
+                (ghost_.look > 1.5f ? ghost : solid).push_back(c);
+            }
         }
         if (!used) {
             // No copy left in the scene. An undo step, the clipboard or a kit may still hold the record; the
@@ -316,15 +332,47 @@ void Scene::place_copies_() {
             sources_.erase(sources_.begin() + i);
             continue;
         }
-        if (!now.empty() && (s.gpu.dirty || !s.gpu.vbo_pos.handle)) renderer_.upload_display(s.gpu, s.surf);
-        renderer_.upload_copies(s, now);
+        if (s.gpu.dirty || !s.gpu.vbo_pos.handle) renderer_.upload_display(s.gpu, s.surf);
+        renderer_.upload_copies(s.solid, solid);
+        renderer_.upload_copies(s.ghost, ghost);
         i++;
     }
 }
 
-void Scene::draw_copies(const Camera& cam, int w, int h) {
-    place_copies_();
-    for (auto& s : sources_) renderer_.draw_copies(cam, *s, w, h);
+void Scene::draw_copies(const Camera& cam, int w, int h, bool ghosts) {
+    if (!ghosts) place_copies_(false);
+    for (auto& s : sources_) renderer_.draw_copies(cam, *s, w, h, ghosts);
+}
+
+void Scene::show_ghost(const std::shared_ptr<PartSource>& s, const float m[12], bool cut, bool solid, bool pair) {
+    ghost_.part = s;
+    if (!s) return;
+    show_source_(s);
+    std::memcpy(ghost_.m, m, sizeof ghost_.m);
+    ghost_.look = cut ? 2.0f : solid ? 0.0f : 4.0f;
+    ghost_.pair = pair;
+}
+
+void Scene::set_cut(uint32_t id, bool cut) {
+    MeshEntity* e = find_entity(id);
+    if (!e || e->cut == cut) return;
+    MeshOp op;
+    op.seq = UndoStack::next_seq();
+    op.id = id;
+    op.was_cut = e->cut;
+    e->cut = cut;
+    mesh_ops_.push_back(std::move(op));
+    mark_edited();
+}
+
+MeshEntity* Scene::twin_of(const MeshEntity& e) {
+    if (!e.twin || !e.is_copy()) return nullptr;
+    MeshEntity* t = find_entity(e.twin);
+    if (!t || t->part != e.part || t->twin != e.id) return nullptr;
+    float r[12], big = 0.0f, off = 0.0f;
+    reflect_x(e.part_m, r);
+    for (int k = 0; k < 12; k++) { big = std::max(big, std::fabs(r[k])); off = std::max(off, std::fabs(r[k] - t->part_m[k])); }
+    return off <= 1e-4f * big ? t : nullptr;
 }
 
 std::shared_ptr<PartSource> Scene::source_of(uint32_t id) {
@@ -354,12 +402,15 @@ std::shared_ptr<PartSource> Scene::source_of(uint32_t id) {
     return s;
 }
 
-uint32_t Scene::add_copy(const std::shared_ptr<PartSource>& s, const float m[12], const std::string& name) {
+uint32_t Scene::add_copy(const std::shared_ptr<PartSource>& s, const float m[12], const std::string& name, bool cut,
+                         uint32_t host) {
     show_source_(s);
     MeshEntity* e = new_entity_(Mesh(), s->rec.subdiv_level);
     e->part = s;
     std::memcpy(e->part_m, m, sizeof e->part_m);
     e->name = name;
+    e->cut  = cut;
+    e->host = host;
     MeshOp op;
     op.seq   = UndoStack::next_seq();
     op.id    = e->id;
@@ -368,6 +419,59 @@ uint32_t Scene::add_copy(const std::shared_ptr<PartSource>& s, const float m[12]
     selected_ids_ = { e->id };
     mark_edited();
     return e->id;
+}
+
+uint32_t Scene::add_copy_pair(const std::shared_ptr<PartSource>& s, const float m[12], const std::string& name, bool cut,
+                              uint32_t host) {
+    float r[12];
+    reflect_x(m, r);
+    const uint32_t a = add_copy(s, m, name, cut, host);
+    const uint32_t b = add_copy(s, r, name + " twin", cut, host);
+    mesh_ops_.back().seq = mesh_ops_[mesh_ops_.size() - 2].seq;   // one step back for both
+    find_entity(a)->twin = b;
+    find_entity(b)->twin = a;
+    selected_ids_ = { a, b };
+    return a;
+}
+
+// A pair of copies is two objects to move about, but one thing to sculpt: with Mirror on, both halves take every
+// stroke. So it becomes what Insert's pair always was, one mesh in two lobes. Not for a part that brings levels,
+// layers or a low of its own, whose halves would lose them: those become real one by one.
+bool Scene::make_pair_real_(uint32_t id) {
+    MeshEntity* e = find_entity(id);
+    MeshEntity* t = e ? twin_of(*e) : nullptr;
+    if (!t) return false;
+    const EntityRecord& r = e->part->rec;
+    if (!r.multires.disp.empty() || !e->part->surf.paint_layers.empty() || r.retopo.built || !r.retopo.strokes.empty()) return false;
+    const uint32_t gone = t->id;
+    if (e->name == t->name + " twin") e->name = t->name;
+    if (copy_det(e->part_m) < 0.0f) std::memcpy(e->part_m, t->part_m, sizeof e->part_m);   // start from the plain half
+    e = make_real(id);
+    Mesh& m = e->mesh;
+    const uint32_t vc = m.vertex_count();
+    const size_t ic = m.indices.size();
+    for (uint32_t v = 0; v < vc; v++) {
+        m.pos_x.push_back(-m.pos_x[v]); m.pos_y.push_back(m.pos_y[v]); m.pos_z.push_back(m.pos_z[v]);
+    }
+    for (size_t k = 0; k < ic; k += 3)
+        for (int c : {0, 2, 1}) m.indices.push_back(m.indices[k + c] + vc);
+    auto twice = [&](auto& a) { if (a.size() == vc) { a.resize(2 * (size_t)vc); std::copy(a.begin(), a.begin() + vc, a.begin() + vc); } };
+    twice(m.mask); twice(m.color); twice(m.density);
+    m.quad_diag.clear();
+    for (auto* n : {&m.norm_x, &m.norm_y, &m.norm_z}) n->assign(2 * (size_t)vc, 0.0f);
+    const int level = e->multires.current_level;
+    m.build_adjacency();
+    m.recompute_normals();
+    e->multires = MultiresStack{};
+    multires_stack_init_from_lock(e->multires, m, level);
+    m.invalidate_mirror_symmetry();
+    m.build_mirror_x_map();
+    e->gpu.dirty = true;
+    e->twin = 0;
+    remove_entity_(gone);
+    selected_ids_.erase(std::remove(selected_ids_.begin(), selected_ids_.end(), gone), selected_ids_.end());
+    std::printf("[copies] mesh %u and its mirror twin %u are one mesh now\n", id, gone);
+    return true;
 }
 
 MeshEntity* Scene::make_real(uint32_t id) {
@@ -381,6 +485,7 @@ MeshEntity* Scene::make_real(uint32_t id) {
         rec.name = up->name;
         rec.visible = up->visible;
         std::unique_ptr<MeshEntity> e = build_entity_(rec, nullptr);
+        e->cut = up->cut; e->host = up->host;
         const float size = std::cbrt(std::fabs(copy_det(m)));
         auto run = [&](Mesh& k) { copy_bake(m, k); };
         if (copy_det(m) < 0.0f) {
@@ -407,6 +512,12 @@ MeshEntity* Scene::make_real(uint32_t id) {
         return up.get();
     }
     return nullptr;
+}
+
+void Scene::leave_copies() {
+    for (uint32_t id : selected_ids_)
+        if (const MeshEntity* e = find_entity(id); e && !e->is_copy()) return;
+    if (!selected_ids_.empty()) collapse_selection_to_active();
 }
 
 bool Scene::take_up_copies(bool with_lows) {
@@ -720,7 +831,7 @@ void Scene::sync_color_partial_entity(uint32_t eid,
 // ---- Selection ----
 
 void Scene::set_active(uint32_t entity_id) {
-    if (entity_id != 0) make_real(entity_id);   // no-op unless it's a copy
+    if (entity_id != 0 && !(mirror_pairs && make_pair_real_(entity_id))) make_real(entity_id);   // no-op unless it's a copy
     // Each mesh has its own retopo, but the copy / paste clipboard is the user's, not
     // the mesh's: a piece copied on one sculpt pastes onto the next one picked.
     if (entity_id != 0 && entity_id != active_id_) {
@@ -810,7 +921,7 @@ std::string Scene::copy_name(const std::string& name) const {
 
 uint32_t Scene::alive_count() const {
     uint32_t n = 0;
-    for (auto& up : entities_) if (up && up->alive) n++;
+    for (auto& up : entities_) if (up && up->alive && !up->preview) n++;
     return n;
 }
 
@@ -833,6 +944,8 @@ bool Scene::focus(uint32_t entity_id) {
     if (!find_entity(entity_id)) return false;
     std::vector<uint32_t> keep = selected_ids_;
     set_active(entity_id);
+    // A copy's twin may have joined it just now.
+    keep.erase(std::remove_if(keep.begin(), keep.end(), [&](uint32_t id) { return !find_entity(id); }), keep.end());
     if (std::find(keep.begin(), keep.end(), entity_id) == keep.end()) keep.push_back(entity_id);
     selected_ids_ = std::move(keep);
     return true;
@@ -872,7 +985,7 @@ void Scene::render_pick(const Camera& cam, int w, int h) {
     // Draw every alive entity into the pick FBO writing its id: the active entity
     // from the working VAO (its indices start at 0), inactive ones from their
     // display VAOs. Caller reads back with renderer.read_id_region.
-    place_copies_();
+    place_copies_(true);
     renderer_.pick_begin(cam, w, h);
     for (auto& up : entities_) {
         if (!up || !up->alive || up->is_copy()) continue;
@@ -1016,6 +1129,7 @@ void Scene::load_entities(std::vector<EntityRecord>& records,
     entities_.clear();
     bound_active_id_ = 0;
     preview_id_      = 0;
+    ghost_           = Ghost();
     load_flattened_  = 0;
 
     for (EntityRecord& rec : records) {
@@ -1026,6 +1140,7 @@ void Scene::load_entities(std::vector<EntityRecord>& records,
             up->name = std::move(rec.name);
             up->visible = rec.visible;
             up->part = std::move(rec.part);
+            up->cut = rec.cut; up->host = rec.host; up->twin = rec.twin;
             std::memcpy(up->part_m, rec.part_m, sizeof up->part_m);
             show_source_(up->part);
             entities_.push_back(std::move(up));
@@ -1075,6 +1190,8 @@ std::unique_ptr<MeshEntity> Scene::build_entity_(EntityRecord& rec, RetopoState*
     up->multires     = std::move(rec.multires);
     up->name         = std::move(rec.name);
     up->visible      = rec.visible;
+    up->cut          = rec.cut;
+    up->host         = rec.host;
     if (live) up->retopo = std::move(*live);
     else {
         retopo_load(up->retopo, std::move(rec.retopo));
@@ -1210,6 +1327,11 @@ uint32_t Scene::reset_to_single_mesh(uint32_t subdiv_level) {
 // ---- Voxel merge (SDF) ----
 
 uint32_t Scene::merge_selected_into(const Mesh& welded, uint32_t subdiv_level) {
+    // Cut parts carve; they aren't joined, so none of them carries the result or goes with it.
+    selected_ids_.erase(std::remove_if(selected_ids_.begin(), selected_ids_.end(), [&](uint32_t id) {
+        const MeshEntity* e = find_entity(id);
+        return !e || e->cut;
+    }), selected_ids_.end());
     if (selected_ids_.empty()) return 0;
     mark_edited();
     // A copy with a low or strokes of its own hands them over like any mesh; the rest are dropped as they are.
@@ -1237,6 +1359,10 @@ uint32_t Scene::merge_selected_into(const Mesh& welded, uint32_t subdiv_level) {
         if (MeshEntity* e = find_entity(id))
             merge_uv_dropped_ |= !retopo_absorb(keep->retopo, e->retopo);
     for (uint32_t id : drop) remove_entity_(id);
+    // Parts that sat on a mesh that went in sit on the result.
+    for (auto& up : entities_)
+        if (up && up->host && std::find(drop.begin(), drop.end(), up->host) != drop.end()) up->host = keep->id;
+    if (std::find(drop.begin(), drop.end(), keep->host) != drop.end() || keep->host == keep->id) keep->host = 0;
 
     // Replace the carrier's mesh; topology changed entirely → drop its multires
     // stack + mask + per-model undo and reinit a fresh level-0 lock.
@@ -1344,18 +1470,34 @@ uint32_t Scene::undo_mesh_op(std::string& what) {
     mesh_ops_.pop_back();
     mark_edited();
     char buf[24];
+    if (op.was_cut >= 0) {
+        MeshEntity* e = find_entity(op.id);
+        e->cut = op.was_cut != 0;
+        what = std::string(display_name(*e, buf, sizeof buf)) + (e->cut ? " cuts again" : " adds again");
+        return active_id_;
+    }
     if (op.added) {
         // A paste taken back. Never the last mesh (it could be, if its source was deleted
         // since): then there's nothing to step back to, and the op is just dropped.
         MeshEntity* e = find_entity(op.id);
         if (alive_count() <= 1) { what = "Nothing to undo"; return 0; }
-        what = std::string(e->is_copy() ? "Took back the copy " : "Took back the pasted ") + display_name(*e, buf, sizeof buf);
+        const bool pair = !mesh_ops_.empty() && mesh_ops_.back().added && mesh_ops_.back().seq == op.seq;
+        if (pair && find_entity(mesh_ops_.back().id)) e = find_entity(mesh_ops_.back().id);   // named after its first half
+        what = std::string(pair ? "Took back the pair " : e->is_copy() ? "Took back the copy " : "Took back the pasted ") + display_name(*e, buf, sizeof buf);
         selected_ids_.erase(std::remove(selected_ids_.begin(), selected_ids_.end(), op.id), selected_ids_.end());
-        const bool was_active = op.id == active_id_;
+        bool was_active = op.id == active_id_;
         remove_entity_(op.id);
-        if (was_active)             set_active(first_real_());
+        // A mirrored pair went in as one step.
+        while (!mesh_ops_.empty() && mesh_ops_.back().added && mesh_ops_.back().seq == op.seq) {
+            const uint32_t other = mesh_ops_.back().id;
+            mesh_ops_.pop_back();
+            selected_ids_.erase(std::remove(selected_ids_.begin(), selected_ids_.end(), other), selected_ids_.end());
+            was_active |= other == active_id_;
+            remove_entity_(other);
+        }
+        // A copy was never in the working buffers: nothing to send.
+        if (was_active) { set_active(first_real_()); sync(); }
         else if (selected_ids_.empty()) set_active(active_id_);
-        sync();
         return active_id_;
     }
     if (op.gone) {

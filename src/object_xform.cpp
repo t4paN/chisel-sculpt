@@ -485,6 +485,22 @@ float seg_dist(float px, float py, float ax, float ay, float bx, float by) {
 
 void selection_centre_moved() { g_centre.valid = false; }
 
+std::vector<XformItem> xform_items(Scene& scene, bool mirror) {
+    std::vector<XformItem> out;
+    auto in = [&](uint32_t id) {
+        for (const XformItem& x : out) if (x.id == id) return true;
+        return false;
+    };
+    for (uint32_t id : scene.selected_ids()) {
+        if (in(id)) continue;
+        out.push_back({id, false});
+        if (!mirror) continue;
+        const MeshEntity* e = scene.find_entity(id);
+        if (const MeshEntity* t = e ? scene.twin_of(*e) : nullptr; t && !in(t->id)) out.push_back({t->id, true});
+    }
+    return out;
+}
+
 bool mesh_is_pair(const Mesh& m, float band) {
     bool any_pos = false, any_neg = false;
     for (size_t t = 0; t + 2 < m.indices.size(); t += 3) {

@@ -58,6 +58,10 @@ static constexpr uint32_t VERSION = 8;
 static constexpr uint32_t VERSION_NO_COPIES = 7;
 static constexpr uint32_t PART_ID_BASE = 0xF0000000u;
 static constexpr uint8_t  COPY_FORMAT = 1;
+// What a mesh is for in a kitbash (2027-01-02): a ROLE chunk after everything else for each that cuts, sits on a host
+// or has a mirror twin: u8 format, u32 id, u8 flags (1 = cut), u32 host id, u32 twin id. Skipped by older readers, so
+// there a cutter shows as an ordinary mesh.
+static constexpr uint8_t  ROLE_FORMAT = 1;
 static constexpr uint8_t  LAYR_FORMAT = 1;
 // Retopo (2026-10-23) didn't bump VERSION either: it's an optional RTPO chunk after
 // the entities, skipped by readers that predate it (the sculpt loads, the retopo is
@@ -719,6 +723,17 @@ SaveResult save_project(const char* path, const ProjectData& data) {
         if (!e.part) continue;
         const size_t k = std::find(part_of.begin(), part_of.end(), e.part.get()) - part_of.begin();
         write_copy_chunk(f, e, (uint32_t)i, PART_ID_BASE + (uint32_t)k);
+    }
+    for (const EntityRecord& e : data.entities) {
+        if (!e.cut && !e.host && !e.twin) continue;
+        std::streampos sp;
+        write_chunk_begin(f, "ROLE", sp);
+        write_u8(f, ROLE_FORMAT);
+        write_u32(f, e.id);
+        write_u8(f, e.cut ? 1 : 0);
+        write_u32(f, e.host);
+        write_u32(f, e.twin);
+        write_chunk_end(f, sp);
     }
 
     // Flush and close before judging: the last buffered block only hits the disk here,
@@ -1396,6 +1411,8 @@ static LoadResult load_project_v2(std::ifstream& f, std::streamoff file_size,
     // owner (or the active mesh) is already loaded when one arrives.
     uint32_t rt_owner = 0;
     std::vector<std::pair<uint32_t, EntityRecord>> copies;   // shared mesh id, the copy
+    struct Role { uint32_t id = 0, host = 0, twin = 0; bool cut = false; };
+    std::vector<Role> roles;
     RetopoSnapshot* rt_target = nullptr;
     auto retopo_owner = [&](uint32_t id) -> RetopoSnapshot* {
         if (!id) id = data.active_id;
@@ -1494,6 +1511,10 @@ static LoadResult load_project_v2(std::ifstream& f, std::streamoff file_size,
                 std::printf("[load] a bake didn't read back: bake again in UV mode\n");
         } else if (std::memcmp(hdr.tag, "COPY", 4) == 0) {
             if (!read_copy_chunk(cr, copies)) return LoadResult::ERR_CORRUPT;
+        } else if (std::memcmp(hdr.tag, "ROLE", 4) == 0) {
+            uint8_t format, flags; Role r;
+            if (cr.read_u8(format) && format == ROLE_FORMAT && cr.read_u32(r.id) && cr.read_u8(flags) && cr.read_u32(r.host)
+                && cr.read_u32(r.twin)) { r.cut = flags & 1; roles.push_back(r); }
         } else if (std::memcmp(hdr.tag, "SCEN", 4) == 0) {
             if (!read_scen_chunk(cr, data)) return LoadResult::ERR_CORRUPT;
             has_scen = true;
@@ -1526,6 +1547,10 @@ static LoadResult load_project_v2(std::ifstream& f, std::streamoff file_size,
             data.entities.insert(data.entities.begin() + at, std::move(e));
         }
     }
+
+    for (const Role& r : roles)
+        for (EntityRecord& e : data.entities)
+            if (e.id == r.id) { e.cut = r.cut; e.host = r.host; e.twin = r.twin; }
 
     if (data.entities.empty()) return LoadResult::ERR_CORRUPT;
 

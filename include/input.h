@@ -1010,11 +1010,15 @@ struct InputState {
     char     mesh_layer_rename_to[64] = {};
     bool     mesh_layers_changed = false;
     bool     mesh_dock_folded = false;
+    uint32_t mesh_dock_fold = 0;             // this mesh's parts open or fold
     // A row's right-click menu: Copy (its id), Paste, Duplicate (= both, one frame).
     // The copy is a snapshot taken at Copy, so it survives File > Open: a mesh can go
     // from one project to another. mesh_clip_name says what's held ("" = nothing).
     uint32_t mesh_layer_copy = 0;
     bool     mesh_layer_paste = false;
+    uint32_t mesh_layer_cut = 0;             // this mesh swaps Add and Cut (MeshEntity::cut)
+    bool     insert_held = false;            // Insert has a part pressed down: the wheel is its depth
+    float    insert_wheel = 0.0f;
     uint32_t mesh_layer_instance = 0;        // Linked copy: one more that shares this one's mesh
     char     mesh_clip_name[64] = {};
     // Which mode's shortcuts are live: Paint while painting (EDIT in paint mode), else

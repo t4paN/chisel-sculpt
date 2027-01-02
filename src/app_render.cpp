@@ -2,6 +2,7 @@
 // (background, entities, debug mesh, pose rig, brush cursor), overlays and dialogs, then
 // the UI tail (button islands, panels, error popup) and the ImGui pass + present.
 #include "scene.h"
+#include <set>
 #include "part_source.h"          // first: pulls in glad, which must precede any GL header
 #include <GLFW/glfw3.h>
 #include "bench.h"
@@ -279,15 +280,20 @@ void app_render_frame(App& a, int win_w, int win_h, bool imgui_wants_mouse) {
     if (!hide_for_merge) {
         const std::vector<uint32_t>& sel = scene.selected_ids();
         uint32_t active_id = scene.active_mesh_id();
+        // Cut meshes go last, see-through over the rest; the one being worked on in the other modes is drawn plain.
+        scene.no_dim = input.interaction_mode == InputState::InteractionMode::INSERT;
+        for (int ghosts = 0; ghosts < 2; ghosts++) {
         for (auto& up : scene.entities()) {
             if (!up || !up->alive || up->is_copy()) continue;   // copies: all at once, below
+            renderer.cut_look = up->cut && (input.object_mode() || up->id != active_id);
+            if (renderer.cut_look != (ghosts == 1)) continue;
             // Its eye is off (mesh layers). The active one always shows, but in Retopo: there
             // it can go too, to see the low-poly by itself.
             if (!up->visible && (up->id != active_id || retopo_mode)) continue;
             // An entity is tinted (deselected) unless it's in the selection set.
             // An empty set is a real, reachable state (the user deselected
             // everything) → every entity tinted: a fully-deselected scene.
-            bool selected = false;
+            bool selected = scene.no_dim;
             for (uint32_t id : sel) if (id == up->id) { selected = true; break; }
             if (in_bake(up->id)) continue;
             const float tex_mix = up->mesh.paint_layers.texture_mix();
@@ -303,7 +309,9 @@ void app_render_frame(App& a, int win_w, int win_h, bool imgui_wants_mouse) {
             } else
                 renderer.draw_display(camera, up->gpu, win_w, win_h, selected, tex_mix);
         }
-        scene.draw_copies(camera, win_w, win_h);
+        renderer.cut_look = false;
+        scene.draw_copies(camera, win_w, win_h, ghosts == 1);
+        }
     }
     bench::pd_mark("render: meshes");
 
@@ -445,13 +453,15 @@ void app_render_frame(App& a, int win_w, int win_h, bool imgui_wants_mouse) {
     static std::vector<uint32_t> s_merge_cutters;
     if (input.voxel_merge_confirm_pending && !s_merge_was_open) {
         voxel_merge_measure_selection(scene, s_merge_area, s_merge_extent, s_merge_tris);
-        voxel_merge_cutters(scene, s_merge_cutters);
+        voxel_merge_cutters(scene, true, s_merge_cutters);
     }
     s_merge_was_open = input.voxel_merge_confirm_pending;
     if (input.voxel_merge_confirm_pending) {
         dlg.merge_area = s_merge_area; dlg.merge_extent = s_merge_extent; dlg.merge_tris = s_merge_tris;
-        dlg.n_selected = (int)scene.selected_ids().size();
-        dlg.n_unselected = (int)s_merge_cutters.size();
+        for (uint32_t id : scene.selected_ids())
+            if (const MeshEntity* e = scene.find_entity(id)) dlg.n_selected += !e->cut;
+        for (uint32_t id : s_merge_cutters)
+            if (const MeshEntity* e = scene.find_entity(id)) (e->cut ? dlg.n_cut : dlg.n_unselected)++;
         // Density field on any selected mesh → the merge output will carry
         // the heatmap; offer the chained adaptive remesh line.
         for (uint32_t sid : scene.selected_ids()) {
@@ -673,9 +683,38 @@ void app_render_frame(App& a, int win_w, int win_h, bool imgui_wants_mouse) {
             // Sized before any row points into it: a resize mid-loop would move them.
             if (fallback.size() < scene.entities().size()) fallback.resize(scene.entities().size());
             const std::vector<uint32_t>& sel = scene.selected_ids();
+            // Parts sit under the mesh they were seated on, folded up until its row is opened. The dock draws the list
+            // from the end, so they go in just before their host.
+            static std::set<uint32_t> open;
+            if (input.mesh_dock_fold) {
+                if (!open.erase(input.mesh_dock_fold)) open.insert(input.mesh_dock_fold);
+                input.mesh_dock_fold = 0;
+            }
+            static std::vector<std::pair<MeshEntity*, uint32_t>> order;   // the mesh, and how many parts it hides or shows
+            order.clear();
+            auto hosted = [&](const MeshEntity& e) {
+                const MeshEntity* h = e.host ? scene.find_entity(e.host) : nullptr;
+                return h && !h->preview && h != &e && !h->host;
+            };
             for (auto& up : scene.entities()) {
-                if (!up || !up->alive || up->preview) continue;
+                if (!up || !up->alive || up->preview || hosted(*up)) continue;
+                uint32_t parts = 0;
+                for (auto& ch : scene.entities())
+                    if (ch && ch->alive && !ch->preview && ch->host == up->id && hosted(*ch)) {
+                        parts++;
+                        // What's being worked on shows even when the rest is folded.
+                        const bool here = ch->id == scene.active_mesh_id()
+                                       || (sel.size() <= 2 && std::find(sel.begin(), sel.end(), ch->id) != sel.end());
+                        if (here || open.count(up->id)) order.push_back({ch.get(), 0});
+                    }
+                order.push_back({up.get(), parts});
+            }
+            for (auto& [up, parts] : order) {
                 MeshLayerRow r;
+                r.parts = parts;
+                r.open = open.count(up->id) != 0;
+                r.under = hosted(*up);
+                r.cut = up->cut;
                 r.id = up->id;
                 r.name = &up->name;
                 r.shown = Scene::display_name(*up, fallback[rows.size()].data(), 24);

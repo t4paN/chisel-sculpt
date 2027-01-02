@@ -91,6 +91,7 @@ struct SdfPatternOpts {
     int  quad_rings = 0;    // Patch Layout's "Rings" row: 0 fewest poles, 1 balanced, 2 even (sdf.cpp)
     bool quad_fast  = false; // Patch Layout's "Quality" row: Fast = one size-fit pass instead of two (High)
     bool quads_or_nothing = false; // a layout that fails fails the merge, instead of keeping its triangles (the Remesh key)
+    bool cut_parts = true;  // Cut meshes that reach the selection carve it (off: the Remesh key)
 };
 
 // After a Flow merge with "Levels after": the coarse grid to install as L0 (xyz per
@@ -183,11 +184,12 @@ int voxel_merge_step_resolution(int resolution, int dir);   // dir: +1 finer, -1
 // What the prompt shows before anything runs. Measure once when it opens: it walks every
 // selected triangle. The estimate is rough: rough surfaces and overlaps lose area.
 void voxel_merge_measure_selection(const Scene& scene, double& area, float& extent, uint64_t& tris);
-// The unselected meshes a subtract carves with: only those whose box reaches the
+// What a merge carves with: every visible Cut mesh (MeshEntity::cut), selected or not, and with `unselected` (the
+// dialog's Subtract) every other unselected mesh too. Only those whose box reaches the
 // selection's. One outside it can't carve anything, but used to be splatted, indexed and
 // searched for paint all the same (a far 6.5M-tri head cost seconds). Walks every vertex
 // of the scene: call it once, when the prompt opens and when the merge starts.
-void voxel_merge_cutters(const Scene& scene, std::vector<uint32_t>& out);
+void voxel_merge_cutters(const Scene& scene, bool unselected, std::vector<uint32_t>& out);
 uint64_t voxel_merge_estimate_tris(double area, float extent, int resolution);
 // The other way round: the grid that makes about `tris` triangles, any size (not one of the prompt's steps, not
 // held to the cap).

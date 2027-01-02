@@ -59,6 +59,11 @@ struct MeshEntity {
     std::shared_ptr<PartSource> part;
     float         part_m[12] = {1,0,0,0, 0,1,0,0, 0,0,1,0};
     bool is_copy() const { return part != nullptr; }
+
+    // Kitbashing. A Cut mesh is shown as a red ghost, and J carves it out of what's selected instead of joining it.
+    bool     cut  = false;
+    uint32_t host = 0;    // the mesh it was seated on (Insert); the dock folds it under that one. 0 = none
+    uint32_t twin = 0;    // a copy placed with Mirror on: the other half's id. Ask Scene::twin_of, which checks it still is
     std::weak_ptr<PartSource> last_part;   // a real mesh: the source last taken from it (Scene::source_of)
 
     DyntopoRef    dyn_ref;

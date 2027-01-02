@@ -2,6 +2,15 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2027-01-02 — Insert seats parts on the surface, and parts can cut
+- A see-through ghost stands on the surface under the pointer, square to it. The direction comes from a patch as big as the part, so bumps and pores don't tip it over.
+- Press plants the part, dragging away from the spot sizes it and round the spot turns it (Shift: 5 degree steps). A plain click repeats the last one. The wheel, while held, pushes it in or pulls it out.
+- Insert stays in hand until Esc. It used to ask about mirroring and drop back to Select after every shape.
+- With Mirror on a part goes in with its twin and no question, or snaps to the middle when it's close. The two move, scale and turn together, and sculpting one makes them one mesh in two halves, as before.
+- Ctrl places a part as Cut: a red ghost that J carves out of whatever it reaches, selected or not. Cut in the Meshes menu switches any mesh. After J the Cut parts it used are hidden, ready to show and use again.
+- Parts fold under the mesh they sit on in the Meshes dock; click "+ 12 parts" to open it.
+- Fixed: after an SDF remesh, Ctrl+Z in Object mode could take back an older move before the remesh.
+
 ## 2027-01-02 — Linked copies: repeated parts share one mesh
 - Linked copy in a mesh's right-click menu (Meshes dock) adds one more that shares its memory: a hundred copies of a 328k-triangle mesh take 0.4 GB in all, where a hundred meshes took 4.2 GB. They draw in one go. The dock marks them "linked".
 - Copies pick, move, scale, turn, hide, rename, delete, SDF-merge and export like any mesh. Duplicate on one makes another linked copy.

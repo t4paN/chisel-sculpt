@@ -6,9 +6,7 @@
 #include "camera.h"
 #include "entity_gpu.h"
 #include "gpu/gpu.h"
-
-struct PartSource;
-struct CopyGpu;
+#include "part_source.h"
 
 struct Renderer {
     // gpu:: seam device (== gpu::gl_device() on GL). All render programs and their
@@ -41,6 +39,8 @@ struct Renderer {
     // objMask/paintVisible) become a std140 Params UBO uploaded per draw.
     gpu::RenderPipeline matcap_pipeline;
     gpu::RenderPipeline matcap_inst_pipeline;   // copies (part_source.h)
+    gpu::RenderPipeline matcap_ghost_pipeline, matcap_inst_ghost_pipeline;   // the two blended: Cut meshes, Insert's ghost
+    bool cut_look = false;      // the next draw_mesh / draw_display is of a Cut mesh
     gpu::Buffer         matcap_ubo;
 
     // Vertex-paint visibility (1 = show albedo, 0 = plain matcap). Set per frame.
@@ -284,8 +284,8 @@ struct Renderer {
     void upload_display(EntityGpu& g, const Mesh& mesh);
     void free_display(EntityGpu& g);
     // Copies of one source: upload_copies hands over where they are, then one draw shows them all.
-    void upload_copies(PartSource& s, const std::vector<CopyGpu>& now);
-    void draw_copies(const Camera& cam, PartSource& s, int w, int h);
+    void upload_copies(PartSource::Batch& b, const std::vector<CopyGpu>& now);
+    void draw_copies(const Camera& cam, PartSource& s, int w, int h, bool ghosts);
     void free_part(PartSource& s);   // its GPU buffers
     void draw_display(const Camera& cam, EntityGpu& g, int w, int h, bool selected,
                       float tex_mix = 1.0f);

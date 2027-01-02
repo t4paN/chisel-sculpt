@@ -234,7 +234,19 @@ public:
     // or what a copy already shows. Null for a textured or empty mesh.
     std::shared_ptr<PartSource> source_of(uint32_t id);
     // One more copy of it, selected alone; the active mesh stays. Ctrl+Z takes it out. Returns its id.
-    uint32_t add_copy(const std::shared_ptr<PartSource>& s, const float m[12], const std::string& name);
+    uint32_t add_copy(const std::shared_ptr<PartSource>& s, const float m[12], const std::string& name,
+                      bool cut = false, uint32_t host = 0);
+    // The same with its reflection in x = 0, as one undo step. Both end up selected.
+    uint32_t add_copy_pair(const std::shared_ptr<PartSource>& s, const float m[12], const std::string& name,
+                           bool cut, uint32_t host);
+    // A copy's mirror twin, while it still is one: both there, same source, one the exact reflection of the other.
+    MeshEntity* twin_of(const MeshEntity& e);
+    // Insert's part in hand: a ghost that isn't in the dock, the pick, undo or the file. Null source = put it away.
+    void show_ghost(const std::shared_ptr<PartSource>& s, const float m[12], bool cut, bool solid, bool pair);
+    bool mirror_pairs = true;  // Mirror is on: a copy taken up for work brings its twin, as one mesh in two halves
+    bool no_dim = false;      // draw everything in its own colour, selected or not (while Insert is in hand)
+    // Joins the selection or carves (MeshEntity::cut). Undoable from the dock, as a rename is.
+    void set_cut(uint32_t id, bool cut);
     // Turns a copy into a mesh of its own, same id, place and look; a real mesh is left alone. The entity object is
     // replaced: use the returned pointer. set_active, focus and refresh_for_edit_mode call it for whatever gets worked on.
     MeshEntity* make_real(uint32_t id);
@@ -242,7 +254,10 @@ public:
     // and active (true: the caller's mesh pointers are old). `with_lows` also makes real every selected copy that
     // brings a low-poly, so UV mode can lay them all out.
     bool take_up_copies(bool with_lows);
-    void draw_copies(const Camera& cam, int w, int h);   // all of them, one draw per source
+    // A selection of nothing but copies goes back to the active mesh. For when one came about by itself outside Object
+    // mode (a file opened, an undo): nobody asked to work on them.
+    void leave_copies();
+    void draw_copies(const Camera& cam, int w, int h, bool ghosts);   // one draw per source; ghosts after everything solid
 
     // ---- INSERT preview lifecycle ----
     uint32_t add_preview(const Mesh& src, uint32_t subdiv_level);
@@ -291,6 +306,7 @@ private:
         std::string old_name;                // rename: what it was called before
         std::unique_ptr<MeshEntity> gone;    // delete: the mesh itself
         bool added = false;                  // paste: undo removes mesh `id`
+        int  was_cut = -1;                   // role change: what it was
     };
     std::vector<MeshOp> mesh_ops_;           // oldest first
 
@@ -299,7 +315,9 @@ private:
 
     std::vector<std::shared_ptr<PartSource>> sources_;   // those with a copy in the scene
     void     show_source_(const std::shared_ptr<PartSource>& s);   // its surface built, and on the list
-    void     place_copies_();      // where every copy is, to the GPU; frees sources nothing shows
+    void     place_copies_(bool for_pick);   // where every copy is, to the GPU; frees sources nothing shows
+    struct Ghost { std::shared_ptr<PartSource> part; float m[12]; float look = 0.0f; bool pair = false; } ghost_;
+    bool     make_pair_real_(uint32_t id);   // a copy and its twin as one mesh in two halves, under `id`
     uint32_t first_real_() const;
 
     MeshEntity*       active_entity_();

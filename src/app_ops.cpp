@@ -4130,7 +4130,7 @@ void app_ops_remesh_and_merge(App& a) {
                                                            mr.levels,
                                                            input.voxel_merge_quad_rings,
                                                            input.voxel_merge_quad_fast,
-                                                           mr.key && mr.quads });
+                                                           mr.key && mr.quads, !mr.key });
             input.voxel_merge_in_progress = true;
         }
     }

@@ -229,6 +229,10 @@ bool selection_centre(Scene& scene, bool mirror_scale, Vec3& out,
                       uint32_t lobe_entity = 0, int lobe_side = 0);
 // Lobe moves (Mirror off, a symmetrized pair). A pair is two halves either side of the
 // mirror plane with no triangle touching or crossing it (band = how near counts as on it).
+// What a transform of the selection runs over. With Mirror on, a copy's mirror twin comes along, selected or not, and
+// takes the step reflected (`flip`): so a pair stays one.
+struct XformItem { uint32_t id = 0; bool flip = false; };
+std::vector<XformItem> xform_items(Scene& scene, bool mirror);
 bool  mesh_is_pair(const Mesh& m, float band);
 // The half (+1 / -1) whose vertices come nearest the pointer on screen; 0 if none show.
 int   lobe_under_pointer(const Mesh& m, const Camera& cam, int win_w, int win_h, float mx, float my);

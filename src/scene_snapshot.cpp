@@ -91,6 +91,7 @@ void SceneSnapshot::clear() {
 // kept, minus the arrays load_entities regenerates anyway.
 static EntityRecord lean_record(const MeshEntity& e) {
     EntityRecord rec;
+    rec.cut = e.cut; rec.host = e.host; rec.twin = e.twin;
     if (e.is_copy()) {
         rec.id = e.id;
         rec.subdiv_level = e.subdiv_level;
@@ -145,6 +146,7 @@ static EntityRecord lean_record(const MeshEntity& e) {
 EntityRecord entity_record_lean(const MeshEntity& e) {
     EntityRecord rec = lean_record(e);
     rec.keep_live_retopo = false;
+    rec.twin = 0;      // the pair's bond stays with the pair
     if (e.multires.locked) rec.mesh.quad_diag = e.mesh.quad_diag;
     return rec;
 }

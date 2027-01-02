@@ -19,7 +19,7 @@
 struct CopyGpu {          // one copy as the instanced draws read it (per-instance vertex buffer)
     float m[12];          // part space -> world, 3 rows of 4
     float id = 0.0f;      // the entity's id, exact in a float up to 2^24
-    float dim = 0.0f;     // 1 = not selected: drawn with the unselected tint
+    float dim = 0.0f;     // 1 = not selected: drawn with the unselected tint. +2 = Cut: red and see-through. +4 = a ghost: see-through
     float pad[2] = {0, 0};
 };
 static_assert(sizeof(CopyGpu) == 64, "CopyGpu is the instance stride");
@@ -35,8 +35,8 @@ struct PartSource {
     EntityGpu gpu;
     Vec3 centre, lo, hi;             // of surf: its box, and the box's middle
     float radius = 0.0f;             // the farthest vertex from centre
-    gpu::Buffer inst;                // its copies this frame
-    std::vector<CopyGpu> inst_now;   // what's in it
+    struct Batch { gpu::Buffer buf; std::vector<CopyGpu> now; };   // its copies this frame, and what's in the buffer
+    Batch solid, ghost;              // ghost = Cut ones and Insert's preview, blended over everything else
 };
 
 struct MeshEntity;

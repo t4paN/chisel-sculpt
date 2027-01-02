@@ -290,10 +290,15 @@ void main() {
     vec3 col = vec3(val) * mix(vec3(1.0), vColor.rgb, uPaintVisible) + vec3(spec);
 
     // Object selection mask: deselected objects get a muted tint (user-set colour)
-    if (vColor.a > 0.0) {
+    // vColor.a: 0..1 that, +2 a Cut mesh (red), +4 a ghost. The last two are blended.
+    float ghost = vColor.a > 3.5 ? 4.0 : vColor.a > 1.5 ? 2.0 : 0.0;
+    float dim = vColor.a - ghost;
+    if (ghost == 2.0) col = vec3(0.30 + 0.70 * val, 0.10 + 0.16 * val, 0.09 + 0.14 * val) * (dim > 0.01 ? 0.78 : 1.0);
+    else if (dim > 0.01) {
         vec3 tint = vec3(uObjTintR, uObjTintG, uObjTintB);
-        col = mix(col, col * tint, vColor.a);
+        col = mix(col, col * tint, dim);
     }
+    float alpha = ghost == 0.0 ? 1.0 : ghost == 2.0 ? 0.62 : 0.55;
 
     float facing = max(n.z, 0.0);
     float edge = abs(facing - uFacingThreshold);
@@ -301,7 +306,7 @@ void main() {
     if (uFacingThreshold > 0.001 && edge < px_width * 0.5) {
         fragColor = vec4(1.0, 1.0, 1.0, 1.0);
     } else {
-        fragColor = vec4(col, 1.0);
+        fragColor = vec4(col, alpha);
     }
 }
 )";
@@ -936,9 +941,20 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     let H = normalize(L + vec3<f32>(0.0, 0.0, 1.0));
     let spec = pow(max(dot(n, H), 0.0), 90.0) * 0.16 * shade * P.matcap_contrast;
     var col = vec3<f32>(val) * mix(vec3<f32>(1.0), in.color.rgb, P.paint_visible) + vec3<f32>(spec);
-    if (in.color.a > 0.0) {
+    // in.color.a: see the GLSL twin.
+    let is_cut = in.color.a > 1.5;
+    let is_ghost = in.color.a > 3.5;
+    var base = 0.0;
+    var alpha = 1.0;
+    if (is_cut) { base = 2.0; alpha = 0.62; }
+    if (is_ghost) { base = 4.0; alpha = 0.55; }
+    let dim = in.color.a - base;
+    let dimmed = dim > 0.01;
+    if (is_cut && !is_ghost) {
+        col = vec3<f32>(0.30 + 0.70 * val, 0.10 + 0.16 * val, 0.09 + 0.14 * val) * select(1.0, 0.78, dimmed);
+    } else if (dimmed) {
         let tint = vec3<f32>(P.obj_tint_r, P.obj_tint_g, P.obj_tint_b);
-        col = mix(col, col * tint, in.color.a);
+        col = mix(col, col * tint, dim);
     }
     let facing = max(n.z, 0.0);
     let edge = abs(facing - P.facing_threshold);
@@ -946,7 +962,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     if (P.facing_threshold > 0.001 && edge < px_width * 0.5) {
         return vec4<f32>(1.0, 1.0, 1.0, 1.0);
     }
-    return vec4<f32>(col, 1.0);
+    return vec4<f32>(col, alpha);
 }
 )WGSL";
 
@@ -1731,6 +1747,8 @@ Renderer::~Renderer() {
     gpu::release_buffer(bg_vbuf);
     gpu::release_render_pipeline(matcap_pipeline);
     gpu::release_render_pipeline(matcap_inst_pipeline);
+    gpu::release_render_pipeline(matcap_ghost_pipeline);
+    gpu::release_render_pipeline(matcap_inst_ghost_pipeline);
     gpu::release_buffer(matcap_ubo);
     gpu::release_render_pipeline(baked_pipeline);
     gpu::release_render_pipeline(textured_pipeline);
@@ -1828,6 +1846,10 @@ void Renderer::init() {
         if (!matcap_pipeline.handle) std::fprintf(stderr, "[renderer] matcap pipeline failed\n");
         else std::printf("[renderer] matcap pipeline compiled (gpu:: seam)\n");
         matcap_ubo = gpu::create_buffer(gpu_dev, nullptr, sizeof(MatcapParamsGPU), gpu::Usage::Uniform);
+        // Cut meshes and ghosts: the same, blended over the rest. No depth write, so their far side shows through.
+        d.blend = true; d.depth_write = false;
+        matcap_ghost_pipeline = gpu::create_render_pipeline(gpu_dev, d);
+        d.blend = false; d.depth_write = true;
 
         // Copies: the same four buffers, and one CopyGpu per instance in slot 4.
         gpu::VertexAttr iattrs[] = {
@@ -1844,7 +1866,10 @@ void Renderer::init() {
         d.attrs = iattrs; d.attr_count = 8;
         d.slots = islots; d.slot_count = 5;
         matcap_inst_pipeline = gpu::create_render_pipeline(gpu_dev, d);
-        if (!matcap_inst_pipeline.handle) std::fprintf(stderr, "[renderer] matcap (copies) pipeline failed\n");
+        d.blend = true; d.depth_write = false;
+        matcap_inst_ghost_pipeline = gpu::create_render_pipeline(gpu_dev, d);
+        if (!matcap_inst_pipeline.handle || !matcap_ghost_pipeline.handle || !matcap_inst_ghost_pipeline.handle)
+            std::fprintf(stderr, "[renderer] matcap (copies, ghosts) pipeline failed\n");
     }
 
     // Textured twin: no vertex buffers, everything read by index from storage.
@@ -2508,7 +2533,7 @@ void Renderer::upload_matcap_params(const Camera& cam, int w, int h, bool select
     // in both shaders — so the std140 block keeps its layout; 0 is the value the
     // knob shipped with and the branch is inert there.
     p.facing_threshold = 0.0f;
-    p.obj_mask = selected ? 0.0f : 1.0f;
+    p.obj_mask = (selected ? 0.0f : 1.0f) + (cut_look ? 2.0f : 0.0f);
     p.paint_visible = paint_visible;
     p.matcap_contrast = matcap_contrast;
     p.flat_shading = flat_shading;
@@ -2518,17 +2543,18 @@ void Renderer::upload_matcap_params(const Camera& cam, int w, int h, bool select
 
 void Renderer::draw_mesh(const Camera& cam, int w, int h, uint32_t index_count,
                           bool selected, float tex_mix) {
-    if (draw_textured(cam, w, h, active_textured, ebo, vbo_pos, vbo_norm, vbo_mask, vbo_color,
+    if (!cut_look && draw_textured(cam, w, h, active_textured, ebo, vbo_pos, vbo_norm, vbo_mask, vbo_color,
                       index_count, selected, tex_mix))
         return;
     upload_matcap_params(cam, w, h, selected);
+    gpu::RenderPipeline& pipe = cut_look ? matcap_ghost_pipeline : matcap_pipeline;
 
     gpu::RenderTarget target; target.width = w; target.height = h;
     gpu::RenderPass rp = gpu::begin_render_pass(gpu_dev, target);
-    gpu::set_pipeline(rp, matcap_pipeline);
+    gpu::set_pipeline(rp, pipe);
     gpu::BindBufferEntry be[] = {{ 63, &matcap_ubo, sizeof(MatcapParamsGPU) }};
-    gpu::BindGroup grp = gpu::create_bind_group(gpu_dev, matcap_pipeline, be, 1);
-    gpu::set_bind_group(rp, matcap_pipeline, grp);
+    gpu::BindGroup grp = gpu::create_bind_group(gpu_dev, pipe, be, 1);
+    gpu::set_bind_group(rp, pipe, grp);
     gpu::set_vertex_buffer(rp, 0, vbo_pos);
     gpu::set_vertex_buffer(rp, 1, vbo_norm);
     gpu::set_vertex_buffer(rp, 2, vbo_mask);
@@ -2577,17 +2603,18 @@ void Renderer::free_display(EntityGpu& g) {
 void Renderer::draw_display(const Camera& cam, EntityGpu& g, int w, int h, bool selected,
                             float tex_mix) {
     if (g.index_count == 0) return;
-    if (draw_textured(cam, w, h, g.textured, g.ebo, g.vbo_pos, g.vbo_norm, g.vbo_mask, g.vbo_color,
+    if (!cut_look && draw_textured(cam, w, h, g.textured, g.ebo, g.vbo_pos, g.vbo_norm, g.vbo_mask, g.vbo_color,
                       g.index_count, selected, tex_mix))
         return;
     upload_matcap_params(cam, w, h, selected);
+    gpu::RenderPipeline& pipe = cut_look ? matcap_ghost_pipeline : matcap_pipeline;
 
     gpu::RenderTarget target; target.width = w; target.height = h;
     gpu::RenderPass rp = gpu::begin_render_pass(gpu_dev, target);
-    gpu::set_pipeline(rp, matcap_pipeline);
+    gpu::set_pipeline(rp, pipe);
     gpu::BindBufferEntry be[] = {{ 63, &matcap_ubo, sizeof(MatcapParamsGPU) }};
-    gpu::BindGroup grp = gpu::create_bind_group(gpu_dev, matcap_pipeline, be, 1);
-    gpu::set_bind_group(rp, matcap_pipeline, grp);
+    gpu::BindGroup grp = gpu::create_bind_group(gpu_dev, pipe, be, 1);
+    gpu::set_bind_group(rp, pipe, grp);
     gpu::set_vertex_buffer(rp, 0, g.vbo_pos);
     gpu::set_vertex_buffer(rp, 1, g.vbo_norm);
     gpu::set_vertex_buffer(rp, 2, g.vbo_mask);
@@ -2600,37 +2627,41 @@ void Renderer::draw_display(const Camera& cam, EntityGpu& g, int w, int h, bool 
 
 // ---- Copies (part_source.h) ----
 
-void Renderer::upload_copies(PartSource& s, const std::vector<CopyGpu>& now) {
+void Renderer::upload_copies(PartSource::Batch& b, const std::vector<CopyGpu>& now) {
     const size_t bytes = now.size() * sizeof(CopyGpu);
-    if (s.inst.handle && now.size() == s.inst_now.size()
-        && (bytes == 0 || std::memcmp(now.data(), s.inst_now.data(), bytes) == 0)) return;
-    s.inst_now = now;
-    if (bytes) ensure_buffer(gpu_dev, s.inst, now.data(), bytes, gpu::Usage::Vertex);
+    if (b.buf.handle && now.size() == b.now.size()
+        && (bytes == 0 || std::memcmp(now.data(), b.now.data(), bytes) == 0)) return;
+    b.now = now;
+    if (bytes) ensure_buffer(gpu_dev, b.buf, now.data(), bytes, gpu::Usage::Vertex);
 }
 
 void Renderer::free_part(PartSource& s) {
     free_display(s.gpu);
-    gpu::release_buffer(s.inst);
-    s.inst_now.clear();
+    for (PartSource::Batch* b : {&s.solid, &s.ghost}) {
+        gpu::release_buffer(b->buf);
+        b->now.clear();
+    }
 }
 
-void Renderer::draw_copies(const Camera& cam, PartSource& s, int w, int h) {
-    if (s.inst_now.empty() || s.gpu.index_count == 0 || !matcap_inst_pipeline.handle) return;
-    upload_matcap_params(cam, w, h, true);   // the tint comes with each copy
+void Renderer::draw_copies(const Camera& cam, PartSource& s, int w, int h, bool ghosts) {
+    PartSource::Batch& b = ghosts ? s.ghost : s.solid;
+    gpu::RenderPipeline& pipe = ghosts ? matcap_inst_ghost_pipeline : matcap_inst_pipeline;
+    if (b.now.empty() || s.gpu.index_count == 0 || !pipe.handle) return;
+    upload_matcap_params(cam, w, h, true);   // the look comes with each copy
 
     gpu::RenderTarget target; target.width = w; target.height = h;
     gpu::RenderPass rp = gpu::begin_render_pass(gpu_dev, target);
-    gpu::set_pipeline(rp, matcap_inst_pipeline);
+    gpu::set_pipeline(rp, pipe);
     gpu::BindBufferEntry be[] = {{ 63, &matcap_ubo, sizeof(MatcapParamsGPU) }};
-    gpu::BindGroup grp = gpu::create_bind_group(gpu_dev, matcap_inst_pipeline, be, 1);
-    gpu::set_bind_group(rp, matcap_inst_pipeline, grp);
+    gpu::BindGroup grp = gpu::create_bind_group(gpu_dev, pipe, be, 1);
+    gpu::set_bind_group(rp, pipe, grp);
     gpu::set_vertex_buffer(rp, 0, s.gpu.vbo_pos);
     gpu::set_vertex_buffer(rp, 1, s.gpu.vbo_norm);
     gpu::set_vertex_buffer(rp, 2, s.gpu.vbo_mask);
     gpu::set_vertex_buffer(rp, 3, s.gpu.vbo_color);
-    gpu::set_vertex_buffer(rp, 4, s.inst);
+    gpu::set_vertex_buffer(rp, 4, b.buf);
     gpu::set_index_buffer(rp, s.gpu.ebo);
-    gpu::draw_indexed_instanced(rp, s.gpu.index_count, (uint32_t)s.inst_now.size());
+    gpu::draw_indexed_instanced(rp, s.gpu.index_count, (uint32_t)b.now.size());
     gpu::end_render_pass(rp);
     gpu::release_bind_group(grp);
 }
@@ -2786,14 +2817,17 @@ void Renderer::pick_draw(uint32_t entity_id, const gpu::Buffer& pos_vbo, const g
 
 // After every pick_draw: the pass stays on the copies' pipeline.
 void Renderer::pick_copies(PartSource& s) {
-    if (s.inst_now.empty() || s.gpu.index_count == 0 || !pick_inst_pipeline.handle) return;
-    const uint32_t slot = pick_params_(0);
-    gpu::set_pipeline(pick_pass, pick_inst_pipeline);
-    gpu::set_bind_group(pick_pass, pick_inst_pipeline, pick_inst_bgs[slot]);
-    gpu::set_vertex_buffer(pick_pass, 0, s.gpu.vbo_pos);
-    gpu::set_vertex_buffer(pick_pass, 1, s.inst);
-    gpu::set_index_buffer(pick_pass, s.gpu.ebo);
-    gpu::draw_indexed_instanced(pick_pass, s.gpu.index_count, (uint32_t)s.inst_now.size());
+    if (s.gpu.index_count == 0 || !pick_inst_pipeline.handle) return;
+    for (PartSource::Batch* b : {&s.solid, &s.ghost}) {
+        if (b->now.empty()) continue;
+        const uint32_t slot = pick_params_(0);
+        gpu::set_pipeline(pick_pass, pick_inst_pipeline);
+        gpu::set_bind_group(pick_pass, pick_inst_pipeline, pick_inst_bgs[slot]);
+        gpu::set_vertex_buffer(pick_pass, 0, s.gpu.vbo_pos);
+        gpu::set_vertex_buffer(pick_pass, 1, b->buf);
+        gpu::set_index_buffer(pick_pass, s.gpu.ebo);
+        gpu::draw_indexed_instanced(pick_pass, s.gpu.index_count, (uint32_t)b->now.size());
+    }
 }
 
 uint32_t Renderer::pick_params_(uint32_t entity_id) {

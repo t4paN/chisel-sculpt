@@ -124,7 +124,8 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
             // pen-up path, its mesh.pos must be fresh before move_mesh /
             // compute_bounding_sphere read it (no-op when not dirty).
             scene.materialize_active_cpu();
-            for (uint32_t sel_id : scene.selected_ids()) {
+            for (const XformItem& it : xform_items(scene, input.mirror_x)) {
+                const uint32_t sel_id = it.id;
                 MeshEntity* e = scene.find_entity(sel_id);
                 if (!e) continue;
                 uint32_t vc = e->mesh.vertex_count();
@@ -154,8 +155,8 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
                         xt.lock_x = std::fabs(c.x) < 1e-3f * (r > 0.0f ? r : 1.0f);
                     }
                     PoseStep s{ObjectXform::Kind::MOVE, xt, false};
-                    s.t.delta = delta;
-                    xt.delta += delta;
+                    s.t.delta = it.flip ? Vec3(-delta.x, delta.y, delta.z) : delta;
+                    xt.delta += s.t.delta;
                     copy_step(e->part_m, s);
                     continue;
                 }
@@ -309,7 +310,8 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
                 const bool uneven = scale_is_uneven(f3);
                 auto scale_mesh = [&](Mesh& m) { scale_apply_mesh(m, pivot, f3); };
 
-                for (uint32_t sel_id : sel) {
+                for (const XformItem& it : xform_items(scene, input.mirror_x)) {
+                    const uint32_t sel_id = it.id;
                     MeshEntity* e = scene.find_entity(sel_id);
                     if (!e) continue;
                     uint32_t vc = e->mesh.vertex_count();
@@ -317,6 +319,7 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
                     xt.pivot    = pivot;
                     xt.scale.x *= f3.x; xt.scale.y *= f3.y; xt.scale.z *= f3.z;
                     if (e->is_copy()) {
+                        if (it.flip) xt.pivot.x = -pivot.x;
                         PoseStep s{ObjectXform::Kind::SCALE, xt, false};
                         s.t.scale = f3;
                         copy_step(e->part_m, s);
@@ -379,7 +382,8 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
         const KeyBind& spin_ccw = input.keybinds[(int)KeyAction::BRUSH_PREV];
         // Turn every selected mesh by `ang` about `axis`, each about its own pivot.
         auto spin_selection = [&](const Vec3& axis, float ang) {
-            for (uint32_t sel_id : scene.selected_ids()) {
+            for (const XformItem& it : xform_items(scene, input.mirror_x)) {
+                const uint32_t sel_id = it.id;
                 MeshEntity* e = scene.find_entity(sel_id);
                 if (!e) continue;
                 uint32_t vc = e->mesh.vertex_count();
@@ -394,7 +398,8 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
                 if (e->is_copy()) {
                     float r;
                     if (xt.angle == 0.0f) entity_bounds(*e, xt.pivot, r);
-                    xt.axis   = axis;
+                    // A turn seen in the mirror: about the reflected axis, the other way round.
+                    xt.axis   = it.flip ? Vec3(axis.x, -axis.y, -axis.z) : axis;
                     xt.angle += ang;
                     PoseStep s{ObjectXform::Kind::SPIN, xt, false};
                     s.t.angle = ang;
@@ -740,6 +745,19 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
                           input.key_label(KeyAction::OBJ_MOVE));
             input.notification_timer = 2.5f;
         };
+        if (input.mesh_layer_cut) {
+            if (const MeshEntity* e = scene.find_entity(input.mesh_layer_cut)) {
+                const bool cut = !e->cut;
+                const MeshEntity* t = scene.twin_of(*e);
+                scene.set_cut(e->id, cut);
+                if (t) scene.set_cut(t->id, cut);
+                screen_buffers_dirty = true;
+                std::snprintf(input.notification, sizeof input.notification, "%s",
+                              cut ? "Cut: J carves it out of what's selected" : "Add: J joins it when it's selected");
+                input.notification_timer = 2.5f;
+            }
+            input.mesh_layer_cut = 0;
+        }
         if (input.mesh_layer_instance) {
             const uint32_t id = input.mesh_layer_instance;
             input.mesh_layer_instance = 0;
@@ -1025,11 +1043,13 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
 
     if (input.undo_requested && !undo_reads_pending
         && rescue.valid() && rescue.edits_left() > 0
-        && !scene.active_undo().can_undo() && !xforms.can_undo()
+        && !scene.active_undo().can_undo()
+        && xforms.undo_seq() <= rescue.edits_at_capture   // a move from before it is older: the remesh goes first
         && scene.mesh_op_seq() <= rescue.edits_at_capture) {
         input.undo_requested = false;
         const char* what = rescue.op;
         snapshot_restore(rescue, scene);
+        if (!input.object_mode()) scene.leave_copies();
         scene.mark_edited();
         rescue_shown = -1;
         // Same fixups the .chisel load path runs: the scene was rebuilt
@@ -1126,6 +1146,7 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
         if (meshop_undo_next) {
             std::string what;
             if (scene.undo_mesh_op(what)) {
+                if (!input.object_mode()) scene.leave_copies();
                 mesh = &scene.active_mesh();
                 multires = &scene.active_multires();
                 scene.refresh_mirror_map();

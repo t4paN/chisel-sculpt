@@ -1668,7 +1668,7 @@ void rail(InputState& input, int win_h, const AlphaLibrary* alpha_lib) {
             input.interaction_mode = IM::SELECT; input.object_tool = OT::MOVE;
         }
         const ImVec2 insert_at = ImGui::GetCursorScreenPos();
-        o.on = mode == IM::INSERT; o.tip = "Insert: click the model to place, drag to size";
+        o.on = mode == IM::INSERT; o.tip = "Insert: click the model to place, drag to size and turn, Ctrl to cut";
         o.key = input.key_label(KeyAction::OBJ_INSERT); o.corner = corner(KeyAction::OBJ_INSERT);
         if (icon_button("oInsert", Icon::ModeInsert, kRailBtn, o)) input.interaction_mode = IM::INSERT;
         o.on = sel && input.object_tool == OT::SCALE;
@@ -2491,8 +2491,10 @@ float brush_panel(InputState& input, int win_h) {
     auto hint = [&](const char* s) { label_item(UiFont::Sans, 12.0f, kMuted, s, 0.0f, g_dos ? 18.0f : 16.0f); };
     if (mode == InputState::InteractionMode::INSERT) {
         heading(kShapeName[(int)input.insert_shape], nullptr);
-        hint("Click the model to place");
-        hint("Drag to size it");
+        hint("Click: one more like the last");
+        hint("Drag: out sizes, round turns");
+        hint("Ctrl: cut instead of add");
+        hint("Wheel while held: depth");
         hint("Q / E: change the shape");
         hint("Esc: back to Select");
     } else if (input.uv_on()) {
@@ -3403,8 +3405,8 @@ void y2k_left(InputState& in, int H, const AlphaLibrary* lib) {
         ImGui::PopStyleVar(2);
     }
     if (mode == InputState::InteractionMode::INSERT) {
-        ytext(dl, false, 10.0f, ImVec2(x0, y), y2k::muted, "Click the model,", false);
-        ytext(dl, false, 10.0f, ImVec2(x0, y + 13), y2k::muted, "drag to size.", false);
+        ytext(dl, false, 10.0f, ImVec2(x0, y), y2k::muted, "Click: place. Drag:", false);
+        ytext(dl, false, 10.0f, ImVec2(x0, y + 13), y2k::muted, "size and turn.", false);
         ytext(dl, false, 10.0f, ImVec2(x0, y + 26), y2k::muted, "Q / E: the shape.", false);
         ytext(dl, false, 10.0f, ImVec2(x0, y + 39), y2k::muted, "Esc: back to Select.", false);
     }
@@ -4765,8 +4767,12 @@ void draw_skin_dialogs(InputState& input, int win_w, int win_h, const DialogInfo
     // ---- SDF merge: confirm ----
     if (begin_dialog("##dlgMerge", input.voxel_merge_confirm_pending, win_w, win_h)) {
         char line[160];
-        std::snprintf(line, sizeof line, "SDF-remesh %d mesh%s into one watertight mesh?",
-                      info.n_selected, info.n_selected == 1 ? "" : "es");
+        if (info.n_cut)
+            std::snprintf(line, sizeof line, "SDF-remesh %d mesh%s into one, carved by %d Cut part%s?",
+                          info.n_selected, info.n_selected == 1 ? "" : "es", info.n_cut, info.n_cut == 1 ? "" : "s");
+        else
+            std::snprintf(line, sizeof line, "SDF-remesh %d mesh%s into one watertight mesh?",
+                          info.n_selected, info.n_selected == 1 ? "" : "es");
         dlg_title(line);
         dlg_rescue_line(info.levels_to_bake);
         ImGui::Dummy(ImVec2(0.0f, 2.0f));
@@ -5205,6 +5211,7 @@ void draw_mesh_layers_dock(InputState& input, MeshLayerRow* rows, int n, int win
     static char rename_buf[64];
     static uint32_t menu_id = 0;    // the row whose right-click menu is up
     static bool menu_open = false;  // set by the right-click, opened after the list
+    static bool menu_cut = false;
     static char menu_name[64];
     static uint32_t arm_id = 0;     // a trash clicked once: the next click on it deletes
     static double arm_t = 0.0;
@@ -5287,16 +5294,22 @@ void draw_mesh_layers_dock(InputState& input, MeshLayerRow* rows, int n, int win
             const ImVec2 ts = text_size(nf, 13.0f, r.shown);
             const ImVec2 fs = text_size(UiFont::Mono, 12.0f, foot);
             const float name_y = p.y + (row_h - ts.y - 5.0f - fs.y) * 0.5f;
-            const char* kind = r.copy ? "linked" : r.lo_faces ? "hi + lo" : "";
+            char tag[24];
+            if (r.parts) std::snprintf(tag, sizeof tag, "%s %u part%s", r.open ? "-" : "+", r.parts, r.parts == 1 ? "" : "s");
+            else         std::snprintf(tag, sizeof tag, "%s", r.cut ? "cut" : r.copy ? "linked" : r.lo_faces ? "hi + lo" : "");
+            const char* kind = tag;
+            const float tab = r.under ? 20.0f : 6.0f;
             const ImVec2 ks = text_size(UiFont::Mono, 11.0f, kind);
             dl->PushClipRect(p, ImVec2(p.x + name_w - ks.x - 10.0f, p.y + row_h), true);
-            text_at(dl, nf, 13.0f, ImVec2(p.x + 6.0f, name_y), *r.visible ? kText : kMuted, r.shown);
+            text_at(dl, nf, 13.0f, ImVec2(p.x + tab, name_y), *r.visible ? kText : kMuted, r.shown);
             dl->PopClipRect();
             if (kind[0])
                 text_at(dl, UiFont::Mono, 11.0f, ImVec2(p.x + name_w - ks.x - 6.0f, name_y + (ts.y - ks.y) * 0.5f),
-                        kMuted, kind);
-            text_at(dl, UiFont::Mono, 12.0f, ImVec2(p.x + 6.0f, name_y + ts.y + 5.0f), kMuted, foot);
-            if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
+                        r.cut ? kAlert : r.parts ? kText : kMuted, kind);
+            text_at(dl, UiFont::Mono, 12.0f, ImVec2(p.x + tab, name_y + ts.y + 5.0f), kMuted, foot);
+            if (ImGui::IsItemClicked(ImGuiMouseButton_Left) && r.parts && ImGui::GetIO().MousePos.x > p.x + name_w - ks.x - 12.0f) {
+                input.mesh_dock_fold = r.id;   // on the "+ 12 parts" tag
+            } else if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
                 input.mesh_layer_pick = r.id;
                 input.mesh_layer_pick_range = ImGui::GetIO().KeyShift;
                 input.mesh_layer_pick_add = ImGui::GetIO().KeyCtrl && !input.mesh_layer_pick_range;
@@ -5307,6 +5320,7 @@ void draw_mesh_layers_dock(InputState& input, MeshLayerRow* rows, int n, int win
             }
             if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
                 menu_id = r.id;
+                menu_cut = r.cut;
                 menu_open = true;
                 std::snprintf(menu_name, sizeof menu_name, "%s", r.shown);
             }
@@ -5377,6 +5391,14 @@ void draw_mesh_layers_dock(InputState& input, MeshLayerRow* rows, int n, int win
             input.mesh_layer_paste = true;
             ImGui::CloseCurrentPopup();
         }
+        if (chip("Cut", menu_cut, bh)) {
+            input.mesh_layer_cut = menu_id;
+            ImGui::CloseCurrentPopup();
+        }
+        if (ImGui::IsItemHovered())
+            tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Below,
+                    "On: J carves this out of the meshes it reaches, selected or not. Hide it to leave it out", nullptr);
+        ImGui::SameLine();
         if (chip("Linked copy", false, bh)) {
             input.mesh_layer_instance = menu_id;
             ImGui::CloseCurrentPopup();
