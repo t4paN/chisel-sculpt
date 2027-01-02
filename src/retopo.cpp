@@ -7657,6 +7657,7 @@ static bool uv_carry_twins(const RetopoMesh& was, const UvLayout& old, const Ret
     L.key = uv_topology_key(rm);
     L.seam_key = uv_seam_key(rm);
     L.used = uv_used(rm, L);
+    L.square = old.square;
     return true;
 }
 
@@ -7718,6 +7719,7 @@ void retopo_load(RetopoState& st, RetopoSnapshot&& s) {
     } else {
         st.result.clear();
     }
+    st.uv.square = s.uv.square;   // the mesh's own setting: it stays when its layout can't
     if (st.built && s.uv.fits(st.result)) st.uv = std::move(s.uv);
 }
 

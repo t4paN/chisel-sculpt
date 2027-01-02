@@ -2,6 +2,12 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2027-01-02 — UV: Density and Floor per mesh, islands packed straight
+- Each mesh has a Density in the UV panel (1/4, 1/2, 1x, 2x, 4x), at the top of its islands: how many pixels it gets against the other meshes in an atlas, for its size. Before, every mesh came out at the same detail. Changing it packs the square again; pinned islands stay put.
+- Floor keeps a mesh's islands from getting shorter than that many pixels along their longer side, so a tiny part next to a big one doesn't turn to mush. When there's no room for it, nothing changes and a message says so.
+- Set on a mesh shown alone, a Density waits for the next Atlas, which now packs again for it even when nothing overlaps. Both are saved in a part of the project file that older versions skip.
+- Islands with a clear straight side are turned level before packing. The unwrap left a square face standing on its corner and the packer only tries quarter turns, so box-like parts packed as diamonds: a test atlas of boxes went from 71% of the square used to 81%. Organic outlines pack exactly as before.
+
 ## 2027-01-01 — Retopo Contours: joints drawn into the line
 - A mark in the line puts a joint there, for a knuckle, elbow or knee: a heartbeat (a quick stroke to one side, across to the other and back) or a little scribble. An orange dot shows it was seen, before the pen is lifted.
 - A joint is three rows of quads over the side drawn on, closing into one flat row on the other, all quads, so it bends without bunching up inside.

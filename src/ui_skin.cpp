@@ -690,10 +690,11 @@ bool icon_button(const char* id, Icon icon, float size, const BtnOpts& o) {
 
 // Plain-text toggle chip (paint target, skin choice): tinted when on.
 // `enabled` false: greyed, no hover, never clicks (still hoverable for its tooltip).
-bool chip(const char* label, bool on, float h = 30.0f, bool enabled = true) {
+// w = 0: as wide as its label needs.
+bool chip(const char* label, bool on, float h = 30.0f, bool enabled = true, float w = 0.0f) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImVec2 ts = text_size(UiFont::Sans, 13.0f, label);
-    ImVec2 size(ts.x + 24.0f, h);
+    ImVec2 size(w > 0.0f ? w : ts.x + 24.0f, h);
     ImVec2 pos = ImGui::GetCursorScreenPos();
     bool clicked = ImGui::InvisibleButton(label, size) && enabled;
     bool hovered = ImGui::IsItemHovered() && enabled;
@@ -6805,7 +6806,7 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
     const float detail_h = 2.0f * 16.0f + 6.0f;
     float list_full = 0.0f;
     for (int i = 0; i < nrows; i++) list_full += row_h + gap;
-    if (islands_out) list_full += ImGui::GetFrameHeight() + gap + (float)L.charts * (sub_h + gap) + (st.uv_sel < L.charts ? detail_h : 0.0f);
+    if (islands_out) list_full += 2.0f * (ImGui::GetFrameHeight() + gap) + sub_h + gap + (float)L.charts * (sub_h + gap) + (st.uv_sel < L.charts ? detail_h : 0.0f);
     list_full = std::max(0.0f, list_full - gap);
     const float list_h = std::min(list_full, 4.0f * (row_h + gap) - gap);   // past four rows it scrolls
     // Unwrap, Re-pack, Clear seams and Export share a row when it's wide enough.
@@ -7003,6 +7004,7 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
             if (!t.built) std::snprintf(foot, sizeof foot, "no retopo");
             else if (!lay) std::snprintf(foot, sizeof foot, "not unwrapped");
             else if (t.uv.key != uv_topology_key(t.result)) std::snprintf(foot, sizeof foot, "out of date");
+            else if (t.uv.square.density != 1.0f) std::snprintf(foot, sizeof foot, "%gx \xC2\xB7 %u island%s", t.uv.square.density, t.uv.charts, t.uv.charts == 1 ? "" : "s");
             else std::snprintf(foot, sizeof foot, "%u island%s", t.uv.charts, t.uv.charts == 1 ? "" : "s");
             const UiFont nf = r.active ? UiFont::SansSemibold : UiFont::Sans;
             const ImVec2 ts = text_size(nf, 13.0f, r.shown), fs = text_size(UiFont::Mono, 11.0f, foot);
@@ -7082,6 +7084,45 @@ void draw_uv_dock(InputState& input, RetopoState& st, UvMeshRow* rows, int nrows
                         t.rev++;
                     }
                 }
+            }
+            {   // This mesh's share of an atlas: Density (pixels against the other meshes) and Floor (its smallest
+                // island), see UvSquare. Either one packs the square again.
+                const ImVec2 d0 = ImGui::GetCursorScreenPos();
+                static const char* const lab[5] = {"1/4", "1/2", "1x", "2x", "4x"};
+                const ImVec2 ls = text_size(UiFont::Sans, 13.0f, "Density");
+                text_at(ldl, UiFont::Sans, 13.0f, ImVec2(d0.x + ind, d0.y + (sub_h - ls.y) * 0.5f), kMuted, "Density");
+                const float lw = ls.x + 8.0f, cgap = 4.0f, cw = std::floor((row_w - ind - lw - 4.0f * cgap) / 5.0f);
+                for (int i = 0; i < 5; i++) {
+                    ImGui::SetCursorScreenPos(ImVec2(d0.x + ind + lw + (float)i * (cw + cgap), d0.y));
+                    ImGui::PushID(i);
+                    if (chip(lab[i], L.square.density == kUvDensities[i], sub_h, !baking, cw) && L.square.density != kUvDensities[i]) {
+                        input.uv_density_to = kUvDensities[i];
+                        input.uv_floor_to = L.square.floor_px;
+                        input.uv_square_requested = true;
+                    }
+                    tip("Density: how many pixels this mesh gets against the others in the square, for its size. 2x: twice "
+                        "as many across. It packs them all again (pinned islands stay)");
+                    ImGui::PopID();
+                }
+                static int floor_v = 0;
+                static bool floor_held = false;
+                if (!floor_held) floor_v = L.square.floor_px;
+                const ImVec2 f0(d0.x, d0.y + sub_h + gap);
+                ImGui::SetCursorScreenPos(ImVec2(f0.x + ind, f0.y));
+                ImGui::SetNextItemWidth(row_w - ind);
+                ImGui::BeginDisabled(baking);
+                if (ImGui::SliderInt("##uvFloor", &floor_v, 0, kUvFloorMax, floor_v ? "floor %d px" : "floor off"))
+                    floor_v = std::max(0, std::min(kUvFloorMax, (floor_v + 2) / 4 * 4));
+                floor_held = ImGui::IsItemActive();
+                if (ImGui::IsItemDeactivated() && floor_v != L.square.floor_px) {
+                    input.uv_density_to = L.square.density;
+                    input.uv_floor_to = floor_v;
+                    input.uv_square_requested = true;
+                }
+                ImGui::EndDisabled();
+                tip("Floor: none of this mesh's islands gets shorter than this along its longer side, in pixels of the bake "
+                    "size, however small it is next to the rest. Let go and the square is packed again");
+                ImGui::SetCursorScreenPos(ImVec2(f0.x, f0.y + ImGui::GetFrameHeight() + gap));
             }
                 for (uint32_t i = 0; i < L.charts; i++) {
                     ImGui::PushID((int)i);

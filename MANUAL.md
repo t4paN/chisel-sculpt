@@ -597,7 +597,7 @@ in Retopo mode first; UV mode works on it and never changes the sculpt.
 
 **Unwrap** cuts along the seams and the mesh's own open borders, nowhere else, flattens
 each piece (an *island*) with as little stretch as it can, and packs the islands into the
-square. Holes inside an island keep their shape, with the unevenness spread over all its
+square. An island with a clear straight side is turned level first. Holes inside an island keep their shape, with the unevenness spread over all its
 edges rather than crunched round the rim; a plain cut that doesn't enclose anything is free
 to open. **Re-pack** packs them again as they are. The **Padding** slider sets the gap
 between islands, in pixels at the bake size.
@@ -615,6 +615,13 @@ drag moves islands, Ctrl+click picks several, **Q / E** turn them (Shift: exact 
 turns) and right-drag scales them; each move is one Ctrl+Z. Below the square the meshes
 are listed: click one to show its layout, the arrow folds out its islands (hover one
 to light it on the model, click for its share of the square and texel density).
+
+**Density and Floor** sit at the top of a mesh's folded-out islands. **Density** is how many
+pixels that mesh gets against the others in the square, for its size: a face at 2x gets twice as
+many across as the body at 1x. **Floor** is the shortest any of its islands may get along its
+longer side, in pixels of the bake size, for small parts beside big ones. Either one packs the
+square again, pinned islands aside. On a mesh shown by itself a Density waits for the next
+**Atlas**.
 
 **Several meshes, one texture (atlas).** **Atlas**, under Bake, packs every visible mesh that
 has UVs into one square, and the button beside it then bakes them all onto one texture, one after

@@ -924,6 +924,9 @@ struct InputState {
     int  uv_padding = 4;               // the UV panel's Padding: texture pixels kept between islands, at the bake size (saved in settings)
     bool uv_unwrap_requested = false;  // the UV panel's Unwrap (every mesh it shows, packed together)
     bool uv_repack_requested = false;  // its Re-pack: the shown layouts packed again, as they are
+    bool uv_square_requested = false;  // the active mesh's Density or Floor was set, to these (UvSquare)
+    float uv_density_to = 1.0f;
+    int   uv_floor_to = 0;
     uint32_t uv_focus = 0;             // this mesh becomes the active one, the selection kept
     bool uv_pin_requested = false;     // P: pin / unpin the island picked in the panel or pointed at (draw_uv_dock)
     bool uv_atlas_requested = false;   // the Bake section's Atlas: every visible mesh with UVs into one square

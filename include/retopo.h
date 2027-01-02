@@ -175,6 +175,17 @@ struct RetopoMesh {
 // face corners, not vertices: a vertex on a seam sits in two islands at once and has a
 // different UV in each. So it runs parallel to RetopoMesh::faces, the way an OBJ's
 // "f v/vt" does.
+// What the packer gives a mesh's islands beyond their plain size. Set in the UV panel. It belongs to the low, so a
+// new layout for the same low takes it over (clear() leaves it alone).
+struct UvSquare {
+    float density  = 1.0f;   // pixels per unit against the other meshes in the square: 2 = twice as many across
+    int   floor_px = 0;      // no island shorter than this along its longer side, in pixels at the bake size; 0 = off
+    bool  stale    = false;  // changed since the last pack, so Atlas packs even when nothing overlaps
+    bool is_default() const { return density == 1.0f && floor_px == 0 && !stale; }
+};
+constexpr float kUvDensities[5] = {0.25f, 0.5f, 1.0f, 2.0f, 4.0f};
+constexpr int   kUvFloorMax = 128;
+
 struct UvLayout {
     std::vector<float>    uv;          // 2 per face corner, parallel to RetopoMesh::faces; 0..1, v up (OBJ); faces run counter-clockwise, as in 3D
     std::vector<uint32_t> face_chart;  // per face, the island it landed in (~0u = none: degenerate)
@@ -198,6 +209,7 @@ struct UvLayout {
     // Islands moved, turned or scaled by hand since the last pack (not saved): a Padding
     // change then shrinks them in place rather than re-packing the arrangement away.
     bool hand_placed = false;
+    UvSquare square;
     // The inside of the mouth (retopo_mouth_pocket): that many quads after the mesh's own faces, together
     // the last island. mouth_sheet: where each of their corners is on the mouth's flat sheet, 2 per corner.
     // The island is that sheet, moved, turned and scaled (uv_mouth_sync), so changing the inside keeps its place.

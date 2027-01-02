@@ -43,7 +43,9 @@ const char* uv_unwrap(const RetopoMesh& rm, const UvSettings& s, UvLayout& out, 
 
 // Several layouts packed into one square together (an atlas: one texture for every mesh
 // in it), or one layout re-packed as it is. Each island keeps its shape and is scaled to
-// its size on its mesh, so texel density matches across them all. Pinned islands (UvLayout::pins)
+// its size on its mesh, so texel density matches across them all, times its mesh's UvSquare::density and
+// never under its floor_px. An island with a clear straight side is turned level first: the unwrap leaves a
+// square face standing on its corner, and the packer only tries quarter turns. Pinned islands (UvLayout::pins)
 // stay exactly as they are, on any of the meshes, and the rest go round them. A mouth made since the
 // unwrap gets its island here. Rewrites each layout's
 // uv and used. nullptr on success, else why not (the layouts are left as they were).

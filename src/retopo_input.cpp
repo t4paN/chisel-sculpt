@@ -1087,6 +1087,34 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
     // rest of the selection, each with a built retopo. Two or more share one square (an
     // atlas: one texture for all of them), each island at its size on its mesh. Atlas is
     // Re-pack over every visible mesh that has UVs, which it then selects.
+    // The active mesh's Density or Floor, set in the panel. With other meshes in the square, or a Floor for its own
+    // small islands, that's a Re-pack with the new setting (undone mesh by mesh like one, and no change at all when it can't fit).
+    // A Density on its own says nothing until there's another mesh to compare with: kept for the next pack.
+    bool square_set = false;
+    if (input.uv_square_requested) {
+        input.uv_square_requested = false;
+        UvSquare& sq = retopo.uv.square;
+        const float dens = input.uv_density_to;
+        const int floor_px = std::max(0, std::min(kUvFloorMax, input.uv_floor_to));
+        uint32_t others = 0;
+        for (uint32_t id : scene.selected_ids()) {
+            const MeshEntity* e = id == scene.active_mesh_id() ? nullptr : scene.find_entity(id);
+            others += e && e->alive && !e->preview && e->retopo.built && !e->retopo.uv.empty();
+        }
+        if (retopo.bake.running() || (dens == sq.density && floor_px == sq.floor_px)) {
+        } else if (others || floor_px != sq.floor_px) {
+            square_set = true;
+            input.uv_repack_requested = true;
+        } else {
+            retopo.checkpoint();
+            sq.density = dens;
+            sq.stale = true;
+            retopo.rev++;
+            std::snprintf(input.notification, sizeof(input.notification),
+                          "Density %gx: takes effect when it shares a square (Atlas packs it)", dens);
+            input.notification_timer = 3.0f;
+        }
+    }
     if (input.uv_unwrap_requested || input.uv_repack_requested || input.uv_atlas_requested) {
         const bool atlas = input.uv_atlas_requested && !retopo.bake.running();
         const bool unwrap = input.uv_unwrap_requested && !atlas;
@@ -1128,6 +1156,11 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
         std::vector<UvPackPart> parts;
         for (size_t i = 0; i < on.size(); i++) {
             if (!unwrap) now[i] = on[i]->retopo.uv;
+            now[i].square = on[i]->retopo.uv.square;
+            if (square_set && on[i]->id == scene.active_mesh_id()) {
+                now[i].square.density = input.uv_density_to;
+                now[i].square.floor_px = std::max(0, std::min(kUvFloorMax, input.uv_floor_to));
+            }
             parts.push_back(UvPackPart{&on[i]->retopo.result, &now[i]});
         }
         // The Padding, in pixels of the active mesh's bake size (an atlas is one texture).
@@ -1183,8 +1216,8 @@ void retopo_frame(RetopoState& retopo, InputState& input, Scene& scene, Mesh& me
         // Atlas on meshes that share the square already (packed before, arranged by hand since) leaves them be.
         bool as_is = false;
         if (!why && atlas) {
-            as_is = !uv_overlap(parts);
-            for (const UvPackPart& p : parts) as_is = as_is && !(!p.L->mouth_faces && retopo_mouth_pocket(*p.rm).closed);
+            as_is = !uv_overlap(parts);   // (a Density or Floor set since has to be packed in, though)
+            for (const UvPackPart& p : parts) as_is = as_is && !p.L->square.stale && !(!p.L->mouth_faces && retopo_mouth_pocket(*p.rm).closed);
         }
         if (!why && !as_is) {
             double pm = 0.0;

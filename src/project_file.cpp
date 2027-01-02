@@ -73,6 +73,7 @@ static constexpr uint8_t  RTMW_FORMAT = 1;
 // holds the layout without it, so an older build still reads that.
 static constexpr uint8_t  RTMU_FORMAT = 1;
 static constexpr uint8_t  RTPN_FORMAT = 1;   // pinned islands (2026-12-31), after RTUV and RTMU
+static constexpr uint8_t  RTSQ_FORMAT = 1;   // a mesh's Density and Floor for the packer (2027-01-02), after RTUV
 static constexpr uint8_t  RTMP_FORMAT = 1;   // what's painted in it, after RTMW
 // Mesh layers (2026-10-29), no VERSION bump either. MLYR after an entity's ENTY carries
 // its name and eye. Retopo moved from the project to each mesh: an RTOW chunk (u32
@@ -591,6 +592,18 @@ static void write_rtpn_chunk(std::ofstream& f, const UvLayout& L) {
     write_chunk_end(f, sp);
 }
 
+// RTSQ: u8 format, f32 density, u32 floor (pixels), u8 1 = set since the last pack. Only when it isn't the default.
+static void write_rtsq_chunk(std::ofstream& f, const UvSquare& q) {
+    if (q.is_default()) return;
+    std::streampos sp;
+    write_chunk_begin(f, "RTSQ", sp);
+    write_u8(f, RTSQ_FORMAT);
+    write_raw(f, &q.density, 4);
+    write_u32(f, (uint32_t)q.floor_px);
+    write_u8(f, q.stale);
+    write_chunk_end(f, sp);
+}
+
 // BAKE: u8 format, u32 size, u8 flags (1 normal, 2 colour, 4 Color ID, 8 green down), f32 reach, f32 missed,
 // f32 overlap, f32 ms, u32 sculpt triangles, u32 mesh count + their ids, then per map: u32 length + its PNG.
 static void write_bake_chunk(std::ofstream& f, const BakeResult& r, const std::vector<uint32_t>& ids) {
@@ -652,6 +665,7 @@ SaveResult save_project(const char* path, const ProjectData& data) {
         if (r.result.face_count() > 0 && !r.result.mouth.empty()) write_rtsm_chunk(f, "RTMO", r.result.mouth);
         if (r.result.face_count() > 0 && !r.result.mouth.empty()) { write_rtmw_chunk(f, r.result.mouth_work); write_rtmp_chunk(f, r.result.mouth_work.paint); }
         if (!r.uv.empty() && r.uv.fits(r.result)) { write_rtuv_chunk(f, r); write_rtmu_chunk(f, r.uv); write_rtpn_chunk(f, r.uv); }
+        write_rtsq_chunk(f, r.uv.square);
     };
     for (const EntityRecord& e : data.entities) if (e.id != data.active_id) write_retopo(e);
     for (const EntityRecord& e : data.entities) if (e.id == data.active_id) write_retopo(e);
@@ -1095,6 +1109,19 @@ static bool read_rtpn_chunk(ChunkReader& r, UvLayout& L) {
     return true;
 }
 
+// Values from a file go through the same limits as the panel's.
+static bool read_rtsq_chunk(ChunkReader& r, UvSquare& q) {
+    uint8_t format, stale;
+    float density;
+    uint32_t floor_px;
+    if (!r.read_u8(format) || format == 0 || format > RTSQ_FORMAT || !r.read_raw(&density, 4) || !r.read_u32(floor_px) || !r.read_u8(stale)) return false;
+    if (!(density >= kUvDensities[0] && density <= kUvDensities[4]) || floor_px > (uint32_t)kUvFloorMax) return false;
+    q.density = density;
+    q.floor_px = (int)floor_px;
+    q.stale = stale != 0;
+    return true;
+}
+
 // RTSM (see write_rtsm_chunk). Read after RTPO: every id must be one of its vertices.
 static bool read_rtsm_chunk(ChunkReader& r, const RetopoSnapshot& out, std::vector<uint32_t>& seams, const char* what) {
     uint8_t format;
@@ -1400,6 +1427,9 @@ static LoadResult load_project_v2(std::ifstream& f, std::streamoff file_size,
         } else if (std::memcmp(hdr.tag, "RTPN", 4) == 0) {
             if (rt_target && !read_rtpn_chunk(cr, rt_target->uv))
                 std::printf("[load] the pinned UV islands didn't read back: none are pinned\n");
+        } else if (std::memcmp(hdr.tag, "RTSQ", 4) == 0) {
+            if (rt_target && !read_rtsq_chunk(cr, rt_target->uv.square))
+                std::printf("[load] a UV density didn't read back: the mesh is at 1x\n");
         } else if (std::memcmp(hdr.tag, "BAKE", 4) == 0) {
             if (!read_bake_chunk(cr, data))
                 std::printf("[load] a bake didn't read back: bake again in UV mode\n");
