@@ -5287,7 +5287,7 @@ void draw_mesh_layers_dock(InputState& input, MeshLayerRow* rows, int n, int win
             const ImVec2 ts = text_size(nf, 13.0f, r.shown);
             const ImVec2 fs = text_size(UiFont::Mono, 12.0f, foot);
             const float name_y = p.y + (row_h - ts.y - 5.0f - fs.y) * 0.5f;
-            const char* kind = r.lo_faces ? "hi + lo" : "";
+            const char* kind = r.copy ? "linked" : r.lo_faces ? "hi + lo" : "";
             const ImVec2 ks = text_size(UiFont::Mono, 11.0f, kind);
             dl->PushClipRect(p, ImVec2(p.x + name_w - ks.x - 10.0f, p.y + row_h), true);
             text_at(dl, nf, 13.0f, ImVec2(p.x + 6.0f, name_y), *r.visible ? kText : kMuted, r.shown);
@@ -5377,6 +5377,14 @@ void draw_mesh_layers_dock(InputState& input, MeshLayerRow* rows, int n, int win
             input.mesh_layer_paste = true;
             ImGui::CloseCurrentPopup();
         }
+        if (chip("Linked copy", false, bh)) {
+            input.mesh_layer_instance = menu_id;
+            ImGui::CloseCurrentPopup();
+        }
+        if (ImGui::IsItemHovered())
+            tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Below,
+                    "One more that shares this mesh's memory, for parts you repeat. Sculpt, paint or retopo one and it "
+                    "becomes its own mesh; the others stay as they are", nullptr);
         if (held) {
             char clip[96];
             std::snprintf(clip, sizeof clip, "Copied: %s", input.mesh_clip_name);

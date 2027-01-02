@@ -1,7 +1,8 @@
 // The frame's drawing, moved out of main.cpp as is: cursor visibility, the scene pass
 // (background, entities, debug mesh, pose rig, brush cursor), overlays and dialogs, then
 // the UI tail (button islands, panels, error popup) and the ImGui pass + present.
-#include "scene.h"          // first: pulls in glad, which must precede any GL header
+#include "scene.h"
+#include "part_source.h"          // first: pulls in glad, which must precede any GL header
 #include <GLFW/glfw3.h>
 #include "bench.h"
 #ifdef __EMSCRIPTEN__
@@ -272,14 +273,14 @@ void app_render_frame(App& a, int win_w, int win_h, bool imgui_wants_mouse) {
     if (input.voxel_merge_in_progress) {
         uint64_t tris = 0;
         for (auto& up : scene.entities())
-            if (up && up->alive) tris += up->mesh.tri_count();
+            if (up && up->alive) tris += entity_tris(*up);
         hide_for_merge |= tris >= 8000000ull;
     }
     if (!hide_for_merge) {
         const std::vector<uint32_t>& sel = scene.selected_ids();
         uint32_t active_id = scene.active_mesh_id();
         for (auto& up : scene.entities()) {
-            if (!up || !up->alive) continue;
+            if (!up || !up->alive || up->is_copy()) continue;   // copies: all at once, below
             // Its eye is off (mesh layers). The active one always shows, but in Retopo: there
             // it can go too, to see the low-poly by itself.
             if (!up->visible && (up->id != active_id || retopo_mode)) continue;
@@ -302,6 +303,7 @@ void app_render_frame(App& a, int win_w, int win_h, bool imgui_wants_mouse) {
             } else
                 renderer.draw_display(camera, up->gpu, win_w, win_h, selected, tex_mix);
         }
+        scene.draw_copies(camera, win_w, win_h);
     }
     bench::pd_mark("render: meshes");
 
@@ -454,7 +456,7 @@ void app_render_frame(App& a, int win_w, int win_h, bool imgui_wants_mouse) {
         // the heatmap; offer the chained adaptive remesh line.
         for (uint32_t sid : scene.selected_ids()) {
             const MeshEntity* e = scene.find_entity(sid);
-            if (e && e->alive && !e->mesh.density.empty()) { dlg.has_density = true; break; }
+            if (e && e->alive && !(e->is_copy() ? e->part->surf : e->mesh).density.empty()) { dlg.has_density = true; break; }
         }
     }
     if (vmerge_job) dlg.merge_progress = voxel_merge_progress(*vmerge_job);
@@ -680,9 +682,16 @@ void app_render_frame(App& a, int win_w, int win_h, bool imgui_wants_mouse) {
                 r.visible = &up->visible;
                 r.active = up->id == scene.active_mesh_id();
                 r.selected = std::find(sel.begin(), sel.end(), up->id) != sel.end();
-                r.tris = up->mesh.tri_count();
-                r.level = up->multires.current_level;
-                r.lo_faces = up->retopo.built ? up->retopo.result.face_count() : 0;
+                // Object mode acts on the selection: a copy selected by itself is the row that counts, not the mesh
+                // waiting behind it for Sculpt.
+                if (input.object_mode() && sel.size() == 1)
+                    if (const MeshEntity* lone = scene.find_entity(sel[0]); lone && lone->is_copy()) r.active = r.selected;
+                r.tris = entity_tris(*up);
+                r.copy = up->is_copy();
+                const RetopoSnapshot* lo = r.copy ? &up->part->rec.retopo : nullptr;
+                r.level = r.copy ? up->part->rec.multires.current_level : up->multires.current_level;
+                r.lo_faces = lo ? (lo->built ? lo->result.face_count() : 0)
+                                : up->retopo.built ? up->retopo.result.face_count() : 0;
                 rows.push_back(r);
             }
             draw_mesh_layers_dock(input, rows.data(), (int)rows.size(), win_w, win_h);
@@ -699,7 +708,7 @@ void app_render_frame(App& a, int win_w, int win_h, bool imgui_wants_mouse) {
             const std::vector<uint32_t>& sel = scene.selected_ids();
             if (uv_names.size() < scene.entities().size()) uv_names.resize(scene.entities().size());
             for (auto& up : scene.entities()) {
-                if (!up || !up->alive || up->preview) continue;
+                if (!up || !up->alive || up->preview || up->is_copy()) continue;
                 UvMeshRow r;
                 r.id = up->id;
                 r.shown = Scene::display_name(*up, uv_names[uv_rows.size()].data(), 24);

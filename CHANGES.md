@@ -2,6 +2,15 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2027-01-02 — Linked copies: repeated parts share one mesh
+- Linked copy in a mesh's right-click menu (Meshes dock) adds one more that shares its memory: a hundred copies of a 328k-triangle mesh take 0.4 GB in all, where a hundred meshes took 4.2 GB. They draw in one go. The dock marks them "linked".
+- Copies pick, move, scale, turn, hide, rename, delete, SDF-merge and export like any mesh. Duplicate on one makes another linked copy.
+- Sculpt, Paint, Retopo and UV make the copy you work on a mesh of its own first, where it stands; the others stay as they are. That step isn't undone by Ctrl+Z (nothing on screen changes), and linking it again means a new copy.
+- Insert places linked copies of its shapes. Placing one no longer switches the mesh you were on, and Ctrl+Z now takes a placed shape back. A mirrored pair (Y) is still one real mesh.
+- With only copies selected, Delete removes all of them in one step, and one Ctrl+Z brings them back.
+- Textured meshes can't be linked yet; Duplicate works.
+- A project with linked copies in it opens only in this version or later: older ones say the file version isn't supported. One without them opens everywhere, as before.
+
 ## 2027-01-02 — UV: Density and Floor per mesh, islands packed straight
 - Each mesh has a Density in the UV panel (1/4, 1/2, 1x, 2x, 4x), at the top of its islands: how many pixels it gets against the other meshes in an atlas, for its size. Before, every mesh came out at the same detail. Changing it packs the square again; pinned islands stay put.
 - Floor keeps a mesh's islands from getting shorter than that many pixels along their longer side, so a tiny part next to a big one doesn't turn to mush. When there's no room for it, nothing changes and a message says so.

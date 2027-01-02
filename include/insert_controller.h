@@ -2,8 +2,10 @@
 #include <cstdint>
 #include <vector>
 #include "mesh.h"
+#include <memory>
 
 class Scene;
+struct PartSource;
 struct Renderer;
 struct InputState;
 struct Camera;
@@ -69,6 +71,9 @@ private:
         }
     };
 
+    // A placed shape is a copy of one shared unit shape (part_source.h): made once per kind, kept while the app runs.
+    std::shared_ptr<PartSource> shape_[6];
+    std::shared_ptr<PartSource> shape_source_(const InputState& input);
     Scene&    scene_;
     Renderer& renderer_;
     State     state_;

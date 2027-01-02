@@ -1,6 +1,8 @@
 #include "scene_snapshot.h"
 #include "scene.h"
 #include "mesh_entity.h"
+#include "part_source.h"
+#include <cstring>
 #include "undo.h"
 #include <cstdio>
 
@@ -10,6 +12,7 @@
 // exactly, so the stack alone answers this — no cascade, no working mesh. That
 // matters during a bake, when the surfaces are deliberately stale.
 static uint64_t entity_top_tris(const MeshEntity& e) {
+    if (e.is_copy()) return 0;   // a snapshot holds its matrix; the mesh is shared
     if (!e.multires.locked) return e.mesh.tri_count();
     uint64_t t = e.multires.base.tri_count();
     for (size_t k = 0; k < e.multires.disp.size(); k++) t *= 4;
@@ -88,6 +91,15 @@ void SceneSnapshot::clear() {
 // kept, minus the arrays load_entities regenerates anyway.
 static EntityRecord lean_record(const MeshEntity& e) {
     EntityRecord rec;
+    if (e.is_copy()) {
+        rec.id = e.id;
+        rec.subdiv_level = e.subdiv_level;
+        rec.name = e.name;
+        rec.visible = e.visible;
+        rec.part = e.part;
+        std::memcpy(rec.part_m, e.part_m, sizeof rec.part_m);
+        return rec;
+    }
     rec.id           = e.id;
     rec.subdiv_level = e.subdiv_level;
     rec.multires     = e.multires;
@@ -155,7 +167,7 @@ int snapshot_prepare(Scene& scene, ComputeState& compute) {
     // only on the surface would be lost — and a bake shrinks the planes, so this
     // has to happen before the first drop, not after.
     for (const auto& up : scene.entities()) {
-        if (!up || !up->alive || up->preview) continue;
+        if (!up || !up->alive || up->preview || up->is_copy()) continue;
         multires_sync_paint(up->multires, up->mesh);
     }
 

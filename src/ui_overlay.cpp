@@ -1,4 +1,5 @@
-#include "scene.h"          // first: pulls in glad, which must precede any GL header
+#include "scene.h"
+#include "part_source.h"          // first: pulls in glad, which must precede any GL header
 #include "ui_overlay.h"
 #include "sdf.h"            // the SDF dialog's Pattern rows
 #include "ui_skin.h"
@@ -3076,13 +3077,13 @@ void draw_scene_brackets(const Scene& scene, const Camera& cam, int win_w, int w
     const std::vector<uint32_t>& sel = scene.selected_ids();
     for (const auto& up : scene.entities()) {
         if (!up || !up->alive || up->preview || (!up->visible && up->id != act)) continue;
-        const Mesh& m = up->mesh;
+        const Mesh& m = up->is_copy() ? up->part->surf : up->mesh;
         const uint32_t n = m.vertex_count();
         if (n == 0) continue;
         const uint32_t step = std::max(1u, n / 4096u);
         float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
         for (uint32_t v = 0; v < n; v += step) {
-            const Vec3 p(m.pos_x[v], m.pos_y[v], m.pos_z[v]);
+            const Vec3 p = up->is_copy() ? copy_point(up->part_m, m.get_pos(v)) : m.get_pos(v);
             float x, y;
             // Past the window's edge still counts (the overlay's rule); behind the eye doesn't.
             if (!(cam.world_to_screen(p, win_w, win_h, x, y) || !cam.perspective || cam.view_depth(p) > 1e-4f)) continue;

@@ -371,7 +371,7 @@ enum class Topology : uint32_t { Triangles, TriangleStrip, Lines, Points };
 // One vertex attribute: shader input `location`, read from vertex-buffer `slot`
 // at byte `offset`, decoded as `format`. The per-vertex stride lives on the slot.
 struct VertexAttr { uint32_t location; VertexFormat format; uint32_t slot; uint32_t offset; };
-struct VertexSlot { uint32_t stride; };  // bytes between consecutive vertices
+struct VertexSlot { uint32_t stride; bool per_instance = false; };  // bytes between consecutive vertices (or instances)
 
 // Shader sources for a raster pipeline. GL compiles vert+frag GLSL; WebGPU one
 // WGSL module (entry points vs_main/fs_main). Mirrors ShaderSources for compute.
@@ -451,6 +451,7 @@ struct RenderPipeline {
     uint32_t   attr_count = 0;
     VertexAttr attrs[kMaxVertexAttrs] = {};
     uint32_t   slot_stride[kMaxVertexAttrs] = {};
+    bool       slot_instanced[kMaxVertexAttrs] = {};
     // UBO bind layout (GL has no BGL object — resolve target at bind, like compute)
     uint32_t binding_count = 0;
     uint32_t binding_id[kMaxBindings]   = {};
@@ -515,6 +516,9 @@ void draw_indexed(RenderPass&, uint32_t index_count);
 constexpr uint32_t kDrawSliceVerts = 4u * 1000u * 1000u * 3u;   // 4M triangles
 void draw_sliced(RenderPass&, uint32_t vertex_count);
 void draw_indexed_sliced(RenderPass&, uint32_t index_count);
+// The same indexed mesh once per element of the per_instance slots. GL cuts it into jobs as above, between copies
+// where it can and inside one when a single copy is past the run length.
+void draw_indexed_instanced(RenderPass&, uint32_t index_count, uint32_t instance_count);
 void end_render_pass(RenderPass&);
 
 // ---- Offscreen MRT render target + readback ----------------------------------

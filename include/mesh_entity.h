@@ -6,7 +6,10 @@
 #include "entity_gpu.h"
 #include "pose.h"
 #include "retopo.h"
+#include <memory>
 #include <string>
+
+struct PartSource;
 
 // Tri dyntopo: each vertex's edge length before any stroke, what a stroke's refining is judged against. Kept with
 // the mesh, so sculpting another one and coming back doesn't lose it: measured again off a refined mesh, every spot
@@ -50,6 +53,13 @@ struct MeshEntity {
 
     Mesh          mesh;
     MultiresStack multires;
+
+    // Set = this entity is a copy of a shared mesh (part_source.h): mesh, multires and retopo above and below are
+    // empty, and sculpt_of() gives its surface. part_m takes part space to the world, 3 rows of 4.
+    std::shared_ptr<PartSource> part;
+    float         part_m[12] = {1,0,0,0, 0,1,0,0, 0,0,1,0};
+    bool is_copy() const { return part != nullptr; }
+    std::weak_ptr<PartSource> last_part;   // a real mesh: the source last taken from it (Scene::source_of)
 
     DyntopoRef    dyn_ref;
     // A local topology edit already made to `mesh` and `multires`, not yet to the GPU's

@@ -1,4 +1,6 @@
 #include "renderer.h"
+#include "part_source.h"
+#include <string>
 #include <cstdio>
 #include <cstring>
 #include <cmath>
@@ -202,7 +204,7 @@ void main() {
     mat3 normalMat = mat3(uView);
     vNormView = normalize(normalMat * aNorm);
     vMask = aMask;
-    vColor = aColor;
+    vColor = vec4(aColor.rgb, uObjMask);   // alpha: the unselected tint (per copy in the instanced twin)
     vec4 posView = uView * vec4(aPos, 1.0);
     // Carried for the flat-shading branch only: the fragment stage differentiates it
     // across the quad to recover the true face plane. Interpolating the position is
@@ -288,9 +290,9 @@ void main() {
     vec3 col = vec3(val) * mix(vec3(1.0), vColor.rgb, uPaintVisible) + vec3(spec);
 
     // Object selection mask: deselected objects get a muted tint (user-set colour)
-    if (uObjMask > 0.0) {
+    if (vColor.a > 0.0) {
         vec3 tint = vec3(uObjTintR, uObjTintG, uObjTintB);
-        col = mix(col, col * tint, uObjMask);
+        col = mix(col, col * tint, vColor.a);
     }
 
     float facing = max(n.z, 0.0);
@@ -301,6 +303,51 @@ void main() {
     } else {
         fragColor = vec4(col, 1.0);
     }
+}
+)";
+
+// The matcap vertex stage for copies (part_source.h): the same mesh once per CopyGpu, whose 3 rows take it to the world.
+// The normal goes by the cofactors, so an uneven scale or a mirror keeps it square to the surface. Same fragment stage.
+static const char* matcap_inst_vert_src = R"(
+#version 430 core
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNorm;
+layout(location=2) in float aMask;
+layout(location=3) in vec2 aCopy;    // id, unselected tint
+layout(location=4) in vec4 aColor;
+layout(location=5) in vec4 aRow0;
+layout(location=6) in vec4 aRow1;
+layout(location=7) in vec4 aRow2;
+
+layout(std140, binding=63) uniform Params {
+    mat4 uView;
+    mat4 uProj;
+    float uFacingThreshold;
+    float uObjMask;
+    float uPaintVisible;
+    float uMatcapContrast;
+    float uFlatShading;
+    float uObjTintR; float uObjTintG; float uObjTintB;
+};
+
+out vec3 vNormView;
+out vec3 vPosView;
+out float vMask;
+out vec4 vColor;
+
+void main() {
+    vec3 c0 = cross(aRow1.xyz, aRow2.xyz);
+    vec3 c1 = cross(aRow2.xyz, aRow0.xyz);
+    vec3 c2 = cross(aRow0.xyz, aRow1.xyz);
+    float side = dot(aRow0.xyz, c0) < 0.0 ? -1.0 : 1.0;
+    vec3 nw = vec3(dot(c0, aNorm), dot(c1, aNorm), dot(c2, aNorm)) * side;
+    vec4 p = vec4(aPos, 1.0);
+    vNormView = normalize(mat3(uView) * nw);
+    vMask = aMask;
+    vColor = vec4(aColor.rgb, aCopy.y);
+    vec4 posView = uView * vec4(dot(aRow0, p), dot(aRow1, p), dot(aRow2, p), 1.0);
+    vPosView = posView.xyz;
+    gl_Position = uProj * posView;
 }
 )";
 
@@ -339,6 +386,39 @@ layout(location=2) out uint  outId;
 void main() {
     outDepth = vDepth;
     outId = uEntityId;
+}
+)";
+
+// The pick pass for copies: the id comes with each one.
+static const char* pick_inst_vert_src =
+"#version 430 core\n"
+"layout(location=0) in vec3 aPos;\n"
+"layout(location=3) in vec2 aCopy;\n"
+"layout(location=5) in vec4 aRow0;\n"
+"layout(location=6) in vec4 aRow1;\n"
+"layout(location=7) in vec4 aRow2;\n"
+PICK_PARAMS_BLOCK
+R"(
+out float vDepth;
+flat out uint vId;
+void main() {
+    vec4 p = vec4(aPos, 1.0);
+    vec4 viewPos = uView * vec4(dot(aRow0, p), dot(aRow1, p), dot(aRow2, p), 1.0);
+    vDepth = -viewPos.z;
+    vId = uint(aCopy.x + 0.5);
+    gl_Position = uProj * viewPos;
+}
+)";
+
+static const char* pick_inst_frag_src = R"(
+#version 430 core
+in float vDepth;
+flat in uint vId;
+layout(location=0) out float outDepth;
+layout(location=2) out uint  outId;
+void main() {
+    outDepth = vDepth;
+    outId = vId;
 }
 )";
 
@@ -764,7 +844,8 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
 }
 )WGSL";
 
-static const char* matcap_wgsl_src = R"WGSL(
+// In three pieces: the instanced twin (copies, part_source.h) swaps the vertex stage and shares the rest.
+static const char* matcap_wgsl_head = R"WGSL(
 struct Params {
     view: mat4x4<f32>,
     proj: mat4x4<f32>,
@@ -785,20 +866,44 @@ struct VSOut {
     @location(2) color: vec4<f32>,
     @location(3) posView: vec3<f32>,
 };
-@vertex
+)WGSL";
+static const char* matcap_wgsl_vert = R"WGSL(@vertex
 fn vs_main(@location(0) aPos: vec3<f32>, @location(1) aNorm: vec3<f32>,
            @location(2) aMask: f32, @location(4) aColor: vec4<f32>) -> VSOut {
     var o: VSOut;
     let nm = mat3x3<f32>(P.view[0].xyz, P.view[1].xyz, P.view[2].xyz);
     o.nrm = normalize(nm * aNorm);
     o.mask = aMask;
-    o.color = aColor;
+    o.color = vec4<f32>(aColor.rgb, P.obj_mask);   // alpha: the unselected tint
     let posView = P.view * vec4<f32>(aPos, 1.0);
     o.posView = posView.xyz;
     o.pos = P.proj * posView;
     return o;
 }
-@fragment
+)WGSL";
+static const char* matcap_wgsl_inst_vert = R"WGSL(@vertex
+fn vs_main(@location(0) aPos: vec3<f32>, @location(1) aNorm: vec3<f32>,
+           @location(2) aMask: f32, @location(3) aCopy: vec2<f32>, @location(4) aColor: vec4<f32>,
+           @location(5) aRow0: vec4<f32>, @location(6) aRow1: vec4<f32>, @location(7) aRow2: vec4<f32>) -> VSOut {
+    var o: VSOut;
+    let c0 = cross(aRow1.xyz, aRow2.xyz);
+    let c1 = cross(aRow2.xyz, aRow0.xyz);
+    let c2 = cross(aRow0.xyz, aRow1.xyz);
+    let mirrored = 0.0 > dot(aRow0.xyz, c0);
+    let side = select(1.0, -1.0, mirrored);
+    let nw = vec3<f32>(dot(c0, aNorm), dot(c1, aNorm), dot(c2, aNorm)) * side;
+    let p = vec4<f32>(aPos, 1.0);
+    let nm = mat3x3<f32>(P.view[0].xyz, P.view[1].xyz, P.view[2].xyz);
+    o.nrm = normalize(nm * nw);
+    o.mask = aMask;
+    o.color = vec4<f32>(aColor.rgb, aCopy.y);
+    let posView = P.view * vec4<f32>(dot(aRow0, p), dot(aRow1, p), dot(aRow2, p), 1.0);
+    o.posView = posView.xyz;
+    o.pos = P.proj * posView;
+    return o;
+}
+)WGSL";
+static const char* matcap_wgsl_frag = R"WGSL(@fragment
 fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     let ns = normalize(in.nrm);
     // Flat shading — see the GLSL twin for why the facet normal comes from the
@@ -831,9 +936,9 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     let H = normalize(L + vec3<f32>(0.0, 0.0, 1.0));
     let spec = pow(max(dot(n, H), 0.0), 90.0) * 0.16 * shade * P.matcap_contrast;
     var col = vec3<f32>(val) * mix(vec3<f32>(1.0), in.color.rgb, P.paint_visible) + vec3<f32>(spec);
-    if (P.obj_mask > 0.0) {
+    if (in.color.a > 0.0) {
         let tint = vec3<f32>(P.obj_tint_r, P.obj_tint_g, P.obj_tint_b);
-        col = mix(col, col * tint, P.obj_mask);
+        col = mix(col, col * tint, in.color.a);
     }
     let facing = max(n.z, 0.0);
     let edge = abs(facing - P.facing_threshold);
@@ -1268,6 +1373,42 @@ fn fs_main(in: VSOut) -> FSOut {
 }
 )WGSL";
 
+static const char* pick_inst_wgsl_src = R"WGSL(
+struct Params { view: mat4x4<f32>, proj: mat4x4<f32>, entity_id: u32 };
+@group(0) @binding(63) var<uniform> P: Params;
+struct VSOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) depth: f32,
+    @location(1) @interpolate(flat) id: u32,
+};
+@vertex
+fn vs_main(@location(0) aPos: vec3<f32>, @location(3) aCopy: vec2<f32>,
+           @location(5) aRow0: vec4<f32>, @location(6) aRow1: vec4<f32>, @location(7) aRow2: vec4<f32>) -> VSOut {
+    var o: VSOut;
+    let p = vec4<f32>(aPos, 1.0);
+    let viewPos = P.view * vec4<f32>(dot(aRow0, p), dot(aRow1, p), dot(aRow2, p), 1.0);
+    o.depth = -viewPos.z;
+    o.id = u32(aCopy.x + 0.5);
+    o.pos = P.proj * viewPos;
+    return o;
+}
+struct FSOut {
+    @location(0) depth: f32,
+    @location(1) nrm: vec4<f32>,
+    @location(2) id: u32,
+    @location(3) bary: vec2<f32>,
+};
+@fragment
+fn fs_main(in: VSOut) -> FSOut {
+    var o: FSOut;
+    o.depth = in.depth;
+    o.nrm = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    o.id = in.id;
+    o.bary = vec2<f32>(0.0, 0.0);
+    return o;
+}
+)WGSL";
+
 static const char* cursor_wgsl_src = R"WGSL(
 struct Params {
     center: vec2<f32>,
@@ -1589,6 +1730,7 @@ Renderer::~Renderer() {
     gpu::release_render_pipeline(bg_pipeline);
     gpu::release_buffer(bg_vbuf);
     gpu::release_render_pipeline(matcap_pipeline);
+    gpu::release_render_pipeline(matcap_inst_pipeline);
     gpu::release_buffer(matcap_ubo);
     gpu::release_render_pipeline(baked_pipeline);
     gpu::release_render_pipeline(textured_pipeline);
@@ -1620,6 +1762,9 @@ Renderer::~Renderer() {
     gpu::release_buffer(ov_seg_buf);
     gpu::release_buffer(ov_tri_buf);
     gpu::release_render_pipeline(pick_pipeline);
+    gpu::release_render_pipeline(pick_inst_pipeline);
+    for (auto& g : pick_inst_bgs) gpu::release_bind_group(g);
+    pick_inst_bgs.clear();
     for (auto& bg : pick_bgs) gpu::release_bind_group(bg);
     for (auto& ubo : pick_ubos) gpu::release_buffer(ubo);
     gpu::release_offscreen_target(screen_target);
@@ -1670,7 +1815,8 @@ void Renderer::init() {
         };
         gpu::BindEntry binds[] = {{ 63, gpu::Bind::Uniform, sizeof(MatcapParamsGPU) }};
         gpu::RenderPipelineDesc d;
-        d.shaders.wgsl = matcap_wgsl_src;
+        const std::string wgsl = std::string(matcap_wgsl_head) + matcap_wgsl_vert + matcap_wgsl_frag;
+        d.shaders.wgsl = wgsl.c_str();
         d.shaders.vert_glsl = matcap_vert_src;
         d.shaders.frag_glsl = matcap_frag_src;
         d.attrs = attrs; d.attr_count = 4;
@@ -1682,6 +1828,23 @@ void Renderer::init() {
         if (!matcap_pipeline.handle) std::fprintf(stderr, "[renderer] matcap pipeline failed\n");
         else std::printf("[renderer] matcap pipeline compiled (gpu:: seam)\n");
         matcap_ubo = gpu::create_buffer(gpu_dev, nullptr, sizeof(MatcapParamsGPU), gpu::Usage::Uniform);
+
+        // Copies: the same four buffers, and one CopyGpu per instance in slot 4.
+        gpu::VertexAttr iattrs[] = {
+            attrs[0], attrs[1], attrs[2], attrs[3],
+            { 5, gpu::VertexFormat::F32x4, 4, 0 },
+            { 6, gpu::VertexFormat::F32x4, 4, 16 },
+            { 7, gpu::VertexFormat::F32x4, 4, 32 },
+            { 3, gpu::VertexFormat::F32x2, 4, 48 },   // id, unselected tint
+        };
+        gpu::VertexSlot islots[] = { slots[0], slots[1], slots[2], slots[3], { sizeof(CopyGpu), true } };
+        const std::string iwgsl = std::string(matcap_wgsl_head) + matcap_wgsl_inst_vert + matcap_wgsl_frag;
+        d.shaders.wgsl = iwgsl.c_str();
+        d.shaders.vert_glsl = matcap_inst_vert_src;
+        d.attrs = iattrs; d.attr_count = 8;
+        d.slots = islots; d.slot_count = 5;
+        matcap_inst_pipeline = gpu::create_render_pipeline(gpu_dev, d);
+        if (!matcap_inst_pipeline.handle) std::fprintf(stderr, "[renderer] matcap (copies) pipeline failed\n");
     }
 
     // Textured twin: no vertex buffers, everything read by index from storage.
@@ -1761,6 +1924,21 @@ void Renderer::init() {
         pick_pipeline = gpu::create_render_pipeline(gpu_dev, d);
         if (!pick_pipeline.handle) std::fprintf(stderr, "[renderer] pick pipeline failed\n");
         else std::printf("[renderer] pick pipeline compiled (gpu:: seam)\n");
+        gpu::VertexAttr iattrs[] = {
+            attrs[0],
+            { 5, gpu::VertexFormat::F32x4, 1, 0 },
+            { 6, gpu::VertexFormat::F32x4, 1, 16 },
+            { 7, gpu::VertexFormat::F32x4, 1, 32 },
+            { 3, gpu::VertexFormat::F32x2, 1, 48 },
+        };
+        gpu::VertexSlot islots[] = { slots[0], { sizeof(CopyGpu), true } };
+        d.shaders.wgsl = pick_inst_wgsl_src;
+        d.shaders.vert_glsl = pick_inst_vert_src;
+        d.shaders.frag_glsl = pick_inst_frag_src;
+        d.attrs = iattrs; d.attr_count = 5;
+        d.slots = islots; d.slot_count = 2;
+        pick_inst_pipeline = gpu::create_render_pipeline(gpu_dev, d);
+        if (!pick_inst_pipeline.handle) std::fprintf(stderr, "[renderer] pick (copies) pipeline failed\n");
         // Per-draw pick UBOs + bind groups are created lazily in pick_draw.
     }
 
@@ -2420,6 +2598,43 @@ void Renderer::draw_display(const Camera& cam, EntityGpu& g, int w, int h, bool 
     gpu::release_bind_group(grp);
 }
 
+// ---- Copies (part_source.h) ----
+
+void Renderer::upload_copies(PartSource& s, const std::vector<CopyGpu>& now) {
+    const size_t bytes = now.size() * sizeof(CopyGpu);
+    if (s.inst.handle && now.size() == s.inst_now.size()
+        && (bytes == 0 || std::memcmp(now.data(), s.inst_now.data(), bytes) == 0)) return;
+    s.inst_now = now;
+    if (bytes) ensure_buffer(gpu_dev, s.inst, now.data(), bytes, gpu::Usage::Vertex);
+}
+
+void Renderer::free_part(PartSource& s) {
+    free_display(s.gpu);
+    gpu::release_buffer(s.inst);
+    s.inst_now.clear();
+}
+
+void Renderer::draw_copies(const Camera& cam, PartSource& s, int w, int h) {
+    if (s.inst_now.empty() || s.gpu.index_count == 0 || !matcap_inst_pipeline.handle) return;
+    upload_matcap_params(cam, w, h, true);   // the tint comes with each copy
+
+    gpu::RenderTarget target; target.width = w; target.height = h;
+    gpu::RenderPass rp = gpu::begin_render_pass(gpu_dev, target);
+    gpu::set_pipeline(rp, matcap_inst_pipeline);
+    gpu::BindBufferEntry be[] = {{ 63, &matcap_ubo, sizeof(MatcapParamsGPU) }};
+    gpu::BindGroup grp = gpu::create_bind_group(gpu_dev, matcap_inst_pipeline, be, 1);
+    gpu::set_bind_group(rp, matcap_inst_pipeline, grp);
+    gpu::set_vertex_buffer(rp, 0, s.gpu.vbo_pos);
+    gpu::set_vertex_buffer(rp, 1, s.gpu.vbo_norm);
+    gpu::set_vertex_buffer(rp, 2, s.gpu.vbo_mask);
+    gpu::set_vertex_buffer(rp, 3, s.gpu.vbo_color);
+    gpu::set_vertex_buffer(rp, 4, s.inst);
+    gpu::set_index_buffer(rp, s.gpu.ebo);
+    gpu::draw_indexed_instanced(rp, s.gpu.index_count, (uint32_t)s.inst_now.size());
+    gpu::end_render_pass(rp);
+    gpu::release_bind_group(grp);
+}
+
 // ---- Textured sculpt ----
 
 void Renderer::upload_textured(TexturedGpu& t, const Mesh& mesh) {
@@ -2562,24 +2777,39 @@ void Renderer::pick_begin(const Camera& cam, int w, int h) {
 
 void Renderer::pick_draw(uint32_t entity_id, const gpu::Buffer& pos_vbo, const gpu::Buffer& ebo_, uint32_t index_count) {
     if (!pos_vbo.handle || index_count == 0) return;
+    const uint32_t slot = pick_params_(entity_id);
+    gpu::set_bind_group(pick_pass, pick_pipeline, pick_bgs[slot]);
+    gpu::set_vertex_buffer(pick_pass, 0, pos_vbo);
+    gpu::set_index_buffer(pick_pass, ebo_);
+    gpu::draw_indexed_sliced(pick_pass, index_count);
+}
 
+// After every pick_draw: the pass stays on the copies' pipeline.
+void Renderer::pick_copies(PartSource& s) {
+    if (s.inst_now.empty() || s.gpu.index_count == 0 || !pick_inst_pipeline.handle) return;
+    const uint32_t slot = pick_params_(0);
+    gpu::set_pipeline(pick_pass, pick_inst_pipeline);
+    gpu::set_bind_group(pick_pass, pick_inst_pipeline, pick_inst_bgs[slot]);
+    gpu::set_vertex_buffer(pick_pass, 0, s.gpu.vbo_pos);
+    gpu::set_vertex_buffer(pick_pass, 1, s.inst);
+    gpu::set_index_buffer(pick_pass, s.gpu.ebo);
+    gpu::draw_indexed_instanced(pick_pass, s.gpu.index_count, (uint32_t)s.inst_now.size());
+}
+
+uint32_t Renderer::pick_params_(uint32_t entity_id) {
     // Grow the per-draw UBO/bind-group pool on demand. Distinct buffer per draw so the
     // per-entity id survives WebGPU's queue-timeline writeBuffer (see renderer.h note).
     if (pick_slot >= pick_ubos.size()) {
         pick_ubos.push_back(gpu::create_buffer(gpu_dev, nullptr, sizeof(PickParamsGPU), gpu::Usage::Uniform));
         gpu::BindBufferEntry be[] = {{ 63, &pick_ubos.back(), sizeof(PickParamsGPU) }};
         pick_bgs.push_back(gpu::create_bind_group(gpu_dev, pick_pipeline, be, 1));
+        pick_inst_bgs.push_back(gpu::create_bind_group(gpu_dev, pick_inst_pipeline, be, 1));
     }
     gpu::Buffer& ubo = pick_ubos[pick_slot];
     gpu::write_buffer(gpu_dev, ubo, 0,   pick_view, sizeof pick_view);
     gpu::write_buffer(gpu_dev, ubo, 64,  pick_proj, sizeof pick_proj);
     gpu::write_buffer(gpu_dev, ubo, 128, &entity_id, sizeof entity_id);
-
-    gpu::set_bind_group(pick_pass, pick_pipeline, pick_bgs[pick_slot]);
-    gpu::set_vertex_buffer(pick_pass, 0, pos_vbo);
-    gpu::set_index_buffer(pick_pass, ebo_);
-    gpu::draw_indexed_sliced(pick_pass, index_count);
-    pick_slot++;
+    return pick_slot++;
 }
 
 void Renderer::pick_end() {

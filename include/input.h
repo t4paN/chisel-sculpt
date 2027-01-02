@@ -1015,6 +1015,7 @@ struct InputState {
     // from one project to another. mesh_clip_name says what's held ("" = nothing).
     uint32_t mesh_layer_copy = 0;
     bool     mesh_layer_paste = false;
+    uint32_t mesh_layer_instance = 0;        // Linked copy: one more that shares this one's mesh
     char     mesh_clip_name[64] = {};
     // Which mode's shortcuts are live: Paint while painting (EDIT in paint mode), else
     // Sculpt (Insert and Select keep the sculpt keys, as before the split). Retopo has

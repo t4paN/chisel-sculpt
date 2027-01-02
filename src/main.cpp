@@ -1671,6 +1671,21 @@ int main(int argc, char* argv[]) {
         // A press while the last stroke is still being finished waits (hop_wait): the mesh is
         // picked as soon as the screen buffers are free, the switch follows the write-back. A drag
         // meanwhile orbits and drops the wait, as does anything else that changes the mesh or mode.
+        // Copies (part_source.h): the modes that work on a mesh need a real one. Coming in with only copies selected
+        // (a shape just placed, a copy clicked), or clicking one's row in the dock, makes that one real first.
+        if (app_state == AppState::IDLE && !input.qdt_busy && !brush_stroke.dab_readbacks_pending()
+            && (input.interaction_mode == InputState::InteractionMode::EDIT
+                || input.interaction_mode == InputState::InteractionMode::RETOPO)
+            && scene.take_up_copies(input.interaction_mode == InputState::InteractionMode::RETOPO)) {
+            mesh = &scene.active_mesh();
+            multires = &scene.active_multires();
+            scene.refresh_mirror_map();
+            app_refresh_active_gpu_residency(app);
+            mesh->compute_bounding_sphere(mesh_center, mesh_radius);
+            brush_stroke.vertex_count = 0;
+            brush_stroke.phase = StrokePhase::NONE;
+            screen_buffers_dirty = true;
+        }
         const bool hop_press = input.mouse1_just_pressed && !input.alt_held
             && !input.touch_gesture
             && input.slider_mode == InputState::SliderMode::NONE
@@ -2167,7 +2182,7 @@ int main(int argc, char* argv[]) {
                 input.lobe_side = 0;
                 if (!input.mirror_x) {
                     scene.materialize_active_cpu();
-                    if (MeshEntity* pe = scene.find_entity(clicked_mesh)) {
+                    if (MeshEntity* pe = scene.find_entity(clicked_mesh); pe && !pe->is_copy()) {   // a copy moves whole
                         Vec3 pc; float pr;
                         pe->mesh.compute_bounding_sphere(pc, pr);
                         if (mesh_is_pair(pe->mesh, 1e-3f * (pr > 0.0f ? pr : 1.0f)))
@@ -2228,7 +2243,7 @@ int main(int argc, char* argv[]) {
                         screen_buffers_dirty = true;
                         char nb[24];
                         std::snprintf(input.notification, sizeof(input.notification), "Selected %s",
-                                      Scene::display_name(scene.active_entity(), nb, sizeof nb));
+                                      Scene::display_name(*scene.find_entity(clicked_mesh), nb, sizeof nb));
                         input.notification_timer = 1.5f;
                     }
                 }

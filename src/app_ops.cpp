@@ -2,6 +2,7 @@
 #include "bench.h"
 #include "debug_console.h"
 #include "project_file.h"   // the scripted masked remesh saves its result (CHISEL_AUTO_SAVE)
+#include "part_source.h"
 #include "scene.h"          // first: pulls in glad, which must precede any GL header
 #include <GLFW/glfw3.h>
 #include "app.h"
@@ -191,8 +192,8 @@ static bool app_sdf_fits_web_heap(App& a, int resolution, bool only_active) {
     for (uint32_t id : scene.selected_ids()) {
         const MeshEntity* e = scene.find_entity(id);
         if (!e || !e->alive || (only_active && id != scene.active_mesh_id())) continue;
-        tris  += e->mesh.tri_count();
-        verts += e->mesh.vertex_count();
+        tris  += entity_tris(*e);
+        verts += entity_verts(*e);
     }
     const uint64_t R     = (uint64_t)std::min(resolution, voxel_merge_max_resolution()) + 1;
     const uint64_t need  = tris * 40 + verts * 24 + 3 * R * R * R * 4;   // 64-bit: size_t is 32 here

@@ -6,6 +6,7 @@
 #include "gpu/gpu_memtrace.h"
 
 #include <glad/glad.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -483,8 +484,10 @@ RenderPipeline create_render_pipeline(Device&, const RenderPipelineDesc& d) {
     // cache the vertex layout (replayed at draw) — strides indexed by slot
     p.attr_count = (d.attr_count < kMaxVertexAttrs) ? d.attr_count : kMaxVertexAttrs;
     for (uint32_t i = 0; i < p.attr_count; ++i) p.attrs[i] = d.attrs[i];
-    for (uint32_t s = 0; s < d.slot_count && s < kMaxVertexAttrs; ++s)
-        p.slot_stride[s] = d.slots[s].stride;
+    for (uint32_t s = 0; s < d.slot_count && s < kMaxVertexAttrs; ++s) {
+        p.slot_stride[s]    = d.slots[s].stride;
+        p.slot_instanced[s] = d.slots[s].per_instance;
+    }
 
     // cache the UBO bind layout (GL has no BGL object)
     p.binding_count = (d.bind_count < kMaxBindings) ? d.bind_count : kMaxBindings;
@@ -582,6 +585,7 @@ static void gl_setup_vao(RenderPass& rp) {
         glEnableVertexAttribArray(a.location);
         glVertexAttribPointer(a.location, size, type, norm,
                               (GLsizei)pipe.slot_stride[a.slot], (const void*)(size_t)a.offset);
+        glVertexAttribDivisor(a.location, pipe.slot_instanced[a.slot] ? 1 : 0);
     }
 }
 
@@ -633,6 +637,27 @@ void draw_indexed_sliced(RenderPass& rp, uint32_t index_count) {
         glDrawElements(topo, (GLsizei)n, GL_UNSIGNED_INT,
                        (const void*)((size_t)first * sizeof(uint32_t)));
         glFlush();   // this run goes to the GPU as its own job
+    }
+    glBindVertexArray(0);
+}
+
+void draw_indexed_instanced(RenderPass& rp, uint32_t index_count, uint32_t instance_count) {
+    if (index_count == 0 || instance_count == 0) return;
+    const uint32_t run = draw_slice_verts();
+    gl_setup_vao(rp);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, rp.ibuf);
+    const GLenum topo = gl_topology(rp.pipe->topology);
+    if (run == 0 || (uint64_t)index_count * instance_count <= run) {
+        glDrawElementsInstanced(topo, (GLsizei)index_count, GL_UNSIGNED_INT, nullptr, (GLsizei)instance_count);
+    } else {
+        const uint32_t per = std::max(1u, run / index_count);   // copies in one job
+        for (uint32_t i = 0; i < instance_count; i += per)
+            for (uint32_t first = 0; first < index_count; first += run) {
+                glDrawElementsInstancedBaseInstance(topo, (GLsizei)std::min(run, index_count - first), GL_UNSIGNED_INT,
+                                                    (const void*)((size_t)first * sizeof(uint32_t)),
+                                                    (GLsizei)std::min(per, instance_count - i), i);
+                glFlush();   // this run goes to the GPU as its own job
+            }
     }
     glBindVertexArray(0);
 }

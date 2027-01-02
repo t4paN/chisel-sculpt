@@ -7,6 +7,9 @@
 #include "entity_gpu.h"
 #include "gpu/gpu.h"
 
+struct PartSource;
+struct CopyGpu;
+
 struct Renderer {
     // gpu:: seam device (== gpu::gl_device() on GL). All render programs and their
     // buffers are now on the seam (mirrors the compute Seam 2b port).
@@ -37,6 +40,7 @@ struct Renderer {
     // Matcap shader — on the gpu:: seam. Loose uniforms (uView/uProj/facing/
     // objMask/paintVisible) become a std140 Params UBO uploaded per draw.
     gpu::RenderPipeline matcap_pipeline;
+    gpu::RenderPipeline matcap_inst_pipeline;   // copies (part_source.h)
     gpu::Buffer         matcap_ubo;
 
     // Vertex-paint visibility (1 = show albedo, 0 = plain matcap). Set per frame.
@@ -76,9 +80,12 @@ struct Renderer {
     // value — every entity would then read the final id (the old single-pick_ubo bug).
     // The pool persists across picks (picking is user-paced, not a hot path).
     gpu::RenderPipeline         pick_pipeline;
+    gpu::RenderPipeline         pick_inst_pipeline;   // copies
     gpu::RenderPass             pick_pass;   // live only between pick_begin and pick_end
     std::vector<gpu::Buffer>    pick_ubos;   // view/proj + entity id, one per draw slot
     std::vector<gpu::BindGroup> pick_bgs;    // parallel to pick_ubos
+    std::vector<gpu::BindGroup> pick_inst_bgs;   // the same for pick_inst_pipeline
+    uint32_t pick_params_(uint32_t entity_id);   // fills the next slot, returns it
     uint32_t                    pick_slot = 0;
     float                       pick_view[16];
     float                       pick_proj[16];
@@ -276,6 +283,10 @@ struct Renderer {
     // Per-entity static display buffers (inactive entities).
     void upload_display(EntityGpu& g, const Mesh& mesh);
     void free_display(EntityGpu& g);
+    // Copies of one source: upload_copies hands over where they are, then one draw shows them all.
+    void upload_copies(PartSource& s, const std::vector<CopyGpu>& now);
+    void draw_copies(const Camera& cam, PartSource& s, int w, int h);
+    void free_part(PartSource& s);   // its GPU buffers
     void draw_display(const Camera& cam, EntityGpu& g, int w, int h, bool selected,
                       float tex_mix = 1.0f);
 
@@ -292,6 +303,7 @@ struct Renderer {
     // and read_depth_region (depth → unproject for insert).
     void pick_begin(const Camera& cam, int w, int h);
     void pick_draw(uint32_t entity_id, const gpu::Buffer& pos_vbo, const gpu::Buffer& ebo, uint32_t index_count);
+    void pick_copies(PartSource& s);
     void pick_end();
     void read_id_region(int x, int y, int w, int h, uint32_t* out);
     // Hardness sets the ring's tint, strength its weight. `tint` (rgb) overrides the

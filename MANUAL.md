@@ -345,6 +345,12 @@ none). The trash takes two clicks. A hidden mesh isn't drawn and
 can't be picked. **Ctrl+Z** brings back a deleted mesh, with its sculpt, retopo and
 history, from any mode.
 
+Right-click a row for **Copy**, **Paste**, **Duplicate** and **Linked copy**. A linked copy
+shares the original's mesh instead of holding its own, so bolts, scales or spikes can go in by
+the hundred; the row says *linked*. It picks, moves, scales, turns, merges and exports like any
+mesh. Work on one in Sculpt, Paint, Retopo or UV and it becomes a mesh of its own, where it
+stands, and the rest stay as they are. Later changes to the original don't reach its copies.
+
 Each mesh keeps its **own retopo** (and UV layout and bake): retopo and UV mode work on
 the active mesh's. Moving, scaling or spinning a mesh in Object mode carries its retopo
 along; a voxel merge joins the merged meshes' retopos into the result.
@@ -365,8 +371,9 @@ Object mode's dock holds five tools; 2 lands you on Select.
 **Q / E** with Insert on to step through them), click the model to place it, drag to scale
 it, release to commit. If the placement straddles the mirror plane it snap-commits as one
 centred mesh; otherwise you're prompted: **Y** commits a symmetric pair, **N** keeps it
-single. Each object gets its own undo history and subdivision stack. Once it's placed you're
-back on Select with the new mesh picked; **Esc** puts the shape down unplaced.
+single. A single one is a linked copy of its shape (see the Meshes dock) until you work on it;
+then it gets its own undo history and subdivision stack. Once it's placed you're
+back on Select with the new mesh picked, and **Ctrl+Z** takes it back; **Esc** puts the shape down unplaced.
 
 **Adding a mesh from a file.** The **+** at the end of the shapes opens a mesh (OBJ, PLY,
 STL, GLB) and always adds it to the scene, at its own scale.
@@ -388,7 +395,7 @@ it, so slide a model onto it to make it mirror-ready.
 | Q / E | Spin the selection anticlockwise / clockwise **about the view axis** — hold to turn continuously (90°/sec, no acceleration). Face the model from any angle and the turn always reads the way it looks on screen. Every selected piece turns about **its own centre**, so a selection spins in place rather than orbiting a shared point |
 | Shift + Q / E | Turn the selection 5° per press (holding repeats), each press its own undo step. Looking straight down an axis (the front / side / top views, or within ~20° of one) it turns about that exact world axis, so 18 presses make a clean 90°; a notice shows the running total |
 | Ctrl + Z | Undo the last move / scale / spin — works right here in Object mode |
-| Delete | Delete the selected object |
+| Delete | Delete the selected object, or every selected linked copy when only those are selected |
 
 Move, scale and spin are undoable. One press-to-release is one step back, so holding
 **E** for two seconds costs a single **Ctrl+Z**, not a hundred. Object mode has its own

@@ -765,7 +765,7 @@ RenderPipeline create_render_pipeline(Device& dev, const RenderPipelineDesc& d) 
             ++cursor; ++slot_cnt[s];
         }
         vbl[s].arrayStride = d.slots[s].stride;
-        vbl[s].stepMode = WGPUVertexStepMode_Vertex;
+        vbl[s].stepMode = d.slots[s].per_instance ? WGPUVertexStepMode_Instance : WGPUVertexStepMode_Vertex;
         vbl[s].attributeCount = slot_cnt[s];
         vbl[s].attributes = &vattr[slot_base[s]];
     }
@@ -920,6 +920,10 @@ void draw_indexed(RenderPass& rp, uint32_t index_count) {
 // One draw each: see gpu.h.
 void draw_sliced(RenderPass& rp, uint32_t vertex_count) { draw(rp, vertex_count, 0); }
 void draw_indexed_sliced(RenderPass& rp, uint32_t index_count) { draw_indexed(rp, index_count); }
+void draw_indexed_instanced(RenderPass& rp, uint32_t index_count, uint32_t instance_count) {
+    if (index_count && instance_count)
+        wgpuRenderPassEncoderDrawIndexed(rp.pass, index_count, instance_count, 0, 0, 0);
+}
 
 void end_render_pass(RenderPass& rp) {
     if (rp.pass) { wgpuRenderPassEncoderEnd(rp.pass); wgpuRenderPassEncoderRelease(rp.pass); rp.pass = nullptr; }

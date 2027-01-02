@@ -120,7 +120,7 @@ bool FoldRepair::repair_scene(Scene& scene) {
     bool all_ok = true;
     for (const auto& ep : scene.entities()) {
         MeshEntity& e = *ep;
-        if (!e.alive) continue;
+        if (!e.alive || e.is_copy()) continue;   // a copy's mesh is shared and never changes
         MultiresStack& st = e.multires;
         if (!st.locked) {
             std::vector<uint32_t> moved;

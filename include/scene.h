@@ -8,6 +8,7 @@
 #include "entity_record.h"
 
 struct Renderer;
+struct PartSource;
 struct ComputeState;
 struct Camera;
 
@@ -197,6 +198,7 @@ public:
         bool     deleted            = false;
         bool     blocked_only_mesh  = false;
         uint32_t deleted_id         = 0;
+        uint32_t count              = 0;     // more than 1 = that many copies, deleted together
         uint32_t new_selected_id    = 0;
     };
     DeleteResult delete_selected();
@@ -222,6 +224,25 @@ public:
     // Give the active mesh this record's sculpt (consumes it): surface, levels and paint. Its id,
     // name and retopo stay, its stroke history goes. Caller refreshes the mirror map and syncs.
     void replace_active_sculpt(EntityRecord& rec);
+
+    // "<family> copy", then "<family> copy 01", 02...: the first no mesh has. The family is `name` without such a
+    // tail, so a copy's copy is "Head copy 02", not "Head copy copy".
+    std::string copy_name(const std::string& name) const;
+
+    // ---- Copies (part_source.h) ----
+    // A mesh as something copies can share: a snapshot of a real mesh (the same one again while that hasn't changed),
+    // or what a copy already shows. Null for a textured or empty mesh.
+    std::shared_ptr<PartSource> source_of(uint32_t id);
+    // One more copy of it, selected alone; the active mesh stays. Ctrl+Z takes it out. Returns its id.
+    uint32_t add_copy(const std::shared_ptr<PartSource>& s, const float m[12], const std::string& name);
+    // Turns a copy into a mesh of its own, same id, place and look; a real mesh is left alone. The entity object is
+    // replaced: use the returned pointer. set_active, focus and refresh_for_edit_mode call it for whatever gets worked on.
+    MeshEntity* make_real(uint32_t id);
+    // Sculpt, Paint, Retopo and UV work on real meshes: with nothing but copies selected, the last of them is made real
+    // and active (true: the caller's mesh pointers are old). `with_lows` also makes real every selected copy that
+    // brings a low-poly, so UV mode can lay them all out.
+    bool take_up_copies(bool with_lows);
+    void draw_copies(const Camera& cam, int w, int h);   // all of them, one draw per source
 
     // ---- INSERT preview lifecycle ----
     uint32_t add_preview(const Mesh& src, uint32_t subdiv_level);
@@ -275,6 +296,11 @@ private:
 
     bool mirror_use_topology_ = true;
     std::vector<std::vector<uint32_t>> icosphere_mirror_cache_;
+
+    std::vector<std::shared_ptr<PartSource>> sources_;   // those with a copy in the scene
+    void     show_source_(const std::shared_ptr<PartSource>& s);   // its surface built, and on the list
+    void     place_copies_();      // where every copy is, to the GPU; frees sources nothing shows
+    uint32_t first_real_() const;
 
     MeshEntity*       active_entity_();
     const MeshEntity* active_entity_() const;

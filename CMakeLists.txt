@@ -250,6 +250,7 @@ add_executable(chisel
     src/glb.cpp
     src/scene.cpp
     src/object_xform.cpp
+    src/part_source.cpp
     src/scene_snapshot.cpp
     src/twins.cpp
     src/insert_controller.cpp

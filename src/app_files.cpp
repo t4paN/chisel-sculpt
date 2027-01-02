@@ -3,6 +3,9 @@
 // (native: the ImGui file browser; web: name prompts, browser download, file picker).
 #include "debug_console.h"
 #include "bench.h"
+#include "part_source.h"
+#include "scene_snapshot.h"
+#include <list>
 #include "scene.h"          // first: pulls in glad, which must precede any GL header
 #include <GLFW/glfw3.h>
 #include "app.h"
@@ -209,6 +212,7 @@ void app_build_project(App& a, ProjectData& proj) {
     for (auto& up : scene.entities()) {
         if (!up || !up->alive || up->preview) continue;
         EntityRecord rec;
+        if (up->is_copy()) { proj.entities.push_back(entity_record_lean(*up)); continue; }   // the mesh is shared, not copied
         rec.id           = up->id;
         rec.subdiv_level = up->subdiv_level;
         rec.mesh         = up->mesh;
@@ -281,9 +285,10 @@ void app_files_frame(App& a) {
             for (const ExportPick& p : g_export_picks)
                 if (!p.lo && p.label == base + "-HI") { base += "_" + std::to_string(up->id); break; }
             char note[48];
-            std::snprintf(note, sizeof note, "%u tris", up->mesh.tri_count());
+            std::snprintf(note, sizeof note, "%u tris", entity_tris(*up));
             g_export_picks.push_back({up->id, false, picked(up->id), base + "-HI", note});
-            const RetopoState& rt = up->retopo;
+            RetopoState own;
+            const RetopoState& rt = retopo_of(*up, own);
             if (rt.built && !rt.result.faces.empty()) {
                 std::snprintf(note, sizeof note, "%u faces%s", rt.result.face_count(),
                               lo_uv_ok(rt) ? ", UVs" : "");
@@ -342,25 +347,30 @@ void app_files_frame(App& a) {
                 uint32_t vb = 0, vtb = 0;
                 for (const ExportPick* p : on) {
                     const MeshEntity& e = *scene.find_entity(p->id);
-                    if (p->lo) retopo_write_obj(f, e.retopo.result, lo_uv_ok(e.retopo) ? &e.retopo.uv : nullptr,
-                                                p->label.c_str(), vb, vtb);
-                    else       vb += e.mesh.write_obj(f, p->label.c_str(), vb);
+                    RetopoState lo_own; Mesh hi_own;
+                    if (p->lo) {
+                        const RetopoState& rt = retopo_of(e, lo_own);
+                        retopo_write_obj(f, rt.result, lo_uv_ok(rt) ? &rt.uv : nullptr, p->label.c_str(), vb, vtb);
+                    } else vb += sculpt_of(e, hi_own).write_obj(f, p->label.c_str(), vb);
                 }
                 if (std::fclose(f) == 0) wrote.push_back(path);
             }
         } else if (ext == "glb") {
             std::vector<GlbPart> parts;
+            std::list<Mesh> hi_own;          // copies' surfaces and lows, alive until the file is written
+            std::list<RetopoState> lo_own;
             std::map<const BakeResult*, GlbMaps> maps;   // an atlas is one bake on several lows
             for (const ExportPick* p : on) {
                 const MeshEntity& e = *scene.find_entity(p->id);
                 GlbPart g;
                 g.name = p->label;
                 if (!p->lo) {
-                    g.sculpt = &e.mesh;
+                    g.sculpt = e.is_copy() ? &sculpt_of(e, hi_own.emplace_back()) : &e.mesh;
                 } else {
-                    g.low = &e.retopo.result;
-                    if (lo_uv_ok(e.retopo)) g.uv = &e.retopo.uv;
-                    const BakeState& b = e.retopo.bake;
+                    const RetopoState& rt = e.is_copy() ? retopo_of(e, lo_own.emplace_back()) : e.retopo;
+                    g.low = &rt.result;
+                    if (lo_uv_ok(rt)) g.uv = &rt.uv;
+                    const BakeState& b = rt.bake;
                     if (g.uv && b.fresh && !b.res().empty()) {
                         auto it = maps.find(b.result.get());
                         if (it == maps.end())
@@ -375,10 +385,11 @@ void app_files_frame(App& a) {
             for (const ExportPick* p : on) {
                 const MeshEntity& e = *scene.find_entity(p->id);
                 const std::string out = on.size() == 1 ? path : stem + "-" + p->label + "." + ext;
-                const bool ok = p->lo ? (ext == "stl" ? retopo_export_stl(e.retopo.result, out.c_str())
-                                                      : retopo_export_ply(e.retopo.result, out.c_str()))
-                                      : (ext == "stl" ? e.mesh.export_stl(out.c_str())
-                                                      : e.mesh.export_ply(out.c_str()));
+                RetopoState lo_own; Mesh hi_own;
+                const bool ok = p->lo ? (ext == "stl" ? retopo_export_stl(retopo_of(e, lo_own).result, out.c_str())
+                                                      : retopo_export_ply(retopo_of(e, lo_own).result, out.c_str()))
+                                      : (ext == "stl" ? sculpt_of(e, hi_own).export_stl(out.c_str())
+                                                      : sculpt_of(e, hi_own).export_ply(out.c_str()));
                 if (ok) wrote.push_back(out);
             }
         }

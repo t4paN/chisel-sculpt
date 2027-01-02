@@ -7,6 +7,7 @@
 #include "multires_stack.h"
 #include "brush.h"
 #include "undo.h"
+#include "part_source.h"
 #include <GLFW/glfw3.h>
 #include <cstdio>
 #include <cmath>
@@ -15,6 +16,35 @@
 
 InsertController::InsertController(Scene& scene, Renderer& renderer)
     : scene_(scene), renderer_(renderer) {}
+
+std::shared_ptr<PartSource> InsertController::shape_source_(const InputState& input) {
+    using S = InputState::InsertShape;
+    const bool uv = input.sphere_kind == InputState::SphereKind::UV;
+    const int slot = input.insert_shape == S::BOX ? 1 : input.insert_shape == S::CYLINDER ? 2 : input.insert_shape == S::TORUS ? 3
+                   : input.insert_shape == S::PYRAMID ? 4 : uv ? 5 : 0;
+    if (shape_[slot]) return shape_[slot];
+    // Canonical space: unit bounding radius, centred on the origin, normals baked. Densities are tuned so each shape
+    // ships as a workable base cage.
+    Mesh prim;
+    const char* name = "Sphere";
+    switch (slot) {
+        case 1: prim = box_primitive(12);          name = "Box"; break;
+        case 2: prim = cylinder_primitive(32, 8);  name = "Cylinder"; break;
+        case 3: prim = torus_primitive(32, 16);    name = "Torus"; break;
+        case 4: prim = pyramid_primitive(12);      name = "Pyramid"; break;
+        // One setting decides what "sphere" means everywhere, the startup ball included. 32x16 is the common stock
+        // UV sphere; it ships as a base cage, so it does not take a level the way the icosphere does.
+        case 5: prim = uv_sphere(32, 16); break;
+        default: prim = icosphere(4); prim.recompute_normals(); break;
+    }
+    auto s = std::make_shared<PartSource>();
+    s->rec.name = name;
+    s->rec.subdiv_level = 0;
+    prim.build_adjacency();
+    multires_stack_init_from_lock(s->rec.multires, prim, 0);
+    s->rec.mesh = std::move(prim);
+    return shape_[slot] = s;
+}
 
 void InsertController::tick(InputState& input, Camera& camera,
                             MultiresStack& /*multires_unused*/,
@@ -66,6 +96,27 @@ void InsertController::tick(InputState& input, Camera& camera,
     };
     auto finish_commit = [&](uint32_t preview_id, uint32_t vert_count, bool symmetric) {
         const auto t_commit = Clock::now();
+        if (!symmetric) {
+            // One shape, one shared mesh: the preview goes and a copy takes its place. The mesh being worked on stays
+            // active. A mirrored pair (below) is a mesh of its own: one surface in two halves.
+            const std::shared_ptr<PartSource> s = shape_source_(input);
+            const float r = state_.current_radius;
+            const Vec3 p = state_.spawn_point;
+            const float m[12] = {r,0,0,p.x, 0,r,0,p.y, 0,0,r,p.z};
+            scene_.remove_preview(preview_id);
+            const uint32_t id = scene_.add_copy(s, m, s->rec.name + " " + std::to_string(scene_.next_id()));
+            std::printf("[insert] commit: mesh %u, a copy of %s, %.1f ms\n", id, s->rec.name.c_str(), ms_since(t_commit));
+            std::fflush(stdout);
+            char buf[24];
+            std::snprintf(input.notification, sizeof(input.notification), "Placed %s",
+                          Scene::display_name(*scene_.find_entity(id), buf, sizeof buf));
+            input.notification_timer = 2.0f;
+            state_.reset();
+            input.interaction_mode = InputState::InteractionMode::SELECT;
+            input.object_tool = InputState::ObjectTool::SELECT;
+            screen_buffers_dirty = true;
+            return;
+        }
         scene_.commit_preview(preview_id);
 
         // Init multires on the newly-active entity.
@@ -273,37 +324,7 @@ void InsertController::tick(InputState& input, Camera& camera,
                 state_.drag_start_x = (float)input.mouse_x;
                 state_.drag_start_y = (float)input.mouse_y;
 
-                // Build the chosen primitive in canonical (unit bounding-radius,
-                // origin-centred) space with normals already baked. Densities are
-                // tuned so each shape ships as a workable base cage.
-                Mesh prim;
-                switch (input.insert_shape) {
-                    case InputState::InsertShape::BOX:
-                        prim = box_primitive(12);
-                        break;
-                    case InputState::InsertShape::CYLINDER:
-                        prim = cylinder_primitive(32, 8);
-                        break;
-                    case InputState::InsertShape::TORUS:
-                        prim = torus_primitive(32, 16);
-                        break;
-                    case InputState::InsertShape::PYRAMID:
-                        prim = pyramid_primitive(12);
-                        break;
-                    case InputState::InsertShape::SPHERE:
-                    default:
-                        // One setting decides what "sphere" means everywhere — the
-                        // startup ball and this swatch never disagree. 32x16 is
-                        // the common stock UV sphere; it ships as a base cage, so it
-                        // does not take subdiv_level the way the icosphere does.
-                        if (input.sphere_kind == InputState::SphereKind::UV) {
-                            prim = uv_sphere(32, 16);   // normals baked by finalize_primitive
-                        } else {
-                            prim = icosphere(state_.subdiv_level);
-                            prim.recompute_normals();
-                        }
-                        break;
-                }
+                Mesh prim = shape_source_(input)->rec.mesh;
                 uint32_t svc = prim.vertex_count();
                 state_.base_pos_x.resize(svc);
                 state_.base_pos_y.resize(svc);

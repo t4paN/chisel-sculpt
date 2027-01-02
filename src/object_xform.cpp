@@ -1,6 +1,7 @@
 #include "object_xform.h"
 #include "scene.h"
 #include "mesh_entity.h"
+#include "part_source.h"
 #include "undo.h"
 #include "camera.h"
 #include "imgui.h"
@@ -324,7 +325,7 @@ void ObjectXformStack::commit(Scene& scene) {
     redo_.clear();
     // The live drag already moved the vertices; the pose log only has to hear of it.
     for (const auto& t : pending_.targets)
-        if (MeshEntity* e = scene.find_entity(t.entity_id))
+        if (MeshEntity* e = scene.find_entity(t.entity_id); e && !e->is_copy())
             land_pose_step(*e, PoseStep{pending_.kind, t, false});
     // The live drag scaled the surface and the base frame by frame; the detail on the
     // levels takes the whole gesture's factor once, here, as the undo replay does.
@@ -349,6 +350,7 @@ void ObjectXformStack::apply(const ObjectXform& x, bool inverse, Scene& scene) {
     for (const auto& t : x.targets) {
         MeshEntity* e = scene.find_entity(t.entity_id);
         if (!e) continue;          // deleted since; the rest of the gesture still applies
+        if (e->is_copy()) { copy_step(e->part_m, PoseStep{x.kind, t, inverse}); continue; }
 
         // The three maps, each written once and handed both meshes below. Every
         // one is its own exact inverse under the flipped parameter, which is the
@@ -560,9 +562,9 @@ bool selection_centre(Scene& scene, bool mirror_scale, Vec3& out, uint32_t lobe_
         }
         if (n == 0) for (uint32_t id : sel) {
             MeshEntity* e = scene.find_entity(id);
-            if (!e || e->mesh.vertex_count() == 0) continue;
+            if (!e || entity_verts(*e) == 0) continue;
             Vec3 c; float r;
-            e->mesh.compute_bounding_sphere(c, r);
+            entity_bounds(*e, c, r);
             sum += c;
             n++;
         }

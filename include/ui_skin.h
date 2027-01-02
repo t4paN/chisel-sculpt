@@ -129,6 +129,7 @@ struct MeshLayerRow {
     bool         active = false, selected = false;
     uint32_t     tris = 0;
     int          level = 0;
+    bool         copy = false;       // shares another mesh's memory (part_source.h)
     uint32_t     lo_faces = 0;       // its retopo's built faces: 0 = no low-poly yet
 };
 void draw_mesh_layers_dock(InputState& input, MeshLayerRow* rows, int n, int win_w, int win_h);

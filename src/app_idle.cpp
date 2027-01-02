@@ -26,6 +26,7 @@
 #include "retopo.h"
 #include "scene_snapshot.h"
 #include "object_xform.h"
+#include "part_source.h"
 
 void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
     auto& window = a.window;
@@ -145,6 +146,19 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
                 // lobe drifts close enough to the seam to re-classify.
                 xforms.begin(ObjectXform::Kind::MOVE, scene);
                 ObjectXformTarget& xt = xforms.target(sel_id);
+                if (e->is_copy()) {
+                    // Moves whole. One sitting on the mirror plane stays on it, as a mesh does (the rule below).
+                    if (xt.delta.x == 0.0f && xt.delta.y == 0.0f && xt.delta.z == 0.0f) {
+                        Vec3 c; float r;
+                        entity_bounds(*e, c, r);
+                        xt.lock_x = std::fabs(c.x) < 1e-3f * (r > 0.0f ? r : 1.0f);
+                    }
+                    PoseStep s{ObjectXform::Kind::MOVE, xt, false};
+                    s.t.delta = delta;
+                    xt.delta += delta;
+                    copy_step(e->part_m, s);
+                    continue;
+                }
                 const bool first = xt.delta.x == 0.0f && xt.delta.y == 0.0f && xt.delta.z == 0.0f;
                 Vec3 c; float r;
                 if (first) e->mesh.compute_bounding_sphere(c, r);
@@ -302,6 +316,12 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
                     ObjectXformTarget& xt = xforms.target(sel_id);
                     xt.pivot    = pivot;
                     xt.scale.x *= f3.x; xt.scale.y *= f3.y; xt.scale.z *= f3.z;
+                    if (e->is_copy()) {
+                        PoseStep s{ObjectXform::Kind::SCALE, xt, false};
+                        s.t.scale = f3;
+                        copy_step(e->part_m, s);
+                        continue;
+                    }
                     scale_mesh(e->mesh);
                     if (e->multires.locked) {
                         scale_mesh(e->multires.base);   // see move
@@ -371,6 +391,16 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
                 // turns, because the centre is only rotation-invariant
                 // in exact arithmetic — and so the undo replays the same
                 // split the turn was made with.
+                if (e->is_copy()) {
+                    float r;
+                    if (xt.angle == 0.0f) entity_bounds(*e, xt.pivot, r);
+                    xt.axis   = axis;
+                    xt.angle += ang;
+                    PoseStep s{ObjectXform::Kind::SPIN, xt, false};
+                    s.t.angle = ang;
+                    copy_step(e->part_m, s);
+                    continue;
+                }
                 if (xt.angle == 0.0f)
                     spin_latch_target(e->mesh, input.mirror_x, xt);
                 xt.axis   = axis;
@@ -614,9 +644,15 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
         input.mesh_cycle = 0;
         std::vector<uint32_t> ring;
         int at = 0;
+        // Object mode steps through copies too (from the one selected, if that's all that is). The other modes pass
+        // them by: working on one would make it a mesh of its own.
+        const bool objects = input.interaction_mode == InputState::InteractionMode::SELECT;
+        const MeshEntity* lone = objects && scene.selected_ids().size() == 1 ? scene.find_entity(scene.selected_ids()[0]) : nullptr;
+        const uint32_t here = lone && lone->is_copy() ? lone->id : scene.active_mesh_id();
         for (auto& up : scene.entities()) {
             if (!up || !up->alive || up->preview) continue;
-            const bool is_active = up->id == scene.active_mesh_id();
+            if (up->is_copy() && !objects) continue;
+            const bool is_active = up->id == here;
             if (!up->visible && !is_active) continue;
             if (is_active) at = (int)ring.size();
             ring.push_back(up->id);
@@ -641,7 +677,8 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
                 brush_stroke.phase = StrokePhase::NONE;
                 screen_buffers_dirty = true;
                 char nb[24];
-                const char* name = Scene::display_name(scene.active_entity(), nb, sizeof nb);
+                const MeshEntity* to = scene.find_entity(id);
+                const char* name = Scene::display_name(to ? *to : scene.active_entity(), nb, sizeof nb);
                 std::snprintf(input.notification, sizeof(input.notification), "%.60s", name);
                 input.notification_timer = 1.0f;
                 std::printf("[mesh] ctrl+tab to mesh %u (%s)\n", id, name);
@@ -681,7 +718,7 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
     if (input.mesh_layer_delete) {
         const uint32_t id = input.mesh_layer_delete;
         input.mesh_layer_delete = 0;
-        if (scene.find_entity(id) && (id == scene.active_mesh_id() || scene.select(id)))
+        if (scene.find_entity(id) && scene.select(id))
             input.delete_mesh_requested = true;
     }
     // ...or its menu's Copy / Paste (Duplicate asks for both in one frame: copy first).
@@ -691,6 +728,35 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
     {
         static EntityRecord clip;
         static bool clip_held = false;
+        // One more copy of a shared mesh, on top of where it came from. Outside Object mode the mesh being worked on
+        // stays selected: a lone selected copy there would become a mesh of its own at once.
+        auto linked = [&](const std::shared_ptr<PartSource>& s, const float m[12], const std::string& name) {
+            const uint32_t nid = scene.add_copy(s, m, name);
+            if (!input.object_mode()) scene.collapse_selection_to_active();
+            std::printf("[copies] mesh %u: linked copy of %s, %u tris\n", nid, s->rec.name.c_str(), s->surf.tri_count());
+            screen_buffers_dirty = true;
+            std::snprintf(input.notification, sizeof(input.notification),
+                          "Linked copy %.60s, on top of the original - %s moves it (Object mode)", name.c_str(),
+                          input.key_label(KeyAction::OBJ_MOVE));
+            input.notification_timer = 2.5f;
+        };
+        if (input.mesh_layer_instance) {
+            const uint32_t id = input.mesh_layer_instance;
+            input.mesh_layer_instance = 0;
+            static const float here[12] = {1,0,0,0, 0,1,0,0, 0,0,1,0};
+            const MeshEntity* e = scene.find_entity(id);
+            if (std::shared_ptr<PartSource> s = scene.source_of(id)) {
+                const float* m = e->is_copy() ? e->part_m : here;
+                float at[12];
+                std::copy(m, m + 12, at);
+                char buf[24];
+                linked(s, at, scene.copy_name(Scene::display_name(*e, buf, sizeof buf)));
+            } else if (e) {
+                std::snprintf(input.notification, sizeof(input.notification),
+                              "A textured mesh can't be a linked copy yet - Duplicate works");
+                input.notification_timer = 3.0f;
+            }
+        }
         if (input.mesh_layer_copy) {
             const uint32_t id = input.mesh_layer_copy;
             input.mesh_layer_copy = 0;
@@ -700,22 +766,12 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
                 char buf[24];
                 std::string nm = Scene::display_name(*e, buf, sizeof buf);
                 if (nm.size() > 58) nm.resize(58);
-                // The family name: copying a copy ("Head copy 02") pastes as another
-                // "Head copy NN", not "Head copy 02 copy".
-                {
-                    std::string base = nm;
-                    size_t k = base.size();
-                    while (k > 0 && std::isdigit((unsigned char)base[k - 1])) k--;
-                    if (k < base.size() && k > 0 && base[k - 1] == ' ') base.resize(k - 1);
-                    if (base.size() > 5 && base.compare(base.size() - 5, 5, " copy") == 0)
-                        base.resize(base.size() - 5);
-                    clip.name = base;
-                }
+                clip.name = nm;
                 clip_held = true;
                 std::snprintf(input.mesh_clip_name, sizeof input.mesh_clip_name, "%s", nm.c_str());
                 std::printf("[mesh-clip] copied mesh %u (%s): %u tris, level %d, %s\n", id, nm.c_str(),
-                            e->mesh.tri_count(), e->multires.current_level,
-                            e->multires.locked ? "stack" : "plain mesh");
+                            entity_tris(*e), e->multires.current_level,
+                            e->is_copy() ? "linked copy" : e->multires.locked ? "stack" : "plain mesh");
                 if (!input.mesh_layer_paste) {
                     std::snprintf(input.notification, sizeof(input.notification), "Copied %s", nm.c_str());
                     input.notification_timer = 1.5f;
@@ -726,23 +782,9 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
             input.mesh_layer_paste = false;
             if (clip_held) {
                 EntityRecord rec = clip;   // the clipboard stays: paste again for another
-                // "<name> copy", then "<name> copy 01", 02...: the first name no mesh has.
-                {
-                    auto taken = [&](const std::string& want) {
-                        char b[24];
-                        for (auto& up : scene.entities())
-                            if (up && up->alive && !up->preview && want == Scene::display_name(*up, b, sizeof b))
-                                return true;
-                        return false;
-                    };
-                    std::string want = clip.name + " copy";
-                    for (int k = 1; taken(want) && k < 1000; k++) {
-                        char suf[16];
-                        std::snprintf(suf, sizeof suf, " copy %02d", k);
-                        want = clip.name + suf;
-                    }
-                    rec.name = want;
-                }
+                rec.name = scene.copy_name(clip.name);
+                if (rec.part) linked(rec.part, rec.part_m, rec.name);
+                else {
                 const uint32_t nid = scene.add_entity(std::move(rec));
                 std::printf("[mesh-clip] pasted as mesh %u: %u tris\n", nid, scene.active_mesh().tri_count());
                 std::fflush(stdout);
@@ -760,6 +802,7 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
                               Scene::display_name(scene.active_entity(), buf, sizeof buf),
                               input.key_label(KeyAction::OBJ_MOVE));
                 input.notification_timer = 2.5f;
+                }
             }
         }
     }
@@ -769,8 +812,10 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
         input.delete_mesh_requested = false;
         if (scene.selected()) {
             char gone[64], buf[24];
-            std::snprintf(gone, sizeof gone, "%s", Scene::display_name(*scene.selected(), buf, sizeof buf));
+            const MeshEntity* lone = scene.selected_ids().size() == 1 ? scene.find_entity(scene.selected_ids()[0]) : nullptr;
+            std::snprintf(gone, sizeof gone, "%s", Scene::display_name(lone ? *lone : *scene.selected(), buf, sizeof buf));
             auto r = scene.delete_selected();
+            if (r.count > 1) std::snprintf(gone, sizeof gone, "%u copies", r.count);
             if (r.blocked_only_mesh) {
                 std::snprintf(input.notification, sizeof(input.notification),
                               "Cannot delete the only mesh");

@@ -11,6 +11,8 @@
 // subdiv_level, mesh, multires) without the UndoStack or GL resources, so it
 // can be shared by the project-file layer and the Scene rebuild path without
 // either pulling in OpenGL.
+struct PartSource;
+
 struct EntityRecord {
     uint32_t      id           = 0;
     uint32_t      subdiv_level = 4;
@@ -34,4 +36,7 @@ struct EntityRecord {
     // scene, its live retopo (history, tools and all) carries over and `retopo` is only
     // the fallback for one that has gone (an SDF merge being reverted). Transient.
     bool          keep_live_retopo = false;
+    // Set = a copy (part_source.h): only id, name, visible and these two mean anything.
+    std::shared_ptr<PartSource> part;
+    float         part_m[12] = {1,0,0,0, 0,1,0,0, 0,0,1,0};
 };

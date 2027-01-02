@@ -1,4 +1,6 @@
 #include "project_file.h"
+#include "part_source.h"
+#include <map>
 #include "project_file_v1.h"
 #include "uv_unwrap.h"
 #include "recorder.h"
@@ -47,7 +49,15 @@ static constexpr uint32_t MAGIC   = 0x4C534843; // "CHSL" little-endian
 // in an optional LAYR chunk written after the entity's ENTY. Readers that predate it
 // skip the unknown chunk and load the flattened picture; this one swaps the layers
 // back in (see write_layr_chunk). The chunk carries its own format byte for growth.
-static constexpr uint32_t VERSION = 7;
+static constexpr uint32_t VERSION = 8;
+// Copies (2027-01-02, part_source.h) are what 8 is for: a file with any in it says 8, so a build that doesn't know
+// them says so instead of opening it with the copies gone. A file without one still says 7 and opens everywhere.
+// Each shared mesh is written like an entity (ENTY, MLYR, its retopo) under an id from PART_ID_BASE up, and a COPY
+// chunk per copy, after them all, names it: u8 format, u32 copy id, u32 place in the list, u32 shared mesh id,
+// 12 f32 (3 rows of 4, part to world), u8 flags (1 = visible), u32 name length + bytes.
+static constexpr uint32_t VERSION_NO_COPIES = 7;
+static constexpr uint32_t PART_ID_BASE = 0xF0000000u;
+static constexpr uint8_t  COPY_FORMAT = 1;
 static constexpr uint8_t  LAYR_FORMAT = 1;
 // Retopo (2026-10-23) didn't bump VERSION either: it's an optional RTPO chunk after
 // the entities, skipped by readers that predate it (the sculpt loads, the retopo is
@@ -552,6 +562,20 @@ static void write_quad_chunk(std::ofstream& f, const EntityRecord& e) {
 }
 
 // MLYR: u32 entity id, u8 format, u32 name length + bytes, u8 flags (1 = visible).
+static void write_copy_chunk(std::ofstream& f, const EntityRecord& e, uint32_t at, uint32_t part_id) {
+    std::streampos sp;
+    write_chunk_begin(f, "COPY", sp);
+    write_u8(f, COPY_FORMAT);
+    write_u32(f, e.id);
+    write_u32(f, at);
+    write_u32(f, part_id);
+    write_floats(f, e.part_m, 12);
+    write_u8(f, e.visible ? 1 : 0);
+    write_u32(f, (uint32_t)e.name.size());
+    if (!e.name.empty()) write_raw(f, e.name.data(), e.name.size());
+    write_chunk_end(f, sp);
+}
+
 static void write_mlyr_chunk(std::ofstream& f, const EntityRecord& e) {
     std::streampos sp;
     write_chunk_begin(f, "MLYR", sp);
@@ -634,12 +658,21 @@ SaveResult save_project(const char* path, const ProjectData& data) {
     if (!f.is_open()) return SaveResult::ERR_OPEN;
 
     write_raw(f, &MAGIC, 4);
-    write_raw(f, &VERSION, 4);
+    // The shared meshes behind the copies, each once, in the order the copies name them.
+    std::vector<EntityRecord> parts;
+    std::vector<const PartSource*> part_of;
+    for (const EntityRecord& e : data.entities)
+        if (e.part && std::find(part_of.begin(), part_of.end(), e.part.get()) == part_of.end()) {
+            part_of.push_back(e.part.get());
+            parts.push_back(e.part->rec);
+            parts.back().id = PART_ID_BASE + (uint32_t)parts.size() - 1;
+        }
+    write_raw(f, parts.empty() ? &VERSION_NO_COPIES : &VERSION, 4);
 
     write_camr_chunk(f, data.camera);
     write_opts_chunk(f, data.mirror_x, data.subdiv_level);
     write_scen_chunk(f, data);
-    for (const EntityRecord& e : data.entities) {
+    auto write_entity = [&](const EntityRecord& e) {
         write_enty_chunk(f, e);
         if (!e.mesh.paint_layers.empty()) write_layr_chunk(f, e);
         write_mlyr_chunk(f, e);
@@ -651,7 +684,9 @@ SaveResult save_project(const char* path, const ProjectData& data) {
             if (tm.normal_map && tm.normal_map->encoded.empty()) encode_png(*tm.normal_map);
             if (tm.normal_map && !tm.normal_map->encoded.empty()) write_mnrm_chunk(f, e);
         }
-    }
+    };
+    for (const EntityRecord& e : data.entities) if (!e.part) write_entity(e);
+    for (const EntityRecord& e : parts) write_entity(e);
     auto write_retopo = [&](const EntityRecord& e) {
         const RetopoSnapshot& r = e.retopo;
         if (r.strokes.empty() && r.result.face_count() == 0) return;
@@ -667,6 +702,7 @@ SaveResult save_project(const char* path, const ProjectData& data) {
         if (!r.uv.empty() && r.uv.fits(r.result)) { write_rtuv_chunk(f, r); write_rtmu_chunk(f, r.uv); write_rtpn_chunk(f, r.uv); }
         write_rtsq_chunk(f, r.uv.square);
     };
+    for (const EntityRecord& e : parts) write_retopo(e);
     for (const EntityRecord& e : data.entities) if (e.id != data.active_id) write_retopo(e);
     for (const EntityRecord& e : data.entities) if (e.id == data.active_id) write_retopo(e);
     std::vector<const BakeResult*> baked;   // an atlas goes in once
@@ -677,6 +713,12 @@ SaveResult save_project(const char* path, const ProjectData& data) {
         for (const BakeResult::Part& p : e.bake->parts)
             for (const EntityRecord& o : data.entities) if (o.id == p.id && o.bake == e.bake) ids.push_back(p.id);
         if (!ids.empty()) write_bake_chunk(f, *e.bake, ids);
+    }
+    for (size_t i = 0; i < data.entities.size(); i++) {
+        const EntityRecord& e = data.entities[i];
+        if (!e.part) continue;
+        const size_t k = std::find(part_of.begin(), part_of.end(), e.part.get()) - part_of.begin();
+        write_copy_chunk(f, e, (uint32_t)i, PART_ID_BASE + (uint32_t)k);
     }
 
     // Flush and close before judging: the last buffered block only hits the disk here,
@@ -1216,6 +1258,22 @@ static bool read_mlyr_chunk(ChunkReader& r, ProjectData& data) {
     return true;
 }
 
+// COPY (see write_copy_chunk). `at` comes back as the record's subdiv_level, which a copy has no use for.
+static bool read_copy_chunk(ChunkReader& r, std::vector<std::pair<uint32_t, EntityRecord>>& copies) {
+    uint8_t format, flags;
+    uint32_t part_id, len;
+    EntityRecord e;
+    if (!r.read_u8(format) || format == 0 || format > COPY_FORMAT || !r.read_u32(e.id) || !r.read_u32(e.subdiv_level)
+        || !r.read_u32(part_id) || !r.read_raw(e.part_m, sizeof e.part_m) || !r.read_u8(flags)
+        || !r.read_u32(len) || len > 256 || len > r.remaining()) return false;
+    for (float x : e.part_m) if (!std::isfinite(x)) return false;
+    e.name.resize(len);
+    if (len && !r.read_raw(&e.name[0], len)) return false;
+    e.visible = (flags & 1) != 0;
+    copies.emplace_back(part_id, std::move(e));
+    return true;
+}
+
 // MTEX (see write_mtex_chunk). Off = the mesh loads untextured; the sculpt is untouched.
 static bool read_mtex_chunk(ChunkReader& r, ProjectData& data) {
     uint32_t eid, len, nbytes, nuv;
@@ -1337,6 +1395,7 @@ static LoadResult load_project_v2(std::ifstream& f, std::streamoff file_size,
     // the last RTPO read. Writers put every RTPO after all the ENTYs and the SCEN, so the
     // owner (or the active mesh) is already loaded when one arrives.
     uint32_t rt_owner = 0;
+    std::vector<std::pair<uint32_t, EntityRecord>> copies;   // shared mesh id, the copy
     RetopoSnapshot* rt_target = nullptr;
     auto retopo_owner = [&](uint32_t id) -> RetopoSnapshot* {
         if (!id) id = data.active_id;
@@ -1433,6 +1492,8 @@ static LoadResult load_project_v2(std::ifstream& f, std::streamoff file_size,
         } else if (std::memcmp(hdr.tag, "BAKE", 4) == 0) {
             if (!read_bake_chunk(cr, data))
                 std::printf("[load] a bake didn't read back: bake again in UV mode\n");
+        } else if (std::memcmp(hdr.tag, "COPY", 4) == 0) {
+            if (!read_copy_chunk(cr, copies)) return LoadResult::ERR_CORRUPT;
         } else if (std::memcmp(hdr.tag, "SCEN", 4) == 0) {
             if (!read_scen_chunk(cr, data)) return LoadResult::ERR_CORRUPT;
             has_scen = true;
@@ -1442,6 +1503,28 @@ static LoadResult load_project_v2(std::ifstream& f, std::streamoff file_size,
             if (!read_opts_chunk(cr, data.mirror_x, data.subdiv_level)) return LoadResult::ERR_CORRUPT;
         }
         // Unknown chunks: silently skipped.
+    }
+
+    // The shared meshes leave the list, and the copies take their places in it.
+    std::map<uint32_t, std::shared_ptr<PartSource>> parts;
+    if (!copies.empty()) {
+        std::vector<EntityRecord> own;
+        for (EntityRecord& e : data.entities) {
+            if (e.id < PART_ID_BASE) { own.push_back(std::move(e)); continue; }
+            auto s = std::make_shared<PartSource>();
+            const uint32_t id = e.id;
+            s->rec = std::move(e);
+            s->rec.id = 0;
+            parts[id] = std::move(s);
+        }
+        data.entities = std::move(own);
+        for (auto& [part_id, e] : copies) {
+            auto it = parts.find(part_id);
+            if (it == parts.end()) return LoadResult::ERR_CORRUPT;
+            e.part = it->second;
+            const size_t at = std::min<size_t>(e.subdiv_level, data.entities.size());
+            data.entities.insert(data.entities.begin() + at, std::move(e));
+        }
     }
 
     if (data.entities.empty()) return LoadResult::ERR_CORRUPT;

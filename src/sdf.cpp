@@ -3,6 +3,8 @@
 #include "project_file.h"   // the session recorder keeps a merge's result as a one-mesh project
 #include "scene.h"
 #include "mesh_entity.h"
+#include "part_source.h"
+#include <map>
 #include "compute.h"
 #include "gpu_shaders_generated.h"   // gpu::embedded_shader("sdf_count" / ...)
 #include "mc_tables.h"
@@ -101,7 +103,8 @@ uint32_t gather_soup(const Scene& scene,
 
     auto add_entity = [&](const MeshEntity* e, bool cutter) -> bool {
         if (!e) return false;
-        const Mesh& m = e->mesh;
+        Mesh own;
+        const Mesh& m = sculpt_of(*e, own);
         if (m.vertex_count() == 0 || m.indices.empty()) return false;
 
         // A layered entity contributes what it shows (its layers' composite): a merge of
@@ -187,13 +190,15 @@ static bool gather_coarse_soup(const Scene& scene, bool subtract,
                                size_t& additive_floats) {
     const uint64_t target = 4ull * (uint64_t)R * (uint64_t)R;
     bool any = false;
+    std::map<const PartSource*, MultiresStack> stacks;      // a shared mesh's levels, filled in once
+    std::map<const PartSource*, Mesh> views;                // and its coarse view, in part space
     auto add = [&](const MeshEntity* e, bool cutter) {
         if (!e) return;
-        const Mesh& live = e->mesh;
+        const Mesh& live = e->is_copy() ? e->part->surf : e->mesh;
         if (live.vertex_count() == 0 || live.indices.empty()) return;
         const Mesh* m = &live;
         Mesh view;
-        const MultiresStack& st = e->multires;
+        const MultiresStack& st = e->is_copy() ? e->part->rec.multires : e->multires;
         const int L_max = st.base_level + (int)st.disp.size();
         if (st.locked && !st.disp.empty() && st.current_level == L_max &&
             (uint64_t)live.tri_count() > target) {
@@ -201,10 +206,18 @@ static bool gather_coarse_soup(const Scene& scene, bool subtract,
             uint64_t t = live.tri_count();
             while (L > st.base_level && t > target) { L--; t /= 4; }
             const auto t0 = std::chrono::steady_clock::now();
-            MultiresStack copy = st;                 // projection rewrites disp/frames
-            project_down_to_level(copy, L);
-            copy.current_level = L;
-            cascade_to_level(copy, view, L);
+            auto coarse = [&](Mesh& out) {
+                MultiresStack copy = st;                 // projection rewrites disp/frames
+                if (e->is_copy()) { Mesh full; cascade_to_level(copy, full, L_max); }   // a shared one is stored without frames
+                project_down_to_level(copy, L);
+                copy.current_level = L;
+                cascade_to_level(copy, out, L);
+            };
+            if (e->is_copy()) {
+                auto [it, fresh] = views.try_emplace(e->part.get());
+                if (fresh) coarse(it->second);
+                view = it->second;
+            } else coarse(view);
             if (view.tri_count() > 0) {
                 m = &view;
                 any = true;
@@ -217,7 +230,8 @@ static bool gather_coarse_soup(const Scene& scene, bool subtract,
         }
         const uint32_t base = (uint32_t)(pos.size() / 3);
         for (uint32_t v = 0; v < m->vertex_count(); v++) {
-            pos.push_back(m->pos_x[v]); pos.push_back(m->pos_y[v]); pos.push_back(m->pos_z[v]);
+            const Vec3 p = e->is_copy() ? copy_point(e->part_m, m->get_pos(v)) : m->get_pos(v);
+            pos.push_back(p.x); pos.push_back(p.y); pos.push_back(p.z);
         }
         if (cutter) {
             for (size_t t = 0; t + 2 < m->indices.size(); t += 3) {
@@ -6151,10 +6165,11 @@ VoxelMergeJob* voxel_merge_begin(Scene& scene, ComputeState& cs,
     }
     if (n_additive == 1 && n_cutter == 0 && scene.selected_ids().size() == 1) {
         const MeshEntity* src = scene.find_entity(scene.selected_ids().front());
-        if (src && !src->mesh.paint_layers.empty()) {
-            const uint32_t svc = src->mesh.vertex_count();
-            job->layers     = src->mesh.paint_layers;
-            job->layers_act = src->mesh.color;
+        const Mesh* sm = !src ? nullptr : src->is_copy() ? &src->part->surf : &src->mesh;
+        if (sm && !sm->paint_layers.empty()) {
+            const uint32_t svc = sm->vertex_count();
+            job->layers     = sm->paint_layers;
+            job->layers_act = sm->color;
             job->layers_act.resize(svc, 0u);
             paint_layers_begin_carry(job->layers, svc);   // dense, cut to this level
             job->layers.carrying = false;                 // a copy, not a live carry
@@ -6162,7 +6177,7 @@ VoxelMergeJob* voxel_merge_begin(Scene& scene, ComputeState& cs,
     } else {
         for (uint32_t id : scene.selected_ids()) {
             const MeshEntity* e = scene.find_entity(id);
-            if (e && !e->mesh.paint_layers.empty()) {
+            if (e && !(e->is_copy() ? e->part->surf : e->mesh).paint_layers.empty()) {
                 std::printf("[paint-layers] merging %u models: layers are flattened into the result\n",
                             n_additive + n_cutter);
                 break;
@@ -7249,7 +7264,8 @@ void voxel_merge_measure_selection(const Scene& scene, double& area, float& exte
     for (uint32_t id : scene.selected_ids()) {
         const MeshEntity* e = scene.find_entity(id);
         if (!e || !e->alive) continue;
-        const Mesh& m = e->mesh;
+        Mesh own;
+        const Mesh& m = sculpt_of(*e, own);
         const uint32_t nt = m.tri_count();
         tris += nt;
         for (uint32_t t = 0; t < nt; t++) {
@@ -7267,12 +7283,11 @@ void voxel_merge_measure_selection(const Scene& scene, double& area, float& exte
 
 void voxel_merge_cutters(const Scene& scene, std::vector<uint32_t>& out) {
     out.clear();
-    auto box = [](const Mesh& m, Vec3& lo, Vec3& hi) {
-        for (uint32_t v = 0; v < m.vertex_count(); v++) {
-            lo.x = std::min(lo.x, m.pos_x[v]); hi.x = std::max(hi.x, m.pos_x[v]);
-            lo.y = std::min(lo.y, m.pos_y[v]); hi.y = std::max(hi.y, m.pos_y[v]);
-            lo.z = std::min(lo.z, m.pos_z[v]); hi.z = std::max(hi.z, m.pos_z[v]);
-        }
+    auto box = [](const MeshEntity& e, Vec3& lo, Vec3& hi) {
+        Vec3 l, h;
+        entity_box(e, l, h);
+        lo = {std::min(lo.x, l.x), std::min(lo.y, l.y), std::min(lo.z, l.z)};
+        hi = {std::max(hi.x, h.x), std::max(hi.y, h.y), std::max(hi.z, h.z)};
     };
     auto selected = [&](uint32_t id) {
         for (uint32_t sid : scene.selected_ids()) if (sid == id) return true;
@@ -7280,7 +7295,7 @@ void voxel_merge_cutters(const Scene& scene, std::vector<uint32_t>& out) {
     };
     Vec3 slo(1e30f, 1e30f, 1e30f), shi(-1e30f, -1e30f, -1e30f);
     for (uint32_t id : scene.selected_ids())
-        if (const MeshEntity* e = scene.find_entity(id); e && e->alive) box(e->mesh, slo, shi);
+        if (const MeshEntity* e = scene.find_entity(id); e && e->alive) box(*e, slo, shi);
     if (!(slo.x <= shi.x)) return;
     // A mesh wholly outside the selection's box takes nothing out of it (A - B = A). The pad
     // keeps one that stops just short, within the distance band, in, so the result can't
@@ -7290,9 +7305,9 @@ void voxel_merge_cutters(const Scene& scene, std::vector<uint32_t>& out) {
     shi = shi + Vec3(pad, pad, pad);
     for (const auto& up : scene.entities()) {
         if (!up || !up->alive || up->preview || selected(up->id)) continue;
-        if (up->mesh.vertex_count() == 0) continue;
+        if (entity_verts(*up) == 0) continue;
         Vec3 lo(1e30f, 1e30f, 1e30f), hi(-1e30f, -1e30f, -1e30f);
-        box(up->mesh, lo, hi);
+        box(*up, lo, hi);
         if (lo.x > shi.x || hi.x < slo.x || lo.y > shi.y || hi.y < slo.y || lo.z > shi.z || hi.z < slo.z)
             continue;
         out.push_back(up->id);
