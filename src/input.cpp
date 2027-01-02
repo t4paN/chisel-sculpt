@@ -1,4 +1,5 @@
 #include "input.h"
+#include "kit_library.h"
 #include "pose.h"           // kPoseAnchor / kPoseLever
 #include "brush_alpha.h"   // kFillGradient
 #include "debug_console.h"
@@ -287,7 +288,6 @@ InputState::InputState()
     , mask_invert_requested(false)
     , mask_clear_requested(false)
     , interaction_mode(InteractionMode::EDIT)
-    , insert_shape(InsertShape::SPHERE)
     , sphere_kind(SphereKind::ICO)
     , delete_mesh_requested(false)
     , enter_pressed(false)
@@ -2219,10 +2219,10 @@ static void run_key_action(GLFWwindow* w, KeyAction a, bool repeat) {
             }
             // Insert: step through the shapes, the way they step the alphas.
             if (insert_mode) {
-                const int n = InputState::kInsertShapes, d = a == KeyAction::BRUSH_NEXT ? 1 : -1;
-                in.insert_shape = (InputState::InsertShape)(((int)in.insert_shape + d + n) % n);
-                static const char* names[InputState::kInsertShapes] = {"Sphere", "Box", "Cylinder", "Torus", "Pyramid"};
-                notify(names[(int)in.insert_shape], 1.0f);
+                const int n = (int)kit_library().parts.size(), d = a == KeyAction::BRUSH_NEXT ? 1 : -1;
+                if (!n) break;
+                in.insert_part = (in.insert_part + d + n) % n;
+                notify(kit_library().part(in.insert_part).name.c_str(), 1.0f);
                 break;
             }
             // Before the Smooth test: Shift is Smooth's hold, and this is Shift+Q/E.

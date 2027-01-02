@@ -370,8 +370,8 @@ Object mode's dock holds five tools; 2 lands you on Select.
 | S | **Scale** | A gizmo on the selection: drag an arm to scale along that axis only, the right-angle corner between two arms to scale those two, the centre ring to scale all three |
 | R | **Rotate** | Three rings on the selection, one per axis: grab one (it lights up) and drag any way to turn about that axis; hold **Shift** to turn in 5° steps, with the running total shown |
 
-**Placing parts.** Click the tab beside Insert to pick the shape (or press **Q / E** with Insert
-on to step through them). A see-through ghost stands on the model under the pointer, square to
+**Placing parts.** Click the tab beside Insert to pick a part (or press **Q / E** with Insert
+on to step through them): shapes, hard parts, cutters in red, creature parts, then your own kits. A see-through ghost stands on the model under the pointer, square to
 the surface; off the model it floats level with the view's centre.
 
 | Input | Does |
@@ -380,7 +380,7 @@ the surface; off the model it floats level with the view's centre.
 | Drag | Away from the spot sizes it, round the spot turns it |
 | Shift while dragging | Turns in 5° steps |
 | Wheel while held | Pushes it into the surface or pulls it out; the next ones keep that depth |
-| Ctrl | Places it as **Cut** |
+| Ctrl | Places it as **Cut**; a cutter from the kit cuts already, and Ctrl makes it add |
 | Esc | Drops the part in hand, then puts Insert away |
 | Ctrl + Z | Takes back the last one placed |
 
@@ -392,6 +392,13 @@ until then, and the mesh you were working on stays the active one.
 **Cut parts** show as red ghosts. **J** carves every visible one that reaches the selected meshes
 out of them, whether or not it's selected, then hides it; show it again to reuse it. **Cut** in a
 mesh's right-click menu (Meshes dock) switches any mesh between the two.
+
+**Kits.** **Add to kit** in a mesh's right-click menu (Meshes dock) keeps it in *My parts*, levels
+and paint along, for any project. Every `.chisel` file in the `kits` folder beside
+`settings.cfg` is a kit as well, each mesh in it a part under its name; open one like any project
+to edit it. A part stands on its own origin when that's at its foot, else on the middle of its
+underside. **Swap for ...** in the same menu puts the part picked in Insert where a linked copy
+stands, or where every selected one does. Textured meshes can't be parts yet.
 
 **Adding a mesh from a file.** The **+** at the end of the shapes opens a mesh (OBJ, PLY,
 STL, GLB) and always adds it to the scene, at its own scale.

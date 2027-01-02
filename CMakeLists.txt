@@ -252,6 +252,8 @@ add_executable(chisel
     src/object_xform.cpp
     src/part_source.cpp
     src/seat.cpp
+    src/kit_library.cpp
+    src/kit_parts.cpp
     src/scene_snapshot.cpp
     src/twins.cpp
     src/insert_controller.cpp

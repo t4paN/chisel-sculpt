@@ -889,9 +889,9 @@ struct InputState {
     bool retopo_tools_on() const { return interaction_mode == InteractionMode::RETOPO && !uv_mode; }
 
     // Insert-mode primitive selected in the shape picker (INSERT mode UI).
-    enum class InsertShape { SPHERE, BOX, CYLINDER, TORUS, PYRAMID };
+    enum class InsertShape { SPHERE, BOX, CYLINDER, TORUS, PYRAMID };   // the first kit's parts, in order
     static constexpr int kInsertShapes = 5;
-    InsertShape insert_shape;
+    int insert_part = 0;      // which part Insert places: an index into kit_library().parts
 
     // Which sphere "sphere" means — persisted, and deliberately ONE setting for both
     // consumers: the ball the app opens with and the one the INSERT shape picker
@@ -1016,6 +1016,8 @@ struct InputState {
     // from one project to another. mesh_clip_name says what's held ("" = nothing).
     uint32_t mesh_layer_copy = 0;
     bool     mesh_layer_paste = false;
+    uint32_t mesh_layer_keep = 0;            // this mesh goes in the kit My parts
+    uint32_t mesh_layer_swap = 0;            // this copy (and the selected ones with it) shows insert_part instead
     uint32_t mesh_layer_cut = 0;             // this mesh swaps Add and Cut (MeshEntity::cut)
     bool     insert_held = false;            // Insert has a part pressed down: the wheel is its depth
     float    insert_wheel = 0.0f;

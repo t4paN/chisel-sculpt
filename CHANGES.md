@@ -2,6 +2,14 @@
 
 Short, chronological log of notable changes. Newest on top.
 
+## 2027-01-02 — Kits: 22 parts to place, and your own
+- The tab beside Insert opens a picker with a picture of every part: the five shapes, hard parts (wedge, plate, hex bolt, pipe, elbow, dome, ring, louvre), cutters (slot, round hole, panel line, notch) and creature parts (horn, tooth, claw, eyeball, ear). Q and E step through all of them.
+- Cutters go in as Cut; Ctrl turns any part's role round.
+- Add to kit in a mesh's right-click menu keeps it in My parts, with its levels and paint, for any project. Any .chisel file put in the kits folder beside settings.cfg is a kit too, every mesh in it a part.
+- Swap in the same menu puts the part picked in Insert where a linked copy stands, same spot, turn and size; with several selected, all of them. Ctrl+Z swaps back.
+- A project keeps its own copy of the parts in it, so it opens the same without the kit.
+- Not yet: GLB files in the kits folder, textured parts, and low-polys for the built-in parts. On the web there is no kits folder.
+
 ## 2027-01-02 — Insert seats parts on the surface, and parts can cut
 - A see-through ghost stands on the surface under the pointer, square to it. The direction comes from a patch as big as the part, so bumps and pores don't tip it over.
 - Press plants the part, dragging away from the spot sizes it and round the spot turns it (Shift: 5 degree steps). A plain click repeats the last one. The wheel, while held, pushes it in or pulls it out.

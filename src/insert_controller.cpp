@@ -5,7 +5,7 @@
 #include "renderer.h"
 #include "input.h"
 #include "camera.h"
-#include "multires_stack.h"
+#include "kit_library.h"
 #include "imgui.h"
 #include <algorithm>
 #include <cmath>
@@ -13,35 +13,6 @@
 
 InsertController::InsertController(Scene& scene, Renderer& renderer)
     : scene_(scene), renderer_(renderer) {}
-
-std::shared_ptr<PartSource> InsertController::shape_source_(const InputState& input) {
-    using S = InputState::InsertShape;
-    const bool uv = input.sphere_kind == InputState::SphereKind::UV;
-    const int slot = input.insert_shape == S::BOX ? 1 : input.insert_shape == S::CYLINDER ? 2 : input.insert_shape == S::TORUS ? 3
-                   : input.insert_shape == S::PYRAMID ? 4 : uv ? 5 : 0;
-    if (shape_[slot]) return shape_[slot];
-    // Canonical space: unit bounding radius, centred on the origin, normals baked. Densities are tuned so each shape
-    // ships as a workable base cage.
-    Mesh prim;
-    const char* name = "Sphere";
-    switch (slot) {
-        case 1: prim = box_primitive(12);          name = "Box"; break;
-        case 2: prim = cylinder_primitive(32, 8);  name = "Cylinder"; break;
-        case 3: prim = torus_primitive(32, 16);    name = "Torus"; break;
-        case 4: prim = pyramid_primitive(12);      name = "Pyramid"; break;
-        // One setting decides what "sphere" means everywhere, the startup ball included. 32x16 is the common stock
-        // UV sphere; it ships as a base cage, so it does not take a level the way the icosphere does.
-        case 5: prim = uv_sphere(32, 16); break;
-        default: prim = icosphere(4); prim.recompute_normals(); break;
-    }
-    auto s = std::make_shared<PartSource>();
-    s->rec.name = name;
-    s->rec.subdiv_level = 0;
-    prim.build_adjacency();
-    multires_stack_init_from_lock(s->rec.multires, prim, 0);
-    s->rec.mesh = std::move(prim);
-    return shape_[slot] = s;
-}
 
 // The scene's depth and ids, drawn and read back once per view: hovering then costs nothing on the GPU.
 void InsertController::look_(const Camera& cam, int w, int h, bool& screen_buffers_dirty) {
@@ -64,7 +35,7 @@ void InsertController::look_(const Camera& cam, int w, int h, bool& screen_buffe
     renderer_.read_id_region(0, 0, w, h, view_.id.data());
 }
 
-InsertController::Placed InsertController::place_(const PartSource& s, const InputState& input) const {
+InsertController::Placed InsertController::place_(const KitPart& part, const InputState& input) const {
     Placed out;
     Seat seat = seat_;
     float twist = twist_;
@@ -80,9 +51,13 @@ InsertController::Placed InsertController::place_(const PartSource& s, const Inp
             out.pair = true;
         }
     }
-    // Stood on its underside; a ball, and anything that cuts, sits halfway in.
-    const bool half = input.ctrl_held || input.insert_shape == InputState::InsertShape::SPHERE;
-    seat_matrix(seat, twist, size_, half ? s.centre.y : s.lo.y, sink_ * size_, out.m);
+    out.cut = part.cut != input.ctrl_held;
+    // Stood on its foot; a ball, and anything that cuts, sits halfway in.
+    const PartSource& src = *part.src;
+    const Vec3 foot = part.half || out.cut ? src.mid : src.seat;
+    seat_matrix(seat, twist, size_ / src.unit, 0.0f, sink_ * size_, out.m);
+    const Vec3 o = copy_point(out.m, foot) - Vec3(out.m[3], out.m[7], out.m[11]);
+    out.m[3] -= o.x; out.m[7] -= o.y; out.m[11] -= o.z;
     // On a part that sits on something itself, it belongs to the same host.
     if (const MeshEntity* h = scene_.find_entity(seat.host)) out.host = h->host && scene_.find_entity(h->host) ? h->host : h->id;
     return out;
@@ -120,7 +95,9 @@ void InsertController::tick(InputState& input, Camera& camera, float mesh_radius
     if (!input.mouse1_down) dead_ = false;
 
     const float mx = (float)input.mouse_x, my = (float)input.mouse_y;
-    const std::shared_ptr<PartSource> src = shape_source_(input);
+    kit_library().refresh(input.sphere_kind == InputState::SphereKind::UV);
+    const KitPart part = kit_library().part(input.insert_part);
+    const std::shared_ptr<PartSource>& src = part.src;
     if (size_ <= 0.0f) size_ = std::max(0.01f, mesh_radius) * 0.15f;
 
     const bool press = !held_ && !dead_
@@ -161,17 +138,17 @@ void InsertController::tick(InputState& input, Camera& camera, float mesh_radius
                 }
             }
         }
-        const Placed p = place_(*src, input);
+        const Placed p = place_(part, input);
         if (input.mouse1_down) {
-            scene_.show_ghost(src, p.m, input.ctrl_held, true, p.pair);
+            scene_.show_ghost(src, p.m, p.cut, true, p.pair);
         } else {
             held_ = input.insert_held = false;
             away();
-            const std::string name = src->rec.name + " " + std::to_string(scene_.next_id());
-            const bool cut = input.ctrl_held;
+            const std::string name = part.name + " " + std::to_string(scene_.next_id());
+            const bool cut = p.cut;
             const uint32_t id = p.pair ? scene_.add_copy_pair(src, p.m, name, cut, p.host)
                                        : scene_.add_copy(src, p.m, name, cut, p.host);
-            std::printf("[insert] mesh %u: %s%s%s on mesh %u, size %.4f, turned %.0f deg\n", id, src->rec.name.c_str(),
+            std::printf("[insert] mesh %u: %s%s%s on mesh %u, size %.4f, turned %.0f deg\n", id, part.name.c_str(),
                         cut ? ", cut" : "", p.pair ? ", with its twin" : "", p.host, size_, twist_ * 57.29578f);
             std::fflush(stdout);
             std::snprintf(input.notification, sizeof(input.notification), "%s%s%s", name.c_str(), cut ? " cuts" : "",
@@ -191,6 +168,6 @@ void InsertController::tick(InputState& input, Camera& camera, float mesh_radius
     }
     look_(camera, win_w, win_h, screen_buffers_dirty);
     seat_ = seat_fit(view_, camera, mx, my, size_);
-    const Placed p = place_(*src, input);
-    scene_.show_ghost(src, p.m, input.ctrl_held, false, p.pair);
+    const Placed p = place_(part, input);
+    scene_.show_ghost(src, p.m, p.cut, false, p.pair);
 }

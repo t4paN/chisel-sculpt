@@ -239,6 +239,8 @@ public:
     // The same with its reflection in x = 0, as one undo step. Both end up selected.
     uint32_t add_copy_pair(const std::shared_ptr<PartSource>& s, const float m[12], const std::string& name,
                            bool cut, uint32_t host);
+    // Copies among `ids` show this instead, in the same seat, turn and size. One undo step. Returns how many changed.
+    int swap_parts(const std::vector<uint32_t>& ids, const std::shared_ptr<PartSource>& s);
     // A copy's mirror twin, while it still is one: both there, same source, one the exact reflection of the other.
     MeshEntity* twin_of(const MeshEntity& e);
     // Insert's part in hand: a ghost that isn't in the dock, the pick, undo or the file. Null source = put it away.
@@ -306,6 +308,8 @@ private:
         std::string old_name;                // rename: what it was called before
         std::unique_ptr<MeshEntity> gone;    // delete: the mesh itself
         bool added = false;                  // paste: undo removes mesh `id`
+        std::shared_ptr<PartSource> was_part;   // swap: what it showed, and where
+        float was_m[12];
         int  was_cut = -1;                   // role change: what it was
     };
     std::vector<MeshOp> mesh_ops_;           // oldest first

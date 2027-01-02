@@ -29,6 +29,11 @@ struct PartSource {
     // shared, so the autosave thread may read it. Its name is the family's.
     EntityRecord rec;
 
+    // How it stands on a surface (kit_library.h), in part space: the point that touches, its middle, and the radius
+    // round the middle that holds it all. unit 0 = not measured; the scene does it when it first shows it.
+    Vec3 seat = {0, 0, 0}, mid = {0, 0, 0};
+    float unit = 0.0f;
+
     // Made from rec when the scene first shows it (Scene::ensure_source_); main thread only.
     bool built = false;
     Mesh surf;                       // the surface at rec's level

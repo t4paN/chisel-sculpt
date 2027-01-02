@@ -1,4 +1,6 @@
 #include "ui_skin.h"
+#include "kit_library.h"
+#include "settings.h"
 #include "session_files.h"
 #include "recorder.h"
 #include "sdf.h"
@@ -1202,26 +1204,25 @@ SwatchSet alpha_set(const AlphaLibrary* lib, bool* plus, const char* plus_tip) {
     return s;
 }
 
-// Object mode's Insert shapes, as a swatch set: the "+" opens a mesh to add.
+// Object mode's Insert parts (kit_library.h). Their names on the classic dock's five tiles:
 const Icon kShapeIcon[InputState::kInsertShapes] = {Icon::ShapeSphere, Icon::ModeInsert, Icon::ShapeCylinder,
                                                     Icon::ShapeTorus, Icon::ShapePyramid};
 const char* const kShapeName[InputState::kInsertShapes] = {"Sphere", "Box", "Cylinder", "Torus", "Pyramid"};
-// A shape tile looks like an alpha stamp: a black square, the shape drawn light on it.
-void draw_shape_tile(ImDrawList* dl, ImVec2 at, float size, int i) {
+// A part's tile looks like an alpha stamp: a black square, its picture on it. Cutters are red, as on the model.
+void draw_part_tile(ImDrawList* dl, ImVec2 at, float size, const KitPart& p) {
     dl->AddRectFilled(at, ImVec2(at.x + size, at.y + size), IM_COL32(0, 0, 0, 255));
-    const ImVec2 c(at.x + size * 0.5f, at.y + size * 0.5f);
-    const ImU32 col = IM_COL32(236, 236, 240, 255);
-    if (g_dos) draw_pixel_icon(dl, kShapeIcon[i], c, 2.0f, col);
-    else       draw_icon(dl, kShapeIcon[i], c, size * 0.66f, col);
-}
-SwatchSet shape_set(InputState& input) {
-    SwatchSet s;
-    s.n = InputState::kInsertShapes;
-    s.draw = [](ImDrawList* dl, ImVec2 at, float size, int i, bool) { draw_shape_tile(dl, at, size, i); };
-    s.name = [](int i) { return kShapeName[i]; };
-    s.plus = &input.import_force_append;
-    s.plus_tip = "Add a mesh from a file (OBJ, PLY, STL, GLB)";
-    return s;
+    constexpr int N = KitPart::kIcon;
+    if ((int)p.icon.size() != N * N) return;
+    const float c = size / N;
+    for (int y = 0; y < N; y++)
+        for (int x = 0; x < N; ) {
+            const int v = p.icon[y * N + x];
+            int e = x + 1;
+            while (e < N && std::abs(p.icon[y * N + e] - v) < (v ? 6 : 1)) e++;   // a run of near enough one grey
+            if (v) dl->AddRectFilled(ImVec2(at.x + x * c, at.y + y * c), ImVec2(at.x + e * c + 0.5f, at.y + (y + 1) * c + 0.5f),
+                                     p.cut ? IM_COL32(v, v * 2 / 5, v * 2 / 5, 255) : IM_COL32(v, v, std::min(255, v + 4), 255));
+            x = e;
+        }
 }
 
 // Paint mode's tools are all the paint brush underneath (its colour, size and layer);
@@ -1235,17 +1236,44 @@ bool pattern_picker_popup(InputState& input, ImVec2 at, bool strip = false) {
     return swatch_picker_popup(alpha_set(&fill_patterns(), nullptr, nullptr),
                                input.fill_pattern, "##patternpick", "FILL PATTERN", at, strip);
 }
-// A shape picked (the popup closes on a pick, the same one again included) arms Insert
-// with it. The "+" closes it too, but only sets import_force_append.
-bool shape_picker_popup(InputState& input, ImVec2 at, bool strip = false) {
-    int pick = (int)input.insert_shape;
-    bool picked = false;
-    const bool busy = swatch_picker_popup(shape_set(input), pick, "##shapepick", "SHAPE", at, strip, &picked);
-    if (picked) {
-        input.insert_shape = (InputState::InsertShape)pick;
-        input.interaction_mode = InputState::InteractionMode::INSERT;
+void label_item(UiFont f, float px, ImU32 col, const char* s, float min_w, float h);
+// The kits, a row of tiles each. A pick arms Insert with that part; the "+" opens a mesh to add to the scene instead.
+bool part_picker_popup(InputState& input, ImVec2 at) {
+    ImGui::SetNextWindowPos(at, ImGuiCond_Always);
+    if (!begin_skin_popup("##shapepick", ImVec2(12, 10))) return false;
+    KitLibrary& lib = kit_library();
+    lib.refresh(input.sphere_kind == InputState::SphereKind::UV);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4, 4));
+    const float tile = 44.0f;
+    const int per_row = 9;
+    for (size_t ki = 0; ki < lib.kits.size(); ki++) {
+        const Kit& k = lib.kits[ki];
+        label_item(UiFont::SansSemibold, 11.0f, kMuted, k.name.c_str(), 0.0f, 16.0f);
+        for (int i = 0; i < k.count + (ki == 0 ? 1 : 0); i++) {
+            if (i % per_row) ImGui::SameLine();
+            const ImVec2 p = ImGui::GetCursorScreenPos(), q(p.x + tile, p.y + tile);
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            const int id = k.first + i;
+            const bool plus = i == k.count;
+            ImGui::PushID(plus ? -1 : id);
+            const bool hit = ImGui::InvisibleButton("##part", ImVec2(tile, tile)), hv = ImGui::IsItemHovered();
+            ImGui::PopID();
+            if (!plus && input.insert_part == id) dl->AddRectFilled(p, q, kAccent, rad(8.0f));
+            else if (hv) dl->AddRectFilled(p, q, g_dos ? cga::dark_gray : IM_COL32(255, 255, 255, 18), rad(8.0f));
+            if (plus) plus_tile(dl, p);
+            else      draw_part_tile(dl, ImVec2(p.x + 4, p.y + 4), tile - 8.0f, lib.parts[id]);
+            if (hv) tooltip(p, q, TipSide::Below, plus ? "Add a mesh from a file (OBJ, PLY, STL, GLB)" : lib.parts[id].name.c_str(), nullptr);
+            if (!hit) continue;
+            if (plus) input.import_force_append = true;
+            else { input.insert_part = id; input.interaction_mode = InputState::InteractionMode::INSERT; }
+            ImGui::CloseCurrentPopup();
+        }
     }
-    return busy;
+    label_item(UiFont::Sans, 11.0f, kMuted, lib.kits.size() > 4 || !settings_storage_available()
+               ? "Q / E: next part" : "Your own: right-click a mesh, Add to kit", 0.0f, 16.0f);
+    ImGui::PopStyleVar();
+    end_skin_popup();
+    return false;
 }
 
 struct RailBrush {
@@ -1690,11 +1718,11 @@ void rail(InputState& input, int win_h, const AlphaLibrary* alpha_lib) {
         g_strip_open = false;
         const float edge = ImGui::GetWindowPos().x + ImGui::GetWindowSize().x;
         end_panel();
-        const int shape = (int)input.insert_shape;
-        side_tab(insert_at, edge, "##shapepick", kShapeName[shape],
-                 [&](ImVec2 at) { return shape_picker_popup(input, at, true); },
+        const KitPart& part = kit_library().part(input.insert_part);
+        side_tab(insert_at, edge, "##shapepick", part.name.c_str(),
+                 [&](ImVec2 at) { return part_picker_popup(input, at); },
                  [&](ImDrawList* bg, ImVec2 c, float sz) {
-                     draw_shape_tile(bg, ImVec2(c.x - sz * 0.5f, c.y - sz * 0.5f), sz, shape);
+                     draw_part_tile(bg, ImVec2(c.x - sz * 0.5f, c.y - sz * 0.5f), sz, part);
                  });
         return;
     }
@@ -2490,12 +2518,12 @@ float brush_panel(InputState& input, int win_h) {
     };
     auto hint = [&](const char* s) { label_item(UiFont::Sans, 12.0f, kMuted, s, 0.0f, g_dos ? 18.0f : 16.0f); };
     if (mode == InputState::InteractionMode::INSERT) {
-        heading(kShapeName[(int)input.insert_shape], nullptr);
+        heading(kit_library().part(input.insert_part).name.c_str(), nullptr);
         hint("Click: one more like the last");
         hint("Drag: out sizes, round turns");
-        hint("Ctrl: cut instead of add");
+        hint(kit_library().part(input.insert_part).cut ? "Ctrl: add instead of cut" : "Ctrl: cut instead of add");
         hint("Wheel while held: depth");
-        hint("Q / E: change the shape");
+        hint("Q / E: next part");
         hint("Esc: back to Select");
     } else if (input.uv_on()) {
         heading("Seams", nullptr);
@@ -3182,7 +3210,8 @@ void y2k_left(InputState& in, int H, const AlphaLibrary* lib) {
         Icon icon = in.paint_mode ? Icon::ModePaint : Icon::BrushDraw;
         const char* nm = in.paint_mode ? "Paint" : "Draw";
         if (mode == InputState::InteractionMode::INSERT) {
-            icon = kShapeIcon[(int)in.insert_shape]; nm = kShapeName[(int)in.insert_shape];
+            icon = in.insert_part < InputState::kInsertShapes ? kShapeIcon[in.insert_part] : Icon::ModeInsert;
+            nm = kit_library().part(in.insert_part).name.c_str();
         }
         else if (mode == InputState::InteractionMode::SELECT) {
             static const Icon ti[4] = {Icon::ModeSelect, Icon::BrushMove, Icon::ObjScale, Icon::ObjRotate};
@@ -3249,9 +3278,9 @@ void y2k_left(InputState& in, int H, const AlphaLibrary* lib) {
             const bool plus = i == tiles - 1;
             if (hit(id, a, ImVec2(sw, 36), &hv, &held)) {
                 if (plus) in.import_force_append = true;
-                else { in.insert_shape = (InputState::InsertShape)i; in.interaction_mode = IM::INSERT; }
+                else { in.insert_part = i; in.interaction_mode = IM::INSERT; }
             }
-            const bool on = !plus && in.insert_shape == (InputState::InsertShape)i;
+            const bool on = !plus && in.insert_part == i;
             gloss_tile(dl, a, b, 4.0f, on, hv, held);
             ImU32 col = on ? y2k::on_text : y2k::text;
             ImVec2 c((a.x + b.x) * 0.5f, a.y + 18);
@@ -5211,7 +5240,7 @@ void draw_mesh_layers_dock(InputState& input, MeshLayerRow* rows, int n, int win
     static char rename_buf[64];
     static uint32_t menu_id = 0;    // the row whose right-click menu is up
     static bool menu_open = false;  // set by the right-click, opened after the list
-    static bool menu_cut = false;
+    static bool menu_cut = false, menu_copy = false;
     static char menu_name[64];
     static uint32_t arm_id = 0;     // a trash clicked once: the next click on it deletes
     static double arm_t = 0.0;
@@ -5321,6 +5350,7 @@ void draw_mesh_layers_dock(InputState& input, MeshLayerRow* rows, int n, int win
             if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
                 menu_id = r.id;
                 menu_cut = r.cut;
+                menu_copy = r.copy;
                 menu_open = true;
                 std::snprintf(menu_name, sizeof menu_name, "%s", r.shown);
             }
@@ -5407,6 +5437,20 @@ void draw_mesh_layers_dock(InputState& input, MeshLayerRow* rows, int n, int win
             tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Below,
                     "One more that shares this mesh's memory, for parts you repeat. Sculpt, paint or retopo one and it "
                     "becomes its own mesh; the others stay as they are", nullptr);
+        if (menu_copy) {
+            char sw[64];
+            std::snprintf(sw, sizeof sw, "Swap for %s", kit_library().part(input.insert_part).name.c_str());
+            if (chip(sw, false, bh)) { input.mesh_layer_swap = menu_id; ImGui::CloseCurrentPopup(); }
+            if (ImGui::IsItemHovered())
+                tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Below,
+                        "The part picked in Insert takes its place, same spot, turn and size. With it selected, every selected "
+                        "linked copy", nullptr);
+            ImGui::SameLine();
+        }
+        if (chip("Add to kit", false, bh)) { input.mesh_layer_keep = menu_id; ImGui::CloseCurrentPopup(); }
+        if (ImGui::IsItemHovered())
+            tooltip(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), TipSide::Below,
+                    "Keeps it in My parts, to place with Insert in any project. It stands on its underside", nullptr);
         if (held) {
             char clip[96];
             std::snprintf(clip, sizeof clip, "Copied: %s", input.mesh_clip_name);

@@ -27,6 +27,7 @@
 #include "scene_snapshot.h"
 #include "object_xform.h"
 #include "part_source.h"
+#include "kit_library.h"
 
 void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
     auto& window = a.window;
@@ -745,6 +746,38 @@ void app_idle_update(App& a, int win_w, int win_h, float dx, float dy) {
                           input.key_label(KeyAction::OBJ_MOVE));
             input.notification_timer = 2.5f;
         };
+        if (input.mesh_layer_keep) {
+            const uint32_t id = input.mesh_layer_keep;
+            input.mesh_layer_keep = 0;
+            if (const MeshEntity* e = scene.find_entity(id)) {
+                char buf[24];
+                std::string msg = "A textured mesh can't go in a kit yet";
+                if (std::shared_ptr<PartSource> s = scene.source_of(id))
+                    kit_library().add_mine(*s, Scene::display_name(*e, buf, sizeof buf), msg);
+                std::printf("[kit] %s\n", msg.c_str());
+                std::snprintf(input.notification, sizeof input.notification, "%.200s", msg.c_str());
+                input.notification_timer = 3.0f;
+            }
+        }
+        if (input.mesh_layer_swap) {
+            const uint32_t id = input.mesh_layer_swap;
+            input.mesh_layer_swap = 0;
+            kit_library().refresh(input.sphere_kind == InputState::SphereKind::UV);
+            const KitPart& part = kit_library().part(input.insert_part);
+            std::vector<uint32_t> ids = scene.selected_ids();
+            if (std::find(ids.begin(), ids.end(), id) == ids.end()) ids = {id};
+            if (input.mirror_x)      // a pair stays one
+                for (size_t i = 0, n = ids.size(); i < n; i++)
+                    if (const MeshEntity* e = scene.find_entity(ids[i]))
+                        if (const MeshEntity* t = scene.twin_of(*e); t && std::find(ids.begin(), ids.end(), t->id) == ids.end())
+                            ids.push_back(t->id);
+            const int n = scene.swap_parts(ids, part.src);
+            selection_centre_moved();
+            screen_buffers_dirty = true;
+            if (n) std::snprintf(input.notification, sizeof input.notification, "%d swapped for %s", n, part.name.c_str());
+            else   std::snprintf(input.notification, sizeof input.notification, "It is %s already", part.name.c_str());
+            input.notification_timer = 2.0f;
+        }
         if (input.mesh_layer_cut) {
             if (const MeshEntity* e = scene.find_entity(input.mesh_layer_cut)) {
                 const bool cut = !e->cut;

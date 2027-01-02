@@ -288,6 +288,11 @@ void Scene::show_source_(const std::shared_ptr<PartSource>& s) {
         s->lo = {std::min(s->lo.x, p.x), std::min(s->lo.y, p.y), std::min(s->lo.z, p.z)};
         s->hi = {std::max(s->hi.x, p.x), std::max(s->hi.y, p.y), std::max(s->hi.z, p.z)};
     }
+    if (s->unit <= 0.0f) {
+        s->mid  = (s->lo + s->hi) * 0.5f;
+        s->seat = Vec3(s->mid.x, s->lo.y, s->mid.z);
+        s->unit = s->radius > 0.0f ? s->radius : 1.0f;
+    }
     s->built = true;
 }
 
@@ -363,6 +368,35 @@ void Scene::set_cut(uint32_t id, bool cut) {
     e->cut = cut;
     mesh_ops_.push_back(std::move(op));
     mark_edited();
+}
+
+int Scene::swap_parts(const std::vector<uint32_t>& ids, const std::shared_ptr<PartSource>& s) {
+    show_source_(s);
+    int n = 0;
+    uint64_t seq = 0;
+    for (uint32_t id : ids) {
+        MeshEntity* e = find_entity(id);
+        if (!e || !e->is_copy() || e->part == s) continue;
+        const PartSource& o = *e->part;
+        const Vec3 from = e->cut ? o.mid : o.seat, to = e->cut ? s->mid : s->seat;
+        MeshOp op;
+        op.seq = seq ? seq : (seq = UndoStack::next_seq());
+        op.id = id;
+        op.was_part = e->part;
+        std::memcpy(op.was_m, e->part_m, sizeof op.was_m);
+        // The same spot, turn and overall size: only what stands there changes.
+        const Vec3 at = copy_point(e->part_m, from);
+        const float k = o.unit / s->unit;
+        for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) e->part_m[r * 4 + c] *= k;
+        e->part_m[3] = e->part_m[7] = e->part_m[11] = 0.0f;
+        const Vec3 d = at - copy_point(e->part_m, to);
+        e->part_m[3] = d.x; e->part_m[7] = d.y; e->part_m[11] = d.z;
+        e->part = s;
+        mesh_ops_.push_back(std::move(op));
+        n++;
+    }
+    if (n) mark_edited();
+    return n;
 }
 
 MeshEntity* Scene::twin_of(const MeshEntity& e) {
@@ -1470,6 +1504,22 @@ uint32_t Scene::undo_mesh_op(std::string& what) {
     mesh_ops_.pop_back();
     mark_edited();
     char buf[24];
+    if (op.was_part) {
+        int n = 0;
+        for (;;) {
+            if (MeshEntity* e = find_entity(op.id); e && e->is_copy()) {   // real since: its sculpting stays
+                show_source_(op.was_part);
+                e->part = op.was_part;
+                std::memcpy(e->part_m, op.was_m, sizeof e->part_m);
+                n++;
+            }
+            if (mesh_ops_.empty() || !mesh_ops_.back().was_part || mesh_ops_.back().seq != op.seq) break;
+            op = std::move(mesh_ops_.back());
+            mesh_ops_.pop_back();
+        }
+        what = n == 1 ? std::string("Swapped back to ") + op.was_part->rec.name : "Swapped back " + std::to_string(n) + " parts";
+        return active_id_;
+    }
     if (op.was_cut >= 0) {
         MeshEntity* e = find_entity(op.id);
         e->cut = op.was_cut != 0;

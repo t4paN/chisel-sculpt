@@ -1202,9 +1202,9 @@ void draw_button_islands(InputState& input, int win_w, int win_h,
         };
         for (int i = 0; i < 3; i++) {
             if (i > 0) ImGui::SameLine();
-            bool sel = mode == InputState::InteractionMode::INSERT && input.insert_shape == shapes[i].shape;
+            bool sel = mode == InputState::InteractionMode::INSERT && input.insert_part == (int)shapes[i].shape;
             if (shape_swatch(shapes[i].id, shapes[i].kind, shapes[i].tooltip, btn_h, sel)) {
-                input.insert_shape = shapes[i].shape;
+                input.insert_part = (int)shapes[i].shape;
                 input.interaction_mode = InputState::InteractionMode::INSERT;
             }
         }

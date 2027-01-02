@@ -6,7 +6,7 @@
 #include "seat.h"
 
 class Scene;
-struct PartSource;
+struct KitPart;
 struct Renderer;
 struct InputState;
 struct Camera;
@@ -29,12 +29,9 @@ public:
               bool& screen_buffers_dirty);
 
 private:
-    struct Placed { float m[12]; bool pair = false; uint32_t host = 0; };
-    std::shared_ptr<PartSource> shape_source_(const InputState& input);
+    struct Placed { float m[12]; bool pair = false, cut = false; uint32_t host = 0; };
     void   look_(const Camera& cam, int w, int h, bool& screen_buffers_dirty);   // view_ up to date
-    Placed place_(const PartSource& s, const InputState& input) const;           // the part in hand, as it would go in
-
-    std::shared_ptr<PartSource> shape_[6];   // one per kind, made once, kept while the app runs
+    Placed place_(const KitPart& part, const InputState& input) const;           // the part in hand, as it would go in
 
     DepthView view_;
     std::vector<float> view_key_;            // the camera and scene it was drawn from
